@@ -12,7 +12,8 @@ Phase 01 源码分析与架构设计已提交，当前 **V0.1.1 候选版**验�
 | [数据库](docs/DATABASE_DESIGN.md) | 表结构、约束、事务与迁移 |
 | [状态机](docs/STATE_MACHINE.md) | 资源、下载任务、文件和上传尝试的推进规则 |
 | [开发进度与测试报告](docs/TEST_REPORT.md) | 已实现范围、实际测试结果和待验证项 |
-| [测试计划](docs/TEST_PLAN.md) | 离线合同测试、验收用例、未来 NAS 联调 |
+| [测试计划](docs/TEST_PLAN.md) | 离线合同测试、宿主兼容性矩阵和 NAS 验收用例 |
+| [发布记录](docs/RELEASES.md) | 候选版本、Git 标签、验证结果和安装入口 |
 | [开发计划](docs/DEVELOPMENT.md) | V0.1.0 实施顺序与发布门槛 |
 | [参考版本](docs/REFERENCE_VERSIONS.md) | 四个本地参考版本和 Phase 01 核对记录 |
 
