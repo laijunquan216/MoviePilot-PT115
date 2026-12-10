@@ -26,3 +26,8 @@ Phase 01 源码分析与架构设计已提交，当前 **V0.1.0 本地候选版�
 在仓库根执行 `python3 -B -m unittest discover -s tests -v`。离线测试使用临时 SQLite 和脱敏替身，不启动 MoviePilot。若修改 Vue 页面，在 `plugins.v3/pt115orchestrator` 使用 `npm ci` 和 `npm run build` 重新生成随插件打包的 `dist/assets`。
 
 固定宿主需准备 Python 3.14 及参考 MoviePilot 锁文件的运行依赖。使用该解释器运行 `tests/check_host_contract.py` 可验证真实宿主 SDK 和路由合同。另需 Playwright Chromium 与 Vue 构建依赖才能运行 `tests/check_browser.py`。两项测试均使用合成数据。
+
+
+## V0.2.2 候选验收版
+
+MoviePilot 插件市场索引为 `package.v3.json`，候选版本为 0.2.2，最低兼容宿主为 3.3.0。正式 NAS 与真实 115 环境待验收。先核对 [升级与回滚说明](docs/NAS_ACCEPTANCE_V022.md)，详细版本记录见 [发布记录](docs/RELEASES.md)。
