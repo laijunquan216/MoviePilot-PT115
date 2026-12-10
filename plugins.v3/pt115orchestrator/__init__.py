@@ -1,5 +1,7 @@
 """MoviePilot V3 插件入口。"""
 
+from pathlib import Path
+import sqlite3
 from typing import Any
 
 from fastapi import Depends
@@ -8,6 +10,7 @@ from app.api.dependencies.auth import get_current_active_superuser_async
 from app.sdk.plugin import _PluginBase
 
 from .config import FORM_FIELDS, Settings
+from .store import Store, StoreError
 
 
 class PT115Orchestrator(_PluginBase):
@@ -24,6 +27,7 @@ class PT115Orchestrator(_PluginBase):
         self._settings = Settings()
         self._status = "disabled"
         self._config_error: str | None = None
+        self._store: Store | None = None
 
     def init_plugin(self, config: dict[str, Any] | None = None) -> None:
         self.stop_service()
@@ -35,13 +39,33 @@ class PT115Orchestrator(_PluginBase):
             self._status = "invalid_config"
             return
         self._config_error = None
-        self._status = "configured" if self._settings.enabled else "disabled"
+        if not self._settings.enabled:
+            return
+        try:
+            store = Store(Path(self.get_data_path()) / "pt115.sqlite3")
+            store.start()
+        except StoreError as exc:
+            self._config_error = str(exc)
+            self._status = "storage_unavailable"
+            return
+        except (OSError, sqlite3.Error):
+            self._config_error = "无法初始化插件数据库，请检查权限、容量和数据库状态"
+            self._status = "storage_unavailable"
+            return
+        self._store = store
+        self._status = "configured"
 
     def get_state(self) -> bool:
         return self._status == "configured"
 
     def stop_service(self) -> None:
         self._status = "disabled"
+        if self._store is not None:
+            self._store.stop()
+            self._store = None
+
+    def close(self) -> None:
+        self.stop_service()
 
     def get_form(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         fields = [
@@ -63,6 +87,7 @@ class PT115Orchestrator(_PluginBase):
             "disabled": "只读观察已停用",
             "configured": "观察范围已配置",
             "invalid_config": "观察配置无效",
+            "storage_unavailable": "插件数据库不可用",
         }
         return [{
             "component": "VAlert",

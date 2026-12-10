@@ -1,0 +1,149 @@
+"""PT115 实例数据库、事务和采集所有权。"""
+
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+
+
+SCHEMA_V1 = (
+    """
+    CREATE TABLE source_streams (
+        name TEXT PRIMARY KEY,
+        cursor TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE source_gaps (
+        id INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        first_seen INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL,
+        resolved_at INTEGER
+    )
+    """,
+    "CREATE UNIQUE INDEX one_open_gap ON source_gaps (source, reason) WHERE resolved_at IS NULL",
+    """
+    CREATE TABLE evidence (
+        source TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        observed_at INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (source, event_key)
+    ) WITHOUT ROWID
+    """,
+)
+MIGRATIONS = (SCHEMA_V1,)
+
+
+class StoreError(RuntimeError):
+    """可对管理员报告的存储故障。"""
+
+
+class Store:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock_fd: int | None = None
+
+    def start(self) -> None:
+        if self._lock_fd is not None:
+            return
+        lock = self.path.with_suffix(".lock")
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise StoreError("同一插件数据库已有活动写入器") from exc
+            db_fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.close(db_fd)
+            with closing(self._connect()) as db:
+                self._migrate(db)
+                if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                    raise StoreError("插件数据库所在卷未能启用 WAL")
+        except BaseException:
+            os.close(fd)
+            raise
+        self._lock_fd = fd
+
+    def stop(self) -> None:
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
+        uri = f"{self.path.absolute().as_uri()}?mode={'ro' if read_only else 'rw'}"
+        db = sqlite3.connect(uri, uri=True, timeout=1.0, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @staticmethod
+    def _migrate(db: sqlite3.Connection) -> None:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > len(MIGRATIONS):
+                raise StoreError("数据库版本高于当前插件支持版本")
+            for number, statements in enumerate(MIGRATIONS[version:], start=version + 1):
+                for statement in statements:
+                    db.execute(statement)
+                db.execute(f"PRAGMA user_version={number}")
+            if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise StoreError("插件数据库包含无效关联")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        if self._lock_fd is None:
+            raise StoreError("插件数据库写入器未启用")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._connect(read_only=True)) as db, db:
+            db.execute("BEGIN")
+            yield db
+
+    @staticmethod
+    def evidence(db: sqlite3.Connection, source: str, key: str, observed_at: int,
+                 body: dict) -> bool:
+        result = db.execute(
+            "INSERT INTO evidence VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            (source, key, observed_at, json.dumps(body, ensure_ascii=False, sort_keys=True)),
+        )
+        return result.rowcount == 1
+
+    @staticmethod
+    def cursor(db: sqlite3.Connection, source: str, value: str, observed_at: int) -> None:
+        db.execute(
+            """
+            INSERT INTO source_streams VALUES (?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET cursor=excluded.cursor, updated_at=excluded.updated_at
+            """,
+            (source, value, observed_at),
+        )
+
+    @staticmethod
+    def gap(db: sqlite3.Connection, source: str, reason: str, now: int) -> None:
+        db.execute(
+            """
+            INSERT INTO source_gaps(source, reason, first_seen, last_seen) VALUES (?, ?, ?, ?)
+            ON CONFLICT(source, reason) WHERE resolved_at IS NULL
+            DO UPDATE SET last_seen=excluded.last_seen
+            """, (source, reason, now, now),
+        )

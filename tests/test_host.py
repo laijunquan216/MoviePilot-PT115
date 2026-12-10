@@ -1,7 +1,8 @@
 import ast
 import asyncio
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 import unittest
 
 from support import REFERENCES, ROOT, load_plugin
@@ -27,6 +28,10 @@ class HostContractTests(unittest.TestCase):
 
     def test_config_reload_and_fail_closed(self):
         instance = plugin.PT115Orchestrator()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(instance.stop_service)
+        instance.test_data_path = Path(directory.name)
         settings = {"enabled": True, "downloaders": "mock-qb", "poll_seconds": "60",
                     "upload_logs": "/mock/logs/115.log", "path_maps": "/qb => /mp\n/qb/a => /mp/b"}
         instance.init_plugin(settings)
