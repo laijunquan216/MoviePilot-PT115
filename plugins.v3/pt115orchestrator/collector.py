@@ -1,0 +1,88 @@
+"""单写入器后台采集，宿主事件只传递白名单投影。"""
+
+from queue import Empty, Full, Queue
+import sqlite3
+from threading import Event, Thread
+from time import monotonic, time
+
+from .config import Settings
+from .moviepilot import backfill, record
+from .store import Store
+
+
+def now_ms() -> int:
+    return int(time() * 1000)
+
+
+class Collector:
+    def __init__(self, store: Store, settings: Settings) -> None:
+        self.store = store
+        self.settings = settings
+        self.queue: Queue[tuple[str, dict]] = Queue(maxsize=256)
+        self.stopping = Event()
+        self.dropped = Event()
+        self.thread = Thread(target=self._run, name="PT115-collector", daemon=True)
+        self.health = "starting"
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def offer(self, item: tuple[str, dict]) -> None:
+        if not self.stopping.is_set():
+            try:
+                self.queue.put_nowait(item)
+            except Full:
+                self.dropped.set()
+
+    def stop(self) -> bool:
+        self.stopping.set()
+        if self.thread.ident is not None:
+            self.thread.join(timeout=1)
+        return not self.thread.is_alive()
+
+    def _run(self) -> None:
+        next_poll = monotonic()
+        pending = None
+        try:
+            while not self.stopping.is_set():
+                try:
+                    if pending is None:
+                        pending = self.queue.get(timeout=0.25)
+                    key, row = pending
+                    with self.store.write() as db:
+                        record(db, key, row, "event")
+                    pending = None
+                except Empty:
+                    pass
+                except (OSError, sqlite3.Error):
+                    self.health = "storage_unavailable"
+                    self.stopping.wait(1)
+                    continue
+                if monotonic() >= next_poll and not self.stopping.is_set():
+                    self._poll()
+                    next_poll = monotonic() + self.settings.poll_seconds
+        finally:
+            self.store.stop()
+
+    def _poll(self) -> None:
+        now = now_ms()
+        self.health = "observing"
+        for kind in ("download", "transfer") if self.settings.downloaders else ():
+            try:
+                backfill(self.store, kind, self.settings.downloaders, self.settings.history_days,
+                         now, self.stopping)
+            except Exception:
+                self.health = "source_unavailable"
+                self._gap(f"mp_{kind}_history", "read_failed", now)
+            if self.stopping.is_set():
+                return
+        if self.dropped.is_set():
+            self.dropped.clear()
+            self._gap("mp_events", "event_queue_full", now)
+
+    def _gap(self, source: str, reason: str, now: int) -> None:
+        try:
+            with self.store.write() as db:
+                Store.gap(db, source, reason, now)
+        except (OSError, sqlite3.Error):
+            self.health = "storage_unavailable"

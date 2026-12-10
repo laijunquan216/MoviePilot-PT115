@@ -17,12 +17,20 @@ def load_plugin():
 
     modules = {}
     for name in ("app", "app.api", "app.api.dependencies", "app.api.dependencies.auth",
-                 "app.sdk", "app.sdk.plugin", "fastapi"):
+                 "app.sdk", "app.sdk.plugin", "app.sdk.events", "app.sdk.queries",
+                 "app.schemas", "app.schemas.types", "fastapi"):
         modules[name] = ModuleType(name)
     modules["app.api.dependencies.auth"].get_current_active_superuser_async = admin_dependency
     modules["app.sdk.plugin"]._PluginBase = type(
         "PluginBase", (), {"get_data_path": lambda self: self.test_data_path}
     )
+    modules["app.sdk"].queries = modules["app.sdk.queries"]
+    modules["app.sdk.queries"].list_download_history = lambda **kwargs: SimpleNamespace(items=[], has_next=False)
+    modules["app.sdk.queries"].list_transfer_history = lambda **kwargs: SimpleNamespace(items=[], has_next=False)
+    modules["app.schemas.types"].EventType = SimpleNamespace(
+        DownloadAdded="download", TransferComplete="complete", TransferFailed="failed")
+    modules["app.sdk.events"].Event = SimpleNamespace
+    modules["app.sdk.events"].eventmanager = SimpleNamespace(register=lambda event: lambda fn: fn)
     modules["fastapi"].Depends = lambda func: SimpleNamespace(dependency=func)
     with patch.dict(sys.modules, modules), patch.object(sys, "path", [str(ROOT / "plugins.v3"), *sys.path]):
         plugin = importlib.import_module("pt115orchestrator")

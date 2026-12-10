@@ -38,7 +38,38 @@ SCHEMA_V1 = (
     ) WITHOUT ROWID
     """,
 )
-MIGRATIONS = (SCHEMA_V1,)
+SCHEMA_V2 = (
+    """
+    CREATE TABLE mp_observations (
+        kind TEXT NOT NULL CHECK(kind IN ('download', 'transfer')),
+        record_key TEXT NOT NULL,
+        first_observed INTEGER NOT NULL,
+        history_id INTEGER,
+        downloader TEXT,
+        info_hash TEXT,
+        occurred_at INTEGER,
+        media_source TEXT,
+        media_id TEXT,
+        media_type TEXT,
+        title TEXT,
+        year TEXT,
+        action TEXT,
+        site_id INTEGER,
+        site_name TEXT,
+        torrent_name TEXT,
+        search_size INTEGER,
+        multiplier_ppm INTEGER,
+        promotion_expires INTEGER,
+        src TEXT,
+        dest TEXT,
+        success INTEGER,
+        PRIMARY KEY (kind, record_key)
+    ) WITHOUT ROWID
+    """,
+    "CREATE INDEX mp_by_task ON mp_observations(downloader, info_hash, kind)",
+    "CREATE INDEX mp_by_source ON mp_observations(src, kind)",
+)
+MIGRATIONS = (SCHEMA_V1, SCHEMA_V2)
 
 
 class StoreError(RuntimeError):

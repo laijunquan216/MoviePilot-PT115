@@ -2,14 +2,19 @@
 
 from pathlib import Path
 import sqlite3
+from threading import RLock
 from typing import Any
 
 from fastapi import Depends
 
 from app.api.dependencies.auth import get_current_active_superuser_async
+from app.schemas.types import EventType
+from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 
+from .collector import Collector, now_ms
 from .config import FORM_FIELDS, Settings
+from .moviepilot import project_event
 from .store import Store, StoreError
 
 
@@ -27,10 +32,18 @@ class PT115Orchestrator(_PluginBase):
         self._settings = Settings()
         self._status = "disabled"
         self._config_error: str | None = None
-        self._store: Store | None = None
+        self._collector: Collector | None = None
+        self._lifecycle = RLock()
 
     def init_plugin(self, config: dict[str, Any] | None = None) -> None:
-        self.stop_service()
+        with self._lifecycle:
+            self.stop_service()
+            if self._collector is not None:
+                self._config_error = "旧采集器仍在退出，请在退出后重新载入配置"
+                return
+            self._configure(config)
+
+    def _configure(self, config: dict[str, Any] | None) -> None:
         try:
             self._settings = Settings.load(config)
         except ValueError as exc:
@@ -52,17 +65,28 @@ class PT115Orchestrator(_PluginBase):
             self._config_error = "无法初始化插件数据库，请检查权限、容量和数据库状态"
             self._status = "storage_unavailable"
             return
-        self._store = store
+        collector = Collector(store, self._settings)
+        try:
+            collector.start()
+        except RuntimeError:
+            store.stop()
+            self._config_error = "无法启动后台采集器"
+            self._status = "storage_unavailable"
+            return
+        self._collector = collector
         self._status = "configured"
 
     def get_state(self) -> bool:
         return self._status == "configured"
 
     def stop_service(self) -> None:
-        self._status = "disabled"
-        if self._store is not None:
-            self._store.stop()
-            self._store = None
+        with self._lifecycle:
+            self._status = "disabled"
+            if self._collector is not None:
+                if self._collector.stop():
+                    self._collector = None
+                else:
+                    self._status = "stopping"
 
     def close(self) -> None:
         self.stop_service()
@@ -88,6 +112,7 @@ class PT115Orchestrator(_PluginBase):
             "configured": "观察范围已配置",
             "invalid_config": "观察配置无效",
             "storage_unavailable": "插件数据库不可用",
+            "stopping": "采集器正在退出",
         }
         return [{
             "component": "VAlert",
@@ -105,4 +130,27 @@ class PT115Orchestrator(_PluginBase):
         }]
 
     async def read_status(self) -> dict[str, Any]:
-        return {"status": self._status, "configuration_error": self._config_error}
+        collector = self._collector
+        return {
+            "status": self._status, "configuration_error": self._config_error,
+            "collector": collector.health if collector is not None else None,
+        }
+
+    @eventmanager.register(EventType.DownloadAdded)
+    def on_download_added(self, event: Event) -> None:
+        self._observe("download", event)
+
+    @eventmanager.register(EventType.TransferComplete)
+    def on_transfer_complete(self, event: Event) -> None:
+        self._observe("transfer_complete", event)
+
+    @eventmanager.register(EventType.TransferFailed)
+    def on_transfer_failed(self, event: Event) -> None:
+        self._observe("transfer_failed", event)
+
+    def _observe(self, kind: str, event: Event) -> None:
+        collector = self._collector
+        if collector is not None and self.get_state():
+            projected = project_event(kind, event, now_ms(), collector.settings.downloaders)
+            if projected is not None:
+                collector.offer(projected)
