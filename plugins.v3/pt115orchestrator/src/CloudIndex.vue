@@ -151,7 +151,12 @@ onBeforeUnmount(() => active?.abort())
         <caption>已索引对象，当前筛选 {{ total }} 项</caption>
         <thead><tr><th>文件 / 目录</th><th>文件 ID</th><th>大小</th><th>SHA1</th><th>媒体信息</th><th>关联校验</th></tr></thead>
         <tbody><tr v-for="item in items" :key="item.id">
-          <td><strong>{{ item.name }}</strong><small>{{ item.storage }} · {{ item.path }}</small></td>
+          <td>
+            <strong>{{ item.name }}</strong><small>{{ item.storage }} · {{ item.path }}</small>
+            <small v-if="item.path_conflict">同路径有多个对象，待复核</small>
+            <small v-if="item.original_path && item.original_path !== item.path">初见路径 {{ item.original_path }}</small>
+            <small v-if="item.last_seen">最后观察 {{ formatDate(item.last_seen) }}</small>
+          </td>
           <td>{{ item.provider_id }}</td>
           <td>{{ item.size == null ? '未知' : BigInt(item.size).toLocaleString('zh-CN') + ' B' }}</td>
           <td v-if="item.kind === 'file'">

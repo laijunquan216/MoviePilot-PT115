@@ -43,6 +43,9 @@ def query_index(db: sqlite3.Connection, page: int, page_size: int, role: str = "
     total = db.execute("SELECT COUNT(*)" + selection, params).fetchone()[0]
     rows = db.execute("""
         SELECT o.id,o.provider_id,o.kind,o.original_path,p.path,p.parent_provider_id,p.name,o.last_seen,
+               EXISTS(SELECT 1 FROM cloud_paths other JOIN cloud_objects owner ON owner.id=other.object_id
+                      WHERE other.until IS NULL AND other.path=p.path AND owner.scope_id=o.scope_id
+                        AND other.object_id<>o.id) AS path_conflict,
                s.storage,v.id AS revision_id,v.size,v.sha1,v.pickcode IS NOT NULL AS has_pickcode,p.since AS path_since,
                CASE WHEN v.sha1 IS NULL OR v.size IS NULL THEN NULL ELSE
                    (SELECT count(*) FROM cloud_revisions d

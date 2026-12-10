@@ -33,6 +33,9 @@ class CloudIndexTests(unittest.TestCase):
         with patch.object(module, "MIGRATIONS", migrations[:4] + (migrations[4] + ("INVALID SQL",),)):
             with self.assertRaises(sqlite3.OperationalError):
                 self.store.start()
+        with self.store.read() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='cloud_objects'").fetchone())
         self.store.start()
         with self.store.read() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
@@ -58,7 +61,9 @@ class CloudIndexTests(unittest.TestCase):
             other, _ = index.observe(db, second, index.Item("11", "10", "file", "/films/a.mkv", 5, 1, digest), 3)
             self.assertNotEqual(other, oid)
             self.assertEqual(index.duplicate_count(db, rev), 1)
-            _, replaced = index.observe(db, first, index.Item("11", "10", "file", "/films/b.mkv", 5, 2), 4)
+            _, no_digest = index.observe(db, first, index.Item("11", "10", "file", "/films/b.mkv", 5, 1), 4)
+            self.assertIsNone(index.duplicate_count(db, no_digest))
+            _, replaced = index.observe(db, first, index.Item("11", "10", "file", "/films/b.mkv", 5, 2), 5)
             self.assertNotEqual(replaced, rev)
             self.assertIsNone(index.duplicate_count(db, replaced))
             self.assertEqual(db.execute("SELECT original_path FROM cloud_objects WHERE id=?", (oid,)).fetchone()[0],

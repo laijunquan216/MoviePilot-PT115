@@ -1,5 +1,8 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
+from unittest.mock import patch
 import unittest
 
 from support import load_plugin
@@ -9,6 +12,33 @@ plugin, _ = load_plugin()
 
 
 class CloudApiTests(unittest.TestCase):
+    def test_cloud_only_runtime_enqueues_and_scans_without_legacy_observers(self):
+        with TemporaryDirectory() as directory:
+            instance = plugin.PT115Orchestrator()
+            instance.test_data_path = Path(directory)
+            settings = {
+                "cloud_enabled": True, "downloaders": "must-not-query",
+                "cloud_roots_json": '[{"storage":"fixture","id":"42","path":"/films","role":"library"}]',
+            }
+            item = plugin.cloud_index.Item("57", "42", "file", "/films/sample.mkv", 10, 1)
+            page = plugin.cloud_scan.Page((item,), None, "fixture", 1, True)
+            with patch.object(plugin.MoviePilotReader, "__call__", return_value=page):
+                instance.init_plugin(settings)
+                try:
+                    self.assertTrue(instance.get_state())
+                    self.assertEqual(instance._collector.settings.downloaders, ())
+                    self.assertEqual(instance.request_cloud_scan(1)["scan_id"], 1)
+                    delay = Event()
+                    deadline = monotonic() + 4
+                    while monotonic() < deadline:
+                        if instance.read_cloud_scans()["roots"][0]["coverage"] == "complete":
+                            break
+                        delay.wait(0.05)
+                    self.assertEqual(instance.read_cloud_scans()["roots"][0]["coverage"], "complete")
+                    self.assertEqual(instance.read_cloud(file_id="57")["total"], 1)
+                finally:
+                    instance.stop_service()
+
     def test_scoped_search_and_disabled_command(self):
         with TemporaryDirectory() as directory:
             plugin_instance = plugin.PT115Orchestrator()

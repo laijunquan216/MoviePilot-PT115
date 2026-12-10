@@ -119,11 +119,8 @@ def observe(db: sqlite3.Connection, root: sqlite3.Row, item: Item, now: int) -> 
             raise ValueError("同一对象标识的类型发生冲突")
         object_id = found["id"]
         db.execute("UPDATE cloud_objects SET last_seen=? WHERE id=?", (now, object_id))
-    # 只有可比较的尺寸、修改时间或摘要一致时才继承同一份摘要证据。
+    # 当前来源没有摘要时保留未知，不能用相同大小和时间冒充内容证明。
     digest = item.sha1
-    if (digest is None and found is not None and item.size is not None
-            and item.modified is not None and (item.size, item.modified) == (found["size"], found["modified"])):
-        digest = found["sha1"]
     key = hashlib.sha256(json.dumps((item.size, item.modified, digest)).encode()).hexdigest()
     revision = db.execute(
         """

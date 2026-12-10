@@ -73,6 +73,34 @@ def verify_downloader(qb) -> None:
     assert calls[0][1]["hashes"] == info_hash and calls[1][1]["hash"] == info_hash
 
 
+def verify_cloud_reader() -> None:
+    from app.chain.storage import StorageChain
+    from app.plugins.pt115orchestrator.cloud_provider import MoviePilotReader
+    from app.schemas.file import FileItem
+    from app.sdk.services import StorageHelper
+
+    root = FileItem(storage="mock-u115", path="/films", fileid="42", type="dir")
+    rows = [
+        FileItem(storage="mock-u115", path=f"/films/{i}.mkv", fileid=str(100 + i),
+                 type="file", size=10, parent_fileid="42")
+        for i in range(201)
+    ]
+    job = {
+        "scan_id": 8, "provider_id": "42", "path": "/films", "storage": "mock-u115",
+        "root_provider_id": "42", "root_path": "/films", "cursor": None,
+    }
+    reader = MoviePilotReader()
+    with (patch.object(StorageHelper, "get_storage", return_value=SimpleNamespace(id="mock-u115", type="u115")),
+          patch.object(StorageChain, "get_file_item_strict", return_value=root),
+          patch.object(StorageChain, "list_files", return_value=rows) as listing):
+        page = reader(job)
+        tail = reader({**job, "cursor": page.next_cursor})
+    assert len(page.items) == 200 and len(tail.items) == 1
+    assert not page.authoritative and page.expected is None and tail.next_cursor is None
+    assert all(item.sha1 is None for item in page.items + tail.items)
+    listing.assert_called_once_with(root, recursion=False)
+
+
 def run() -> None:
     sys.path.insert(0, str(REFERENCE))
     with isolated() as directory:
@@ -118,6 +146,7 @@ def run() -> None:
         instance = cls()
         from app.plugins.pt115orchestrator import qb
         verify_downloader(qb)
+        verify_cloud_reader()
         log = directory / "assistant.log"
         log.touch()
         instance.init_plugin({"enabled": True, "upload_logs": str(log)})
@@ -170,7 +199,7 @@ def run() -> None:
         asyncio.run(asyncio.wait_for(verify_http(), 20))
         registration.update(name, "remove")
         assert not any(route.path.startswith(base) for route in api.routes)
-        print("MoviePilot SDK 导入、插件发现、配置重载、只读 HTTP 路由、认证和 qB 客户端查询合同通过")
+        print("MoviePilot SDK 导入、插件发现、配置重载、只读 HTTP 路由、认证、qB 客户端查询与 115 存储投影合同通过")
 
 
 if __name__ == "__main__":
