@@ -15,6 +15,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
+from . import cloud_index
 from .collector import Collector, now_ms
 from .config import FORM_FIELDS, Settings
 from .moviepilot import project_event

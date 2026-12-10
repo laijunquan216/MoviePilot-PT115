@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
+from .cloud_schema import SCHEMA_V5
 
 
 SCHEMA_V1 = (
@@ -175,7 +176,7 @@ SCHEMA_V4 = (
     "CREATE INDEX upload_attempt_scope ON upload_attempts(source, scope, src)",
     "CREATE INDEX upload_attempt_file ON upload_attempts(task_id, file_key, revision, id)",
 )
-MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4)
+MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5)
 
 
 class StoreError(RuntimeError):
