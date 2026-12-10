@@ -58,3 +58,65 @@
 - 审核修复包括显式要求管理员登录的 Bearer 令牌、下载器凭据范围和 TLS 校验、旧广播合并顺序、停机事件排空、迁移前备份、日志轮转与筛选控件可访问名称。发布前检查未发现常见明文凭据格式。
 - PT115 只写插件私有配置、SQLite 和迁移备份。采集库保留历史及诊断证据，目前没有自动清理历史的策略。启用高流量观察前需要按实际数据量复核保留周期。
 - 未连接正式 NAS、实际下载器、115 或 Emby，未修改参考仓库、Docker 或现有服务。生产联调、发布和部署仍需授权。
+
+## V0.1.1 候选版 · MoviePilot V3.3.0 兼容性
+
+2026 年 12 月 10 日起以 V0.1.0 候选提交 `b8e6ca369f3338b885ec3f1a297b9ec149b348d1` 为基线，在独立 `release/v0.1.1-mp330` worktree 验证。各参考源由官方标签归档解压到独立目录。原有 V3.3.2 开发参考目录和 V0.2.0 开发工作区保持独立。
+
+| 官方源码 | 标签 | 提交 |
+| --- | --- | --- |
+| [MoviePilot V3.3.0](https://github.com/jxxghp/MoviePilot/tree/v3.3.0) | `v3.3.0` | `39e6617a975078f17c1ab649cc6afdd6235f9e72` |
+| [MoviePilot V3.3.2](https://github.com/jxxghp/MoviePilot/tree/v3.3.2) | `v3.3.2` | `f94db6ee8dc273ae8246083964e9017867e9b3ec` |
+| [前端 V3.3.0](https://github.com/jxxghp/MoviePilot-Frontend/tree/v3.3.0) | `v3.3.0` | `c630c7992eebfd8cb74bf61084df6466aacae4e3` |
+| [前端 V3.3.2](https://github.com/jxxghp/MoviePilot-Frontend/tree/v3.3.2) | `v3.3.2` | `dca773e386c7697beb4384769ff57109666c2021` |
+| [前端 V3.3.3](https://github.com/jxxghp/MoviePilot-Frontend/tree/v3.3.3) | `v3.3.3` | `8eba5229205858af55d36334ea703006af0fc72e` |
+
+后端发布源码的 `version.py` 将 V3.3.0 配对前端 V3.3.0，将 V3.3.2 配对前端 V3.3.3。依赖按各自官方 `uv.lock` 安装到独立 Python 3.14.0 虚拟环境。两套锁都使用 FastAPI 0.141.1、qBittorrent API 2026.6.0 和 Playwright 1.62.0。Rust 组件分别是 0.3.16 和 0.3.17。
+
+| 核对项 | V3.3.0 与 V3.3.2 对比及复核 |
+| --- | --- |
+| SDK 与插件加载 | `app/sdk/{chain,events,queries,security,services}.py`、`app/sdk/plugin/base.py`、`app/runtime/extensions/plugin/{loader,projection}.py`、市场客户端与包安装器相同。核对了 V3 索引、类发现、`get_data_path()`、渲染模式和启停重载。 |
+| 事件 | `app/schemas/event.py`、`app/runtime/events.py`、`app/runtime/event/{contracts,binding}.py` 相同。用真实事件管理器投递下载受理及整理成功、失败，确认事件键、历史 ID、下载器和任务 Hash 能被采集并归并。 |
+| 历史查询 | `app/sdk/queries.py`、`app/schemas/query.py`、`app/application/query.py`、`app/db/adapters/query.py` 相同。新版下载历史 Oper 增加异步列表的归属过滤，PT115 使用的同步 `query()` 和分页合同相同。真实 SQLite 回补覆盖 `page/count/sort=date`、下载及整理快照，并与事件合并。 |
+| 下载器 | `app/application/{downloader,service}.py` 相同。通过真实 `DownloaderHelper.get_config()` 检查名称和启用状态，验证实际锁定 qB 客户端仅请求任务、文件查询。服务配置和 HTTP 响应均为夹具。 |
+| 管理员和路由 | `app/api/dependencies/auth.py`、`app/adapters/web/security/access.py`、`app/adapters/web/plugin/routes.py` 相同。使用真实 FastAPI 动态路由与宿主令牌编码，账户查询端口用夹具，覆盖匿名、普通用户、停用账号、仅实例 API Key、管理员、参数错误及方法限制。 |
+| Vue 前端 | `federationLoader.ts`、桌面配置对话框及插件卡片页面入口合同一致。V3.3.2、V3.3.3 前端新增联邦样式管理及插件壳的样式租约，`Config`、`Page` 的 ESM 联邦接口保持一致。Chromium 以官方联邦运行时代码加载原始产物，验证样式、配置保存事件、筛选、分页和文件详情。 |
+
+在保留旧版本门槛的情况下，V0.1.0 已通过 V3.3.0 的原有 28 项测试、宿主合同、浏览器测试和新增接口合同。因此 V0.1.1 不需要额外运行时兼容层，只更新版本、最低宿主要求和回归验证。候选版生产 Python 代码仅更新插件版本，所有 Vue 构建产物与 V0.1.0 一致。
+
+### 候选版回归结果
+
+| 测试 | MoviePilot V3.3.0 / 前端 V3.3.0 | MoviePilot V3.3.2 / 前端 V3.3.3 |
+| --- | --- | --- |
+| 现有离线测试 | 28 项通过，0 跳过 | 28 项通过，0 跳过 |
+| 真实宿主合同 | 通过 | 通过 |
+| 原有 Chromium 组件测试 | 通过 | 通过 |
+| Chromium 加载官方联邦运行时 | 通过 | 通过 |
+
+在两套宿主中，候选清单经实际宿主版本检查及默认市场安装计划判定可用，且宿主成功从本地仓安装候选内容。V3.3.0 下，用旧门槛进行对照的准入检查按预期拒绝。前端夹具验证实际联邦产物及其样式，完整 MoviePilot 页面壳、在线市场下载、真实 qB 登录和生产日志仍需现场验收。
+
+V0.2.0 以提交 `75d97966d3b4b2e6663e35014396cb4a16ca35ec` 的临时快照做了独立复核。该提交的现有宿主合同在 V3.3.0 上通过，包含 115 存储读取投影夹具。V0.1.1 没有需要立即移植的运行时代码，避免整提交合并后覆盖 V0.2.0 的版本号、云端接口或前端产物。后续若 V0.2.0 也要支持 V3.3.0，应在该分支单独引入测试矩阵，并对新增云端能力完成回归后再决定版本门槛。本轮未合并开发分支、未推送 GitHub、未连接正式 NAS。
+
+### 本地复跑
+
+指向该版本官方源码根目录，在锁定依赖的 Python 3.14 环境执行以下命令。
+
+```bash
+export PT115_MOVIEPILOT_REFERENCE=/path/to/MoviePilot-v3.3.0
+python -B -m unittest discover -s tests -v
+python -B tests/check_host_contract.py
+npm --prefix plugins.v3/pt115orchestrator ci
+python -B tests/check_browser.py
+```
+
+为运行前端宿主联邦用例，另准备独立 npm 依赖目录，安装官方前端锁定的 `@module-federation/enhanced@2.9.3`，并准备匹配 Playwright 的 Chromium。以下命令可将官方联邦运行时接入测试。若 Chromium 或其系统库安装于非默认位置，按环境设置 `PLAYWRIGHT_BROWSERS_PATH` 或 `LD_LIBRARY_PATH`。
+
+```bash
+frontend=/path/to/MoviePilot-Frontend-v3.3.0
+host_modules=/path/to/frontend-fixture/node_modules
+NODE_PATH="$host_modules" plugins.v3/pt115orchestrator/node_modules/.bin/esbuild \
+  tests/frontend_host.mjs --bundle --platform=browser --format=esm \
+  "--alias:pt115-host-federation=$frontend/src/utils/federationRuntime.ts" \
+  "--alias:@=$frontend/src" --outfile=/tmp/pt115-frontend-host.js
+PT115_FRONTEND_HOST_BUNDLE=/tmp/pt115-frontend-host.js python -B tests/check_browser.py
+```

@@ -1,6 +1,7 @@
 """通过替身加载插件，确保离线测试不构造宿主服务。"""
 
 import importlib
+import os
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -8,7 +9,9 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REFERENCES = ROOT.parent / "references"
+MOVIEPILOT_REFERENCE = Path(os.environ.get(
+    "PT115_MOVIEPILOT_REFERENCE", str(ROOT.parent / "references" / "MoviePilot")
+)).resolve()
 
 
 def load_plugin():

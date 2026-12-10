@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 import unittest
 
-from support import REFERENCES, ROOT, load_plugin
+from support import MOVIEPILOT_REFERENCE, ROOT, load_plugin
 
 
 plugin, admin_dependency = load_plugin()
@@ -58,7 +58,7 @@ class HostContractTests(unittest.TestCase):
                 plugin.Settings.load(config)
 
     def test_fixed_source_contract(self):
-        moviepilot = REFERENCES / "MoviePilot"
+        moviepilot = MOVIEPILOT_REFERENCE
         if not moviepilot.is_dir():
             self.skipTest("缺少本地 MoviePilot 参考源码")
         checks = {

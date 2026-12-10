@@ -1,10 +1,14 @@
 """在隔离 Chromium 中验证签入的 Vue 联邦资源。所有请求由测试夹具响应。"""
 
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+
+HOST_BUNDLE = os.environ.get("PT115_FRONTEND_HOST_BUNDLE")
+REMOTE_PATH = "/api/v1/plugin/file/PT115Orchestrator/dist/assets/"
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugins.v3" / "pt115orchestrator"
 ASSETS = PLUGIN / "dist" / "assets"
@@ -12,15 +16,22 @@ VUE = PLUGIN / "node_modules" / "vue" / "dist" / "vue.runtime.esm-browser.prod.j
 HTML = """<!doctype html><meta charset="utf-8"><div id="app"></div>
 <script type="module">
 import * as vue from '/vue.js'
-import { init, get } from '/assets/remoteEntry.js'
-init({ vue: { '3.5.44': { scope: 'default', get: () => Promise.resolve(() => vue) } } })
 const config = new URL(location.href).searchParams.has('config')
-const factory = await get(config ? './Config' : './Page')
-const component = factory()
+const expose = config ? 'Config' : 'Page'
+const remoteEntry = '/api/v1/plugin/file/PT115Orchestrator/dist/assets/remoteEntry.js'
+let component
+if (__USE_HOST_BUNDLE__) {
+  const { load } = await import('/host-bundle.js')
+  component = await load(location.origin + remoteEntry, expose, vue)
+} else {
+  const { init, get } = await import(remoteEntry)
+  init({ vue: { '3.5.44': { scope: 'default', get: () => Promise.resolve(() => vue) } } })
+  component = (await get('./' + expose))()
+}
 const api = {
   async get(path, options = {}) {
     const params = new URLSearchParams(options.params || {})
-    const response = await fetch('/api/' + path + '?' + params, { signal: options.signal })
+    const response = await fetch('/api/v1/' + path + '?' + params, { signal: options.signal })
     if (!response.ok) throw new Error('test response failed')
     return response.json()
   },
@@ -32,7 +43,7 @@ const props = config ? {
 vue.createApp(component, props).mount('#app')
 </script>
 """
-PREFIX = "/api/plugin/PT115Orchestrator"
+PREFIX = "/api/v1/plugin/PT115Orchestrator"
 TASK = {
     "id": 8, "title": "离线样例", "generation": 1, "downloader": "demo", "site_name": "示例站点",
     "status": "SELECTION_COMPLETE", "upload_summary": "PARTIAL", "total_bytes": "1000",
@@ -59,10 +70,13 @@ def run() -> None:
         if url.netloc != "pt115.test":
             return route.abort()
         if url.path == "/":
-            return route.fulfill(content_type="text/html; charset=utf-8", body=HTML)
+            return route.fulfill(content_type="text/html; charset=utf-8",
+                                 body=HTML.replace("__USE_HOST_BUNDLE__", "true" if HOST_BUNDLE else "false"))
+        if url.path == "/host-bundle.js" and HOST_BUNDLE:
+            return route.fulfill(content_type="text/javascript", path=HOST_BUNDLE)
         if url.path == "/vue.js":
             return route.fulfill(content_type="text/javascript", path=VUE)
-        if url.path.startswith("/assets/"):
+        if url.path.startswith(REMOTE_PATH):
             file = ASSETS / Path(url.path).name
             if file.is_file():
                 return route.fulfill(content_type="text/css" if file.suffix == ".css" else "text/javascript",
@@ -107,7 +121,9 @@ def run() -> None:
             assert page.evaluate("window.saved.poll_seconds") == 90
             assert not errors, errors
     assert (PREFIX + "/tasks/8/files") in {path for path, _ in requests}
-    print("Chromium Vue 联邦页面加载、筛选、分页、文件详情和配置保存事件通过")
+    assert all(any(path.startswith(REMOTE_PATH + "__federation_expose_" + part)
+                   and path.endswith(".css") for path, _ in requests) for part in ("Page", "Config"))
+    print("Chromium Vue 联邦页面及样式加载、筛选、分页、文件详情和配置保存事件通过")
 
 
 if __name__ == "__main__":

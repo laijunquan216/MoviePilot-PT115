@@ -3,12 +3,13 @@
     "name": "PT115 自动化管理中心",
     "description": "只读观察 MoviePilot 下载、整理和 115 上传结果",
     "labels": "下载,统计,115",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "icon": "Moviepilot_A.png",
     "author": "PT115",
     "level": 1,
-    "system_version": ">=3.3.2,<4",
+    "system_version": ">=3.3.0,<4",
     "history": {
+      "v0.1.1": "验证 MoviePilot V3.3.0 兼容性，扩展宿主与前端离线合同测试",
       "v0.1.0": "只读观察功能开发版"
     }
   }
