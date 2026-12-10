@@ -16,6 +16,8 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
 from . import cloud_index
+from .cloud_provider import MoviePilotReader
+from .cloud_scan import CloudSettings, CloudWorker
 from .collector import Collector, now_ms
 from .config import FORM_FIELDS, Settings
 from .moviepilot import project_event
@@ -46,6 +48,7 @@ class PT115Orchestrator(_PluginBase):
     def __init__(self) -> None:
         super().__init__()
         self._settings = Settings()
+        self._cloud = CloudSettings()
         self._status = "disabled"
         self._config_error: str | None = None
         self._collector: Collector | None = None
@@ -62,13 +65,15 @@ class PT115Orchestrator(_PluginBase):
     def _configure(self, config: dict[str, Any] | None) -> None:
         try:
             self._settings = Settings.load(config)
+            self._cloud = CloudSettings.load(config)
         except ValueError as exc:
             self._settings = Settings()
+            self._cloud = CloudSettings()
             self._config_error = str(exc)
             self._status = "invalid_config"
             return
         self._config_error = None
-        if not self._settings.enabled:
+        if not self._settings.enabled and not self._cloud.enabled:
             return
         try:
             store = Store(Path(self.get_data_path()) / "pt115.sqlite3")
@@ -81,10 +86,14 @@ class PT115Orchestrator(_PluginBase):
             self._config_error = "无法初始化插件数据库，请检查权限、容量和数据库状态"
             self._status = "storage_unavailable"
             return
-        collector = Collector(store, self._settings)
+        collector = Collector(store, self._settings if self._settings.enabled else Settings())
         try:
+            if self._cloud.enabled:
+                with store.write() as db:
+                    cloud_index.register_roots(db, self._cloud.roots)
+                collector.cloud = CloudWorker(store, self._cloud, collector.stopping, MoviePilotReader())
             collector.start()
-        except RuntimeError:
+        except (RuntimeError, sqlite3.Error):
             store.stop()
             self._config_error = "无法启动后台采集器"
             self._status = "storage_unavailable"
@@ -120,7 +129,8 @@ class PT115Orchestrator(_PluginBase):
             }})
         return [{"component": "VForm", "content": [
             {"component": "VRow", "content": fields}
-        ]}], self._settings.model()
+        ]}], {**self._settings.model(), "cloud_enabled": self._cloud.enabled,
+               "cloud_roots_json": self._cloud.roots_json}
 
     def get_page(self) -> list[dict[str, Any]]:
         labels = {

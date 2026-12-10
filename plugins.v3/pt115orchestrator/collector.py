@@ -5,6 +5,7 @@ import sqlite3
 from threading import Event, Thread
 from time import monotonic, time
 
+from .cloud_scan import CloudWorker
 from .config import Settings
 from .moviepilot import backfill, record, scoped
 from .qb import poll as poll_qb
@@ -25,6 +26,7 @@ class Collector:
         self.dropped = Event()
         self.thread = Thread(target=self._run, name="PT115-collector", daemon=True)
         self.health = "starting"
+        self.cloud: CloudWorker | None = None
 
     def start(self) -> None:
         self.thread.start()
@@ -45,7 +47,11 @@ class Collector:
     def _run(self) -> None:
         next_poll = monotonic()
         pending = None
+        cloud_thread = None
         try:
+            if self.cloud is not None:
+                cloud_thread = Thread(target=self.cloud.run, name="PT115-cloud-index", daemon=True)
+                cloud_thread.start()
             while not self.stopping.is_set():
                 try:
                     if pending is None:
@@ -66,6 +72,9 @@ class Collector:
                     next_poll = monotonic() + self.settings.poll_seconds
             self._flush(pending)
         finally:
+            self.stopping.set()
+            if cloud_thread is not None and cloud_thread.ident is not None:
+                cloud_thread.join()
             self.store.stop()
 
     def _flush(self, pending: tuple[str, dict] | None) -> None:
