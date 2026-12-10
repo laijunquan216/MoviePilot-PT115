@@ -1,10 +1,13 @@
 <script setup>
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import ByteValue from './ByteValue.vue'
 import CloudIndex from './CloudIndex.vue'
+import Dashboard from './Dashboard.vue'
+import { asDate, downloads, modes, progress, roles, uploadDisplay, uploads } from './presentation.js'
+import './workspace.css'
 
-const showCloud = ref(false)
-
-const props = defineProps({ api: { type: Object, required: true }, pluginId: { type: String, required: true } })
+const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
+const tab = ref('dashboard')
 const url = path => `plugin/${props.pluginId}${path}`
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
 const emptyFilters = { resource: '', site: '', result: '', from_day: '', to_day: '' }
@@ -20,39 +23,54 @@ const loading = ref(false)
 const detailLoading = ref(false)
 const error = ref('')
 const detailError = ref('')
+const mobileQuery = window.matchMedia('(max-width: 720px)')
+const mobile = ref(mobileQuery.matches)
+const resize = event => { mobile.value = event.matches }
+mobileQuery.addEventListener('change', resize)
 let request
 let detailRequest
 const pageSize = 20
 
-const states = {
-  PENDING: '待上传', UPLOADING: '上传中', SUCCESS: '已观察成功', FAILED: '失败',
-  TIMED_OUT: '超时待检查', UNKNOWN: '未知',
-}
-const modes = { INSTANT: '直接秒传', NORMAL: '普通上传', NORMAL_TO_INSTANT: '普通转秒传', UNKNOWN: '方式未知' }
-const downloadStates = {
-  DOWNLOADING: '下载中', PAUSED: '暂停', COMPLETE: '全种完成', SELECTION_COMPLETE: '选集完成',
-  UNKNOWN: '未知', ERROR: '错误', MISSING: '任务缺失',
-}
-const taskUploads = {
-  PENDING: '待上传', PARTIAL: '部分成功', FAILED: '有文件失败',
-  ALL_OBSERVED_SUCCESS: '保留文件均观察成功', UNKNOWN: '未知',
-}
 const collectionStates = {
   disabled: '已停用', configured: '已启用', invalid_config: '配置无效',
   storage_unavailable: '数据库不可用', stopping: '采集正在退出',
 }
-const summary = computed(() => overview.value?.summary)
-const uploadCount = computed(() => Object.values(summary.value?.upload || {}).reduce((a, b) => a + b, 0))
-
-function showBytes(value) {
-  return value == null ? '未知' : `${BigInt(value).toLocaleString('zh-CN')} B`
-}
-function showRate(value) {
-  if (!value?.denominator) return '无数据'
-  const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 })
-    .format(value.numerator / value.denominator)
-  return `${percent}（${value.numerator}/${value.denominator}）`
-}
+const choice = Object.entries(uploads).filter(([key]) =>
+  ['UNKNOWN', 'UPLOADING', 'SUCCESS', 'FAILED', 'TIMED_OUT', 'PENDING'].includes(key)
+).map(([value, [title]]) => ({ value, title }))
+const headers = [
+  { title: '资源', key: 'title', sortable: false },
+  { title: '下载器 / 站点', key: 'downloader', sortable: false },
+  { title: '任务容量', key: 'total_bytes', sortable: false },
+  { title: '阶段状态', key: 'status', sortable: false },
+  { title: '', key: 'detail', sortable: false },
+]
+const fileHeaders = [
+  { title: '文件', key: 'name', sortable: false },
+  { title: '类别', key: 'role', sortable: false },
+  { title: '大小', key: 'size', sortable: false },
+  { title: '上传观察', key: 'upload_result', sortable: false },
+]
+const isObservingUpload = computed(() => status.value?.sources?.upload)
+const summary = computed(() => overview.value?.summary &&
+  ({ ...overview.value.summary, task_count: overview.value.total }))
+const lifecycle = computed(() => {
+  const task = detail.value?.task
+  if (!task) return []
+  const events = task.events || {}
+  const download = downloads[task.status] || downloads.UNKNOWN
+  const upload = uploadDisplay(task, isObservingUpload.value, true)
+  return [
+    { name: '下载', icon: 'mdi-download-outline', state: download, when: task.completed_at || task.first_complete || task.first_active },
+    { name: '115 上传', icon: 'mdi-cloud-upload-outline', state: upload, when: Math.max(events.success || 0, events.failure || 0, events.begin || 0) || null },
+    { name: 'STRM', icon: 'mdi-play-box-outline',
+      state: events.strm ? ['观察到生成', 'success'] : ['暂无可归属生成证据', undefined], when: events.strm },
+    { name: '刮削', icon: 'mdi-image-outline', state: ['未实现任务采集', undefined] },
+    { name: '媒体库入库', icon: 'mdi-movie-open-outline', state: ['未实现任务采集', undefined] },
+    ...(events.delete_intent ? [{ name: '助手源文件处理', icon: 'mdi-history',
+      state: ['记录删除意图', 'warning'], when: events.delete_intent }] : []),
+  ]
+})
 function errorText(cause) {
   return cause?.response?.data?.detail || '读取 PT115 数据失败，请重试。'
 }
@@ -104,148 +122,198 @@ async function loadDetail() {
   }
 }
 function select(id) {
+  if (id === selected.value) return
   detail.value = null
-  const alreadyOnFirstPage = detailPage.value === 1
   detailPage.value = 1
-  if (id === selected.value && id !== null && alreadyOnFirstPage) {
-    loadDetail()
-  } else {
-    selected.value = id
-  }
+  selected.value = id
 }
 function apply() {
   select(null)
   page.value = 1
   filters.value = { ...draft }
 }
+const taskPages = computed(() => Math.max(1, Math.ceil((overview.value?.total || 0) / pageSize)))
+const detailPages = computed(() => Math.max(1, Math.ceil((detail.value?.total || 0) / pageSize)))
 watch([() => props.pluginId, page, filters], load, { immediate: true })
 watch([selected, detailPage], loadDetail)
-watch(() => props.pluginId, () => select(null))
+watch(() => props.pluginId, () => { select(null); tab.value = 'dashboard' })
 onBeforeUnmount(() => {
   request?.abort()
   detailRequest?.abort()
+  mobileQuery.removeEventListener('change', resize)
 })
 </script>
 
 <template>
-  <nav class="page-switch" aria-label="PT115 功能">
-    <button type="button" :aria-pressed="!showCloud" @click="showCloud = false">观察统计</button>
-    <button type="button" :aria-pressed="showCloud" @click="showCloud = true">云端索引</button>
-  </nav>
-  <CloudIndex v-if="showCloud" :api="api" :plugin-id="pluginId" />
-  <section v-show="!showCloud" class="pt115-page" :aria-busy="loading">
-    <p v-if="status">
-      观察状态 {{ collectionStates[status.status] || status.status }}
-      <span v-if="status.configuration_error"> · {{ status.configuration_error }}</span>
-      <span v-else-if="status.collector === 'source_unavailable'"> · 有来源暂不可用</span>
-      <span v-else-if="status.collector === 'storage_unavailable'"> · 数据库暂不可写</span>
-    </p>
-    <form class="filters" @submit.prevent="apply">
-      <label>影视名称或资源 ID<input v-model.trim="draft.resource" maxlength="256"></label>
-      <label>站点名称<input v-model.trim="draft.site" maxlength="256"></label>
-      <label>上传结果<select v-model="draft.result" aria-label="上传结果"><option value="">全部</option>
-        <option v-for="(label, value) in states" :key="value" :value="value">{{ label }}</option>
-      </select></label>
-      <label>起始日期<input v-model="draft.from_day" type="date"></label>
-      <label>结束日期<input v-model="draft.to_day" type="date"></label>
-      <button type="submit" :disabled="loading">查询</button>
-    </form>
-    <p class="muted">业务日期使用 {{ timezone }}</p>
-    <p v-if="error" role="alert">{{ error }} <button type="button" @click="load">重试</button></p>
-    <p v-else-if="loading && !overview" role="status">正在加载观察数据…</p>
-    <p v-else-if="overview && !overview.available">数据库尚未初始化。启用只读观察后可查看数据。</p>
-    <template v-if="overview?.available">
-      <dl v-if="summary" class="summary">
-        <div><dt>任务 / 已识别资源</dt><dd>{{ overview.total }} / {{ summary.resource_count }}</dd></div>
-        <div><dt>预计 PT 消耗</dt><dd>{{ showBytes(summary.estimated_bytes) }}</dd></div>
-        <div><dt>未知归属或倍率</dt><dd>{{ summary.unknown_tasks }} 个任务 · {{ showBytes(summary.unknown_bytes) }}</dd></div>
-        <div><dt>历史基线</dt><dd>{{ showBytes(summary.baseline_bytes) }}</dd></div>
-        <div><dt>免费 / 优惠下载</dt><dd>{{ showBytes(summary.free_bytes) }} / {{ showBytes(summary.discounted_bytes) }}</dd></div>
-        <div><dt>已知完成量</dt><dd>{{ showBytes(summary.task_capacity.completed_bytes.bytes) }}</dd></div>
-        <div><dt>上传成功率</dt><dd>{{ showRate(summary.upload_rate) }}</dd></div>
-        <div><dt>秒传成功率</dt><dd>{{ showRate(summary.instant_rate) }}</dd></div>
-      </dl>
-      <section v-if="uploadCount" aria-label="文件上传结果分布" class="distribution">
-        <div v-for="(label, key) in states" :key="key">
-          <span>{{ label }}</span><meter :min="0" :max="uploadCount" :value="summary.upload[key] || 0" :aria-label="label" />
-          <span>{{ summary.upload[key] || 0 }}</span>
-        </div>
-      </section>
-      <p v-if="summary && uploadCount" class="muted">
-        <span v-for="(label, value) in modes" :key="value">{{ label }} {{ summary.upload_modes[value] || 0 }}　</span>
-      </p>
-      <p class="muted">
-        待 qB 观察 {{ summary.pending_qb }} 个任务 · 未归属上传结果 {{ overview.coverage.unassigned_upload_events }} 条 ·
-        覆盖缺口 {{ overview.coverage.open_gaps }} 项 · 容量未知的计量区间 {{ summary.unknown_size_intervals }} 个
-      </p>
-      <details v-if="overview.coverage.gaps.length">
-        <summary>查看覆盖缺口</summary>
-        <ul><li v-for="gap in overview.coverage.gaps" :key="`${gap.source}-${gap.reason}`">{{ gap.source }} · {{ gap.reason }}</li></ul>
-      </details>
-      <p v-if="!overview.items.length">当前筛选没有已观察的下载任务。</p>
-      <div v-else class="table-wrap">
-        <table>
-          <caption>下载任务</caption>
-          <thead><tr><th>任务</th><th>下载器 / 站点</th><th>下载 / 上传</th><th>全种 / 选中 / 完成</th><th>文件</th></tr></thead>
-          <tbody><tr v-for="task in overview.items" :key="task.id">
-            <td>{{ task.title || task.info_hash }}<small>代次 {{ task.generation }}</small></td>
-            <td>{{ task.downloader }} / {{ task.site_name || '未知' }}</td>
-            <td>{{ downloadStates[task.status] || task.status }} / {{ taskUploads[task.upload_summary] }}</td>
-            <td>{{ showBytes(task.total_bytes) }} / {{ showBytes(task.selected_bytes) }} / {{ showBytes(task.completed_bytes) }}</td>
-            <td><button type="button" @click="select(task.id)">查看</button></td>
-          </tr></tbody>
-        </table>
+  <section class="pt115-workspace" :aria-busy="loading">
+    <header class="workspace-header">
+      <div>
+        <h1>PT115 自动化管理中心</h1>
+        <p>下载、115 上传及云端索引的观察数据</p>
       </div>
-      <nav v-if="overview.total > pageSize" aria-label="下载任务分页">
-        <button type="button" :disabled="page === 1 || loading" @click="page--">上一页</button>
-        <span>{{ page }} / {{ Math.ceil(overview.total / pageSize) }}</span>
-        <button type="button" :disabled="page * pageSize >= overview.total || loading" @click="page++">下一页</button>
-      </nav>
+      <v-chip :color="status?.status === 'configured' ? 'success' : 'secondary'" variant="tonal"
+              :prepend-icon="status?.status === 'configured' ? 'mdi-check-circle-outline' : 'mdi-information-outline'">
+        {{ collectionStates[status?.status] || '读取状态中' }}
+      </v-chip>
+    </header>
+    <v-tabs v-model="tab" color="primary" aria-label="PT115 功能">
+      <v-tab value="dashboard" prepend-icon="mdi-view-dashboard-outline">总览</v-tab>
+      <v-tab value="downloads" prepend-icon="mdi-download-outline">下载管理</v-tab>
+      <v-tab value="cloud" prepend-icon="mdi-cloud-outline">115 资源索引</v-tab>
+    </v-tabs>
+    <CloudIndex v-if="tab === 'cloud'" :api="api" :plugin-id="pluginId" embedded />
+    <template v-else>
+      <v-alert v-if="status?.configuration_error || status?.collector === 'source_unavailable' || status?.collector === 'storage_unavailable'"
+               type="warning" variant="tonal" density="comfortable">
+        {{ status.configuration_error || (status.collector === 'storage_unavailable' ? '插件数据库暂不可写' : '部分数据源暂不可用') }}
+      </v-alert>
+      <v-alert v-if="error" type="error" variant="tonal">
+        {{ error }} <v-btn variant="text" size="small" @click="load">重试</v-btn>
+      </v-alert>
+      <v-progress-linear v-if="loading && !overview" indeterminate color="primary" aria-label="加载观察数据" />
+      <v-empty-state v-else-if="!error && !overview?.available" icon="mdi-database-outline"
+                     headline="尚无观察数据" text="在插件配置中启用观察并选择所需数据源。" />
+      <Dashboard v-if="tab === 'dashboard' && summary" :summary="summary" :coverage="overview.coverage" />
+      <template v-if="tab === 'downloads'">
+        <v-card variant="outlined">
+          <v-card-text>
+            <v-form class="filters" @submit.prevent="apply">
+              <v-text-field v-model="draft.resource" label="影视名称或资源 ID" maxlength="256" hide-details />
+              <v-text-field v-model="draft.site" label="站点名称" maxlength="256" hide-details />
+              <v-select v-model="draft.result" label="上传结果" :items="choice" clearable hide-details />
+              <v-text-field v-model="draft.from_day" label="起始日期" type="date" hide-details />
+              <v-text-field v-model="draft.to_day" label="结束日期" type="date" hide-details />
+              <v-btn color="primary" type="submit" prepend-icon="mdi-magnify" :loading="loading">查询</v-btn>
+              <small>业务日期使用 {{ timezone }}</small>
+            </v-form>
+          </v-card-text>
+        </v-card>
+        <v-card v-if="overview?.available" variant="outlined">
+          <v-card-title>下载任务 <span class="subtle-count">{{ overview.total }} 项</span></v-card-title>
+          <v-empty-state v-if="!overview.items.length" icon="mdi-movie-search-outline" headline="没有符合条件的任务" />
+          <v-data-table-server v-else-if="!mobile" class="tasks-table" :headers="headers" :items="overview.items"
+             :items-length="overview.total" :page="page" :items-per-page="pageSize" :loading="loading" hide-default-footer>
+            <template #item.title="{ item }">
+              <div class="media-cell">
+                <v-avatar rounded="lg" :size="45" color="surface-variant">
+                  <v-img v-if="item.media?.poster" :src="item.media.poster" cover>
+                    <template #error><v-icon icon="mdi-movie-open-outline" /></template>
+                  </v-img>
+                  <v-icon v-else icon="mdi-movie-open-outline" />
+                </v-avatar>
+                <div class="media-copy">
+                  <strong>{{ item.media?.title || item.title || item.info_hash }}</strong>
+                  <small v-if="item.media?.original_title">{{ item.media.original_title }}</small>
+                  <small>{{ [item.media?.year, item.media?.resolution_hint, item.media?.codec_hint].filter(Boolean).join(' · ') || '版本信息未识别' }}</small>
+                </div>
+              </div>
+            </template>
+            <template #item.downloader="{ item }">
+              <strong>{{ item.downloader }}</strong><small>{{ item.site_name || '站点未知' }}</small>
+            </template>
+            <template #item.total_bytes="{ item }">
+              <strong><ByteValue :value="item.total_bytes" /></strong>
+              <small>已完成 <ByteValue :value="item.completed_bytes" /></small>
+              <v-progress-linear v-if="progress(item) !== null" :model-value="progress(item)" height="4" rounded color="primary" bg-color="on-surface" :bg-opacity=".12" />
+            </template>
+            <template #item.status="{ item }">
+              <div class="label-stack">
+                <v-chip size="small" :color="(downloads[item.status] || downloads.UNKNOWN)[1]" variant="tonal">
+                  {{ (downloads[item.status] || downloads.UNKNOWN)[0] }}
+                </v-chip>
+                <v-chip size="small" :color="uploadDisplay(item, isObservingUpload, true)[1]" variant="outlined">
+                  {{ uploadDisplay(item, isObservingUpload, true)[0] }}
+                </v-chip>
+              </div>
+            </template>
+            <template #item.detail="{ item }">
+              <v-btn variant="text" size="small" @click="select(item.id)">文件详情</v-btn>
+            </template>
+          </v-data-table-server>
+          <div v-else class="mobile-items">
+            <v-card v-for="item in overview.items" :key="item.id" variant="tonal">
+              <v-card-text class="mobile-task">
+                <div class="media-cell">
+                  <v-avatar rounded="lg" color="surface-variant">
+                    <v-img v-if="item.media?.poster" :src="item.media.poster" cover />
+                    <v-icon v-else icon="mdi-movie-open-outline" />
+                  </v-avatar>
+                  <div class="media-copy">
+                    <strong>{{ item.media?.title || item.title || item.info_hash }}</strong>
+                    <small v-if="item.media?.original_title">{{ item.media.original_title }}</small>
+                    <small>{{ [item.media?.year, item.media?.resolution_hint, item.media?.codec_hint].filter(Boolean).join(' · ') || '版本信息未识别' }}</small>
+                  </div>
+                </div>
+                <div class="mobile-facts">
+                  <span>{{ item.downloader }} · {{ item.site_name || '站点未知' }}</span>
+                  <ByteValue :value="item.total_bytes" />
+                </div>
+                <v-progress-linear v-if="progress(item) !== null" :model-value="progress(item)" rounded height="4" color="primary" bg-color="on-surface" :bg-opacity=".12" />
+                <div class="mobile-facts">
+                  <v-chip size="small" variant="outlined">{{ uploadDisplay(item, isObservingUpload, true)[0] }}</v-chip>
+                  <v-btn size="small" variant="text" @click="select(item.id)">文件详情</v-btn>
+                </div>
+              </v-card-text>
+            </v-card>
+          </div>
+          <v-pagination v-if="taskPages > 1" v-model="page" :length="taskPages" :total-visible="mobile ? 3 : 7"
+                        density="comfortable" aria-label="下载任务分页" />
+        </v-card>
+        <v-card v-if="selected !== null" variant="outlined" :aria-busy="detailLoading">
+          <v-card-title class="detail-title">
+            <span>{{ detail?.task.media?.title || detail?.task.title || '文件详情' }}</span>
+            <v-btn icon="mdi-close" variant="text" size="small" aria-label="关闭任务文件" @click="select(null)" />
+          </v-card-title>
+          <v-alert v-if="detailError" type="error" variant="tonal">{{ detailError }} <v-btn variant="text" @click="loadDetail">重试</v-btn></v-alert>
+          <v-progress-linear v-if="detailLoading" indeterminate aria-label="加载任务文件" />
+          <template v-if="detail">
+            <div class="lifecycle" aria-label="资源生命周期">
+              <div v-for="stage in lifecycle" :key="stage.name">
+                <v-icon :icon="stage.icon" :color="stage.state[1]" />
+                <div><strong>{{ stage.name }}</strong><small>{{ stage.state[0] }}</small><small v-if="stage.when">{{ asDate(stage.when) }}</small></div>
+              </div>
+            </div>
+            <v-empty-state v-if="!detail.total" icon="mdi-file-search-outline" headline="暂无文件清单" />
+            <v-data-table-server v-else-if="!mobile" class="file-table" :headers="fileHeaders" :items="detail.items"
+                 :items-length="detail.total" :items-per-page="pageSize" :page="detailPage" hide-default-footer>
+              <template #item.name="{ item }"><span class="file-name">{{ item.name }}</span></template>
+              <template #item.role="{ item }">{{ roles[item.role] || '其他附属文件' }}</template>
+              <template #item.size="{ item }"><ByteValue :value="item.size" /></template>
+              <template #item.upload_result="{ item }">
+                <v-chip size="small" variant="tonal" :color="uploadDisplay(item, isObservingUpload)[1]">{{ uploadDisplay(item, isObservingUpload)[0] }}</v-chip>
+                <small v-if="modes[item.upload_mode]">{{ modes[item.upload_mode] }}</small>
+              </template>
+            </v-data-table-server>
+            <v-list v-else density="compact">
+              <v-list-item v-for="item in detail.items" :key="item.file_key">
+                <div class="file-name">{{ item.name }}</div>
+                <small>{{ roles[item.role] || '附属文件' }} · <ByteValue :value="item.size" /> · {{ uploadDisplay(item, isObservingUpload)[0] }}</small>
+              </v-list-item>
+            </v-list>
+            <v-pagination v-if="detailPages > 1" v-model="detailPage" :length="detailPages"
+                          :total-visible="mobile ? 3 : 7" density="comfortable" aria-label="文件分页" />
+          </template>
+        </v-card>
+      </template>
     </template>
-    <section v-if="selected !== null" class="detail" aria-label="任务文件" :aria-busy="detailLoading">
-      <button type="button" @click="select(null)">关闭任务文件</button>
-      <p v-if="detailError" role="alert">{{ detailError }} <button type="button" @click="loadDetail">重试</button></p>
-      <p v-else-if="detailLoading && !detail" role="status">正在读取任务文件…</p>
-      <p v-if="detail && !detail.total">暂无此任务的文件清单。</p>
-      <div v-if="detail?.total" class="table-wrap">
-        <table>
-          <caption>{{ detail.task.title || detail.task.info_hash }} 的文件</caption>
-          <thead><tr><th>文件</th><th>选中</th><th>容量</th><th>上传结果 / 方式</th></tr></thead>
-          <tbody><tr v-for="file in detail.items" :key="file.file_key">
-            <td>{{ file.name }}</td><td>{{ file.selected == null ? '未知' : file.selected ? '是' : '否' }}</td>
-            <td>{{ showBytes(file.size) }}</td>
-            <td>{{ states[file.upload_result] }} / {{ modes[file.upload_mode] || '方式未知' }}</td>
-          </tr></tbody>
-        </table>
-      </div>
-      <nav v-if="detail?.total > pageSize" aria-label="任务文件分页">
-        <button type="button" :disabled="detailPage === 1 || detailLoading" @click="detailPage--">上一页</button>
-        <span>{{ detailPage }} / {{ Math.ceil(detail.total / pageSize) }}</span>
-        <button type="button" :disabled="detailPage * pageSize >= detail.total || detailLoading" @click="detailPage++">下一页</button>
-      </nav>
-    </section>
   </section>
 </template>
 
 <style scoped>
-.page-switch { padding: .75rem 1rem 0; }
-.pt115-page { display: grid; gap: 1rem; padding: 1rem; }
-.filters, .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem; align-items: end; }
-label { display: grid; gap: .3rem; }
-input, select, button { border: 1px solid currentColor; border-radius: .35rem; padding: .4rem .6rem; }
-button:disabled { opacity: .5; }
-.summary div { border: 1px solid rgba(var(--v-theme-on-surface), .2); border-radius: .55rem; padding: .7rem; }
-.summary dd { font-weight: 600; overflow-wrap: anywhere; }
-.muted, small { opacity: .75; }
-.table-wrap { overflow-x: auto; }
-table { width: 100%; text-align: left; border-collapse: collapse; }
-caption { text-align: left; font-weight: 600; padding: .35rem 0; }
-th, td { padding: .55rem; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .2); overflow-wrap: anywhere; }
-small { display: block; }
-nav { display: flex; gap: .8rem; align-items: center; }
-.distribution { display: grid; gap: .2rem; }
-.distribution div { display: grid; grid-template-columns: 7rem minmax(5rem, 15rem) 2rem; gap: .4rem; align-items: center; }
-meter { width: 100%; }
-.detail { display: grid; gap: .7rem; align-items: start; justify-items: start; }
-.detail .table-wrap { width: 100%; }
+.filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(8.7rem,1fr)); gap:.65rem; align-items:center; }
+.filters small { opacity:.76; }
+.media-cell { display:flex; align-items:center; gap:10px; padding:.45rem 0; min-width:0; }
+.media-copy { display:grid; gap:.2rem; min-width:0; overflow-wrap:anywhere; }
+small { opacity:.8; display:block; line-height:1.45; }
+.label-stack { display:grid; justify-items:start; gap:.25rem; padding:.3rem 0; }
+.subtle-count { opacity:.72; margin-left:.4rem; font-size:.8rem; }
+.detail-title { display:flex; align-items:center; justify-content:space-between; }
+.lifecycle { display:grid; grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr)); gap:.7rem; padding:1rem; }
+.lifecycle>div { display:flex; align-items:flex-start; gap:.55rem; padding:.65rem; border-radius:.6rem; background:rgba(var(--v-theme-on-surface),.045); }
+.lifecycle small { display:block; }
+.file-name { white-space:normal; overflow-wrap:anywhere; word-break:break-word; }
+.mobile-items,.mobile-task { display:grid; gap:.6rem; }
+.mobile-items { padding:.65rem; }
+.mobile-facts { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.45rem; }
+.tasks-table :deep(.v-table__wrapper table), .file-table :deep(.v-table__wrapper table) { min-width:42rem; }
 </style>

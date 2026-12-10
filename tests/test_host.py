@@ -23,6 +23,8 @@ class HostContractTests(unittest.TestCase):
         self.assertEqual(set(routes), {
             ("/status", "GET"), ("/overview", "GET"), ("/tasks/{task_id}/files", "GET"),
             ("/cloud/items", "GET"), ("/cloud/scans", "GET"), ("/cloud/scans", "POST"),
+            ("/settings/discovery", "GET"), ("/settings/validate", "POST"),
+            ("/settings/test-log", "POST"), ("/settings/test-downloader", "POST"),
         })
         for route in routes.values():
             self.assertEqual(route["auth"], "bear")

@@ -12,6 +12,7 @@ from typing import Any
 from app.sdk import queries
 
 from .config import Settings, absolute_path
+from .presentation import poster, store_presentation
 from .store import Store
 
 
@@ -85,6 +86,8 @@ def media(model: Any) -> dict[str, Any]:
     year = field(model, "year")
     return {
         "title": text(field(model, "title"), 300),
+        "poster": poster(field(model, "poster") or field(model, "poster_path")),
+        "original_title": text(field(model, "original_title"), 300),
         "media_type": text(field(model, "type"), 50),
         "year": str(year) if number(year) is not None else text(year, 20),
         "media_source": source,
@@ -194,6 +197,7 @@ def record(db: sqlite3.Connection, event_key: str, row: dict, origin: str) -> No
     # Replayed broadcasts preserve their first observation. History can update fields on reconciliation.
     if origin == "event" and not Store.evidence(db, f"mp_{kind}", event_key, now, row):
         return
+    store_presentation(db, row, now)
     record_key = f"history:{row['history_id']}" if row.get("history_id") else f"event:{event_key}"
     columns = {
         "kind": kind, "record_key": record_key, "first_observed": now,

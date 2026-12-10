@@ -1,7 +1,9 @@
 <script setup>
-import { onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import ByteValue from './ByteValue.vue'
+import './workspace.css'
 
-const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
+const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true }, embedded: Boolean })
 const defaults = { role: '', name: '', file_id: '', tmdb_id: '' }
 const draft = reactive({ ...defaults })
 const filters = ref({ ...defaults })
@@ -38,6 +40,19 @@ const problems = {
 const url = tail => `plugin/${props.pluginId}/cloud/${tail}`
 const formatDate = value => value ? new Date(value).toLocaleString('zh-CN') : '尚未扫描'
 const tmdb = row => row.facts.find(fact => fact.field === 'tmdb_id')
+const ranges = [{ value: '', title: '全部范围' }, ...Object.entries(roles).map(([value, title]) => ({ value, title }))]
+const rootOptions = computed(() => roots.value.map(item => ({
+  value: String(item.id), title: [roles[item.role], item.storage, item.path].join(' · '),
+})))
+const columns = definitions => definitions.map(([key, title]) => ({ key, title, sortable: false }))
+const indexColumns = columns([
+  ['name', '文件 / 目录'], ['provider_id', '文件 ID'], ['size', '大小'], ['sha1', 'SHA1'],
+  ['facts', '媒体信息'], ['links', '关联校验'],
+])
+const scanColumns = columns([
+  ['id', '任务'], ['target_path', '目录'], ['state', '状态'],
+  ['observed', '已观察 / 待扫目录'], ['problem', '说明'],
+])
 
 async function refresh() {
   active?.abort()
@@ -106,113 +121,100 @@ onBeforeUnmount(() => active?.abort())
 </script>
 
 <template>
-  <section class="cloud-index" :aria-busy="loading">
-    <h2>115 云端资源索引</h2>
-    <p v-if="!enabled">扫描未启用。启用插件设置中的云端索引后可提交扫描。</p>
-    <p v-if="error" role="alert">{{ error }}</p>
-    <p v-if="notice" role="status">{{ notice }}</p>
-    <form class="controls" @submit.prevent="apply">
-      <label>索引范围
-        <select v-model="draft.role" aria-label="索引范围">
-          <option value="">全部范围</option>
-          <option v-for="(label, value) in roles" :key="value" :value="value">{{ label }}</option>
-        </select>
-      </label>
-      <label>文件名<input v-model.trim="draft.name" maxlength="256"></label>
-      <label>文件或目录 ID<input v-model.trim="draft.file_id" maxlength="128"></label>
-      <label>TMDB ID<input v-model.trim="draft.tmdb_id" maxlength="16" inputmode="numeric"></label>
-      <button type="submit" :disabled="loading">查询索引</button>
-    </form>
-    <div class="controls">
-      <label>扫描根目录
-        <select v-model="root" aria-label="扫描根目录" :disabled="!roots.length">
-          <option v-for="item in roots" :key="item.id" :value="String(item.id)">
-            {{ roles[item.role] }} · {{ item.storage }} · {{ item.path }}
-          </option>
-        </select>
-      </label>
-      <label>重扫目录 ID（留空重扫根目录）<input v-model.trim="target" maxlength="128" :disabled="!enabled"></label>
-      <button type="button" :disabled="!enabled || !root || submitting" @click="submit('incremental')">增量扫描</button>
-      <button type="button" :disabled="!enabled || !root || submitting" @click="submit('rescan')">重新扫描</button>
-      <button type="button" :disabled="loading" @click="refresh">刷新状态</button>
-    </div>
-    <div v-if="roots.length" class="table-wrap">
-      <table>
-        <caption>索引覆盖</caption>
-        <thead><tr><th>路径</th><th>范围</th><th>覆盖状态</th><th>更新时间</th></tr></thead>
-        <tbody><tr v-for="item in roots" :key="item.id">
-          <td>{{ item.path }}</td><td>{{ roles[item.role] }}</td>
-          <td>{{ states[item.coverage] || '未扫描' }}</td><td>{{ formatDate(item.updated_at) }}</td>
-        </tr></tbody>
-      </table>
-    </div>
-    <div v-if="items.length" class="table-wrap">
-      <table>
-        <caption>已索引对象，当前筛选 {{ total }} 项</caption>
-        <thead><tr><th>文件 / 目录</th><th>文件 ID</th><th>大小</th><th>SHA1</th><th>媒体信息</th><th>关联校验</th></tr></thead>
-        <tbody><tr v-for="item in items" :key="item.id">
-          <td>
-            <strong>{{ item.name }}</strong><small>{{ item.storage }} · {{ item.path }}</small>
-            <small v-if="item.path_conflict">同路径有多个对象，待复核</small>
-            <small v-if="item.original_path && item.original_path !== item.path">初见路径 {{ item.original_path }}</small>
-            <small v-if="item.last_seen">最后观察 {{ formatDate(item.last_seen) }}</small>
-          </td>
-          <td>{{ item.provider_id }}</td>
-          <td>{{ item.size == null ? '未知' : BigInt(item.size).toLocaleString('zh-CN') + ' B' }}</td>
-          <td v-if="item.kind === 'file'">
+  <section :class="['cloud-index', { 'pt115-workspace': !embedded }]" :aria-busy="loading">
+    <header v-if="!embedded" class="workspace-header"><h1>115 云端资源索引</h1></header>
+    <v-alert v-if="error" type="error" variant="tonal" role="alert">{{ error }}</v-alert>
+    <v-alert v-if="notice" type="success" variant="tonal" role="status">{{ notice }}</v-alert>
+    <v-alert v-if="!enabled && !loading && !error" type="info" variant="tonal">
+      扫描未启用。启用插件设置中的云端索引后可提交扫描。
+    </v-alert>
+    <v-card variant="outlined">
+      <v-card-title>查询索引</v-card-title>
+      <v-card-text>
+        <v-form class="cloud-controls" @submit.prevent="apply">
+          <v-select v-model="draft.role" label="索引范围" :items="ranges" hide-details />
+          <v-text-field v-model.trim="draft.name" label="文件名" maxlength="256" hide-details />
+          <v-text-field v-model.trim="draft.file_id" label="文件或目录 ID" maxlength="128" hide-details />
+          <v-text-field v-model.trim="draft.tmdb_id" label="TMDB ID" maxlength="16" inputmode="numeric" hide-details />
+          <v-btn type="submit" color="primary" :loading="loading">查询索引</v-btn>
+        </v-form>
+      </v-card-text>
+      <v-data-table-server v-if="items.length" class="index-table" :headers="indexColumns" :items="items"
+                           :items-length="total" :items-per-page="pageSize" :page="page" hide-default-footer>
+        <template #item.name="{ item }">
+          <strong>{{ item.name }}</strong><small>{{ item.storage }} · {{ item.path }}</small>
+          <small v-if="item.path_conflict" class="text-warning">同路径有多个对象，待复核</small>
+          <small v-if="item.original_path && item.original_path !== item.path">初见路径 {{ item.original_path }}</small>
+          <small v-if="item.last_seen">最后观察 {{ formatDate(item.last_seen) }}</small>
+        </template>
+        <template #item.size="{ item }"><ByteValue :value="item.size" /></template>
+        <template #item.sha1="{ item }">
+          <template v-if="item.kind === 'file'">
             <small v-if="item.sha1">{{ item.sha1 }}</small>
             {{ item.known_duplicates == null ? '摘要或大小未知' : '同摘要同大小条目 ' + item.known_duplicates }}
-          </td>
-          <td v-else>目录</td>
-          <td>
-            <template v-if="tmdb(item)">
-              <span>TMDB {{ tmdb(item).value }}{{ tmdb(item).source.includes('candidate') ? '（候选）' : '' }}</span>
-              <button type="button" @click="selectVersion(item)">同 TMDB 版本</button>
-            </template>
-            <small v-for="fact in item.facts.filter(fact => fact.field !== 'tmdb_id')" :key="fact.field">
-              {{ fact.field }} {{ fact.value }}
-            </small>
-            <small v-if="item.kind === 'file' && !item.facts.some(fact => fact.field !== 'tmdb_id')">质量未采集</small>
-          </td>
-          <td>
-            <small v-for="link in item.links" :key="link.kind + link.status">
-              {{ checks[link.kind] }} {{ verdicts[link.status] }} × {{ link.count }}
-            </small>
-            <span v-if="!item.links.length">待关联</span>
-          </td>
-        </tr></tbody>
-      </table>
-    </div>
-    <p v-else-if="!loading && !error">当前筛选没有已索引对象。</p>
-    <nav v-if="total > pageSize" aria-label="云端索引分页">
-      <button type="button" :disabled="page === 1 || loading" @click="page--">上一页</button>
-      <span>{{ page }} / {{ Math.ceil(total / pageSize) }}</span>
-      <button type="button" :disabled="page * pageSize >= total || loading" @click="page++">下一页</button>
-    </nav>
-    <div v-if="scans.length" class="table-wrap">
-      <table>
-        <caption>最近扫描</caption>
-        <thead><tr><th>任务</th><th>目录</th><th>状态</th><th>已观察 / 待扫目录</th><th>说明</th></tr></thead>
-        <tbody><tr v-for="item in scans" :key="item.id">
-          <td>#{{ item.id }}</td><td>{{ item.target_path }}</td><td>{{ states[item.state] || item.state }}</td>
-          <td>{{ item.observed ?? 0 }} / {{ item.pending }}</td>
-          <td>{{ problems[item.problem] || item.problem || '—' }}</td>
-        </tr></tbody>
-      </table>
-    </div>
+          </template>
+          <span v-else>目录</span>
+        </template>
+        <template #item.facts="{ item }">
+          <template v-if="tmdb(item)">
+            <small>TMDB {{ tmdb(item).value }}{{ tmdb(item).source.includes('candidate') ? '（候选）' : '' }}</small>
+            <v-btn size="small" variant="text" @click="selectVersion(item)">同 TMDB 版本</v-btn>
+          </template>
+          <small v-for="fact in item.facts.filter(fact => fact.field !== 'tmdb_id')" :key="fact.field">
+            {{ fact.field }} {{ fact.value }}
+          </small>
+          <small v-if="item.kind === 'file' && !item.facts.some(fact => fact.field !== 'tmdb_id')">质量未采集</small>
+        </template>
+        <template #item.links="{ item }">
+          <small v-for="link in item.links" :key="link.kind + link.status">
+            {{ checks[link.kind] }} {{ verdicts[link.status] }} × {{ link.count }}
+          </small>
+          <span v-if="!item.links.length">待关联</span>
+        </template>
+      </v-data-table-server>
+      <v-empty-state v-else-if="!loading && !error" icon="mdi-database-search-outline" headline="当前筛选没有已索引对象" />
+      <v-pagination v-if="total > pageSize" v-model="page" :length="Math.ceil(total / pageSize)"
+                    :total-visible="5" density="comfortable" aria-label="云端索引分页" />
+    </v-card>
+    <v-card variant="outlined">
+      <v-card-title>扫描与覆盖</v-card-title>
+      <v-card-text>
+        <div class="cloud-controls">
+          <v-select v-model="root" label="扫描根目录" :items="rootOptions" :disabled="!roots.length" hide-details />
+          <v-text-field v-model.trim="target" label="重扫目录 ID" maxlength="128" :disabled="!enabled"
+                        placeholder="留空重扫根目录" hide-details />
+        </div>
+        <div class="scan-actions">
+          <v-btn variant="tonal" :disabled="!enabled || !root || submitting" @click="submit('incremental')">增量扫描</v-btn>
+          <v-btn variant="tonal" :disabled="!enabled || !root || submitting" @click="submit('rescan')">重新扫描</v-btn>
+          <v-btn variant="text" :loading="loading" @click="refresh">刷新状态</v-btn>
+        </div>
+      </v-card-text>
+      <v-list v-if="roots.length" density="compact">
+        <v-list-item v-for="item in roots" :key="item.id">
+          <strong>{{ item.path }}</strong>
+          <small>{{ roles[item.role] }} · {{ formatDate(item.updated_at) }}</small>
+          <template #append><v-chip size="small" variant="tonal">{{ states[item.coverage] || '未扫描' }}</v-chip></template>
+        </v-list-item>
+      </v-list>
+      <template v-if="scans.length">
+        <v-card-subtitle>最近扫描</v-card-subtitle>
+        <v-data-table :headers="scanColumns" :items="scans" :items-per-page="-1" hide-default-footer>
+          <template #item.id="{ item }">#{{ item.id }}</template>
+          <template #item.state="{ item }"><v-chip size="small" variant="tonal">{{ states[item.state] || item.state }}</v-chip></template>
+          <template #item.observed="{ item }">{{ item.observed ?? '未知' }} / {{ item.pending ?? '未知' }}</template>
+          <template #item.problem="{ item }">{{ problems[item.problem] || item.problem || '—' }}</template>
+        </v-data-table>
+      </template>
+    </v-card>
   </section>
 </template>
 
 <style scoped>
-.cloud-index { display: grid; gap: 1rem; padding: 1rem; }
-.controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
-label { display: grid; gap: .3rem; }
-input, select, button { border: 1px solid currentColor; border-radius: .35rem; padding: .4rem .6rem; }
-button:disabled { opacity: .5; }
-.table-wrap { overflow-x: auto; }
-table { width: 100%; text-align: left; border-collapse: collapse; }
-caption { text-align: left; font-weight: 600; padding: .35rem 0; }
-th, td { padding: .55rem; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .2); overflow-wrap: anywhere; }
+.cloud-index { display: grid; gap: 1rem; min-width: 0; }
+.cloud-controls { display: grid; grid-template-columns: repeat(auto-fit,minmax(9rem,1fr)); gap: .65rem; align-items: center; }
+.scan-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+.index-table :deep(.v-table__wrapper table) { min-width: 40rem; }
+.index-table :deep(td) { padding-block: .4rem; overflow-wrap: anywhere; }
 small { display: block; opacity: .8; }
-nav { display: flex; gap: .75rem; align-items: center; }
 </style>

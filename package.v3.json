@@ -3,12 +3,13 @@
     "name": "PT115 自动化管理中心",
     "description": "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引",
     "labels": "下载,统计,115",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "icon": "Moviepilot_A.png",
     "author": "PT115",
     "level": 1,
-    "system_version": ">=3.3.2,<4",
+    "system_version": ">=3.3.0,<4",
     "history": {
+      "v0.2.1": "Vuetify 工作台和 115 助手只读观察候选版本",
       "v0.2.0": "统一 115 索引与校验候选版本",
       "v0.1.0": "只读观察功能开发版"
     }

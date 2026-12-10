@@ -74,6 +74,45 @@ class StatisticsTests(unittest.TestCase):
         self.assertIsNone(result["summary"]["estimated_bytes"])
         json.dumps(result)
 
+    def test_measured_increment_excludes_baseline_reset_and_unknown(self):
+        with self.store.write() as db:
+            for index, value in enumerate((20, 35, 40, 4, None, 7, 9), start=1):
+                qb["observe"](db, "demo", HASH[:-1] + "0", {
+                    "state": "downloading", "name": "sample.2160p.HEVC", "completed": 5,
+                    "total_size": 10, "size": 10, "downloaded": value,
+                    "added_on": self.now // 1000,
+                }, None, self.now + index * 1000)
+        with self.store.read() as db:
+            result = stats.overview(db, stats.Filters(), 1, 20)
+        summary = result["summary"]
+        self.assertEqual(summary["download_increment_bytes"], "22")
+        self.assertEqual(summary["download_increment_intervals"], 3)
+        self.assertEqual(summary["download_increment_unknown_intervals"], 4)
+        self.assertIsNone(summary["estimated_bytes"])
+        self.assertEqual(summary["estimated_reason"], "no_attributable_discount")
+        self.assertEqual(result["items"][0]["media"]["resolution_hint"], "2160P")
+        self.assertEqual(result["items"][0]["media"]["codec_hint"], "HEVC")
+
+    def test_metadata_copy_has_no_upload_attempt_and_subtitle_is_not_video(self):
+        observe = qb["observe"]
+        with self.store.write() as db:
+            observe(db, "demo", "b" * 40, {"state": "downloading"}, (
+                qb["TorrentFile"]("id:0", "caption.srt", "/demo/caption.srt", 10, True, True),
+                qb["TorrentFile"]("id:1", "poster.jpg", "/demo/poster.jpg", 10, True, True),
+            ), self.now)
+            for index, (kind, path) in enumerate((("success", "caption.srt"), ("metadata", "poster.jpg"))):
+                uploads["_apply"](db, plugin.Settings(), "mock", "sample:2", index, index + 1,
+                                  uploads["UploadEvent"](kind, self.now + 50, None,
+                                                         src=f"/demo/{path}", dest=f"/library/{path}"),
+                                  self.now + 100)
+        with self.store.read() as db:
+            summary = stats.overview(db, stats.Filters(), 1, 20)["summary"]
+            files = stats.file_page(db, 4, 1, 20)["items"]
+        self.assertEqual(summary["upload_rate"], {"numerator": 4, "denominator": 4})
+        self.assertEqual(summary["video_upload_rate"], {"numerator": 3, "denominator": 3})
+        self.assertEqual([(row["role"], row["upload_result"]) for row in files],
+                         [("subtitle", "SUCCESS"), ("attachment", "UNKNOWN")])
+
     def test_api_query_validation_and_detail(self):
         instance = plugin.PT115Orchestrator()
         instance.test_data_path = self.root

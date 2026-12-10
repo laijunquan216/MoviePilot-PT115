@@ -20,7 +20,8 @@ from .cloud_provider import MoviePilotReader
 from .cloud_queries import query_index, scan_overview
 from .cloud_scan import CloudSettings, CloudWorker, enqueue
 from .collector import Collector, now_ms
-from .config import FORM_FIELDS, Settings
+from .config import FORM_FIELDS, Settings, absolute_path
+from .diagnostics import discover, readable_log, source_config, test_downloader
 from .moviepilot import project_event
 from .statistics import Filters, file_page, overview
 from .store import Store, StoreError
@@ -41,7 +42,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.0"
+    plugin_version = "0.2.1"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -177,11 +178,51 @@ class PT115Orchestrator(_PluginBase):
             ("/tasks/{task_id}/files", self.read_files, "PT115 任务文件"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/scans", self.read_cloud_scans, "PT115 索引覆盖和任务"),
+            ("/settings/discovery", self.discover_settings, "PT115 数据源发现"),
         )] + [{
-            "path": "/cloud/scans", "endpoint": self.request_cloud_scan, "methods": ["POST"],
-            "auth": "bear", "dependencies": [Depends(require_bearer), Depends(get_current_active_superuser_async)],
-            "summary": "提交只读索引扫描",
-        }]
+            "path": path, "endpoint": endpoint, "methods": ["POST"], "auth": "bear",
+            "dependencies": [Depends(require_bearer), Depends(get_current_active_superuser_async)],
+            "summary": summary,
+        } for path, endpoint, summary in (
+            ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
+            ("/settings/validate", self.validate_settings, "配置格式校验"),
+            ("/settings/test-log", self.check_log, "日志可读性检查"),
+            ("/settings/test-downloader", self.check_downloader, "下载器只读连接检查"),
+        )]
+
+    def discover_settings(self) -> dict[str, Any]:
+        status = "not_initialized"
+        version = None
+        store = self._read_store()
+        if store:
+            try:
+                with store.read() as db:
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    status = "readable"
+            except (OSError, sqlite3.Error):
+                status = "unavailable"
+        return {**discover(), "database": {"status": status, "version": version},
+                "collector": self._collector.health if self._collector else None,
+                "sources": source_config(self._settings)}
+
+    def validate_settings(self, config: dict[str, Any]) -> dict[str, Any]:
+        try:
+            Settings.load(config)
+            CloudSettings.load(config)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"valid": True}
+
+    def check_log(self, path: Search = "") -> dict[str, Any]:
+        try:
+            return {"readable": readable_log(absolute_path(path))}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    def check_downloader(self, name: Search = "") -> dict[str, Any]:
+        if not name or name not in discover()["downloaders"]:
+            raise HTTPException(422, "请选择 MoviePilot 已启用的 qBittorrent 实例")
+        return {"connected": test_downloader(name)}
 
     def _query_cloud(self, query, unavailable) -> dict[str, Any]:
         store = self._read_store()
@@ -263,6 +304,7 @@ class PT115Orchestrator(_PluginBase):
         return {
             "status": self._status, "configuration_error": self._config_error,
             "collector": collector.health if collector is not None else None,
+            "sources": source_config(self._settings),
         }
 
     @eventmanager.register(EventType.DownloadAdded)
@@ -279,7 +321,7 @@ class PT115Orchestrator(_PluginBase):
 
     def _observe(self, kind: str, event: Event) -> None:
         collector = self._collector
-        if collector is not None and self.get_state():
+        if collector is not None and collector.settings.history_enabled and self.get_state():
             projected = project_event(kind, event, now_ms(), collector.settings.downloaders)
             if projected is not None:
                 collector.offer(projected)

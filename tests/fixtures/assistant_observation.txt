@@ -1,0 +1,7 @@
+【INFO】2026-12-10 16:34:04,192 [-] - u115.py - 【115】Thunderbolts-test.mkv 秒传成功
+【INFO】2026-12-10 16:34:11,349 [-] - monitor - 【目录上传】/fixture/input/Thunderbolts-test.mkv 上传到网盘 /fixture/cloud/Thunderbolts-test.mkv 成功
+【INFO】2026-12-10 16:34:11,351 [-] - monitor.py - 【目录上传】生成 STRM 成功: /fixture/strm/Thunderbolts-test.strm
+【INFO】2026-12-10 16:34:11,351 [-] - monitor - 【目录上传】删除源文件：/fixture/input/Thunderbolts-test.mkv
+【INFO】2026-12-10 16:37:16,582 [-] - monitor - 【目录上传】/fixture/input/元数据测试/poster.jpg 复制到 /fixture/strm/元数据测试/poster.jpg 成功
+【WARNING】2026-12-10 16:37:16,589 [-] - monitor - 【目录上传】删除空目录：/fixture/input/元数据测试
+【INFO】2026-12-10 16:41:47,035 [request-id] - r302 - 【302跳转服务】从 115 获取下载地址成功: [pickcode] Thunderbolts-test.mkv

@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REFERENCE = ROOT.parent / "references" / "MoviePilot"
+REFERENCE = Path(os.environ.get("PT115_HOST_REFERENCE", ROOT.parent / "references" / "MoviePilot"))
 
 
 @contextmanager
@@ -38,12 +38,14 @@ def isolated():
 
 def verify_downloader(qb) -> None:
     from requests import Response
+    from app.plugins.pt115orchestrator.diagnostics import test_downloader
 
     calls = []
     info_hash = "a" * 40
     payloads = {
         "/api/v2/torrents/info": [{"hash": info_hash, "completed": 5}],
         "/api/v2/torrents/files": [{"index": 0, "name": "example.mkv", "size": 5}],
+        "/api/v2/app/version": "v5.1.4",
     }
 
     def respond(_session, method, url, **kwargs):
@@ -57,7 +59,8 @@ def verify_downloader(qb) -> None:
         response.url = url
         response.status_code = 200
         response.headers["Content-Type"] = "application/json"
-        response._content = json.dumps(payloads[endpoint]).encode()
+        response._content = (payloads[endpoint] if endpoint.endswith("/version")
+                             else json.dumps(payloads[endpoint])).encode()
         return response
 
     configuration = SimpleNamespace(type="qbittorrent", config={
@@ -69,6 +72,7 @@ def verify_downloader(qb) -> None:
         reader = qb.QbReader("fixture")
         assert reader.torrents([info_hash])[0]["completed"] == 5
         assert reader.files(info_hash)[0]["name"] == "example.mkv"
+        assert test_downloader("fixture")
     assert [endpoint for endpoint, _ in calls] == list(payloads)
     assert calls[0][1]["hashes"] == info_hash and calls[1][1]["hash"] == info_hash
 
@@ -136,7 +140,10 @@ def run() -> None:
         configure_chain_runtime_context_provider(lambda: ChainRuntimeContext(**required))
         name = "PT115Orchestrator"
         logger = logging.getLogger("pt115-host-contract")
+        from app.adapters.external.plugin.client import PluginPackageSourceClient
+
         manifest = json.loads((ROOT / "package.v3.json").read_text())
+        assert PluginPackageSourceClient.check_plugin_install_compatibility(manifest[name]) == (True, "")
         loader = PluginLoader(
             plugins_root=ROOT / "plugins.v3", import_preparer=lambda **_: None,
             import_scanner=lambda **_: None, log=logger,
@@ -185,11 +192,17 @@ def run() -> None:
                     # Even administrator claims cannot override the currently loaded account role.
                     token = create_access_token(user, "actor", super_user=True)
                     header = {"Authorization": f"Bearer {token}"}
-                    for route in ("/status", "/overview", "/cloud/items", "/cloud/scans"):
+                    for route in ("/status", "/overview", "/cloud/items", "/cloud/scans", "/settings/discovery"):
                         response = await client.get(base + route, headers=header)
                         assert response.status_code == expected, (route, user, response.status_code)
                     queued = await client.post(base + "/cloud/scans", params={"root_id": 1}, headers=header)
                     assert queued.status_code == (409 if user == 1 else expected)
+                    for action, payload in (
+                        ("validate", {"enabled": False}), ("test-log", None), ("test-downloader", None),
+                    ):
+                        response = await client.post(base + "/settings/" + action, json=payload, headers=header)
+                        status = {"validate": 200, "test-log": 422, "test-downloader": 422}[action] if user == 1 else expected
+                        assert response.status_code == status, (action, user, response.status_code)
                     if user == 1:
                         invalid = await client.get(base + "/overview", params={"page": 0}, headers=header)
                         missing = await client.get(base + "/tasks/1/files", headers=header)

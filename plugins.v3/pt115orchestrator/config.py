@@ -39,6 +39,9 @@ class Settings:
     poll_seconds: int = 60
     path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] = ()
     upload_logs: tuple[PurePosixPath, ...] = ()
+    history_enabled: bool = True
+    qb_enabled: bool = True
+    upload_enabled: bool = True
 
     @classmethod
     def load(cls, raw: dict[str, Any] | None) -> "Settings":
@@ -48,6 +51,10 @@ class Settings:
         enabled = raw.get("enabled", False)
         if type(enabled) is not bool:
             raise ValueError("观察开关必须是布尔值")
+        sources = tuple(raw.get(key, True) for key in ("history_enabled", "qb_enabled", "upload_enabled"))
+        if any(type(value) is not bool for value in sources):
+            raise ValueError("数据源开关必须是布尔值")
+        history_enabled, qb_enabled, upload_enabled = sources
         downloaders = _lines(raw.get("downloaders", ""), "下载器")
         logs = tuple(absolute_path(line) for line in _lines(raw.get("upload_logs", ""), "日志路径"))
         maps = {}
@@ -59,13 +66,13 @@ class Settings:
             if source_path in maps and maps[source_path] != target_path:
                 raise ValueError("同一来源前缀的目标路径冲突")
             maps[source_path] = target_path
-        if enabled and not downloaders and not logs:
+        if enabled and not (((history_enabled or qb_enabled) and downloaders) or (upload_enabled and logs)):
             raise ValueError("启用观察前至少指定一个下载器或日志文件")
         return cls(
             enabled, downloaders,
             _integer(raw.get("history_days", 7), "回补天数", 1, 90),
             _integer(raw.get("poll_seconds", 60), "轮询间隔", 15, 3600),
-            tuple(sorted(maps.items(), key=lambda pair: -len(pair[0].parts))), logs,
+            tuple(sorted(maps.items(), key=lambda pair: -len(pair[0].parts))), logs, *sources,
         )
 
     def map_path(self, path: PurePosixPath) -> PurePosixPath:
@@ -77,6 +84,9 @@ class Settings:
     def model(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "history_enabled": self.history_enabled,
+            "qb_enabled": self.qb_enabled,
+            "upload_enabled": self.upload_enabled,
             "downloaders": "\n".join(self.downloaders),
             "history_days": self.history_days,
             "poll_seconds": self.poll_seconds,
@@ -87,6 +97,9 @@ class Settings:
 
 FORM_FIELDS = (
     ("VSwitch", "enabled", "启用只读观察", {}),
+    ("VSwitch", "history_enabled", "MoviePilot 历史", {}),
+    ("VSwitch", "qb_enabled", "qBittorrent 采集", {}),
+    ("VSwitch", "upload_enabled", "115 助手日志", {}),
     ("VTextarea", "downloaders", "观察的下载器实例名（每行一个）", {}),
     ("VTextField", "history_days", "历史回补天数", {"type": "number", "min": 1, "max": 90}),
     ("VTextField", "poll_seconds", "轮询间隔（秒）", {"type": "number", "min": 15, "max": 3600}),

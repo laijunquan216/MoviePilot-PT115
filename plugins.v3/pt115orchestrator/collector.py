@@ -97,7 +97,7 @@ class Collector:
     def _poll(self) -> None:
         now = now_ms()
         self.health = "observing"
-        for kind in ("download", "transfer") if self.settings.downloaders else ():
+        for kind in ("download", "transfer") if self.settings.history_enabled and self.settings.downloaders else ():
             try:
                 backfill(self.store, kind, self.settings, now, self.stopping)
             except Exception:
@@ -105,7 +105,7 @@ class Collector:
                 self._gap(f"mp_{kind}_history", "read_failed", now)
             if self.stopping.is_set():
                 return
-        for downloader in self.settings.downloaders:
+        for downloader in self.settings.downloaders if self.settings.qb_enabled else ():
             if self.stopping.is_set():
                 return
             try:
@@ -113,7 +113,7 @@ class Collector:
             except Exception:
                 self.health = "source_unavailable"
                 self._gap(f"qb:{downloader}", "read_failed", now)
-        for location in self.settings.upload_logs:
+        for location in self.settings.upload_logs if self.settings.upload_enabled else ():
             if self.stopping.is_set():
                 return
             try:

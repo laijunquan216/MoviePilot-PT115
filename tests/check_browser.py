@@ -1,23 +1,27 @@
 """在隔离 Chromium 中验证签入的 Vue 联邦资源。所有请求由测试夹具响应。"""
 
+import os
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugins.v3" / "pt115orchestrator"
 ASSETS = PLUGIN / "dist" / "assets"
-VUE = PLUGIN / "node_modules" / "vue" / "dist" / "vue.runtime.esm-browser.prod.js"
-HTML = """<!doctype html><meta charset="utf-8"><div id="app"></div>
+HOST = Path(os.environ["PT115_FRONTEND_HOST"])
+FONT = Path(os.environ["PT115_FRONTEND_FONT"])
+SCREENSHOTS = os.environ.get("PT115_SCREENSHOTS")
+HTML = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/host.css"><link rel="stylesheet" href="/font/400.css">
+<link rel="stylesheet" href="/font/700.css">
+<style>.v-application {font-family: 'Noto Sans SC', sans-serif}</style>
+<div id="app"></div>
 <script type="module">
-import * as vue from '/vue.js'
-import { init, get } from '/assets/remoteEntry.js'
-init({ vue: { '3.5.44': { scope: 'default', get: () => Promise.resolve(() => vue) } } })
+import { mount } from '/host.js'
 const flags = new URL(location.href).searchParams
 const config = flags.has('config')
-const factory = await get(config ? './Config' : flags.has('cloud') ? './AppPageCloudIndex' : './Page')
-const component = factory()
 const api = {
   async get(path, options = {}) {
     const params = new URLSearchParams(options.params || {})
@@ -27,30 +31,37 @@ const api = {
   },
   async post(path, body, options = {}) {
     const params = new URLSearchParams(options.params || {})
-    const response = await fetch('/api/' + path + '?' + params, { method: 'POST' })
+    const response = await fetch('/api/' + path + '?' + params, { method: 'POST', body: JSON.stringify(body) })
     if (!response.ok) throw new Error('test response failed')
     return response.json()
   },
 }
-const props = config ? {
+const props = { api, pluginId: 'PT115Orchestrator', ...(config ? {
   initialConfig: { downloaders: 'demo' },
   onSave: value => { window.saved = value },
-} : { api, pluginId: 'PT115Orchestrator' }
-vue.createApp(component, props).mount('#app')
+} : {}) }
+await mount('/api/v1/plugin/file/PT115Orchestrator/dist/assets/remoteEntry.js', config ? 'Config' : flags.has('cloud') ? 'AppPageCloudIndex' : 'Page',
+  props, flags.has('dark'))
+
 </script>
 """
 PREFIX = "/api/plugin/PT115Orchestrator"
 TASK = {
-    "id": 8, "title": "离线样例", "generation": 1, "downloader": "demo", "site_name": "示例站点",
-    "status": "SELECTION_COMPLETE", "upload_summary": "PARTIAL", "total_bytes": "1000",
+    "id": 8, "title": "星海来信", "generation": 1, "downloader": "demo", "site_name": "示例站点",
+    "media": {"title": "星海来信", "original_title": "Letters from the Stars", "year": 2025,
+              "resolution_hint": "2160p", "codec_hint": "HEVC"},
+    "completed_at": 1796891200000, "events": {"success": 1796891280000, "strm": 1796891290000},
+    "status": "SELECTION_COMPLETE", "upload_summary": "PARTIAL", "total_bytes": "175921860444160",
     "selected_bytes": "500", "completed_bytes": "500",
 }
 SUMMARY = {
-    "resource_count": 1, "estimated_bytes": "250", "unknown_tasks": 1, "unknown_bytes": "100",
-    "baseline_bytes": "500", "free_bytes": "0", "discounted_bytes": "500",
+    "resource_count": 1, "estimated_bytes": None, "estimated_reason": "no_attributable_discount", "unknown_tasks": 1, "unknown_bytes": "100",
+    "baseline_bytes": "175921860444160", "download_increment_bytes": "12628166656",
+    "download_increment_intervals": 9, "free_bytes": "0", "discounted_bytes": "500",
     "task_capacity": {"completed_bytes": {"bytes": "500"}},
-    "upload_rate": {"numerator": 1, "denominator": 1}, "instant_rate": {"numerator": 0, "denominator": 0},
-    "pending_qb": 0, "unknown_size_intervals": 0, "upload": {"SUCCESS": 1, "PENDING": 1},
+    "upload_rate": {"numerator": 8, "denominator": 10},
+    "video_upload_rate": {"numerator": 8, "denominator": 10}, "instant_rate": {"numerator": 0, "denominator": 0},
+    "pending_qb": 0, "unknown_size_intervals": 0, "upload": {"SUCCESS": 8, "FAILED": 2, "UNKNOWN": 5},
     "upload_modes": {"UNKNOWN": 1},
 }
 COVERAGE = {"unassigned_upload_events": 0, "open_gaps": 0, "gaps": []}
@@ -67,9 +78,14 @@ def run() -> None:
             return route.abort()
         if url.path == "/":
             return route.fulfill(content_type="text/html; charset=utf-8", body=HTML)
-        if url.path == "/vue.js":
-            return route.fulfill(content_type="text/javascript", path=VUE)
-        if url.path.startswith("/assets/"):
+        if url.path in {"/host.js", "/host.css"}:
+            return route.fulfill(path=HOST / Path(url.path).name,
+                                 content_type="text/css" if url.path.endswith(".css") else "text/javascript")
+        if url.path.startswith("/font/"):
+            file = FONT / ("files" if "/files/" in url.path else "") / Path(url.path).name
+            if file.is_file():
+                return route.fulfill(path=file, content_type="text/css" if file.suffix == ".css" else "font/woff2")
+        if url.path.startswith("/api/v1/plugin/file/PT115Orchestrator/dist/assets/"):
             file = ASSETS / Path(url.path).name
             if file.is_file():
                 return route.fulfill(content_type="text/css" if file.suffix == ".css" else "text/javascript",
@@ -87,58 +103,140 @@ def run() -> None:
             return route.fulfill(json={"enabled": True, "roots": [{
                 "id": 1, "role": "library", "storage": "mock-115", "path": "/films", "coverage": "partial",
             }], "scans": []})
+        if url.path == PREFIX + "/settings/discovery":
+            return route.fulfill(json={"downloaders": ["demo", "qb-media"], "assistant_installed": True,
+                                       "database": {"status": "readable", "version": 5},
+                                       "collector": "observing",
+                                       "sources": {"mp_history": True, "qb": True, "upload": False},
+                                       "logs": ["/fixture/logs/p115strmhelper.log"],
+                                       "path_suggestions": ["/fixture/downloads => /fixture/media"]})
+        if url.path == PREFIX + "/settings/validate":
+            return route.fulfill(json={"valid": route.request.post_data_json["path_maps"] != "invalid path mapping"})
+        if url.path == PREFIX + "/settings/test-log":
+            return route.fulfill(json={"readable": True})
+        if url.path == PREFIX + "/settings/test-downloader":
+            return route.fulfill(json={"connected": True})
         if url.path == PREFIX + "/status":
-            return route.fulfill(json={"status": "configured", "collector": "observing"})
+            return route.fulfill(json={"status": "configured", "collector": "observing",
+                                       "sources": {"upload": True}})
+
         if url.path == PREFIX + "/overview":
-            filtering = "result=SUCCESS" in url.query
-            return route.fulfill(json={"available": True, "items": [TASK], "total": 1 if filtering else 21,
+            params = parse_qs(url.query)
+            if params.get("resource") == ["error"]:
+                return route.fulfill(status=503, json={"detail": "fixture unavailable"})
+            total = 0 if params.get("resource") == ["empty"] else 621
+            rows = [TASK] if total else []
+            if params.get("page") == ["2"]:
+                rows = [{"id": 100 + i, "title": f"第 2 页样例 {i}", "downloader": "demo"}
+                        for i in range(1, 21)]
+            return route.fulfill(json={"available": True, "items": rows, "total": total,
                                        "summary": SUMMARY, "coverage": COVERAGE})
         if url.path == PREFIX + "/tasks/8/files":
             return route.fulfill(json={"task": TASK, "total": 1, "items": [
-                {"file_key": "id:1", "name": "示例视频.mkv", "size": "500",
-                 "selected": 1, "upload_result": "SUCCESS", "upload_mode": "UNKNOWN"},
+                {"file_key": "id:1", "name": "星海来信." + "Very.Long.Filename." * 7 + "mkv",
+                 "size": "11565849064", "role": "video", "selected": 1,
+                 "upload_result": "SUCCESS", "upload_mode": "UNKNOWN"},
             ]})
         return route.abort()
 
+    def capture(page, name):
+        # Also validate federation CSS when no screenshots are requested.
+        expect(page.locator(".pt115-workspace").first).to_have_css("display", "grid")
+        if "dashboard" in name:
+            expect(page.locator(".summary-grid")).to_have_css("display", "grid")
+        if SCREENSHOTS:
+            page.evaluate("document.fonts.ready")
+            page.screenshot(path=Path(SCREENSHOTS) / f"{HOST.name}-{name}.png",
+                            full_page=True, animations="disabled")
+
+    def create(browser, width, height, theme="light"):
+        context = browser.new_context(timezone_id="Asia/Shanghai", service_workers="block",
+                                      viewport={"width": width, "height": height}, color_scheme=theme)
+        context.route("**/*", fixture)
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        return page
+
     with sync_playwright() as playwright:
-        with playwright.chromium.launch(timeout=10000) as browser:
-            context = browser.new_context(timezone_id="Asia/Shanghai", service_workers="block")
-            context.route("**/*", fixture)
-            page = context.new_page()
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.goto("http://pt115.test/", timeout=10000)
-            expect(page.get_by_text("离线样例")).to_be_visible(timeout=5000)
-            expect(page.get_by_role("button", name="下一页")).to_be_enabled()
+        with playwright.chromium.launch(timeout=15000) as browser:
+            page = create(browser, 1320, 840)
+            page.goto("http://pt115.test/", timeout=15000)
+            expect(page.get_by_text("预计 PT 消耗", exact=True)).to_be_visible(timeout=10000)
+            expect(page.locator('[title="175,921,860,444,160 B"]').first).to_be_visible()
+            expect(page.get_by_text("缺少站点倍率或区间归因证据")).to_be_visible()
+            capture(page, "dashboard-light")
+            page.get_by_role("tab", name="下载管理").click()
+            expect(page.get_by_text("星海来信", exact=True)).to_be_visible()
             with page.expect_response(lambda response: "/overview?page=2" in response.url):
-                page.get_by_role("button", name="下一页").click()
-            page.get_by_label("上传结果", exact=True).select_option("SUCCESS")
-            with page.expect_response(lambda response: "result=SUCCESS" in response.url):
-                page.get_by_role("button", name="查询").click()
-            page.get_by_role("button", name="查看", exact=True).click()
-            expect(page.get_by_text("示例视频.mkv")).to_be_visible()
+                page.locator(".v-pagination__next button").click()
+            expect(page.get_by_text("第 2 页样例 20", exact=True)).to_be_visible()
+            with page.expect_response(lambda response: "/overview?page=1" in response.url):
+                page.locator(".v-pagination__prev button").click()
+            expect(page.get_by_text("星海来信", exact=True)).to_be_visible()
+            page.get_by_role("button", name="文件详情", exact=True).click()
+            expect(page.get_by_text("观察到生成", exact=True)).to_be_visible()
+            expect(page.get_by_text("未实现任务采集")).to_have_count(2)
+            expect(page.get_by_text("Very.Long.Filename", exact=False)).to_be_visible()
+            capture(page, "downloads-light")
             page.get_by_role("button", name="关闭任务文件").click()
-            expect(page.get_by_text("示例视频.mkv")).to_have_count(0)
-            page.goto("http://pt115.test/?config", timeout=10000)
-            expect(page.get_by_label("下载器实例名（每行一个）")).to_have_value("demo")
+            for field, expected in [("empty", "没有符合条件的任务"), ("error", "读取 PT115 数据失败")]:
+                page.get_by_label("影视名称或资源 ID").fill(field)
+                page.get_by_role("button", name="查询", exact=True).click()
+                expect(page.get_by_text(expected, exact=False)).to_be_visible()
+            page.goto("http://pt115.test/?config", timeout=15000)
+            expect(page.get_by_text("P115StrmHelper 已安装", exact=True)).to_be_visible()
+            expect(page.get_by_text("115 日志 · 未接入", exact=True)).to_be_visible()
             page.get_by_label("启用只读观察").check()
+            page.get_by_label("路径映射", exact=True).fill("invalid path mapping")
+            page.get_by_role("button", name="验证并保存").click()
+            expect(page.get_by_text("配置校验未通过", exact=False)).to_be_visible()
+            assert page.evaluate("window.saved") is None
+            page.get_by_label("路径映射", exact=True).clear()
             page.get_by_label("轮询间隔（秒）").fill("90")
-            page.get_by_role("button", name="保存").click()
-            assert page.evaluate("window.saved.enabled") is True
-            assert page.evaluate("window.saved.poll_seconds") == 90
-            page.goto("http://pt115.test/?cloud", timeout=10000)
-            expect(page.get_by_text("云端示例.mkv", exact=True)).to_be_visible(timeout=5000)
+            page.get_by_role("button", name="验证并保存").click()
+            page.wait_for_function("window.saved?.enabled === true && window.saved.poll_seconds === 90")
+            capture(page, "settings-light")
+            page.goto("http://pt115.test/?cloud", timeout=15000)
+            expect(page.get_by_text("云端示例.mkv", exact=True)).to_be_visible()
             expect(page.get_by_text("部分覆盖", exact=True)).to_be_visible()
             with page.expect_response(lambda response: "tmdb_id=101" in response.url):
                 page.get_by_role("button", name="同 TMDB 版本").click()
-            page.get_by_label("重扫目录 ID", exact=False).fill("42")
+            page.get_by_label("重扫目录 ID", exact=True).fill("42")
             with page.expect_response(
                 lambda response: response.request.method == "POST" and "target_id=42" in response.url
             ):
                 page.get_by_role("button", name="重新扫描").click()
             expect(page.get_by_text("扫描任务 #78 已提交")).to_be_visible()
+            capture(page, "cloud-light")
+
+            mobile = create(browser, 390, 844, "dark")
+            mobile.goto("http://pt115.test/?dark", timeout=15000)
+            expect(mobile.get_by_text("预计 PT 消耗", exact=True)).to_be_visible()
+            assert mobile.locator(".v-application").evaluate(
+                "e => getComputedStyle(e).getPropertyValue('--v-theme-background').trim()"
+            ) == {"3.3.0": "11,19,34", "3.3.2": "13,14,17"}[HOST.name]
+            capture(mobile, "dashboard-dark-mobile")
+            mobile.get_by_role("tab", name="下载管理").click()
+            mobile.get_by_role("button", name="文件详情", exact=True).click()
+            expect(mobile.get_by_text("Very.Long.Filename", exact=False)).to_be_visible()
+            assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            active_page = mobile.locator(".v-pagination__item--is-active .v-btn__content")
+            expect(active_page).to_have_css("color", "rgb(255, 255, 255)")
+            capture(mobile, "downloads-dark-mobile")
+            mobile.goto("http://pt115.test/?cloud&dark")
+            expect(mobile.get_by_text("云端示例.mkv", exact=True)).to_be_visible()
+            assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            mobile.goto("http://pt115.test/?config&dark")
+            expect(mobile.get_by_text("P115StrmHelper 已安装", exact=True)).to_be_visible()
+            assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            for viewport, appearance in ((390, "light"), (1320, "dark")):
+                extra = create(browser, viewport, 844, appearance)
+                extra.goto("http://pt115.test/?dark" if appearance == "dark" else "http://pt115.test/")
+                expect(extra.get_by_text("预计 PT 消耗", exact=True)).to_be_visible()
+                assert extra.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             assert not errors, errors
     assert (PREFIX + "/tasks/8/files") in {path for path, _ in requests}
-    print("Chromium Vue 联邦页面、旧版筛选分页、配置保存、云端索引和指定目录扫描通过")
+    print(f"Chromium {HOST.name}，Vue 联邦、双主题、移动端、任务分页、生命周期、配置及索引通过")
 
 
 if __name__ == "__main__":

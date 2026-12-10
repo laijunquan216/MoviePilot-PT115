@@ -100,3 +100,14 @@
 | 管理页（V0.1.0 已有承载） | MP V3 有 Vue 插件侧栏 `get_sidebar_nav`，按启用状态及管理权限投影。前端已有按实例作用域注入的 API 及原生 Bridge GET/POST，独立页可用侧栏 nav key 和 AppPage/AppPage{Pascal} 联邦入口，回退同联邦包数据弹窗内的独立视图。服务端命令继续使用管理员 Bearer 与当前活跃权限。 | [宿主侧栏投影](../../references/MoviePilot/app/runtime/extensions/plugin/projection.py#L327)、[全页宿主](../../references/MoviePilot-Frontend/src/pages/plugin/app.vue#L28)、[插件数据弹窗](../../references/MoviePilot-Frontend/src/components/dialog/PluginDataDialog.vue#L31)、[作用域 API](../../references/MoviePilot-Frontend/src/plugin-shell/scopedApi.ts#L158) |
 
 生产连接前验证安装的具体助手版本、绑定账号和认证模式。Cookie、FUSE、CloudDrive2、其他存储实例及 Emby 版本的字段与副作用分别验证。
+
+### 管理员数据源诊断
+
+| HTTP | 路径 | 行为 |
+| --- | --- | --- |
+| GET | `/settings/discovery` | 返回启用的 qB 实例名、候选路径映射、日志路径、助手安装状态以及插件数据库状态。 |
+| POST | `/settings/validate` | 接收插件配置对象，校验只读观察与云端索引配置。有效返回 `valid: true`，格式错误返回 422。 |
+| POST | `/settings/test-log?path=...` | 验证日志是否为当前宿主用户可读的普通文件。路径须为绝对路径，整个路径拒绝符号链接。返回 `readable`。 |
+| POST | `/settings/test-downloader?name=...` | 复用已启用的宿主 qB 实例配置，读取 Web API 版本。返回 `connected`。 |
+
+以上路由要求当前有效管理员的 Bearer 会话。数据源发现不返回下载器连接配置或凭据。配置验证只检查格式与必填项，可读性和连接测试独立执行。

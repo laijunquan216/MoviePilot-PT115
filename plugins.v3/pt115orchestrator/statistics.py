@@ -6,6 +6,8 @@ from datetime import date, datetime, time, timedelta
 import sqlite3
 from zoneinfo import ZoneInfo
 
+from .presentation import decorate_task, file_role
+
 
 RESULTS = {"PENDING", "UPLOADING", "SUCCESS", "FAILED", "TIMED_OUT", "UNKNOWN"}
 BYTE_FIELDS = ("total_bytes", "selected_bytes", "completed_bytes")
@@ -25,7 +27,6 @@ FILES = """
               WHERE alt.task_id=f.task_id AND alt.file_key=f.file_key AND alt.revision=f.revision
                 AND alt.result='SUCCESS') > 1 THEN 'UNKNOWN'
         WHEN a.id IS NOT NULL THEN a.result
-        WHEN f.selected=1 THEN 'PENDING'
         ELSE 'UNKNOWN' END AS upload_result,
         COALESCE(a.mode, 'UNKNOWN') AS upload_mode,
         a.ended_at, a.started_at
@@ -132,6 +133,7 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
     ]
     for item in items:
         item["upload_summary"] = _task_upload(db, item["id"], item["revision"])
+        decorate_task(db, item)
     total = db.execute(cte + " SELECT count(*) FROM filtered", params).fetchone()[0]
     resource_count = db.execute(cte + """
         SELECT count(*) FROM (
@@ -151,8 +153,9 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
         """).fetchone()[0]
     upload = Counter()
     count_formats = Counter()
+    video_upload = Counter()
     for row in db.execute(cte + """
-        SELECT f.upload_result, f.upload_mode, f.ended_at, f.started_at
+        SELECT f.name, f.upload_result, f.upload_mode, f.ended_at, f.started_at
         FROM filtered t JOIN files f ON f.task_id=t.id AND f.revision=t.revision
         WHERE f.selected=1
         """, params):
@@ -160,6 +163,8 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
             row["ended_at"] if row["ended_at"] is not None else row["started_at"]
         ):
             upload[row["upload_result"]] += 1
+            if file_role(row["name"]) == "video":
+                video_upload[row["upload_result"]] += 1
             if row["upload_result"] == "SUCCESS":
                 count_formats[row["upload_mode"]] += 1
     sums = Counter()
@@ -180,10 +185,36 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
                 sums["discounted_bytes"] += row["counted_bytes"]
         elif row["attribution"] == "baseline":
             sums["baseline_bytes"] += row["counted_bytes"] or 0
+            sums["baseline_observations"] += row["counted_bytes"] is not None
         else:
             unknown_tasks.add(row["task_id"])
             sums["unknown_bytes"] += row["counted_bytes"] or 0
             sums["unknown_size_intervals"] += row["counted_bytes"] is None
+    measured_increment = 0
+    measured_intervals = 0
+    unavailable_intervals = 0
+    for row in db.execute(cte + """
+        SELECT s.observed_at, s.downloaded_bytes,
+               lag(s.downloaded_bytes) OVER(PARTITION BY t.id ORDER BY s.id) AS prior_bytes,
+               row_number() OVER(PARTITION BY t.id ORDER BY s.id) AS ordinal
+        FROM filtered t JOIN download_samples s ON s.task_id=t.id
+        """, params):
+        if row["ordinal"] < 2 or not filters.within(row["observed_at"]):
+            continue
+        previous, current = row["prior_bytes"], row["downloaded_bytes"]
+        if previous is None or current is None or current < previous:
+            unavailable_intervals += 1
+        else:
+            measured_increment += current - previous
+            measured_intervals += 1
+    estimate_reason = None
+    if not sums["estimates"]:
+        if not total:
+            estimate_reason = "no_tasks"
+        elif not measured_intervals and not unknown_tasks:
+            estimate_reason = "baseline_only"
+        else:
+            estimate_reason = "no_attributable_discount"
     task_totals = Counter()
     for row in db.execute(cte + " SELECT total_bytes,selected_bytes,completed_bytes FROM filtered", params):
         for name in BYTE_FIELDS:
@@ -202,11 +233,18 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
             "upload": dict(upload), "upload_modes": dict(count_formats),
             "upload_rate": {"numerator": upload["SUCCESS"], "denominator": upload["SUCCESS"] + upload["FAILED"]},
             "instant_rate": {"numerator": instant, "denominator": instant + count_formats["NORMAL"]},
+            "video_upload_rate": {"numerator": video_upload["SUCCESS"],
+                                  "denominator": video_upload["SUCCESS"] + video_upload["FAILED"]},
             "estimated_bytes": str(sums["estimated_bytes"] + sums["remainder"] // 1000000)
             if sums["estimates"] else None,
             "unknown_tasks": len(unknown_tasks), "unknown_bytes": str(sums["unknown_bytes"]),
+            "attributed_intervals": sums["estimates"],
             "unknown_size_intervals": sums["unknown_size_intervals"],
-            "baseline_bytes": str(sums["baseline_bytes"]),
+            "baseline_bytes": str(sums["baseline_bytes"]) if sums["baseline_observations"] else None,
+            "estimated_reason": estimate_reason,
+            "download_increment_bytes": str(measured_increment) if measured_intervals else None,
+            "download_increment_intervals": measured_intervals,
+            "download_increment_unknown_intervals": unavailable_intervals,
             "free_bytes": str(sums["free_bytes"]), "discounted_bytes": str(sums["discounted_bytes"]),
             "actual_billed_bytes": None, "verified_cloud_bytes": None,
         },
@@ -237,6 +275,10 @@ def _task_upload(db: sqlite3.Connection, task_id: int, revision: int) -> str:
         return "FAILED"
     if "SUCCESS" in required:
         return "PARTIAL"
+    if "UPLOADING" in required:
+        return "UPLOADING"
+    if "TIMED_OUT" in required:
+        return "TIMED_OUT"
     if all(result == "PENDING" for result in required):
         return "PENDING"
     return "UNKNOWN"
@@ -252,7 +294,16 @@ def file_page(db: sqlite3.Connection, task_id: int, page: int, page_size: int) -
         f"SELECT * FROM ({FILES}) WHERE task_id=? AND revision=? ORDER BY name,file_key LIMIT ? OFFSET ?",
         (*identity, page_size, (page - 1) * page_size),
     )
+    task_data = _bytes(dict(task))
+    decorate_task(db, task_data)
+    task_data["upload_summary"] = _task_upload(db, task_id, task["revision"])
+    events = {row["kind"]: row["observed"] for row in db.execute("""
+        SELECT kind,max(occurred_at) AS observed FROM upload_events
+        WHERE task_id=? AND revision=? AND kind IN ('strm','delete_intent','success','failure','begin','metadata')
+        GROUP BY kind
+    """, identity)}
+    task_data["events"] = events
     return {
-        "task": _bytes(dict(task)), "total": total, "page": page, "page_size": page_size,
-        "items": [_bytes(dict(row), ("size",)) for row in rows],
+        "task": task_data, "total": total, "page": page, "page_size": page_size,
+        "items": [{**_bytes(dict(row), ("size",)), "role": file_role(row["name"])} for row in rows],
     }

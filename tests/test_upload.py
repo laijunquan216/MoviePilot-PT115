@@ -107,6 +107,70 @@ class UploadTests(unittest.TestCase):
             self.assertEqual([(r["result"], r["mode"], r["file_key"]) for r in attempts],
                              [("SUCCESS", "NORMAL", "id:0"), ("SUCCESS", "UNKNOWN", None)])
 
+    def test_reported_log_formats_do_not_infer_same_name_link_or_playback(self):
+        fixture = Path(__file__).parent / "fixtures" / "assistant_observation.txt"
+        observe = plugin.collector.poll_qb.__globals__["observe"]
+        File = plugin.collector.poll_qb.__globals__["TorrentFile"]
+        with self.store.write() as db:
+            observe(db, "test-qb", HASH, {"state": "downloading"}, (
+                File("id:0", "Thunderbolts.mkv", "/fixture/input/Thunderbolts.mkv", 10, True, True),
+            ), time - 1000)
+        self.log.with_suffix(".log.1").write_text(fixture.read_text())
+        self.log.touch()
+        self.scan()
+        self.scan()
+        with self.store.read() as db:
+            observed = db.execute("SELECT kind,task_id,name FROM upload_events ORDER BY id").fetchall()
+            self.assertEqual([row["kind"] for row in observed], [
+                "instant", "success", "strm", "delete_intent", "metadata", "delete_directory_intent",
+                "redirect_resolved",
+            ])
+            attempt, = db.execute("SELECT result,mode,task_id FROM upload_attempts").fetchall()
+            self.assertEqual(tuple(attempt), ("SUCCESS", "UNKNOWN", None))
+            self.assertTrue(all(row["task_id"] is None for row in observed))
+            self.assertIsNone(observed[-1]["name"])
+
+    def test_scoped_core_instant_upload_uses_mp_transfer_and_keeps_one_attempt(self):
+        observe = plugin.collector.poll_qb.__globals__["observe"]
+        File = plugin.collector.poll_qb.__globals__["TorrentFile"]
+        with self.store.write() as db:
+            observe(db, "test-qb", HASH, {"state": "downloading"}, (
+                File("id:0", "original.mkv", "/qb/original.mkv", 10, True, True),
+            ), time - 1000)
+            plugin.moviepilot.record(db, "transfer-test", {
+                "kind": "transfer", "observed_at": time - 500, "occurred_at": time - 500, "downloader": "test-qb",
+                "info_hash": HASH, "success": True, "src": "/qb/original.mkv",
+                "dest": "/library/renamed.mkv",
+            }, "event")
+        lines = [
+            "【115】开始上传: /library/renamed.mkv -> /remote/renamed.mkv，分片大小：1 MiB",
+            "【115】renamed.mkv 秒传成功",
+            "【目录上传】/library/renamed.mkv 上传到网盘 /remote/renamed.mkv 成功",
+            "【目录上传】生成 STRM 成功: /strm/renamed.strm",
+            "【目录上传】删除源文件：/library/renamed.mkv",
+        ]
+        self.log.write_text("".join(stamp + line + "\n" for line in lines))
+        self.scan()
+        with self.store.read() as db:
+            row, = db.execute("SELECT mode,result,task_id,file_key FROM upload_attempts").fetchall()
+            self.assertEqual(tuple(row), ("INSTANT", "SUCCESS", 1, "id:0"))
+            task = plugin.statistics.file_page(db, 1, 1, 20)["task"]
+            self.assertEqual(task["events"], dict.fromkeys(("begin", "success", "strm", "delete_intent"), time))
+
+    def test_multiple_scoped_attempts_do_not_share_basename_evidence(self):
+        lines = [
+            "【115】开始上传: /scope/a.mkv -> /remote1/a.mkv",
+            "【115】开始上传: /other/a.mkv -> /remote2/a.mkv",
+            "【115】a.mkv 秒传成功",
+            "【目录上传】/scope/a.mkv 上传到网盘 /remote1/a.mkv 成功",
+            "【目录上传】/other/a.mkv 上传到网盘 /remote2/a.mkv 成功",
+        ]
+        self.log.write_text("".join(stamp + line + "\n" for line in lines))
+        self.scan()
+        with self.store.read() as db:
+            rows = db.execute("SELECT mode,result FROM upload_attempts ORDER BY id").fetchall()
+            self.assertEqual([tuple(row) for row in rows], [("UNKNOWN", "SUCCESS"), ("UNKNOWN", "SUCCESS")])
+
     def test_linked_path_rejected_and_batch_rolls_back(self):
         target = self.root / "target.log"
         target.write_text(stamp + "【目录上传】/source/a 上传网盘失败\n")

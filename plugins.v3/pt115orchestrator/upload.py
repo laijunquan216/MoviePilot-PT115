@@ -30,6 +30,7 @@ DIRECTORY = (
     ("metadata", re.compile(r"(.+) 复制到 (.+) 成功")),
     ("metadata_failure", re.compile(r"(.+) 复制失败: .+")),
     ("delete_intent", re.compile(r"删除源文件[：:]\s*(.+)")),
+    ("delete_directory_intent", re.compile(r"删除空目录[：:]\s*(.+)")),
 )
 DRIVER = (
     ("begin", re.compile(r"开始上传: (.+) -> (.+?)(?:，分片大小：.+)?")),
@@ -57,11 +58,15 @@ def parse(line: str) -> UploadEvent | None:
     event_time = milliseconds(prefix[1]) if prefix else None
     scope = hashlib.sha256(prefix[2].encode()).hexdigest() if prefix and prefix[2] != "-" else None
     content = line[prefix.end():] if prefix else line
-    marker = re.search(r"【(目录上传|P115Open|P115Disk)】", content)
+    marker = re.search(r"【(目录上传|P115Open|P115Disk|115|302跳转服务)】", content)
     if not marker:
         return None
     backend = marker[1]
     message = content[marker.end():].strip()
+    if backend == "302跳转服务":
+        if re.fullmatch(r"从 115 获取下载地址成功[：:]\s*\S+(?:\s+.+)?", message):
+            return UploadEvent("redirect_resolved", event_time, scope)
+        return None
     for kind, pattern in DIRECTORY if backend == "目录上传" else DRIVER:
         match = pattern.fullmatch(message)
         if not match:
@@ -109,6 +114,18 @@ def _find_file(db: sqlite3.Connection, settings: Settings,
 def _apply(db: sqlite3.Connection, settings: Settings, source: str, stream: str, offset: int,
            end: int, event: UploadEvent, now: int) -> None:
     file = _find_file(db, settings, event.src, event.time) if event.src else None
+    if event.kind == "strm" and event.scope and event.dest and event.time is not None:
+        # A scoped publication can be attributed only to one fully linked attempt with the exact stem.
+        compatible = db.execute("""
+            SELECT dest,task_id,file_key,revision FROM upload_attempts
+            WHERE source=? AND scope=? AND result='SUCCESS' AND ended_at BETWEEN ? AND ?
+            LIMIT 2
+        """, (source, event.scope, event.time - TIMEOUT, event.time)).fetchall()
+        if len(compatible) == 1:
+            candidate = compatible[0]
+            stem = PurePosixPath(candidate["dest"]).stem if candidate["dest"] else None
+            if candidate["task_id"] is not None and stem == PurePosixPath(event.dest).stem:
+                file = (candidate["task_id"], candidate["file_key"], candidate["revision"])
     inserted = db.execute(
         """
         INSERT INTO upload_events(source, stream, byte_start, byte_end, occurred_at, observed_at,
