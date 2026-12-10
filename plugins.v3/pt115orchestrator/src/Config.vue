@@ -4,6 +4,7 @@ import { reactive, watch } from 'vue'
 const props = defineProps({ initialConfig: { type: Object, default: () => ({}) } })
 const emit = defineEmits(['save', 'close', 'switch'])
 const defaults = {
+  cloud_enabled: false, cloud_roots_json: '', cloud_strm_origin: '',
   enabled: false, downloaders: '', history_days: 7, poll_seconds: 60, path_maps: '', upload_logs: '',
 }
 const form = reactive({ ...defaults })
@@ -20,6 +21,9 @@ watch(() => props.initialConfig, config => {
     <label>轮询间隔（秒）<input v-model.number="form.poll_seconds" type="number" min="15" max="3600" required></label>
     <label>路径映射（每行 /来源 =&gt; /目标）<textarea v-model="form.path_maps" rows="2" maxlength="8192" /></label>
     <label>115 助手日志绝对路径（每行一个）<textarea v-model="form.upload_logs" rows="2" maxlength="8192" /></label>
+    <label class="check"><input v-model="form.cloud_enabled" type="checkbox"> 启用云端索引扫描</label>
+    <label>云端索引根（JSON 数组）<textarea v-model="form.cloud_roots_json" rows="4" maxlength="16384" /></label>
+    <label>STRM 跳转源站<input v-model.trim="form.cloud_strm_origin" type="url" maxlength="1024"></label>
     <div class="actions">
       <button type="button" @click="emit('switch')">查看数据</button>
       <button type="button" @click="emit('close')">取消</button>

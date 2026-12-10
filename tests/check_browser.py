@@ -14,13 +14,20 @@ HTML = """<!doctype html><meta charset="utf-8"><div id="app"></div>
 import * as vue from '/vue.js'
 import { init, get } from '/assets/remoteEntry.js'
 init({ vue: { '3.5.44': { scope: 'default', get: () => Promise.resolve(() => vue) } } })
-const config = new URL(location.href).searchParams.has('config')
-const factory = await get(config ? './Config' : './Page')
+const flags = new URL(location.href).searchParams
+const config = flags.has('config')
+const factory = await get(config ? './Config' : flags.has('cloud') ? './AppPageCloudIndex' : './Page')
 const component = factory()
 const api = {
   async get(path, options = {}) {
     const params = new URLSearchParams(options.params || {})
     const response = await fetch('/api/' + path + '?' + params, { signal: options.signal })
+    if (!response.ok) throw new Error('test response failed')
+    return response.json()
+  },
+  async post(path, body, options = {}) {
+    const params = new URLSearchParams(options.params || {})
+    const response = await fetch('/api/' + path + '?' + params, { method: 'POST' })
     if (!response.ok) throw new Error('test response failed')
     return response.json()
   },
@@ -67,6 +74,19 @@ def run() -> None:
             if file.is_file():
                 return route.fulfill(content_type="text/css" if file.suffix == ".css" else "text/javascript",
                                      path=file)
+        if url.path == PREFIX + "/cloud/items":
+            return route.fulfill(json={"total": 1, "items": [{
+                "id": 8, "kind": "file", "name": "云端示例.mkv", "provider_id": "44", "storage": "mock-115",
+                "path": "/films/云端示例.mkv", "size": "123", "sha1": None, "known_duplicates": None,
+                "facts": [{"field": "tmdb_id", "value": "101", "source": "pt_upload_candidate"}],
+                "links": [{"kind": "strm", "status": "candidate", "count": 1}],
+            }]})
+        if url.path == PREFIX + "/cloud/scans":
+            if route.request.method == "POST":
+                return route.fulfill(json={"scan_id": 78})
+            return route.fulfill(json={"enabled": True, "roots": [{
+                "id": 1, "role": "library", "storage": "mock-115", "path": "/films", "coverage": "partial",
+            }], "scans": []})
         if url.path == PREFIX + "/status":
             return route.fulfill(json={"status": "configured", "collector": "observing"})
         if url.path == PREFIX + "/overview":
@@ -105,9 +125,20 @@ def run() -> None:
             page.get_by_role("button", name="保存").click()
             assert page.evaluate("window.saved.enabled") is True
             assert page.evaluate("window.saved.poll_seconds") == 90
+            page.goto("http://pt115.test/?cloud", timeout=10000)
+            expect(page.get_by_text("云端示例.mkv", exact=True)).to_be_visible(timeout=5000)
+            expect(page.get_by_text("部分覆盖", exact=True)).to_be_visible()
+            with page.expect_response(lambda response: "tmdb_id=101" in response.url):
+                page.get_by_role("button", name="同 TMDB 版本").click()
+            page.get_by_label("重扫目录 ID", exact=False).fill("42")
+            with page.expect_response(
+                lambda response: response.request.method == "POST" and "target_id=42" in response.url
+            ):
+                page.get_by_role("button", name="重新扫描").click()
+            expect(page.get_by_text("扫描任务 #78 已提交")).to_be_visible()
             assert not errors, errors
     assert (PREFIX + "/tasks/8/files") in {path for path, _ in requests}
-    print("Chromium Vue 联邦页面加载、筛选、分页、文件详情和配置保存事件通过")
+    print("Chromium Vue 联邦页面、旧版筛选分页、配置保存、云端索引和指定目录扫描通过")
 
 
 if __name__ == "__main__":

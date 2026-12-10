@@ -39,9 +39,9 @@ def require_bearer(token: Annotated[str | None, Depends(oauth2_scheme_manual_err
 
 class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
-    plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传结果"
+    plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.1.0"
+    plugin_version = "0.2.0"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -124,6 +124,14 @@ class PT115Orchestrator(_PluginBase):
             ]}
             for component, key, label, props in FORM_FIELDS
         ]
+        for key, label, component in (
+            ("cloud_enabled", "启用云端索引扫描", "VSwitch"),
+            ("cloud_roots_json", "云端索引根（JSON 数组）", "VTextarea"),
+            ("cloud_strm_origin", "STRM 跳转源站", "VTextField"),
+        ):
+            fields.append({"component": "VCol", "props": {"cols": 12}, "content": [
+                {"component": component, "props": {"model": key, "label": label}},
+            ]})
         if self._config_error:
             fields.insert(0, {"component": "VAlert", "props": {
                 "type": "error", "text": self._config_error,
@@ -150,6 +158,10 @@ class PT115Orchestrator(_PluginBase):
     def get_render_mode() -> tuple[str, str | None]:
         assets = Path(__file__).parent / "dist" / "assets"
         return ("vue", "dist/assets") if (assets / "remoteEntry.js").is_file() else ("vuetify", None)
+
+    def get_sidebar_nav(self) -> list[dict[str, Any]]:
+        return [{"nav_key": "cloud-index", "title": "PT115 云端索引",
+                 "section": "organize", "permission": "admin", "icon": "mdi-cloud-search"}]
 
     def get_api(self) -> list[dict[str, Any]]:
         return [{

@@ -8,7 +8,7 @@ export default defineConfig({
     federation({
       name: 'PT115Orchestrator',
       filename: 'remoteEntry.js',
-      exposes: { './Page': './src/Page.vue', './Config': './src/Config.vue' },
+      exposes: { './Page': './src/Page.vue', './Config': './src/Config.vue', './AppPageCloudIndex': './src/CloudIndex.vue' },
       shared: { vue: { requiredVersion: false, generate: false, singleton: true } },
     }),
   ],

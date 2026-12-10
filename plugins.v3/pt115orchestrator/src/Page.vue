@@ -1,5 +1,8 @@
 <script setup>
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import CloudIndex from './CloudIndex.vue'
+
+const showCloud = ref(false)
 
 const props = defineProps({ api: { type: Object, required: true }, pluginId: { type: String, required: true } })
 const url = path => `plugin/${props.pluginId}${path}`
@@ -125,7 +128,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="pt115-page" :aria-busy="loading">
+  <nav class="page-switch" aria-label="PT115 功能">
+    <button type="button" :aria-pressed="!showCloud" @click="showCloud = false">观察统计</button>
+    <button type="button" :aria-pressed="showCloud" @click="showCloud = true">云端索引</button>
+  </nav>
+  <CloudIndex v-if="showCloud" :api="api" :plugin-id="pluginId" />
+  <section v-show="!showCloud" class="pt115-page" :aria-busy="loading">
     <p v-if="status">
       观察状态 {{ collectionStates[status.status] || status.status }}
       <span v-if="status.configuration_error"> · {{ status.configuration_error }}</span>
@@ -220,6 +228,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.page-switch { padding: .75rem 1rem 0; }
 .pt115-page { display: grid; gap: 1rem; padding: 1rem; }
 .filters, .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem; align-items: end; }
 label { display: grid; gap: .3rem; }
