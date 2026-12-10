@@ -1,0 +1,33 @@
+# SQLite 数据库设计
+
+每个 PT115 实例在 SDK 数据目录下维护 `pt115.sqlite3`，使用插件自管连接。表及索引是实施合同。初版迁移创建核心观察表，验证和清理表可在对应版本补充。宿主 SQLite/PostgreSQL 差异见 [接口参考](API_REFERENCE.md)。
+
+## 实体与约束
+
+默认主键为 SQLite INTEGER，时间保存 UTC 整数毫秒，字节以非负 INTEGER 保存，未知用 NULL 并带原因。外部文本 ID 保留来源命名空间，映射字段用枚举或白名单。
+
+| 表 | 核心字段与约束 |
+| --- | --- |
+| `resources` | `id, media_type, identity_source, identity_id, tmdb_id, title, year, scope_state, created_at, updated_at`。已知身份按 `(media_type, identity_source, identity_id)` 唯一，电影与电视剧分开。临时缺 ID 的身份待对账，按明确外部引用去重。订阅的季与范围独立于影视作品身份。 |
+| `torrent_tasks` | `id, downloader_id, info_hash, generation, torrent_name, scope_state, lifecycle_state, total_bytes, current_selection_id, accepted_at, first_active_at, completion_at, completion_observed_at, timestamps_source, last_seen_at`。`(downloader_id, info_hash, generation)` 唯一，每个实例和 Hash 同时最多一条当前代次。外部任务标识按下载器实际返回保存。 |
+| `resource_tasks` | `resource_id, task_id, scope, evidence_id`。关系键覆盖季集范围，资源与任务多对多，允许观察到尚未识别作品的任务。 |
+| `task_submissions` | `id, task_id, mp_history_id, event_key, action, site_id, site_name, search_size_bytes, multiplier_ppm, multiplier_source, promotion_expires_at, observed_at, identity_state`。事件键或可确认的源记录去重；回补与实时记录随后合并证据。每次添加或追加保留快照，历史缺字段可空。 |
+| `task_selections` | `id, task_id, revision, selected_bytes, manifest_state, completion_state, observed_at`。`(task_id, revision)` 唯一，明确文件清单完整性与观测来源。 |
+| `task_files`、`selection_files` | 文件含 `task_id, provider_file_id, relative_path, size_bytes, identity_revision, role`，按任务代次及确认文件 ID 或规范相对路径唯一。选择关系含 `selection_id, task_file_id, selected, required, file_progress, download_state`，两外键需属于同任务。 |
+| `file_objects`、`file_links` | 文件对象含 `storage_scope, role, normalized_path, provider_file_id, size_bytes, sha1, identity_revision`，可记录实际文件设备号和 inode。云端按存储作用域、已确认 file ID 和版本唯一，路径未确认时只登记候选。关系记录 `task_file_id, file_object_id, relation, confidence, evidence_id`，允许共享文件，并区分原始文件、整理目标、临时入口、云端、STRM 和元数据。 |
+| `transfer_records` | `mp_history_id, task_id, task_file_id, src_object_id, dest_object_id, result, occurred_at, correlation_state`。MP 历史 ID 唯一，事件缺 ID 时用宿主事件键，待历史补录再补关联。保留失败和冲突证据。 |
+| `upload_attempts`、`upload_events` | 尝试包含文件版本、助手实例、监控组、标准化源/目标、开始/结束、结果、方式、证据强度。事件外键可空，保留来源、流 ID、字节范围、时间、事件类型、模板版本、身份候选和脱敏字段。使用 `(stream_id, byte_start)` 唯一；跨实例文件版本和多次重试均可追溯。 |
+| `download_samples`、`pt_usage` | 样本记录任务、选择版本、全种/选中/完成原始字节、状态与时点。计量记录 `task_id, submission_id, sample_interval_key, counted_bytes, multiplier_ppm, estimated_bytes, actual_billed_bytes, attribution_state`。区间键唯一，金额精度用百万分率（0、1,000,000、500,000），按基数分配后乘法，按展示精度汇总取整，避免逐样本重复和浮点漂移。提交归属不确定时保留未知。 |
+| `source_streams`、`source_gaps` | 分别记录宿主历史重叠窗口或日志世代、文件锚点、偏移、来源最后成功时点，以及不可补洞的区间、原因、影响和修复结果。 |
+| `verification_records` | `task_file_id, file_object_id, selection_id, check_kind, result, observed_at, evidence_ref, identity_revision`。记录大小、SHA1、STRM 目标、范围读取、媒体和元数据的独立证据，失效不覆盖旧结果。 |
+| `cleanup_runs`、`cleanup_items` | 记录计划 ID、任务及选择集、模式和审核、检查清单、目标身份、结果、逻辑删除及独立的实际释放字节。保留检查失败和未知原因。早期模拟记录与观察到的第三方删除意图分开。 |
+
+按下载器/Hash、任务及文件关联、MP 历史 ID、日志流字节偏移、站点/时间、资源/时间、文件结果/时间建立索引。列表和统计针对一致的快照，外键避免悬空；资源及事件历史删除使用显式保留策略，禁止因为下载器查不到就删历史。查询字段显式绑定参数，分页排序使用时间和唯一键，限制页大小。
+
+## 数据流与迁移
+
+单写入器、有界事务，读接口使用独立连接及短事务。启用外键和合理的 busy timeout。在支持锁语义的本地卷使用 WAL，运行环境无法保障 SQLite 锁语义时停用采集并报告。数据库或 SQLite 在线备份作为备份单元，恢复时同时校验结构版本与数据完整性。
+
+每批事件规范化、幂等 upsert、关联投影和游标一起提交。历史重叠分页按 MP 主键更新资料，事件处理按宿主幂等键。重放或存储临时失败可重跑批次。派生统计与状态可按任务重建。持久化前只提取允许字段，凭据、带签名 URL、令牌、Cookie、Passkey、完整未知日志和完整宿主事件对象均不进入数据库。管理员界面按需显示路径，日志只记录脱敏摘要。
+
+用连续版本和 `PRAGMA user_version` 跟踪迁移。迁移前停止写入并核对备份，事务内升级和检查，失败回滚并保留旧库，发现较新结构时拒绝写入。迁移、启动与重载共用实例锁，跨进程限制同一数据库的写者，进行中断恢复、旧版升级、重复启动和有限空间测试。
