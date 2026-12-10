@@ -1,0 +1,199 @@
+"""PT 证据和本地 STRM 校验。每项校验分别保存结果。"""
+
+from collections.abc import Callable
+import os
+from pathlib import PurePosixPath
+import re
+import sqlite3
+import stat
+from urllib.parse import parse_qs, urlsplit
+
+from .cloud_index import Item, SHA1
+from .store import Store
+from .upload import _directory
+
+
+MAX_STRM = 4096
+REDIRECT_PATH = "/api/v1/plugin/P115StrmHelper/redirect_url"
+MEDIA_TYPES = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".iso", ".m4v"}
+CONTENT_RANGE = re.compile(r"bytes 0-0/([1-9][0-9]{0,18})")
+Check = tuple[str, str]
+
+
+def parse_origin(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        split = urlsplit(value)
+        port = split.port
+    except ValueError as exc:
+        raise ValueError("STRM 跳转地址需要 HTTP(S) 源站") from exc
+    if (split.scheme not in {"https", "http"} or not split.hostname or split.username is not None
+            or split.password is not None or split.path not in {"", "/"} or split.query or split.fragment):
+        raise ValueError("STRM 跳转地址需要 HTTP(S) 源站")
+    hostname = split.hostname.lower()
+    if any(ord(c) < 33 for c in hostname) or "\\" in hostname:
+        raise ValueError("无效 STRM 源站")
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None and port != (443 if split.scheme == "https" else 80):
+        host = f"{host}:{port}"
+    return f"{split.scheme}://{host}"
+
+
+def save_checks(db: sqlite3.Connection, revision: int, kind: str, reference: str,
+                checks: dict[str, Check], now: int) -> None:
+    outcomes = {value[0] for value in checks.values()}
+    status = ("mismatch" if "fail" in outcomes else "verified" if outcomes == {"pass"}
+              else "candidate" if "pass" in outcomes else "unknown")
+    link = db.execute("""
+        INSERT INTO cloud_links(revision_id,kind,reference,status,checked_at) VALUES (?,?,?,?,?)
+        ON CONFLICT(revision_id,kind,reference) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at
+        RETURNING id
+    """, (revision, kind, reference, status, now)).fetchone()[0]
+    db.executemany("""
+        INSERT INTO cloud_verifications(link_id,check_kind,outcome,reason,checked_at) VALUES (?,?,?,?,?)
+        ON CONFLICT(link_id,check_kind) DO UPDATE SET
+          outcome=excluded.outcome,reason=excluded.reason,checked_at=excluded.checked_at
+    """, [(link, key, outcome, reason, now) for key, (outcome, reason) in checks.items()])
+
+
+def compare_upload(remote_size: int | None, remote_sha1: str | None,
+                   expected_size: int | None, expected_sha1: str | None,
+                   identity_confirmed: bool = False) -> dict[str, Check]:
+    size = ("unknown", "size_unavailable")
+    if remote_size is not None and expected_size is not None:
+        size = ("pass", "same_size") if remote_size == expected_size else ("fail", "size_changed")
+    digest = ("unknown", "sha1_unavailable")
+    if remote_sha1 and expected_sha1 and SHA1.fullmatch(remote_sha1) and SHA1.fullmatch(expected_sha1):
+        digest = (("pass", "same_sha1") if remote_sha1.lower() == expected_sha1.lower()
+                  else ("fail", "sha1_changed"))
+    return {"size": size, "sha1": digest, "upload_identity": (
+        ("pass", "object_identity_confirmed") if identity_confirmed else ("unknown", "path_evidence_only")
+    )}
+
+
+def link_upload(db: sqlite3.Connection, root: sqlite3.Row, revision: int, item: Item, now: int) -> None:
+    if root["role"] != "pt" or item.kind != "file":
+        return
+    matches = db.execute("""
+        SELECT a.id,f.size FROM upload_attempts a
+        LEFT JOIN task_files f ON (f.task_id,f.file_key,f.revision)=(a.task_id,a.file_key,a.revision)
+        WHERE a.result='SUCCESS' AND a.dest=? AND a.ended_at IS NOT NULL AND a.ended_at<=?
+        ORDER BY a.ended_at DESC,a.id DESC LIMIT 16
+    """, (item.path, now)).fetchall()
+    for attempt in matches:
+        save_checks(db, revision, "pt_upload", str(attempt["id"]),
+                    compare_upload(item.size, item.sha1, attempt["size"], None), now)
+    identities = db.execute("""
+        SELECT DISTINCT m.media_id FROM upload_attempts a
+        JOIN torrent_tasks t ON t.id=a.task_id
+        JOIN mp_observations m ON m.downloader=t.downloader AND m.info_hash=t.info_hash
+        WHERE a.result='SUCCESS' AND a.dest=? AND a.ended_at<=? AND m.kind='download'
+          AND m.media_source='themoviedb' AND m.media_id IS NOT NULL
+        LIMIT 2
+    """, (item.path, now)).fetchall()
+    if len(identities) == 1 and re.fullmatch(r"[1-9][0-9]{0,15}", identities[0][0]):
+        db.execute("""
+            INSERT INTO cloud_media_facts(revision_id,field,value,source,observed_at)
+            VALUES (?,'tmdb_id',?,'pt_upload_candidate',?)
+            ON CONFLICT(revision_id,field) DO UPDATE SET value=excluded.value,observed_at=excluded.observed_at
+            WHERE cloud_media_facts.source='pt_upload_candidate'
+        """, (revision, identities[0][0], now))
+    else:
+        db.execute("DELETE FROM cloud_media_facts WHERE revision_id=? AND field='tmdb_id' AND source='pt_upload_candidate'",
+                   (revision,))
+
+
+def verify_locator(strm: str, origin: str, pickcode: str | None) -> Check:
+    if not origin or not pickcode:
+        return "unknown", "origin_or_pickcode_unavailable"
+    if len(strm) > MAX_STRM or any(ord(char) < 32 for char in strm):
+        return "fail", "invalid_strm_url"
+    try:
+        url = urlsplit(strm)
+        if url.fragment or parse_origin(f"{url.scheme}://{url.netloc}") != origin:
+            return "fail", "unexpected_origin"
+        if url.path != REDIRECT_PATH:
+            return "unknown", "unsupported_strm_format"
+        values = parse_qs(url.query, keep_blank_values=True, max_num_fields=16)
+    except ValueError:
+        return "fail", "invalid_strm_url"
+    if values.get("pickcode") != [pickcode]:
+        return "fail", "pickcode_mismatch"
+    return "pass", "pickcode_matches"
+
+
+def verify_range(status: int, content_range: str, body: bytes, expected_size: int | None) -> Check:
+    """适配器使用 bytes=0-0，完整响应和超长样本均拒绝。"""
+    match = CONTENT_RANGE.fullmatch(content_range)
+    if status != 206 or match is None or len(body) != 1:
+        return "fail", "invalid_range_response"
+    if expected_size is None:
+        return "unknown", "size_unavailable"
+    return ("pass", "range_matches_size") if int(match[1]) == expected_size else ("fail", "range_size_mismatch")
+
+
+def _read_local(reference: PurePosixPath) -> str:
+    with _directory(reference.parent) as folder:
+        fd = os.open(reference.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("invalid_file")
+            raw = stream.read(MAX_STRM + 1)
+    if len(raw) > MAX_STRM:
+        raise ValueError("invalid_file")
+    return raw.decode("utf-8").rstrip("\r\n")
+
+
+def validate_strm(reference: PurePosixPath, item: Item, origin: str,
+                  probe: Callable[[str], tuple[int, str, bytes]] | None = None,
+                  identity_confirmed: bool = False) -> dict[str, Check]:
+    checks = {
+        "locator": ("unknown", "strm_unavailable"),
+        "storage_identity": ("pass", "storage_identity_confirmed") if identity_confirmed
+        else ("unknown", "helper_storage_identity_unconfirmed"),
+        "range": ("unknown", "remote_probe_not_enabled"),
+    }
+    try:
+        url = _read_local(reference)
+    except FileNotFoundError:
+        checks["locator"] = ("unknown", "strm_not_found")
+        return checks
+    except (OSError, ValueError):
+        checks["locator"] = ("fail", "strm_unreadable_or_invalid")
+        return checks
+    checks["locator"] = verify_locator(url, origin, item.pickcode)
+    if probe is not None and checks["locator"][0] == "pass" and identity_confirmed:
+        try:
+            checks["range"] = verify_range(*probe(url), item.size)
+        except (OSError, RuntimeError):
+            checks["range"] = ("unknown", "range_unavailable")
+    return checks
+
+
+def review_strms(store: Store, job: sqlite3.Row, items: tuple[Item, ...], now: int,
+                 origin: str, interrupted: Callable[[], bool]) -> None:
+    if not job["strm_root"] or not origin:
+        return
+    for raw in items:
+        if interrupted():
+            return
+        try:
+            item = raw.normalized(job["provider_id"], job["path"])
+        except (ValueError, TypeError):
+            continue
+        path = PurePosixPath(item.path)
+        if item.kind != "file" or path.suffix.lower() not in MEDIA_TYPES:
+            continue
+        local = PurePosixPath(job["strm_root"]) / path.relative_to(job["root_path"])
+        local = local.with_name(f"{local.name}.strm") if local.suffix.lower() == ".iso" else local.with_suffix(".strm")
+        checks = validate_strm(local, item, origin)
+        with store.write() as db:
+            row = db.execute("""
+                SELECT p.revision_id FROM cloud_paths p JOIN cloud_objects o ON o.id=p.object_id
+                JOIN cloud_revisions r ON r.id=p.revision_id
+                WHERE p.until IS NULL AND p.path=? AND o.scope_id=? AND o.provider_id=?
+                  AND r.size IS ? AND r.modified IS ? AND r.pickcode IS ?
+            """, (item.path, job["scope_id"], item.provider_id, item.size, item.modified, item.pickcode)).fetchone()
+            if row is not None:
+                save_checks(db, row[0], "strm", str(local), checks, now)

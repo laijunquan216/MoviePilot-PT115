@@ -9,6 +9,7 @@ from threading import Event
 from time import monotonic, time
 
 from .cloud_index import Item, Root, identifier, observe
+from .cloud_verify import link_upload, parse_origin, review_strms
 from .config import absolute_path
 from .store import Store
 
@@ -28,6 +29,7 @@ class CloudSettings:
     enabled: bool = False
     roots: tuple[Root, ...] = ()
     roots_json: str = ""
+    strm_origin: str = ""
 
     @classmethod
     def load(cls, config: dict | None) -> "CloudSettings":
@@ -62,7 +64,10 @@ class CloudSettings:
                     left, right = PurePosixPath(root.path), PurePosixPath(other.path)
                     if left.is_relative_to(right) or right.is_relative_to(left):
                         raise ValueError("正式媒体库与资源包目录不能重叠")
-        return cls(enabled, roots, roots_json)
+        origin = raw.get("cloud_strm_origin", "")
+        if not isinstance(origin, str) or len(origin) > 1024:
+            raise ValueError("无效的 STRM 跳转源站")
+        return cls(enabled, roots, roots_json, parse_origin(origin.strip()))
 
 
 @dataclass(frozen=True)
@@ -160,7 +165,8 @@ def _accept(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int) -> N
                 raise CoverageError("conflicting_page_entry")
             continue
         try:
-            observe(db, job, item, now)
+            _, revision = observe(db, job, item, now)
+            link_upload(db, job, revision, item, now)
         except ValueError as exc:
             raise CoverageError("conflicting_object_identity") from exc
         db.execute("INSERT INTO cloud_scan_entries VALUES (?,?,?)", (scan_id, directory, item.provider_id))
@@ -208,7 +214,7 @@ def _problem(db: sqlite3.Connection, job: sqlite3.Row, code: str, now: int, retr
 
 
 def scan_once(store: Store, reader: Callable[[sqlite3.Row], Page], now: int,
-              stopping: Event, storage: str | None = None) -> bool:
+              stopping: Event, storage: str | None = None, strm_origin: str = "") -> bool:
     with store.write() as db:
         job = db.execute("""
             SELECT d.*,r.id,r.scope_id,r.strm_root,r.role,c.storage,r.provider_id AS root_provider_id,
@@ -236,6 +242,8 @@ def scan_once(store: Store, reader: Callable[[sqlite3.Row], Page], now: int,
             with store.write() as db:
                 _problem(db, job, "provider_timeout" if isinstance(exc, TimeoutError) else "provider_unavailable",
                          now, True)
+    else:
+        review_strms(store, job, page.items, now, strm_origin, stopping.is_set)
     return True
 
 
@@ -256,7 +264,8 @@ class CloudWorker:
                 if monotonic() < deadline.get(storage, 0):
                     continue
                 try:
-                    processed = scan_once(self.store, self.reader, now_ms(), self.stopping, storage)
+                    processed = scan_once(self.store, self.reader, now_ms(), self.stopping, storage,
+                                          self.settings.strm_origin)
                 except sqlite3.Error:
                     processed = False
                 deadline[storage] = monotonic() + (1 if processed else 2)

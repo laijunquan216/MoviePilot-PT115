@@ -156,9 +156,11 @@ def run() -> None:
                     # Even administrator claims cannot override the currently loaded account role.
                     token = create_access_token(user, "actor", super_user=True)
                     header = {"Authorization": f"Bearer {token}"}
-                    for route in ("/status", "/overview"):
+                    for route in ("/status", "/overview", "/cloud/items", "/cloud/scans"):
                         response = await client.get(base + route, headers=header)
                         assert response.status_code == expected, (route, user, response.status_code)
+                    queued = await client.post(base + "/cloud/scans", params={"root_id": 1}, headers=header)
+                    assert queued.status_code == (409 if user == 1 else expected)
                     if user == 1:
                         invalid = await client.get(base + "/overview", params={"page": 0}, headers=header)
                         missing = await client.get(base + "/tasks/1/files", headers=header)

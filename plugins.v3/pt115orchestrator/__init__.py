@@ -17,7 +17,8 @@ from app.sdk.security import oauth2_scheme_manual_error
 
 from . import cloud_index
 from .cloud_provider import MoviePilotReader
-from .cloud_scan import CloudSettings, CloudWorker
+from .cloud_queries import query_index, scan_overview
+from .cloud_scan import CloudSettings, CloudWorker, enqueue
 from .collector import Collector, now_ms
 from .config import FORM_FIELDS, Settings
 from .moviepilot import project_event
@@ -130,7 +131,7 @@ class PT115Orchestrator(_PluginBase):
         return [{"component": "VForm", "content": [
             {"component": "VRow", "content": fields}
         ]}], {**self._settings.model(), "cloud_enabled": self._cloud.enabled,
-               "cloud_roots_json": self._cloud.roots_json}
+               "cloud_roots_json": self._cloud.roots_json, "cloud_strm_origin": self._cloud.strm_origin}
 
     def get_page(self) -> list[dict[str, Any]]:
         labels = {
@@ -162,7 +163,54 @@ class PT115Orchestrator(_PluginBase):
             ("/status", self.read_status, "PT115 观察状态"),
             ("/overview", self.read_overview, "PT115 统计"),
             ("/tasks/{task_id}/files", self.read_files, "PT115 任务文件"),
-        )]
+            ("/cloud/items", self.read_cloud, "PT115 云端对象"),
+            ("/cloud/scans", self.read_cloud_scans, "PT115 索引覆盖和任务"),
+        )] + [{
+            "path": "/cloud/scans", "endpoint": self.request_cloud_scan, "methods": ["POST"],
+            "auth": "bear", "dependencies": [Depends(require_bearer), Depends(get_current_active_superuser_async)],
+            "summary": "提交只读索引扫描",
+        }]
+
+    def _query_cloud(self, query, unavailable) -> dict[str, Any]:
+        store = self._read_store()
+        if store:
+            try:
+                with store.read() as db:
+                    if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
+                        return query(db)
+            except sqlite3.Error as exc:
+                raise HTTPException(503, "PT115 云端索引暂不可读") from exc
+        return unavailable
+
+    def read_cloud(self, page: Page = 1, page_size: PageSize = 20, role: Search = "",
+                   name: Search = "", file_id: Search = "", tmdb_id: Search = "") -> dict[str, Any]:
+        if role and role not in cloud_index.ROLES:
+            raise HTTPException(422, "无效的索引范围")
+        try:
+            return self._query_cloud(
+                lambda db: query_index(db, page, page_size, role, name.strip(), file_id.strip(), tmdb_id.strip()),
+                {"items": [], "total": 0, "page": page, "page_size": page_size},
+            )
+        except ValueError as exc:
+            raise HTTPException(422, "无效的索引筛选条件") from exc
+
+    def read_cloud_scans(self) -> dict[str, Any]:
+        return {"enabled": self._cloud.enabled and self.get_state(),
+                **self._query_cloud(scan_overview, {"roots": [], "scans": []})}
+
+    def request_cloud_scan(self, root_id: Annotated[int, Query(ge=1, le=2**63-1)],
+                           mode: Search = "incremental", target_id: Search = "") -> dict[str, Any]:
+        with self._lifecycle:
+            collector = self._collector
+            if collector is None or collector.cloud is None or collector.stopping.is_set() or not self.get_state():
+                raise HTTPException(409, "云端索引扫描未启用")
+            try:
+                with collector.store.write() as db:
+                    return {"scan_id": enqueue(db, root_id, target_id or None, mode, now_ms())}
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except (StoreError, sqlite3.Error) as exc:
+                raise HTTPException(503, "PT115 云端扫描队列暂不可写") from exc
 
     def _read_store(self) -> Store | None:
         # 数据目录名称由 MoviePilot 按插件实例分配，停用后管理员仍可查询已有历史。

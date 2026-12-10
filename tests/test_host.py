@@ -19,15 +19,17 @@ class HostContractTests(unittest.TestCase):
         self.assertEqual(row["version"], plugin.PT115Orchestrator.plugin_version)
         self.assertEqual(row["level"], plugin.PT115Orchestrator.auth_level)
         instance = plugin.PT115Orchestrator()
-        routes = {route["path"]: route for route in instance.get_api()}
-        self.assertEqual(set(routes), {"/status", "/overview", "/tasks/{task_id}/files"})
+        routes = {(route["path"], route["methods"][0]): route for route in instance.get_api()}
+        self.assertEqual(set(routes), {
+            ("/status", "GET"), ("/overview", "GET"), ("/tasks/{task_id}/files", "GET"),
+            ("/cloud/items", "GET"), ("/cloud/scans", "GET"), ("/cloud/scans", "POST"),
+        })
         for route in routes.values():
-            self.assertEqual(route["methods"], ["GET"])
             self.assertEqual(route["auth"], "bear")
             self.assertFalse(route.get("allow_anonymous", False))
             self.assertIs(route["dependencies"][0].dependency, plugin.require_bearer)
             self.assertIs(route["dependencies"][1].dependency, admin_dependency)
-        self.assertEqual(asyncio.run(routes["/status"]["endpoint"]())["status"], "disabled")
+        self.assertEqual(asyncio.run(routes[("/status", "GET")]["endpoint"]())["status"], "disabled")
 
     def test_config_reload_and_fail_closed(self):
         instance = plugin.PT115Orchestrator()
