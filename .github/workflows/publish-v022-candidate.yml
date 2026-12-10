@@ -1,18 +1,21 @@
-name: Publish PT115 V0.2.2 candidate
+name: Append PT115 V0.2.2 NAS r2 tools
 on:
   push:
     branches: [release-assets/pt115-v022-candidate]
+    paths:
+      - release-attachments/pt115-nas-v022-r2.sh
+      - release-attachments/pt115-nas-v022-r2.sha256
 permissions:
   contents: write
 jobs:
-  publish:
+  append:
     if: github.repository == 'laijunquan216/MoviePilot-PT115'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: laijunquan216/MoviePilot-PT115
     steps:
-      - name: Verify and publish candidate assets
+      - name: Verify and append the two NAS tool files
         shell: bash
         run: |
           set -euo pipefail
@@ -20,11 +23,9 @@ jobs:
           git -C payload fetch --depth=1 "https://github.com/${GH_REPO}.git" "$GITHUB_SHA"
           git -C payload checkout --detach FETCH_HEAD
           cd payload/release-attachments
-          sha256sum --check SHA256SUMS
-          expected="$(cat CANDIDATE_COMMIT)"
+          sha256sum --strict --check pt115-nas-v022-r2.sha256
+          expected="55af42538143ac7f7aaddeba9ef4bc5e013e0460"
           tag_ref="$(git ls-remote "https://github.com/${GH_REPO}.git" 'refs/tags/v0.2.2-candidate^{}' | cut -f1)"
           test "$tag_ref" = "$expected"
-          gh release create v0.2.2-candidate --verify-tag --prerelease \
-            --title "PT115 V0.2.2 候选验收版" --notes-file RELEASE_NOTES.md \
-            PT115-v0.2.2-candidate-manual.zip PT115-v0.2.2-candidate-market-repository.zip \
-            SHA256SUMS package.v3.json CANDIDATE_COMMIT
+          test "$(gh release view v0.2.2-candidate --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == true')" = true
+          gh release upload v0.2.2-candidate pt115-nas-v022-r2.sh pt115-nas-v022-r2.sha256
