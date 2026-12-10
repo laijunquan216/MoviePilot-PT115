@@ -89,3 +89,15 @@ class CloudScanTests(unittest.TestCase):
                 [{"storage":"abc","id":"a","path":"/movies","role":"library"},
                 {"storage":"abc","id":"b","path":"/movies/pending","role":"package"}]
             """})
+
+    def test_account_change_rejects_page_and_keeps_old_objects(self):
+        scan.scan_once(self.store, lambda _: scan.Page(files(0, 2), "next", "series", 4, True, "account-a"),
+                       2, self.stopping)
+        scan.scan_once(self.store, lambda _: scan.Page(files(2, 4), None, "series", 4, True, "account-b"),
+                       3, self.stopping)
+        with self.store.read() as db:
+            report = plugin.cloud_queries.scan_overview(db)
+            self.assertEqual(report["roots"][0]["coverage"], "invalidated")
+            self.assertEqual(report["roots"][0]["account_identity"], "unknown")
+            self.assertEqual(report["scans"][0]["problem"], "provider_account_changed")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cloud_objects").fetchone()[0], 2)

@@ -137,3 +137,14 @@ class StatisticsTests(unittest.TestCase):
         with self.assertRaises(plugin.HTTPException) as error:
             instance.read_files(0)
         self.assertEqual(error.exception.status_code, 404)
+
+    def test_global_results_include_unassigned_and_ignore_nonvideo_evidence(self):
+        with self.store.write() as db:
+            db.executemany("INSERT INTO upload_attempts(source,src,result,mode) VALUES ('fixture',?,?,?)",
+                           [("/media/甲.mkv", "SUCCESS", "UNKNOWN"), ("/media/乙.mkv", "FAILED", "UNKNOWN"),
+                            ("/media/图.jpg", "SUCCESS", "NORMAL")])
+        with self.store.read() as db:
+            report = stats.global_upload(db, stats.Filters())
+        self.assertEqual(report["unassigned_terminals"], 2)
+        self.assertEqual(report["success_rate"]["denominator"] - report["success_rate"]["numerator"], 1)
+        self.assertIsNone(report["confirmed_bytes"])

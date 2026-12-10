@@ -121,3 +121,11 @@
 | POST | `/sources/replay` | 给已启用的日志提交本地历史重扫。使用 `source`、可选 `from_day` 和 `to_day`。正在回补时返回 409。 |
 
 沿用 V0.2.1 的 `/settings/discovery`、`/settings/validate`、`/settings/test-log` 和 `/settings/test-downloader`。配置新增 `log_timezone`，兼容 V0.1.2 的 `mp_history` 及 `logs_enabled`。
+
+## V0.2.3 管理员云端接口
+
+- `GET /cloud/storages` 返回已配置的 u115 实例、展示名称及账号验证状态。配置页面显式请求。
+- `GET /cloud/browse?storage=...&path=...&offset=0` 读取一个目录的直接子目录，分页为插件本地切片。索引根仍需记录目录 ID 与路径，扫描时复验身份。
+- `GET /cloud/items/{object_id}` 查询路径和版本历史、摘要证据以及逐项校验记录。仅返回是否存在 PickCode。
+- `POST /cloud/items/{object_id}/verify?remote=false` 执行本地校验；远程需要管理员预先启用。批量入口 `POST /cloud/verify` 接收 `ids` 和 `remote`，上限三项。
+- `POST /sources/replay/cancel?source=...` 请求停止已持久化的重扫，当前批次提交后生效。`GET /upload-events` 的 `search` 参数可筛选文件名及路径。

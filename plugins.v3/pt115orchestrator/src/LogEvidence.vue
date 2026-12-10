@@ -11,6 +11,7 @@ const page = ref(1)
 const unassigned = ref(true)
 const dates = reactive({ from_day: '', to_day: '' })
 const applied = ref({})
+const search = ref('')
 const busy = ref('')
 const error = ref('')
 const notice = ref('')
@@ -49,7 +50,7 @@ const columns = [
 ]
 function apply() {
   page.value = 1
-  applied.value = queryDates()
+  applied.value = { ...queryDates(), ...(search.value.trim() ? { search: search.value.trim() } : {}) }
 }
 async function refresh() {
   request?.abort()
@@ -91,9 +92,19 @@ async function replay(row) {
     if (props.pluginId === instance) error.value = cause?.response?.data?.detail || '重扫提交失败，日志可能已有回补任务。'
   } finally { busy.value = '' }
 }
+async function cancel(row) {
+  try {
+    await props.api.post(url('sources/replay/cancel'), undefined, {params: {source: row.path}, feedback: 'silent'})
+    await refresh()
+    notice.value = '已请求取消。当前批次提交后停止。'
+  } catch { error.value = '无法取消，任务可能尚未持久化或已结束。' }
+}
 watch([() => props.pluginId, page, unassigned, applied], refresh, { immediate: true })
 watch(unassigned, () => { page.value = 1 })
-onBeforeUnmount(() => request?.abort())
+const refreshTimer = window.setInterval(() => {
+  if (reports.value.some(row => row.replay_job?.pending || row.backfill === 'replaying')) refresh()
+}, 4000)
+onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
 </script>
 
 <template>
@@ -106,6 +117,7 @@ onBeforeUnmount(() => request?.abort())
         <v-form class="log-filters" @submit.prevent="apply">
           <v-text-field v-model="dates.from_day" label="日志起始日期" type="date" hide-details />
           <v-text-field v-model="dates.to_day" label="日志结束日期" type="date" hide-details />
+          <v-text-field v-model="search" label="文件名或路径" maxlength="256" hide-details />
           <v-btn type="submit" variant="tonal">筛选日志证据</v-btn>
           <v-btn variant="text" prepend-icon="mdi-refresh" @click="refresh">刷新诊断</v-btn>
         </v-form>
@@ -124,12 +136,24 @@ onBeforeUnmount(() => request?.abort())
               · 最近入库 {{ asDate(row.last_commit, timezone) }}</small>
             <small v-if="row.replay_offset != null">历史回补 <ByteValue :value="row.replay_offset" /> / <ByteValue :value="row.replay_target" /></small>
             <small v-if="row.scanning_file">{{ row.scanning_file }}</small>
+            <div v-if="row.replay_job" class="replay-receipt">
+              <strong>最近重扫 · {{ ({queued: '排队中', running: '执行中', complete: '已完成',
+                failed: '失败', cancelled: '已取消'})[row.replay_job.phase] || '历史状态未知' }}</strong>
+              <small>{{ asDate(row.replay_job.start, timezone) }} 至 {{ asDate(row.replay_job.end, timezone) }}（结束边界不含）</small>
+              <small>开始 {{ asDate(row.replay_job.started_at, timezone) }} · 完成 {{ asDate(row.replay_job.finished_at, timezone) }}</small>
+              <small>本次扫描 <ByteValue :value="row.replay_job.bytes" /> · {{ row.replay_job.lines ?? '未知' }} 行</small>
+              <small>新增事件 {{ row.replay_job.events ?? '未知' }} · 新增尝试 {{ row.replay_job.attempts ?? '未知' }} · 去重 {{ row.replay_job.duplicates ?? '未知' }}</small>
+              <small>重新关联 {{ row.replay_job.reassociated ?? '未知' }} · 剩余未归属终态 {{ row.replay_job.unassigned_terminals ?? '未知' }}</small>
+              <small v-if="row.replay_job.error">{{ problems[row.replay_job.error] || row.replay_job.error }}</small>
+            </div>
+            <small v-if="row.lines">累计读取 {{ row.lines }} 行 · 无关 {{ row.irrelevant || 0 }} · 疑似业务 {{ row.suspected || 0 }} · 损坏编码 {{ row.malformed || 0 }}</small>
             <small v-if="row.rotation">日志代次 {{ row.rotation }}</small>
             <small v-if="row.last_error || row.error" :class="{ 'text-warning': !row.last_error?.resolved_at }">
               {{ row.last_error?.resolved_at ? '已恢复 · ' : '' }}{{ problems[row.last_error?.reason || row.error] || row.last_error?.reason || row.error }}
             </small>
             <v-btn variant="tonal" size="small" :loading="busy === row.path"
                    :disabled="!row.enabled || row.backfill === 'replaying'" @click="replay(row)">重扫历史日志</v-btn>
+            <v-btn v-if="row.replay_job?.pending" variant="text" size="small" @click="cancel(row)">取消重扫</v-btn>
           </v-list-item>
         </v-list>
       </v-card-text>
@@ -179,4 +203,5 @@ onBeforeUnmount(() => request?.abort())
   .log-mobile { display:block; }
   .log-mobile .v-list-item + .v-list-item { border-top:1px solid rgba(var(--v-theme-on-surface),.13); }
 }
+.replay-receipt { padding:.55rem 0; overflow-wrap:anywhere; }
 </style>

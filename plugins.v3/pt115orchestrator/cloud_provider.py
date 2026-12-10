@@ -45,11 +45,8 @@ class MoviePilotReader:
             if len(rows) > 100_000:
                 raise CoverageError("directory_entry_limit")
             try:
-                items = tuple(sorted((
-                    Item(identifier(row.fileid), row.parent_fileid, row.type, row.path,
-                         bounded_int(row.size), self._timestamp(row.modify_time), pickcode=row.pickcode)
-                    for row in rows
-                ), key=lambda item: (item.provider_id, item.path)))
+                items = tuple(sorted((self.project(row, job["storage"]) for row in rows),
+                                     key=lambda item: (item.provider_id, item.path)))
             except (TypeError, ValueError, AttributeError) as exc:
                 raise CoverageError("invalid_provider_entry") from exc
             self._snapshot = hashlib.sha256(json.dumps([vars(item) for item in items], sort_keys=True).encode()).hexdigest()
@@ -64,8 +61,52 @@ class MoviePilotReader:
         return Page(self._items[offset:end], str(end) if end < len(self._items) else None,
                     self._snapshot, None, False)
 
+    @classmethod
+    def project(cls, row, storage: str) -> Item:
+        if row.storage != storage:
+            raise ValueError("返回的对象不属于请求的存储实例")
+        sha1 = getattr(row, "sha1", None) if "sha1" in getattr(type(row), "model_fields", {}) else None
+        return Item(identifier(row.fileid), row.parent_fileid, row.type, row.path,
+                    bounded_int(row.size), cls._timestamp(row.modify_time), sha1, row.pickcode,
+                    "mp_u115_fileitem" if sha1 else None)
+
     @staticmethod
     def _timestamp(value: object) -> int | None:
         if type(value) in (int, float) and 0 <= value < 2**53:
             return bounded_int(int(value * 1000))
         return None
+
+
+def configured_storages() -> list[dict]:
+    from app.sdk.services import StorageHelper
+
+    return [{"id": conf.id, "name": conf.name or conf.id, "account_identity": "unknown",
+             "availability": "configured"} for conf in StorageHelper().get_storagies()
+            if conf.id and conf.type == "u115"]
+
+
+def browse(storage: str, parent: str, offset: int) -> dict:
+    from pathlib import PurePosixPath
+    from app.chain.storage import StorageChain
+    from .config import absolute_path
+
+    if storage not in {entry["id"] for entry in configured_storages()}:
+        raise ValueError("必须选择已配置的 u115 实例")
+    path = "/" if parent == "/" else str(absolute_path(parent))
+    chain = StorageChain()
+    directory = chain.get_file_item_strict(storage, Path(path))
+    if (directory is None or directory.type != "dir" or directory.storage != storage
+            or str(PurePosixPath(directory.path)) != path):
+        raise ValueError("目录无法确认")
+    parent_id = identifier(directory.fileid)
+    rows = chain.list_files(directory, recursion=False)
+    if rows is None or len(rows) > 100_000:
+        raise ValueError("目录响应不可用或超出客户端容量")
+    items = sorted((entry.normalized(parent_id, path) if path != "/" else entry
+                    for row in rows if row.type == "dir"
+                    for entry in [MoviePilotReader.project(row, storage)]
+                    if str(PurePosixPath(entry.path).parent) == path), key=lambda row: row.path)
+    return {"directory": {"id": parent_id, "path": path}, "items": [
+        {"id": row.provider_id, "path": row.path} for row in items[offset:offset + PAGE_SIZE]
+    ], "next_offset": offset + PAGE_SIZE if offset + PAGE_SIZE < len(items) else None,
+            "coverage": "provider_coverage_unverified"}

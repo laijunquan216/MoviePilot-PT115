@@ -81,6 +81,7 @@ class Item:
     modified: int | None
     sha1: str | None = None
     pickcode: str | None = None
+    sha1_source: str | None = None
 
     def normalized(self, directory_id: str, directory_path: str) -> "Item":
         parsed = absolute_path(self.path)
@@ -94,7 +95,8 @@ class Item:
         pick = self.pickcode if isinstance(self.pickcode, str) and PICKCODE.fullmatch(self.pickcode) else None
         return Item(identifier(self.provider_id), directory_id, self.kind, str(parsed),
                     bounded_int(self.size) if self.kind == "file" else None,
-                    bounded_int(self.modified), digest if self.kind == "file" else None, pick)
+                    bounded_int(self.modified), digest if self.kind == "file" else None, pick,
+                    self.sha1_source if digest and self.kind == "file" else None)
 
 
 def observe(db: sqlite3.Connection, root: sqlite3.Row, item: Item, now: int) -> tuple[int, int]:
@@ -124,10 +126,15 @@ def observe(db: sqlite3.Connection, root: sqlite3.Row, item: Item, now: int) -> 
     key = hashlib.sha256(json.dumps((item.size, item.modified, digest)).encode()).hexdigest()
     revision = db.execute(
         """
-        INSERT INTO cloud_revisions(object_id,fingerprint,size,modified,sha1,pickcode,observed_at)
-        VALUES (?,?,?,?,?,?,?) ON CONFLICT(object_id,fingerprint) DO UPDATE SET observed_at=excluded.observed_at,pickcode=excluded.pickcode
+        INSERT INTO cloud_revisions(object_id,fingerprint,size,modified,sha1,pickcode,observed_at,
+                                    sha1_source,sha1_checked_at)
+        VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(object_id,fingerprint) DO UPDATE SET
+          observed_at=excluded.observed_at,pickcode=excluded.pickcode,
+          sha1_source=COALESCE(excluded.sha1_source,cloud_revisions.sha1_source),
+          sha1_checked_at=COALESCE(excluded.sha1_checked_at,cloud_revisions.sha1_checked_at)
         RETURNING id
-        """, (object_id, key, item.size, item.modified, digest, item.pickcode, now),
+        """, (object_id, key, item.size, item.modified, digest, item.pickcode, now,
+              item.sha1_source if digest else None, now if digest and item.sha1_source else None),
     ).fetchone()[0]
     if found is not None and found["fingerprint"] == key and found["pickcode"] != item.pickcode:
         db.execute("UPDATE cloud_links SET status='unknown' WHERE revision_id=? AND kind='strm'", (revision,))
@@ -154,12 +161,19 @@ def observe(db: sqlite3.Connection, root: sqlite3.Row, item: Item, now: int) -> 
 
 
 def duplicate_count(db: sqlite3.Connection, revision: int) -> int | None:
-    candidate = db.execute("SELECT sha1,size FROM cloud_revisions WHERE id=?", (revision,)).fetchone()
-    if candidate is None or candidate["sha1"] is None or candidate["size"] is None:
+    candidate = db.execute("""
+        SELECT r.sha1,r.size,r.sha1_source,coalesce(a.invalidated,0) AS invalidated
+        FROM cloud_revisions r JOIN cloud_objects o ON o.id=r.object_id
+        LEFT JOIN cloud_scope_accounts a ON a.scope_id=o.scope_id WHERE r.id=?
+    """, (revision,)).fetchone()
+    if (candidate is None or candidate["sha1"] is None or candidate["size"] is None
+            or candidate["sha1_source"] != "mp_u115_fileitem" or candidate["invalidated"]):
         return None
     return db.execute(
         """
         SELECT count(*) FROM cloud_paths p JOIN cloud_revisions r ON r.id=p.revision_id
-        WHERE p.until IS NULL AND r.id<>? AND r.sha1=? AND r.size=?
+        JOIN cloud_objects o ON o.id=p.object_id LEFT JOIN cloud_scope_accounts a ON a.scope_id=o.scope_id
+        WHERE p.until IS NULL AND r.id<>? AND r.sha1=? AND r.size=? AND r.sha1_source='mp_u115_fileitem'
+          AND coalesce(a.invalidated,0)=0
         """, (revision, candidate["sha1"], candidate["size"]),
     ).fetchone()[0]

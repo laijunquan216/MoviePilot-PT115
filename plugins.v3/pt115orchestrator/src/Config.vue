@@ -10,6 +10,7 @@ const defaults = {
   enabled: false, history_enabled: true, qb_enabled: true, upload_enabled: true,
   downloaders: '', log_timezone: 'Asia/Shanghai', history_days: 7, poll_seconds: 60, path_maps: '', upload_logs: '',
   cloud_enabled: false, cloud_roots_json: '', cloud_strm_origin: '',
+  cloud_strm_probe: false, cloud_strm_redirects: '',
 }
 const form = reactive({ ...defaults })
 const discovered = ref(null)
@@ -25,6 +26,57 @@ const listModel = key => computed({
 })
 const selectedDownloaders = listModel('downloaders')
 const selectedLogs = listModel('upload_logs')
+const storages = ref([])
+const storage = ref('')
+const directory = ref(null)
+const folders = ref([])
+const nextFolderOffset = ref(null)
+const rootRole = ref('library')
+const strmRoot = ref('')
+const browsing = ref(false)
+const storageRoles = [
+  { title: '正式影视库', value: 'library' }, { title: '待入库资源包', value: 'package' },
+  { title: 'PT 上传目录', value: 'pt' },
+]
+const visualRoots = computed(() => {
+  try {
+    const values = JSON.parse(form.cloud_roots_json || '[]')
+    return Array.isArray(values) ? values : null
+  } catch { return null }
+})
+const cloudUrl = action => `plugin/${props.pluginId}/cloud/${action}`
+async function discoverStorages() {
+  error.value = ''
+  try {
+    const result = await props.api.get(cloudUrl('storages'), { feedback: 'silent' })
+    storages.value = result.items
+  } catch { error.value = '读取宿主存储配置失败' }
+}
+async function loadFolder(path = '/', offset = 0) {
+  if (!storage.value || browsing.value) return
+  const instance = storage.value
+  browsing.value = true
+  error.value = ''
+  try {
+    const result = await props.api.get(cloudUrl('browse'), { params: { storage: instance, path, offset }, feedback: 'silent' })
+    if (instance !== storage.value) return
+    directory.value = result.directory
+    folders.value = offset ? [...folders.value, ...result.items] : result.items
+    nextFolderOffset.value = result.next_offset
+  } catch { error.value = '目录读取失败或请求过快，请重试' }
+  finally { browsing.value = false }
+}
+watch(storage, () => { directory.value = null; folders.value = []; nextFolderOffset.value = null })
+function addRoot() {
+  if (!visualRoots.value || !directory.value || directory.value.path === '/') return
+  const current = { storage: storage.value, ...directory.value, role: rootRole.value }
+  if (strmRoot.value.trim()) current.strm_root = strmRoot.value.trim()
+  form.cloud_roots_json = JSON.stringify([...visualRoots.value.filter(item =>
+    item.storage !== current.storage || item.id !== current.id || item.role !== current.role), current], null, 2)
+}
+function removeRoot(index) {
+  form.cloud_roots_json = JSON.stringify(visualRoots.value.filter((_, n) => n !== index), null, 2)
+}
 const url = action => `plugin/${props.pluginId}/settings/${action}`
 const collectorStates = {
   starting: ['等待采集', 'info'], observing: ['采集器已运行', 'success'],
@@ -149,8 +201,43 @@ function addSuggestions() {
         <v-card-title>115 资源索引</v-card-title>
         <v-card-text>
           <v-switch v-model="form.cloud_enabled" label="启用云端索引扫描" color="primary" />
-          <v-textarea v-model="form.cloud_roots_json" label="云端索引根（JSON 数组）" rows="3" maxlength="16384" />
+          <div class="config-group">
+            <v-btn variant="tonal" @click="discoverStorages">读取已配置的 115 存储</v-btn>
+            <div v-if="storages.length" class="storage-picker">
+              <v-select v-model="storage" label="115 存储实例" :items="storages"
+                        item-title="name" item-value="id" hint="账号身份需独立验收；选择后可按需读取当前目录。" persistent-hint />
+            </div>
+            <v-btn v-if="storage" :loading="browsing" variant="text" @click="loadFolder()">打开根目录</v-btn>
+            <template v-if="directory">
+              <strong class="folder-path">{{ directory.path }}</strong>
+              <v-list v-if="folders.length" density="compact" class="folder-list">
+                <v-list-item v-for="folder in folders" :key="folder.id" :title="folder.path"
+                             :disabled="browsing" prepend-icon="mdi-folder-outline" @click="loadFolder(folder.path)" />
+              </v-list>
+              <v-btn v-if="nextFolderOffset !== null" variant="text" :loading="browsing"
+                     @click="loadFolder(directory.path, nextFolderOffset)">更多子目录</v-btn>
+              <v-select v-model="rootRole" label="索引目录用途" :items="storageRoles" hide-details />
+              <v-text-field v-model="strmRoot" label="对应 NAS 本地 STRM 根路径" maxlength="1024" hide-details />
+              <v-btn variant="tonal" :disabled="directory.path === '/' || !visualRoots" @click="addRoot">加入当前目录</v-btn>
+            </template>
+            <v-list v-if="visualRoots?.length" density="compact">
+              <v-list-item v-for="(item, index) in visualRoots" :key="index">
+                <span class="folder-path">{{ item.storage }} · {{ item.path }}</span>
+                <template #append><v-btn icon="mdi-close" variant="text" size="small" aria-label="移除索引根" @click="removeRoot(index)" /></template>
+              </v-list-item>
+            </v-list>
+            <v-expansion-panels>
+              <v-expansion-panel title="高级 JSON 配置">
+                <v-expansion-panel-text>
+                  <v-textarea v-model="form.cloud_roots_json" label="云端索引根（JSON 数组）" rows="3" maxlength="16384" />
+                </v-expansion-panel-text>
+              </v-expansion-panel>
+            </v-expansion-panels>
+          </div>
           <v-text-field v-model.trim="form.cloud_strm_origin" label="STRM 跳转源站" type="url" maxlength="1024" />
+          <v-switch v-model="form.cloud_strm_probe" label="允许管理员手动执行 STRM 字节校验" color="primary" />
+          <v-textarea v-if="form.cloud_strm_probe" v-model="form.cloud_strm_redirects" label="允许的 HTTPS 跳转源站"
+                      rows="2" hint="一行一个精确源站。只读取一个媒体字节。" persistent-hint />
         </v-card-text>
       </v-card>
       <div class="action-row">
@@ -169,4 +256,6 @@ function addSuggestions() {
 .source-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(9rem,1fr)); gap:.65rem; }
 .diagnose-row { display:grid; grid-template-columns:minmax(0,1fr) max-content; gap:.7rem; align-items:center; }
 .scope-hint { font-size:.8rem; opacity:.8; }
+.folder-list { max-height:16rem; overflow-y:auto; }
+.folder-path { overflow-wrap:anywhere; }
 </style>

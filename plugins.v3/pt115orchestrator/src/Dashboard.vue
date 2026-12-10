@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import ByteValue from './ByteValue.vue'
 import { modes, ratio } from './presentation.js'
 
-const props = defineProps({ summary: { type: Object, required: true }, coverage: { type: Object, required: true } })
+const props = defineProps({ summary: { type: Object, required: true }, coverage: { type: Object, required: true }, globalUpload: Object })
 const metrics = computed(() => [
   { label: '已观察任务', icon: 'mdi-download-outline', color: 'primary', value: props.summary.task_count,
     detail: `${props.summary.resource_count} 个已识别影视资源` },
@@ -39,9 +39,23 @@ const breakdown = [
       </v-card-text>
     </v-card>
   </div>
+  <v-card v-if="globalUpload" variant="outlined">
+    <v-card-title>全局 115 上传观察</v-card-title>
+    <v-card-text class="capacity-grid">
+      <div><small>观察到的视频尝试</small>{{ globalUpload.attempts }}</div>
+      <div><small>成功 / 失败 / 上传中</small>{{ globalUpload.results.SUCCESS || 0 }} / {{ globalUpload.results.FAILED || 0 }} / {{ globalUpload.results.UPLOADING || 0 }}</div>
+      <div><small>视频终态成功率</small>{{ ratio(globalUpload.success_rate) }}</div>
+      <div><small>普通上传 / 方式未知</small>{{ globalUpload.modes.NORMAL || 0 }} / {{ globalUpload.modes.UNKNOWN || 0 }}</div>
+      <div><small>确定秒传及转秒传</small>无可证实样本</div>
+      <div><small>独立秒传证据</small>{{ globalUpload.instant_evidence }}</div>
+      <div><small>已关联 / 未归属视频终态</small>{{ globalUpload.linked_terminals }} / {{ globalUpload.unassigned_terminals }}</div>
+      <div><small>可确认的上传容量</small><ByteValue :value="globalUpload.confirmed_bytes" /></div>
+      <div><small>已记录日志范围</small>{{ globalUpload.window.start || globalUpload.window.end ? '应用当前日期筛选' : '全部已记录日期' }} · {{ globalUpload.open_gaps }} 项缺口</div>
+    </v-card-text>
+  </v-card>
   <div class="summary-columns">
     <v-card variant="outlined">
-      <v-card-title>上传观察</v-card-title>
+      <v-card-title>PT 关联上传观察</v-card-title>
       <v-card-text>
         <div class="ratio-row">
           <div><small>视频上传成功率</small><strong>{{ ratio(summary.video_upload_rate) }}</strong></div>

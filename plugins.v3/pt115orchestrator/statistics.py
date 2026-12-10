@@ -245,6 +245,7 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
         """, log_params).fetchone()[0]
     return {
         "items": items, "total": total, "page": page, "page_size": page_size,
+        "global_upload": global_upload(db, filters),
         "summary": {
             "resource_count": resource_count, "pending_qb": pending_qb,
             "task_capacity": {name: {
@@ -334,12 +335,46 @@ def file_page(db: sqlite3.Connection, task_id: int, page: int, page_size: int, h
     }
 
 
-def log_events(db: sqlite3.Connection, filters: Filters, page: int, page_size: int, unassigned: bool) -> dict:
+
+def global_upload(db, filters):
+    params = []
+    time_filter = _time_clause("COALESCE(ended_at,started_at)", filters, params)
+    totals = Counter()
+    modes = Counter()
+    associated = unassigned = 0
+    for row in db.execute(f"""
+        SELECT src,result,mode,task_id,COALESCE(ended_at,started_at) AS occurred
+        FROM upload_attempts WHERE {time_filter}
+    """, params):
+        if not row["src"] or file_role(row["src"]) != "video":
+            continue
+        totals[row["result"]] += 1
+        if row["result"] in {"SUCCESS", "FAILED"}:
+            associated += row["task_id"] is not None
+            unassigned += row["task_id"] is None
+        if row["result"] == "SUCCESS":
+            modes["NORMAL" if row["mode"] == "NORMAL" else "UNKNOWN"] += 1
+    event_params = []
+    event_filter = _time_clause("occurred_at", filters, event_params)
+    independent = db.execute(f"""
+        SELECT count(*) FROM upload_events WHERE kind IN ('instant','normal_to_instant') AND {event_filter}
+    """, event_params).fetchone()[0]
+    return {"attempts": sum(totals.values()), "results": dict(totals), "modes": dict(modes),
+            "success_rate": {"numerator": totals["SUCCESS"], "denominator": totals["SUCCESS"] + totals["FAILED"]},
+            "instant_evidence": independent, "linked_terminals": associated, "unassigned_terminals": unassigned,
+            "confirmed_bytes": None,
+            "window": {"start": filters.start, "end": filters.end},
+            "open_gaps": db.execute("SELECT COUNT(*) FROM source_gaps WHERE resolved_at IS NULL").fetchone()[0]}
+
+def log_events(db: sqlite3.Connection, filters: Filters, page: int, page_size: int, unassigned: bool, search: str = "") -> dict:
     parameters = []
     observed = _time_clause("occurred_at", filters, parameters)
     clause = f"WHERE ({observed})"
     if unassigned:
         clause += " AND task_id IS NULL"
+    if search:
+        clause += " AND (instr(lower(COALESCE(src,'')),lower(?))>0 OR instr(lower(COALESCE(dest,'')),lower(?))>0 OR instr(lower(COALESCE(name,'')),lower(?))>0)"
+        parameters.extend([search] * 3)
     columns = "id, source, kind, occurred_at, src, dest, name, task_id"
     items = db.execute(
         f"SELECT {columns} FROM upload_events {clause} ORDER BY occurred_at DESC,id DESC LIMIT ? OFFSET ?",

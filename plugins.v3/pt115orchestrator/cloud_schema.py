@@ -140,3 +140,22 @@ SCHEMA_V5 = (
     """,
     "CREATE INDEX cloud_fact_search ON cloud_media_facts(field,value)",
 )
+
+
+SCHEMA_V6 = (
+    """
+    CREATE TABLE cloud_scope_accounts (
+        scope_id INTEGER PRIMARY KEY REFERENCES cloud_scopes(id),
+        account_fingerprint TEXT NOT NULL,
+        verified_at INTEGER NOT NULL,
+        invalidated INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "ALTER TABLE cloud_revisions ADD COLUMN sha1_source TEXT",
+    "ALTER TABLE cloud_revisions ADD COLUMN sha1_checked_at INTEGER",
+    "ALTER TABLE cloud_scans ADD COLUMN request_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE cloud_scans ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE cloud_scan_dirs ADD COLUMN files INTEGER",
+    "ALTER TABLE cloud_scan_dirs ADD COLUMN bytes_known TEXT",
+    "ALTER TABLE cloud_scan_dirs ADD COLUMN unknown_sizes INTEGER",
+)

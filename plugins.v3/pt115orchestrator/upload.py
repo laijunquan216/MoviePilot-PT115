@@ -129,7 +129,7 @@ def _find_file(db: sqlite3.Connection, settings: Settings,
 
 
 def _apply(db: sqlite3.Connection, settings: Settings, source: str, stream: str, offset: int,
-           end: int, event: UploadEvent, now: int) -> None:
+           end: int, event: UploadEvent, now: int) -> tuple[bool, bool]:
     file = _find_file(db, settings, event.src, event.time) if event.src else None
     if event.kind == "strm" and event.scope and event.dest and event.time is not None:
         # A scoped publication can be attributed only to one fully linked attempt with the exact stem.
@@ -152,10 +152,12 @@ def _apply(db: sqlite3.Connection, settings: Settings, source: str, stream: str,
         """, (source, stream, offset, end, event.time, now, event.kind, event.scope, event.driver,
               event.src, event.dest, event.name, *(file or (None, None, None))),
     ).fetchone()
-    if inserted is None or event.kind not in {"pending", "begin", "success", "failure"}:
-        return
+    if inserted is None:
+        return False, False
+    if event.kind not in {"pending", "begin", "success", "failure"}:
+        return True, False
     if not event.src or (event.kind in {"pending", "begin"} and PurePosixPath(event.src).suffix.lower() not in VIDEO):
-        return
+        return True, False
     attempt = None
     if event.scope and event.time is not None and event.kind in {"success", "failure"}:
         matches = db.execute(
@@ -178,7 +180,7 @@ def _apply(db: sqlite3.Connection, settings: Settings, source: str, stream: str,
             WHERE id=?
             """, (event.time, result, mode, inserted[0], *(file or (None, None, None)), attempt),
         )
-        return
+        return True, False
     terminal = event.kind in {"success", "failure"}
     db.execute(
         """
@@ -191,6 +193,7 @@ def _apply(db: sqlite3.Connection, settings: Settings, source: str, stream: str,
               None if terminal else inserted[0],
               inserted[0] if terminal else None, *(file or (None, None, None))),
     )
+    return True, True
 
 
 def _mode(db: sqlite3.Connection, attempt: int, source: str, event: UploadEvent) -> str:
@@ -287,9 +290,27 @@ def request_replay(store: Store, location: PurePosixPath, start: int | None,
             return False
         Store.cursor(db, key, json.dumps({
             "id": uuid4().hex, "start": start, "end": end, "pending": True,
+            "phase": "queued", "requested_at": now,
         }), now)
     return True
 
+
+
+def cancel_replay(store: Store, location: PurePosixPath, now: int) -> bool:
+    key = f"115:{location}:request"
+    with store.write() as db:
+        row = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key,)).fetchone()
+        request = json.loads(row[0]) if row else None
+        if not request or not request["pending"]:
+            return False
+        request["cancel_requested"] = True
+        Store.cursor(db, key, json.dumps(request), now)
+    return True
+
+
+def _cancel_requested(db, key) -> bool:
+    row = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key,)).fetchone()
+    return bool(row and json.loads(row[0]).get("cancel_requested"))
 
 def _scan_file(store: Store, folder: int, name: str, source: str, cfg: Settings, now: int,
                stopping: Event, copy: dict | None = None, request: dict | None = None) -> bool:
@@ -327,11 +348,12 @@ def _scan_file(store: Store, folder: int, name: str, source: str, cfg: Settings,
                 if request is not None:
                     cursor["replay_done"] = request["id"]
                 replay, proof_problem = None, True
+        measuring = request is not None and (replay is not None or proof_problem)
         reader = replay if replay is not None else cursor
         offset = reader["offset"]
         file.seek(offset)
         records, problems = [], set()
-        lines = unknown = 0
+        lines = unknown = malformed = unrelated = suspected = 0
         if truncated:
             problems.add("log_truncated_or_replaced")
         if proof_problem:
@@ -349,19 +371,28 @@ def _scan_file(store: Store, folder: int, name: str, source: str, cfg: Settings,
                 if not reader["discard"]:
                     lines += 1
                     unknown += 1
+                    malformed += 1
                 problems.add("log_line_too_long")
                 continue
             if not line.endswith(b"\n"):
                 break
             reader["offset"] = file.tell()
             lines += 1
+            decoded = None
             try:
-                event = parse(line.decode("utf-8").rstrip("\r\n"), cfg.log_timezone)
+                decoded = line.decode("utf-8").rstrip("\r\n")
+                event = parse(decoded, cfg.log_timezone)
             except UnicodeDecodeError:
                 event = None
                 problems.add("invalid_log_encoding")
             if event is None:
                 unknown += 1
+                if decoded is None:
+                    malformed += 1
+                elif MARKER.search(decoded):
+                    suspected += 1
+                else:
+                    unrelated += 1
             elif replay is None or replay["automatic"] or (
                 (request["start"] is None or (event.time is not None and event.time >= request["start"]))
                 and (request["end"] is None or (event.time is not None and event.time < request["end"]))
@@ -393,13 +424,30 @@ def _scan_file(store: Store, folder: int, name: str, source: str, cfg: Settings,
         cursor["lines"] = cursor.get("lines", 0) + lines
         cursor["unknown"] = cursor.get("unknown", 0) + unknown
         cursor["size"] = info.st_size
+        for counter, value in (("irrelevant", unrelated), ("suspected", suspected), ("malformed", malformed)):
+            cursor[counter] = cursor.get(counter, 0) + value
         more = replay is not None or file.tell() - offset >= MAX_BATCH
         cursor["more"] = more
         with store.write() as db:
-            before = db.total_changes
+            added_events = added_attempts = 0
             for start, end, event in records:
-                _apply(db, cfg, source, stream, start, end, event, now)
-            if db.total_changes != before:
+                added, attempt_added = _apply(db, cfg, source, stream, start, end, event, now)
+                added_events += added
+                added_attempts += attempt_added
+            if measuring:
+                request["cancel_requested"] = _cancel_requested(db, f"{source}:request")
+                request.setdefault("started_at", now)
+                request["phase"] = "running"
+                for counter, value in (("bytes", boundary - offset if not proof_problem else 0),
+                                   ("lines", lines if not proof_problem else 0),
+                                   ("events", added_events if not proof_problem else 0),
+                                   ("attempts", added_attempts if not proof_problem else 0),
+                                   ("duplicates", len(records) - added_events if not proof_problem else 0)):
+                    request[counter] = request.get(counter, 0) + value
+                if proof_problem:
+                    request["error"] = "log_replay_prefix_unverified"
+                Store.cursor(db, f"{source}:request", json.dumps(request), now)
+            if added_events:
                 cursor["last_recognized_at"] = now
             for problem in problems:
                 Store.gap(db, source, problem, now)
@@ -422,7 +470,12 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
             active_cursor = db.execute("SELECT cursor FROM source_streams WHERE name=?",
                                        (f"{source}:{identity}",)).fetchone()
         request = json.loads(queued[0]) if queued else None
-        if request and not request["pending"]:
+        if request and request["pending"] and request.get("cancel_requested"):
+            with store.write() as db:
+                request.update(pending=False, phase="cancelled", finished_at=now)
+                Store.cursor(db, f"{source}:request", json.dumps(request), now)
+            request = None
+        elif request and not request["pending"]:
             request = None
         if identity is not None and prior and prior[0] != identity:
             visible = False
@@ -474,10 +527,17 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
         if identity is not None:
             Store.cursor(db, source, identity, now)
         Store.cursor(db, f"{source}:pass", "", now)
+        linked = _reconcile(db, source, cfg, now)
         if request is not None:
             request["pending"] = False
+            request["phase"] = ("cancelled" if _cancel_requested(db, f"{source}:request")
+                                else "failed" if request.get("error") else "complete")
+            request["finished_at"] = now
+            request["reassociated"] = linked
+            request["unassigned_terminals"] = db.execute("""
+                SELECT count(*) FROM upload_events WHERE source=? AND task_id IS NULL AND kind IN ('success','failure')
+            """, (source,)).fetchone()[0]
             Store.cursor(db, f"{source}:request", json.dumps(request), now)
-        _reconcile(db, source, cfg, now)
         db.execute(
             "UPDATE upload_attempts SET result='TIMED_OUT' WHERE source=? AND result='UPLOADING' AND started_at<?",
             (source, now - TIMEOUT),
@@ -499,7 +559,7 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
     return False
 
 
-def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> None:
+def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> int:
     # 已先读到日志、后收到整理历史时重试路径关联。没有同一文件版本的时间证据则保留未知。
     key = f"{source}:reconcile"
     cursor = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key,)).fetchone()
@@ -512,10 +572,12 @@ def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> 
         ORDER BY id LIMIT 128
         """, (last_id, source),
     ).fetchall()
+    linked = 0
     for event_id, origin, occurred_at in events:
         file = _find_file(db, cfg, origin, occurred_at)
         if file is None:
             continue
+        linked += 1
         db.execute("UPDATE upload_events SET task_id=?, file_key=?, revision=? WHERE id=?",
                    (*file, event_id))
         db.execute(
@@ -525,6 +587,7 @@ def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> 
             """, (*file, event_id, event_id),
         )
     Store.cursor(db, key, str(events[-1][0]) if len(events) == 128 else "0", now)
+    return linked
 
 
 def probe(location: PurePosixPath) -> dict:
@@ -580,7 +643,8 @@ def diagnostics(db: sqlite3.Connection | None, location: PurePosixPath, enabled:
     queued = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key + "request",)).fetchone()
     scan_state = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key + "pass",)).fetchone()
     result["scanning_file"] = (scan_state[0] or None) if scan_state else None
-    pending = bool(queued and json.loads(queued[0])["pending"])
+    result["replay_job"] = json.loads(queued[0]) if queued else None
+    pending = bool(result["replay_job"] and result["replay_job"]["pending"])
     recovering = bool(result["scanning_file"] and latest_replay)
     if recovering and latest_replay:
         _, result["replay_offset"], result["replay_target"] = latest_replay
@@ -592,7 +656,7 @@ def diagnostics(db: sqlite3.Connection | None, location: PurePosixPath, enabled:
     elif enabled:
         result["backfill"] = "caught_up"
     result["files_seen"] = len(files)
-    for count in ("bytes_scanned", "lines", "unknown"):
+    for count in ("bytes_scanned", "lines", "unknown", "irrelevant", "suspected", "malformed"):
         result[count] = sum(cursor.get(count, 0) for cursor in files)
     result["last_commit"] = max((cursor.get("last_recognized_at", 0) for cursor in files), default=0) or None
     result["recognized"], result["unassigned"] = db.execute("""

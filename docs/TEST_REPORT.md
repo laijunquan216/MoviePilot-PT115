@@ -186,3 +186,11 @@ PT115_FRONTEND_HOST_BUNDLE=/tmp/pt115-frontend-host.js python -B tests/check_bro
 执行 `python3 -B -m unittest discover -s tests -q` 和 `python3 -B tests/check_upgrade_matrix.py`。双宿主合同使用 `tests/check_host_contract.py`。浏览器按上一节装配；可运行 `PT115_MAINTENANCE_BROWSER_DATA=/临时目录/log-tests.json python3 -B -m unittest discover -s tests -p test_log_maintenance.py`，再将同一变量传入 `tests/check_browser.py`，显示实际离线恢复证据。
 
 本轮的 2.2 MB 模拟复现说明旧游标与空表可以同时出现。正式 NAS 现场根因、真实 115 传播链、Range 与 Emby 仍待授权验证。详见 [集成清单](V022_INTEGRATION.md) 和 [NAS 直升及回滚](NAS_ACCEPTANCE_V022.md)。
+
+## V0.2.3 本地候选（2026-12-11）
+
+- Python 3.13.5 与官方 MoviePilot 3.3.0、3.3.2 的锁定 Python 3.14 环境各通过 64 项离线测试。新增或复用用例覆盖可信摘要、旧摘要降级、账号变化拒绝合并、覆盖变化、分页恢复、SSRF 目标过滤、受控字节读取、分项状态、路径版本历史、上传统计及 V6 迁移失败事务回滚。
+- 两套 Python 均以旧候选归档生成原数据库，验证 V0.1.1、V0.1.2、V0.2.0、V0.2.1、V0.2.2 → V6 和全新安装。已有表字段逐行一致，续读无重复，V4/V5 一致性备份核验通过。
+- MoviePilot 3.3.0、3.3.2 隔离后端通过插件发现、安装、鉴权和历史及存储 DTO 合同。Chromium 用两版真实 Vuetify 与联邦运行时加载实际产物，覆盖浅色、深色、移动、可视存储目录选择、对象详情、配置、空状态及日志诊断。网盘、媒体重定向和目录接口使用隔离夹具。
+- 真实 NAS 证据来源为用户报告的 V0.2.2 验收。V0.2.3 待联调能力、已知限制和 V0.3.0 关口见 [能力清单](V023_CAPABILITIES.md) 与 [NAS 升级验收](NAS_ACCEPTANCE_V023.md)。
+- V0.2.3 NAS 操作工具在两套隔离官方 HTTP 装配中对裸配置和包装配置完成 V5 一致性备份、分阶段模拟升级、重复运行时跳过已写入版本、恢复配置和模拟回滚。真实 Docker 安装流程仍需正式验收。

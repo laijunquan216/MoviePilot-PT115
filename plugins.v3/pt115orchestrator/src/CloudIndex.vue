@@ -20,12 +20,37 @@ const loading = ref(false)
 const submitting = ref(false)
 const error = ref('')
 const notice = ref('')
+const selected = ref(null)
+const details = ref(null)
+const checking = ref(false)
+let detailRequest
+const checkNames = {locator: 'STRM 定位', storage_identity: '账号一致性', range: '媒体字节',
+  redirect: 'HTTP 跳转', playback: 'Emby 播放', size: '容量', sha1: '内容摘要', upload_identity: '上传身份'}
+const outcomes = {pass: '通过', fail: '失败', unknown: '未知'}
+async function showDetails(id, verify = false, remote = false) {
+  selected.value = id
+  if (!verify) details.value = null
+  detailRequest?.abort()
+  const controller = new AbortController()
+  detailRequest = controller
+  checking.value = true
+  error.value = ''
+  try {
+    const options = { signal: controller.signal, feedback: 'silent' }
+    const result = verify ? await props.api.post(url(`items/${id}/verify`), undefined, {
+      ...options, params: { remote },
+    }) : await props.api.get(url(`items/${id}`), options)
+    if (detailRequest === controller && selected.value === id) details.value = result
+  } catch (cause) {
+    if (!controller.signal.aborted) error.value = cause?.response?.data?.detail || '读取或校验对象失败。'
+  } finally { if (detailRequest === controller) checking.value = false }
+}
 let active
 
 const roles = { library: '正式影视库', package: '待处理资源包', pt: 'PT 上传索引' }
 const states = {
   queued: '排队中', running: '扫描中', complete: '覆盖已确认', partial: '部分覆盖',
-  failed: '失败', cancelled: '已取消',
+  failed: '失败', cancelled: '已取消', unscanned: '未扫描', invalidated: '覆盖证据失效', changed: '目录发生变化',
 }
 const verdicts = { candidate: '待校验', unknown: '未知', verified: '已验证', mismatch: '不匹配' }
 const checks = { strm: 'STRM', pt_upload: 'PT 上传' }
@@ -42,7 +67,7 @@ const formatDate = value => value ? new Date(value).toLocaleString('zh-CN') : '�
 const tmdb = row => row.facts.find(fact => fact.field === 'tmdb_id')
 const ranges = [{ value: '', title: '全部范围' }, ...Object.entries(roles).map(([value, title]) => ({ value, title }))]
 const rootOptions = computed(() => roots.value.map(item => ({
-  value: String(item.id), title: [roles[item.role], item.storage, item.path].join(' · '),
+  value: String(item.id), title: [roles[item.role], item.storage, item.path.split('/').pop()].join(' · '),
 })))
 const columns = definitions => definitions.map(([key, title]) => ({ key, title, sortable: false }))
 const indexColumns = columns([
@@ -117,7 +142,7 @@ async function submit(mode) {
 }
 watch([() => props.pluginId, page, filters], refresh, { immediate: true })
 watch(root, () => { target.value = '' })
-onBeforeUnmount(() => active?.abort())
+onBeforeUnmount(() => { active?.abort(); detailRequest?.abort() })
 </script>
 
 <template>
@@ -142,7 +167,7 @@ onBeforeUnmount(() => active?.abort())
       <v-data-table-server v-if="items.length" class="index-table" :headers="indexColumns" :items="items"
                            :items-length="total" :items-per-page="pageSize" :page="page" hide-default-footer>
         <template #item.name="{ item }">
-          <strong>{{ item.name }}</strong><small>{{ item.storage }} · {{ item.path }}</small>
+          <v-btn variant="text" size="small" class="file-link" @click="showDetails(item.id)">{{ item.name }}</v-btn><small>{{ item.storage }} · {{ item.path }}</small>
           <small v-if="item.path_conflict" class="text-warning">同路径有多个对象，待复核</small>
           <small v-if="item.original_path && item.original_path !== item.path">初见路径 {{ item.original_path }}</small>
           <small v-if="item.last_seen">最后观察 {{ formatDate(item.last_seen) }}</small>
@@ -172,9 +197,41 @@ onBeforeUnmount(() => active?.abort())
           <span v-if="!item.links.length">待关联</span>
         </template>
       </v-data-table-server>
-      <v-empty-state v-else-if="!loading && !error" icon="mdi-database-search-outline" headline="当前筛选没有已索引对象" />
+      <v-empty-state v-else-if="!loading && !error" icon="mdi-database-search-outline" compact title="当前筛选没有已索引对象" />
       <v-pagination v-if="total > pageSize" v-model="page" :length="Math.ceil(total / pageSize)"
                     :total-visible="5" density="comfortable" aria-label="云端索引分页" />
+    </v-card>
+    <v-card v-if="selected !== null" variant="outlined" aria-label="云端文件详情">
+      <v-card-title>文件详情</v-card-title>
+      <v-progress-linear v-if="checking" indeterminate />
+      <v-card-text v-if="details" class="detail-body">
+        <strong>{{ details.path }}</strong>
+        <div>{{ details.storage }} · ID {{ details.provider_id }} · 上级 ID {{ details.parent_provider_id || '未知' }}</div>
+        <div><ByteValue :value="details.size" /> · 账号身份 {{ details.account_identity === 'unknown' ? '未知' : details.account_identity }}</div>
+        <small>首次观察 {{ formatDate(details.first_seen) }} · 最后观察 {{ formatDate(details.last_seen) }}</small>
+        <small>SHA1 {{ details.sha1 || '未知' }}{{ details.sha1_source ? ' · ' + details.sha1_source + ' · ' + formatDate(details.sha1_checked_at) : '' }}</small>
+        <small>PickCode {{ details.has_pickcode ? '已记录（隐藏）' : '未知' }}</small>
+        <div class="scan-actions" v-if="details.kind === 'file'">
+          <v-btn variant="tonal" :disabled="checking" @click="showDetails(selected, true)">本地校验</v-btn>
+          <v-btn variant="tonal" :disabled="checking" @click="showDetails(selected, true, true)">远程字节校验</v-btn>
+        </div>
+        <v-list v-if="details.checks?.length" density="compact">
+          <v-list-item v-for="check in details.checks" :key="check.kind + check.reference + check.check_kind">
+            <strong>{{ checkNames[check.check_kind] || check.check_kind }} · {{ outcomes[check.outcome] }}</strong>
+            <small>{{ check.reason }} · {{ formatDate(check.checked_at) }}</small>
+            <small v-if="check.kind === 'strm'">{{ check.reference }}</small>
+          </v-list-item>
+        </v-list>
+        <v-expansion-panels>
+          <v-expansion-panel title="路径和内容修订">
+            <v-expansion-panel-text>
+              <small v-for="entry in details.paths" :key="entry.since + entry.path">{{ entry.path }} · {{ formatDate(entry.since) }}</small>
+              <small v-for="entry in details.revisions" :key="entry.id">修订 {{ entry.id }} · <ByteValue :value="entry.size" /> · {{ formatDate(entry.observed_at) }}</small>
+            </v-expansion-panel-text>
+          </v-expansion-panel>
+        </v-expansion-panels>
+      </v-card-text>
+      <v-card-actions><v-btn @click="selected = null">关闭详情</v-btn></v-card-actions>
     </v-card>
     <v-card variant="outlined">
       <v-card-title>扫描与覆盖</v-card-title>
@@ -202,7 +259,9 @@ onBeforeUnmount(() => active?.abort())
         <v-data-table :headers="scanColumns" :items="scans" :items-per-page="-1" hide-default-footer>
           <template #item.id="{ item }">#{{ item.id }}</template>
           <template #item.state="{ item }"><v-chip size="small" variant="tonal">{{ states[item.state] || item.state }}</v-chip></template>
-          <template #item.observed="{ item }">{{ item.observed ?? '未知' }} / {{ item.pending ?? '未知' }}</template>
+          <template #item.observed="{ item }">{{ item.observed ?? '未知' }} / {{ item.pending ?? '未知' }}
+            <small v-if="item.reader_batches != null">{{ item.directories }} 个目录 · {{ item.files ?? '未知' }} 个文件 · <ByteValue :value="item.known_bytes" /></small>
+            <small v-if="item.reader_batches != null">{{ item.reader_batches }} 次读取批次 · {{ item.failure_count }} 次异常</small></template>
           <template #item.problem="{ item }">{{ problems[item.problem] || item.problem || '—' }}</template>
         </v-data-table>
       </template>
@@ -217,4 +276,6 @@ onBeforeUnmount(() => active?.abort())
 .index-table :deep(.v-table__wrapper table) { min-width: 40rem; }
 .index-table :deep(td) { padding-block: .4rem; overflow-wrap: anywhere; }
 small { display: block; opacity: .8; }
+.file-link { max-width:100%; height:auto; }
+.file-link :deep(.v-btn__content),.detail-body { white-space:normal; overflow-wrap:anywhere; }
 </style>

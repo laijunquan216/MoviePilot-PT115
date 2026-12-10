@@ -16,6 +16,7 @@ TAGS = {
     "v0.1.2-candidate": 4,
     "v0.2.0-candidate": 5,
     "v0.2.1-candidate": 5,
+    "v0.2.2-candidate": 5,
 }
 STAMP = "【INFO】2026-12-10 09:00:00,000 [-] - "
 NOW = 1796864410000
@@ -23,8 +24,13 @@ HASH = "a" * 40
 
 
 def rows(db, tables):
-    return {table: sorted((dict(row) for row in db.execute(f'SELECT * FROM "{table}"')),
-                          key=lambda row: json.dumps(row, sort_keys=True)) for table in tables}
+    result = {}
+    for table in tables:
+        data = db.execute(f'SELECT * FROM "{table}"')
+        if isinstance(tables, dict) and tables[table]:
+            data = ({key: row[key] for key in tables[table][0]} for row in data)
+        result[table] = sorted((dict(row) for row in data), key=lambda row: json.dumps(row, sort_keys=True))
+    return result
 
 
 def seed(directory, version):
@@ -69,21 +75,21 @@ def verify(directory, version):
     expected = json.loads((directory / "snapshot.json").read_text())
     store.start()
     with store.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
         assert rows(db, expected) == expected
         assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    if version == 4:
-        backup = plugin.Store(directory / "pt115.pre-v4.sqlite3")
+    if version in (4, 5):
+        backup = plugin.Store(directory / f"pt115.pre-v{version}.sqlite3")
         with backup.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert db.execute("PRAGMA user_version").fetchone()[0] == version
             assert rows(db, expected) == expected
     log = PurePosixPath(directory / "p115strmhelper.log")
     for _ in range(3):
         plugin.collector.scan(store, log, plugin.Settings(), NOW + 1000, Event())
     with store.read() as db:
-        preserved = set(expected) - {"source_streams"}
-        assert rows(db, preserved) == {key: expected[key] for key in preserved}
+        preserved = {key: value for key, value in expected.items() if key != "source_streams"}
+        assert rows(db, preserved) == preserved
     store.stop()
 
 
@@ -103,16 +109,16 @@ def main():
             script.write_bytes(Path(__file__).read_bytes())
             subprocess.run([sys.executable, "-B", str(script), "seed", str(baseline), str(version)], check=True)
             verify(baseline, version)
-            print(f"{tag}: V{version} → V5，旧表逐行一致，续读无重复")
+            print(f"{tag}: V{version} → V6，旧表逐行一致，续读无重复")
         plugin, _ = load_plugin()
         store = plugin.Store(root / "fresh.sqlite3")
         store.start()
         with store.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
             assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             assert db.execute("SELECT count(*) FROM cloud_objects").fetchone()[0] == 0
         store.stop()
-        print("全新 V5 安装通过")
+        print("全新 V6 安装通过")
 
 
 if __name__ == "__main__":

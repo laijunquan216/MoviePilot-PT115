@@ -50,6 +50,7 @@ def save_checks(db: sqlite3.Connection, revision: int, kind: str, reference: str
         ON CONFLICT(revision_id,kind,reference) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at
         RETURNING id
     """, (revision, kind, reference, status, now)).fetchone()[0]
+    db.execute("DELETE FROM cloud_verifications WHERE link_id=?", (link,))
     db.executemany("""
         INSERT INTO cloud_verifications(link_id,check_kind,outcome,reason,checked_at) VALUES (?,?,?,?,?)
         ON CONFLICT(link_id,check_kind) DO UPDATE SET
@@ -196,4 +197,10 @@ def review_strms(store: Store, job: sqlite3.Row, items: tuple[Item, ...], now: i
                   AND r.size IS ? AND r.modified IS ? AND r.pickcode IS ?
             """, (item.path, job["scope_id"], item.provider_id, item.size, item.modified, item.pickcode)).fetchone()
             if row is not None:
+                previous = db.execute("""
+                    SELECT 1 FROM cloud_links l JOIN cloud_verifications c ON c.link_id=l.id
+                    WHERE l.revision_id=? AND l.kind='strm' AND l.reference=? AND c.check_kind='redirect'
+                """, (row[0], str(local))).fetchone()
+                if previous and checks["locator"][0] == "pass":
+                    continue
                 save_checks(db, row[0], "strm", str(local), checks, now)

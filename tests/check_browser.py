@@ -94,6 +94,19 @@ def run() -> None:
             if file.is_file():
                 return route.fulfill(content_type="text/css" if file.suffix == ".css" else "text/javascript",
                                      path=file)
+        if url.path == PREFIX + "/cloud/items/8":
+            return route.fulfill(json={
+                "id": 8, "kind": "file", "path": "/films/云端示例.mkv", "provider_id": "44",
+                "storage": "mock-115", "size": "123", "account_identity": "unknown", "has_pickcode": True,
+                "paths": [], "revisions": [], "checks": [{"kind": "strm", "check_kind": "locator",
+                    "outcome": "pass", "reason": "pickcode_matches", "reference": "/fixture/demo.strm", "checked_at": 1764800000000}],
+            })
+        if url.path == PREFIX + "/cloud/storages":
+            return route.fulfill(json={"items": [{"id": "mock-115", "name": "示例网盘"}]})
+        if url.path == PREFIX + "/cloud/browse":
+            subdir = "films" in url.query
+            return route.fulfill(json={"directory": {"path": "/films" if subdir else "/", "id": "11" if subdir else "0"},
+                                       "items": [] if subdir else [{"id": "11", "path": "/films"}], "next_offset": None})
         if url.path == PREFIX + "/cloud/items":
             return route.fulfill(json={"total": 1, "items": [{
                 "id": 8, "kind": "file", "name": "云端示例.mkv", "provider_id": "44", "storage": "mock-115",
@@ -148,7 +161,13 @@ def run() -> None:
                 rows = [{"id": 100 + i, "title": f"第 2 页样例 {i}", "downloader": "demo"}
                         for i in range(1, 21)]
             return route.fulfill(json={"available": True, "items": rows, "total": total,
-                                       "summary": SUMMARY, "coverage": COVERAGE})
+                                       "summary": SUMMARY, "coverage": COVERAGE, "global_upload": {
+                                           "attempts": 14, "results": {"SUCCESS": 11, "FAILED": 2, "UPLOADING": 1},
+                                           "modes": {"NORMAL": 3, "UNKNOWN": 8}, "instant_evidence": 5,
+                                           "success_rate": {"numerator": 11, "denominator": 13},
+                                           "linked_terminals": 4, "unassigned_terminals": 9,
+                                           "confirmed_bytes": None, "window": {}, "open_gaps": 1,
+                                       }})
         if url.path == PREFIX + "/tasks/8/files":
             return route.fulfill(json={"task": TASK, "total": 1, "items": [
                 {"file_key": "id:1", "name": "星海来信." + "Very.Long.Filename." * 7 + "mkv",
@@ -182,6 +201,8 @@ def run() -> None:
             expect(page.get_by_text("预计 PT 消耗", exact=True)).to_be_visible(timeout=10000)
             expect(page.locator('[title="175,921,860,444,160 B"]').first).to_be_visible()
             expect(page.get_by_text("缺少站点倍率或区间归因证据")).to_be_visible()
+            expect(page.get_by_text("全局 115 上传观察", exact=True)).to_be_visible()
+            expect(page.locator(".pt115-workspace")).to_contain_text("84.6% · 11/13")
             capture(page, "dashboard-light")
             page.get_by_role("tab", name="下载管理").click()
             expect(page.get_by_text("星海来信", exact=True)).to_be_visible()
@@ -222,11 +243,22 @@ def run() -> None:
             assert page.evaluate("window.saved") is None
             page.get_by_label("路径映射", exact=True).clear()
             page.get_by_label("轮询间隔（秒）").fill("90")
+            page.get_by_role("button", name="读取已配置的 115 存储").click()
+            page.locator(".storage-picker .v-field").click(timeout=5000)
+            page.get_by_text("示例网盘", exact=True).click()
+            page.get_by_role("button", name="打开根目录").click()
+            page.get_by_text("/films", exact=True).click()
+            page.get_by_role("button", name="加入当前目录").click()
+            expect(page.get_by_text("mock-115 · /films", exact=True)).to_be_visible()
             page.get_by_role("button", name="验证并保存").click()
             page.wait_for_function("window.saved?.enabled === true && window.saved.poll_seconds === 90")
+            assert page.evaluate("JSON.parse(window.saved.cloud_roots_json)[0].id") == "11"
             capture(page, "settings-light")
             page.goto("http://pt115.test/?cloud", timeout=15000)
             expect(page.get_by_text("云端示例.mkv", exact=True)).to_be_visible()
+            page.get_by_role("button", name="云端示例.mkv").click()
+            expect(page.get_by_text("STRM 定位 · 通过")).to_be_visible()
+            capture(page, "cloud-detail-light")
             expect(page.get_by_text("部分覆盖", exact=True)).to_be_visible()
             with page.expect_response(lambda response: "tmdb_id=101" in response.url):
                 page.get_by_role("button", name="同 TMDB 版本").click()

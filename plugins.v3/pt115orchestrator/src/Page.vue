@@ -177,7 +177,7 @@ onBeforeUnmount(() => {
       <v-progress-linear v-if="loading && !overview" indeterminate color="primary" aria-label="加载观察数据" />
       <v-empty-state v-else-if="!error && !overview?.available" icon="mdi-database-outline"
                      headline="尚无观察数据" text="在插件配置中启用观察并选择所需数据源。" />
-      <Dashboard v-if="tab === 'dashboard' && summary" :summary="summary" :coverage="overview.coverage" />
+      <Dashboard v-if="tab === 'dashboard' && summary" :summary="summary" :coverage="overview.coverage" :global-upload="overview.global_upload" />
       <template v-if="tab === 'downloads'">
         <v-card variant="outlined">
           <v-card-text>

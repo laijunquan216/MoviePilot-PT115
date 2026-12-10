@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import PurePosixPath
 import sqlite3
@@ -30,6 +31,8 @@ class CloudSettings:
     roots: tuple[Root, ...] = ()
     roots_json: str = ""
     strm_origin: str = ""
+    strm_probe: bool = False
+    strm_redirects: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, config: dict | None) -> "CloudSettings":
@@ -67,7 +70,18 @@ class CloudSettings:
         origin = raw.get("cloud_strm_origin", "")
         if not isinstance(origin, str) or len(origin) > 1024:
             raise ValueError("无效的 STRM 跳转源站")
-        return cls(enabled, roots, roots_json, parse_origin(origin.strip()))
+        probe = raw.get("cloud_strm_probe", False)
+        redirect_text = raw.get("cloud_strm_redirects", "")
+        if type(probe) is not bool or not isinstance(redirect_text, str) or len(redirect_text) > 2048:
+            raise ValueError("STRM 网络校验配置无效")
+        redirects = tuple(dict.fromkeys(parse_origin(line.strip()) for line in redirect_text.splitlines()
+                                        if line.strip()))
+        if len(redirects) > 8 or any(not item.startswith("https://") for item in redirects):
+            raise ValueError("最多配置八个 HTTPS 跳转源站")
+        parsed = parse_origin(origin.strip())
+        if probe and (not parsed or not redirects):
+            raise ValueError("网络校验须明确配置助手源站与 HTTPS 跳转白名单")
+        return cls(enabled, roots, roots_json, parsed, probe, redirects)
 
 
 @dataclass(frozen=True)
@@ -77,6 +91,7 @@ class Page:
     snapshot: str | None
     expected: int | None
     authoritative: bool
+    verified_account: str | None = None
 
 
 class CoverageError(ValueError):
@@ -144,7 +159,34 @@ def _accept(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int) -> N
     snapshot_key = f"{int(page.authoritative)}:{page.snapshot}" if page.snapshot is not None else None
     if job["cursor"] is not None and (snapshot_key != job["snapshot"] or page.expected != job["expected"]):
         raise CoverageError("snapshot_changed")
+    # Only a vetted reader may attest a stable provider account identifier.
+    claim = db.execute("SELECT account_fingerprint FROM cloud_scope_accounts WHERE scope_id=?",
+                       (job["scope_id"],)).fetchone()
+    if page.verified_account is not None:
+        try:
+            account = identifier(page.verified_account)
+        except ValueError as exc:
+            raise CoverageError("provider_account_unverified") from exc
+        fingerprint = hashlib.sha256(f"u115:account:{account}".encode()).hexdigest()
+        if claim and claim[0] != fingerprint:
+            raise CoverageError("provider_account_changed")
+        if not claim and db.execute("SELECT 1 FROM cloud_objects WHERE scope_id=? LIMIT 1",
+                                    (job["scope_id"],)).fetchone():
+            raise CoverageError("historical_account_unconfirmed")
+        db.execute("""
+            INSERT INTO cloud_scope_accounts(scope_id,account_fingerprint,verified_at) VALUES (?,?,?)
+            ON CONFLICT(scope_id) DO UPDATE SET verified_at=excluded.verified_at,invalidated=0
+        """, (job["scope_id"], fingerprint, now))
+    elif claim:
+        raise CoverageError("provider_account_unverified")
+
     seen = job["observed"]
+    files = job["files"]
+    bytes_known = int(job["bytes_known"] or 0)
+    unknown_sizes = job["unknown_sizes"]
+    # Preserve the unknown prefix of resumed jobs created by V5.
+    if job["cursor"] is None:
+        files, unknown_sizes = 0, 0
     new_directories = set()
     for raw in page.items:
         try:
@@ -171,6 +213,10 @@ def _accept(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int) -> N
             raise CoverageError("conflicting_object_identity") from exc
         db.execute("INSERT INTO cloud_scan_entries VALUES (?,?,?)", (scan_id, directory, item.provider_id))
         seen += 1
+        if item.kind == "file" and files is not None:
+            files += 1
+            bytes_known += item.size or 0
+            unknown_sizes += item.size is None
         if item.kind == "dir":
             prior_dir = db.execute("SELECT path FROM cloud_scan_dirs WHERE scan_id=? AND provider_id=?",
                                    (scan_id, item.provider_id)).fetchone()
@@ -196,20 +242,23 @@ def _accept(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int) -> N
         state = "partial" if problem else "complete"
     db.execute("""
         UPDATE cloud_scan_dirs SET cursor=?,snapshot=?,expected=?,observed=?,attempts=0,
-          retry_at=0,state=?,problem=? WHERE scan_id=? AND provider_id=?
-    """, (cursor, snapshot_key, page.expected, seen, state, problem, scan_id, directory))
+          retry_at=0,state=?,problem=?,files=?,bytes_known=?,unknown_sizes=? WHERE scan_id=? AND provider_id=?
+    """, (cursor, snapshot_key, page.expected, seen, state, problem, files,
+          str(bytes_known) if files is not None else None, unknown_sizes, scan_id, directory))
     db.execute("UPDATE cloud_scans SET updated_at=? WHERE id=?", (now, scan_id))
     _finish(db, scan_id, now)
 
 
 def _problem(db: sqlite3.Connection, job: sqlite3.Row, code: str, now: int, retry: bool) -> None:
+    if code in {"provider_account_changed", "provider_account_unverified"}:
+        db.execute("UPDATE cloud_scope_accounts SET invalidated=1 WHERE scope_id=?", (job["scope_id"],))
     attempts = job["attempts"] + 1
     waiting = retry and attempts <= len(RETRY_DELAYS)
     delay = RETRY_DELAYS[attempts - 1] if waiting else 0
     db.execute("""
         UPDATE cloud_scan_dirs SET attempts=?,retry_at=?,state=?,problem=? WHERE scan_id=? AND provider_id=?
     """, (attempts, now + delay, "queued" if waiting else "partial", code, job["scan_id"], job["provider_id"]))
-    db.execute("UPDATE cloud_scans SET updated_at=?,problem=? WHERE id=?", (now, code, job["scan_id"]))
+    db.execute("UPDATE cloud_scans SET updated_at=?,problem=?,failure_count=failure_count+1 WHERE id=?", (now, code, job["scan_id"]))
     _finish(db, job["scan_id"], now)
 
 
@@ -227,7 +276,7 @@ def scan_once(store: Store, reader: Callable[[sqlite3.Row], Page], now: int,
         """, (now, storage, storage)).fetchone()
         if job is None or stopping.is_set():
             return False
-        db.execute("UPDATE cloud_scans SET state='running',updated_at=? WHERE id=?", (now, job["scan_id"]))
+        db.execute("UPDATE cloud_scans SET state='running',updated_at=?,request_count=request_count+1 WHERE id=?", (now, job["scan_id"]))
     try:
         page = reader(job)
         if stopping.is_set():

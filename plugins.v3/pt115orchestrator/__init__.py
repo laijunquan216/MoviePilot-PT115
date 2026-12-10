@@ -3,7 +3,9 @@
 from datetime import date
 from pathlib import Path, PurePosixPath
 import sqlite3
-from threading import RLock
+from threading import Lock, RLock
+from time import monotonic
+from urllib.parse import urlencode
 from typing import Annotated, Any
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -16,11 +18,13 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
 from . import cloud_index
-from .cloud_provider import MoviePilotReader
-from .cloud_queries import query_index, scan_overview
+from .cloud_provider import MoviePilotReader, browse, configured_storages
+from .cloud_queries import media_row, object_detail, query_index, scan_overview
+from .cloud_verify import MEDIA_TYPES, REDIRECT_PATH, save_checks, validate_strm
+from .media_probe import inspect_range
 from .cloud_scan import CloudSettings, CloudWorker, enqueue
 from app.sdk.config import settings as host_settings
-from .upload import diagnostics as log_diagnostics, probe
+from .upload import cancel_replay, diagnostics as log_diagnostics, probe
 from .collector import Collector, now_ms
 from .config import FORM_FIELDS, Settings, absolute_path
 from .diagnostics import discover, source_config, test_downloader
@@ -46,7 +50,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.2"
+    plugin_version = "0.2.3"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -59,6 +63,9 @@ class PT115Orchestrator(_PluginBase):
         self._config_error: str | None = None
         self._collector: Collector | None = None
         self._lifecycle = RLock()
+        self._probe_lock = Lock()
+        self._browse_lock = Lock()
+        self._last_request = {"browse": 0.0, "probe": 0.0}
 
     def init_plugin(self, config: dict[str, Any] | None = None) -> None:
         with self._lifecycle:
@@ -144,7 +151,9 @@ class PT115Orchestrator(_PluginBase):
         return [{"component": "VForm", "content": [
             {"component": "VRow", "content": fields}
         ]}], {**self._settings.model(), "cloud_enabled": self._cloud.enabled,
-               "cloud_roots_json": self._cloud.roots_json, "cloud_strm_origin": self._cloud.strm_origin}
+               "cloud_roots_json": self._cloud.roots_json, "cloud_strm_origin": self._cloud.strm_origin,
+               "cloud_strm_probe": self._cloud.strm_probe,
+               "cloud_strm_redirects": "\n".join(self._cloud.strm_redirects)}
 
     def get_page(self) -> list[dict[str, Any]]:
         labels = {
@@ -181,6 +190,9 @@ class PT115Orchestrator(_PluginBase):
             ("/overview", self.read_overview, "PT115 统计"),
             ("/tasks/{task_id}/files", self.read_files, "PT115 任务文件"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
+            ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
+            ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
+            ("/cloud/browse", self.browse_cloud, "PT115 单层目录浏览"),
             ("/cloud/scans", self.read_cloud_scans, "PT115 索引覆盖和任务"),
             ("/settings/discovery", self.discover_settings, "PT115 数据源发现"),
             ("/sources", self.read_sources, "PT115 日志采集诊断"),
@@ -191,8 +203,11 @@ class PT115Orchestrator(_PluginBase):
             "summary": summary,
         } for path, endpoint, summary in (
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
+            ("/cloud/items/{object_id}/verify", self.verify_cloud_item, "PT115 手动校验 STRM"),
+            ("/cloud/verify", self.verify_cloud_batch, "PT115 小批量手动校验 STRM"),
             ("/settings/validate", self.validate_settings, "配置格式校验"),
             ("/sources/replay", self.queue_replay, "PT115 日志历史回补"),
+            ("/sources/replay/cancel", self.cancel_log_replay, "PT115 取消历史回补"),
             ("/settings/test-log", self.check_log, "日志可读性检查"),
             ("/settings/test-downloader", self.check_downloader, "下载器只读连接检查"),
         )]
@@ -255,6 +270,96 @@ class PT115Orchestrator(_PluginBase):
             )
         except ValueError as exc:
             raise HTTPException(422, "无效的索引筛选条件") from exc
+
+    def read_cloud_item(self, object_id: int) -> dict[str, Any]:
+        detail = self._query_cloud(lambda db: object_detail(db, object_id), None)
+        if detail is None:
+            raise HTTPException(404, "对象不在活动索引范围")
+        return detail
+
+    def read_cloud_storages(self) -> dict[str, Any]:
+        try:
+            return {"items": configured_storages()}
+        except Exception as exc:
+            raise HTTPException(503, "无法读取宿主存储配置") from exc
+
+    def browse_cloud(self, storage: Search, path: SourcePath = "/",
+                     offset: Annotated[int, Query(ge=0, le=100000)] = 0) -> dict[str, Any]:
+        if not self._browse_lock.acquire(blocking=False):
+            raise HTTPException(429, "另一个目录请求正在执行")
+        try:
+            if monotonic() - self._last_request["browse"] < 1:
+                raise HTTPException(429, "目录浏览请求过快")
+            self._last_request["browse"] = monotonic()
+            return browse(storage, path, offset)
+        except ValueError as exc:
+            raise HTTPException(422, "存储或目录身份无法核对") from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(503, "宿主目录读取失败") from exc
+        finally:
+            self._browse_lock.release()
+
+    def verify_cloud_item(self, object_id: int, remote: bool = False) -> dict[str, Any]:
+        return self._verify_media([object_id], remote)["items"][0]
+
+    def verify_cloud_batch(self, body: dict[str, Any]) -> dict[str, Any]:
+        ids, remote = body.get("ids"), body.get("remote", False)
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 3 or type(remote) is not bool
+                or any(type(item) is not int or not 1 <= item <= 2**63 - 1 for item in ids)):
+            raise HTTPException(422, "每次只允许明确指定一至三个索引对象")
+        return self._verify_media(list(dict.fromkeys(ids)), remote)
+
+    def _verify_media(self, ids: list[int], remote: bool) -> dict[str, Any]:
+        if any(not 1 <= item <= 2**63 - 1 for item in ids):
+            raise HTTPException(422, "索引对象 ID 无效")
+        cfg = self._cloud
+        collector = self._collector
+        if not self.get_state() or collector is None or collector.cloud is None:
+            raise HTTPException(409, "云端索引未启用")
+        if remote and not cfg.strm_probe:
+            raise HTTPException(409, "管理员尚未启用 STRM 网络校验")
+        if not self._probe_lock.acquire(blocking=False):
+            raise HTTPException(429, "另一个媒体校验正在执行")
+        try:
+            if remote and monotonic() - self._last_request["probe"] < 10:
+                raise HTTPException(429, "远程媒体校验请求过快")
+            if remote:
+                self._last_request["probe"] = monotonic()
+            with collector.store.read() as db:
+                rows = [media_row(db, item) for item in ids]
+            if any(row is None for row in rows):
+                raise HTTPException(404, "索引对象不在活动范围")
+            if any(row["account_invalidated"] for row in rows):
+                raise HTTPException(409, "存储账号证据已失效")
+            if not cfg.strm_origin or any(row["kind"] != "file" or not row["strm_root"]
+                                          or PurePosixPath(row["path"]).suffix.lower() not in MEDIA_TYPES for row in rows):
+                raise HTTPException(422, "文件没有可核对的 STRM 根或支持的媒体格式")
+            for row in rows:
+                if collector.stopping.is_set():
+                    raise HTTPException(409, "采集实例已停止")
+                path = PurePosixPath(row["path"])
+                local = PurePosixPath(row["strm_root"]) / path.relative_to(row["root_path"])
+                local = local.with_name(f"{local.name}.strm") if local.suffix.lower() == ".iso" else local.with_suffix(".strm")
+                item = cloud_index.Item(row["provider_id"], row["parent_provider_id"], row["kind"],
+                                        row["path"], row["size"], None, pickcode=row["pickcode"])
+                checks = validate_strm(local, item, cfg.strm_origin)
+                if remote and checks["locator"][0] == "pass":
+                    # Reconstruct a minimal request; never forward arbitrary STRM query parameters.
+                    url = f"{cfg.strm_origin}{REDIRECT_PATH}?{urlencode({'pickcode': row['pickcode']})}"
+                    checks.update(inspect_range(url, cfg.strm_origin, cfg.strm_redirects, row["size"]))
+                checks["playback"] = ("unknown", "emby_playback_not_tested")
+                with self._lifecycle, collector.store.write() as db:
+                    current = media_row(db, row["id"], row["root_id"])
+                    if self._collector is not collector or cfg != self._cloud or current != row:
+                        raise HTTPException(409, "校验期间索引对象或配置发生变化")
+                    save_checks(db, row["revision_id"], "strm", str(local), checks, now_ms())
+            return {"items": [self.read_cloud_item(item) for item in ids]}
+        except (sqlite3.Error, StoreError) as exc:
+            raise HTTPException(503, "无法保存 STRM 校验") from exc
+        finally:
+            self._probe_lock.release()
 
     def read_cloud_scans(self) -> dict[str, Any]:
         return {"enabled": self._cloud.enabled and self.get_state(),
@@ -350,9 +455,26 @@ class PT115Orchestrator(_PluginBase):
                 raise HTTPException(409, "该日志已有回补任务，或采集队列已满")
         return {"status": "queued"}
 
+    def cancel_log_replay(self, source: SourcePath) -> dict[str, str]:
+        with self._lifecycle:
+            collector = self._collector
+            try:
+                location = absolute_path(source)
+            except ValueError as exc:
+                raise HTTPException(422, "日志路径无效") from exc
+            if collector is None or location not in self._settings.active_logs or not self.get_state():
+                raise HTTPException(409, "日志观察未启用")
+            try:
+                accepted = cancel_replay(collector.store, location, now_ms())
+            except (StoreError, sqlite3.Error) as exc:
+                raise HTTPException(503, "无法保存取消请求") from exc
+            if not accepted:
+                raise HTTPException(409, "暂无已持久化的回补任务")
+        return {"status": "cancel_requested"}
+
     def read_upload_events(self, page: Page = 1, page_size: PageSize = 20,
                            unassigned: bool = True, from_day: date | None = None,
-                           to_day: date | None = None) -> dict[str, Any]:
+                           to_day: date | None = None, search: Search = "") -> dict[str, Any]:
         try:
             filters = Filters.load("", "", "", from_day, to_day, self._settings.log_timezone)
         except (ValueError, ZoneInfoNotFoundError, OverflowError) as exc:
@@ -361,7 +483,7 @@ class PT115Orchestrator(_PluginBase):
         try:
             if store is not None:
                 with store.read() as db:
-                    return log_events(db, filters, page, page_size, unassigned)
+                    return log_events(db, filters, page, page_size, unassigned, search.strip())
         except (OSError, sqlite3.Error) as exc:
             raise HTTPException(503, "PT115 观察数据库暂时不可用") from exc
         return {"items": [], "total": 0, "page": page, "page_size": page_size}

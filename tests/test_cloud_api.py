@@ -53,7 +53,7 @@ class CloudApiTests(unittest.TestCase):
                     for value in (11, 12):
                         _, revision = index.observe(db, root, index.Item(
                             str(value), "10", "file", f"/films/example-{value}.mkv", 10, 1,
-                            "f" * 40, "sensitiveFixture"
+                            "f" * 40, "sensitiveFixture", "mp_u115_fileitem"
                         ), 3)
                         db.execute("INSERT INTO cloud_media_facts VALUES (?,'tmdb_id','101','fixture',3)", (revision,))
                 actual = plugin_instance.read_cloud(page_size=1, role="library", name="example", tmdb_id="101")
@@ -66,5 +66,27 @@ class CloudApiTests(unittest.TestCase):
                 with self.assertRaises(plugin.HTTPException) as error:
                     plugin_instance.request_cloud_scan(1)
                 self.assertEqual(error.exception.status_code, 409)
+            finally:
+                store.stop()
+
+    def test_details_redact_locator_and_preserve_path_history(self):
+        with TemporaryDirectory() as directory:
+            instance = plugin.PT115Orchestrator()
+            instance.test_data_path = Path(directory)
+            store = plugin.Store(Path(directory) / "pt115.sqlite3")
+            store.start()
+            try:
+                index = plugin.cloud_index
+                with store.write() as db:
+                    index.register_roots(db, (index.Root("scope", "10", "/films", "library"),))
+                    root = db.execute("SELECT * FROM cloud_roots").fetchone()
+                    native = index.Item("11", "10", "file", "/films/初见.mkv", 10, 1, pickcode="hidden")
+                    oid, _ = index.observe(db, root, native, 1)
+                    index.observe(db, root, index.Item("11", "10", "file", "/films/当前.mkv", 11, 2), 2)
+                detail = instance.read_cloud_item(oid)
+                self.assertEqual(detail["account_identity"], "unknown")
+                self.assertEqual(len(detail["paths"]), 2)
+                self.assertEqual(len(detail["revisions"]), 2)
+                self.assertNotIn("hidden", repr(detail))
             finally:
                 store.stop()
