@@ -31,3 +31,22 @@
 每批事件规范化、幂等 upsert、关联投影和游标一起提交。历史重叠分页按 MP 主键更新资料，事件处理按宿主幂等键。重放或存储临时失败可重跑批次。派生统计与状态可按任务重建。持久化前只提取允许字段，凭据、带签名 URL、令牌、Cookie、Passkey、完整未知日志和完整宿主事件对象均不进入数据库。管理员界面按需显示路径，日志只记录脱敏摘要。
 
 用连续版本和 `PRAGMA user_version` 跟踪迁移。迁移前停止写入并核对备份，事务内升级和检查，失败回滚并保留旧库，发现较新结构时拒绝写入。迁移、启动与重载共用实例锁，跨进程限制同一数据库的写者，进行中断恢复、旧版升级、重复启动和有限空间测试。
+
+## V0.1.0 实际基线与云端索引增量
+
+前面的实体表是 Phase 01 的逻辑模型。候选版本 `b8e6ca3` 的实际迁移为 SQLite `user_version=4`，已落地 `source_streams/source_gaps/evidence`、`mp_observations`、`torrent_tasks/task_files/download_samples/pt_usage`、`upload_events/upload_attempts`。`task_files` 按 `(task_id,file_key,revision)` 标识。旧证据中没有可靠云端 ID 或 SHA1 的保持原样。以下为拟新增的结构。
+
+| 表及拟实施阶段 | 主键、索引和职责 |
+| --- | --- |
+| `cloud_scopes`、`cloud_roots` · V0.2 | PT115 内部账号作用域、已确认的宿主存储实例映射、授权根目录 ID、用途、配置版本及覆盖状态。存储别名、实际账号、挂载路径分别记录。只存引用，不存 Cookie、Token、签名直链。无法证明账号相同的配置保持独立。 |
+| `cloud_objects`、`cloud_object_revisions`、`cloud_paths` · V0.2 | 对象以 `(scope_id, provider_object_id)` 唯一，目录也作为对象并记录父目录 ID。保存初见、当前、历史路径、精确大小、更新时间、PickCode、完整 SHA1 和来源。摘要索引为 `(sha1,size)`，仅已验证值参与筛选。同一文件移动写新位置和证据；内容发生变化则新建内容修订并撤销受影响校验。路径域内冲突不合并，无 ID 原始证据可进入待关联队列。PickCode 受限显示，不能取代对象或内容身份。 |
+| `cloud_scan_epochs`、`cloud_scan_queue` · V0.2 | 保存授权根、目录 ID、当前页/游标、路径代次、上次完成及局部缺口。目录页 upsert 与游标同事务。需完整代次与再次严格查询才能确认不存在，并保留历史。支持分批扫描、恢复、取消与多根覆盖查询。 |
+| `cloud_links`、`verification_records` · V0.2 | 关联云对象修订和既有 PT 文件或整理证据，可带 STRM 路径和验证项。上传与 STRM 共用对象关联和验证记录。历史通过只追加的映射访问，禁止将相同路径推定为已验证。分别保存文件身份、大小、SHA1、STRM 内容、Range、媒体、元数据、Emby 等验收证据。 |
+| `asset_groups`、`asset_members`、`asset_observations` · V0.3 | 分组保存媒体、剪辑、季集、版本角色和分组修订，引用云对象修订。成员角色含主媒体、轨道、字幕、附属文件和光盘结构。分辨率、编码、码率、来源、HDR/DV/SDR、音轨、字幕、NFO 线索分别带来源、置信度、状态和时间。索引覆盖确认的媒体身份、内容摘要及版本组。 |
+| `ingest_packages`、`package_revisions`、`package_members` · V0.3 | `(scope_id,root_dir_id,package_dir_id)` 唯一。记录任务名的当前展示、原始根路径、完整与稳定证据、清单摘要、成员、发现和确认时间。移动出包的历史成员保留，可分别统计初始、已入库和当前剩余容量。 |
+| `quality_policies`、`ingest_plans`、`ingest_plan_items` · V0.3 | 冻结策略版本、识别和覆盖证据、资产版本、分值、计划源／目标、选中或保留理由、用户例外、前置状态与预览报告。更新生成新修订或明确失效；保留原方案供审计。 |
+| `ingest_claims`、`ingest_steps`、`ingest_artifacts` · V0.4 | 按账号和有效的对象、内容／版本组及目标路径建立活跃唯一占用，步骤使用 `(plan_item_id,step_kind)` 幂等键并记录尝试和外部证据。产物保存实际路径、角色、绑定、发布签名和所有权。用户审核、重试、状态变更和释放保留审计事件。 |
+
+字节采用 SQLite INTEGER 和 API 十进制字符串，未知统计同时显示覆盖。字段值未知以 NULL 和原因表达。数据模型区分文件标识、内容修订、路径位置、版本组和用户是否批准，分别有唯一性与有效性约束。V0.2 只增 `SCHEMA_V5` 所需的索引、关联和校验表，后续阶段仅追加对应迁移；具体迁移编号在实施提交时跟随已有版本顺序。所有消费者共用一个实例库的 115 索引。
+
+迁移复用 `Store.start/_backup/_migrate` 的进程锁、备份、`BEGIN IMMEDIATE`、`foreign_key_check` 和 `PRAGMA user_version`。一次增量只涉及 DDL 和少量初始化，不在启动中扫描 160 TB 或做外部 I/O。旧上传日志待关联可后台分批回填，只增加关联证据。现有表结构、列义、主键和查询合同维持兼容。升级副本测试必须含旧版事件、游标和历史。旧二进制会拒绝打开更高 schema，回退需停扩展、归档新库和新的动作账本，并从校验过的升级前备份恢复；云端移动或元数据状态需独立对账。降级不会还原外部副作用。
