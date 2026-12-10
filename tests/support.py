@@ -1,0 +1,29 @@
+"""通过替身加载插件，确保离线测试不构造宿主服务。"""
+
+import importlib
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REFERENCES = ROOT.parent / "references"
+
+
+def load_plugin():
+    async def admin_dependency():
+        raise AssertionError("离线替身不会处理认证")
+
+    modules = {}
+    for name in ("app", "app.api", "app.api.dependencies", "app.api.dependencies.auth",
+                 "app.sdk", "app.sdk.plugin", "fastapi"):
+        modules[name] = ModuleType(name)
+    modules["app.api.dependencies.auth"].get_current_active_superuser_async = admin_dependency
+    modules["app.sdk.plugin"]._PluginBase = type(
+        "PluginBase", (), {"get_data_path": lambda self: self.test_data_path}
+    )
+    modules["fastapi"].Depends = lambda func: SimpleNamespace(dependency=func)
+    with patch.dict(sys.modules, modules), patch.object(sys, "path", [str(ROOT / "plugins.v3"), *sys.path]):
+        plugin = importlib.import_module("pt115orchestrator")
+    return plugin, admin_dependency

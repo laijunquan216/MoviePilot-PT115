@@ -1,0 +1,69 @@
+import ast
+import asyncio
+import json
+from pathlib import PurePosixPath
+import unittest
+
+from support import REFERENCES, ROOT, load_plugin
+
+
+plugin, admin_dependency = load_plugin()
+
+
+class HostContractTests(unittest.TestCase):
+    def test_manifest_and_routes(self):
+        manifest = json.loads((ROOT / "package.v3.json").read_text())
+        self.assertEqual(list(manifest), [plugin.PT115Orchestrator.__name__])
+        row = manifest["PT115Orchestrator"]
+        self.assertEqual(row["version"], plugin.PT115Orchestrator.plugin_version)
+        self.assertEqual(row["level"], plugin.PT115Orchestrator.auth_level)
+        instance = plugin.PT115Orchestrator()
+        route, = instance.get_api()
+        self.assertEqual(route["methods"], ["GET"])
+        self.assertEqual(route["auth"], "bear")
+        self.assertFalse(route.get("allow_anonymous", False))
+        self.assertIs(route["dependencies"][0].dependency, admin_dependency)
+        self.assertEqual(asyncio.run(route["endpoint"]())["status"], "disabled")
+
+    def test_config_reload_and_fail_closed(self):
+        instance = plugin.PT115Orchestrator()
+        settings = {"enabled": True, "downloaders": "mock-qb", "poll_seconds": "60",
+                    "upload_logs": "/mock/logs/115.log", "path_maps": "/qb => /mp\n/qb/a => /mp/b"}
+        instance.init_plugin(settings)
+        self.assertTrue(instance.get_state())
+        _, model = instance.get_form()
+        self.assertEqual(model["downloaders"], "mock-qb")
+        self.assertEqual(plugin.Settings.load(model).map_path(PurePosixPath("/qb/a/demo")), PurePosixPath("/mp/b/demo"))
+        instance.init_plugin({**settings, "poll_seconds": "0"})
+        self.assertFalse(instance.get_state())
+        self.assertEqual(asyncio.run(instance.read_status())["status"], "invalid_config")
+        instance.init_plugin()
+        self.assertEqual(asyncio.run(instance.read_status())["status"], "disabled")
+
+    def test_reject_unsafe_or_unscoped_config(self):
+        for config in (
+            {"enabled": "true"}, {"enabled": True}, {"upload_logs": "/logs/../other.log"},
+            {"upload_logs": "relative.log"}, {"path_maps": "/qb => /a\n/qb => /b"},
+            {"history_days": 91}, {"poll_seconds": True},
+        ):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                plugin.Settings.load(config)
+
+    def test_fixed_source_contract(self):
+        moviepilot = REFERENCES / "MoviePilot"
+        if not moviepilot.is_dir():
+            self.skipTest("缺少本地 MoviePilot 参考源码")
+        checks = {
+            "sdk/plugin/base.py": {"_PluginBase", "get_data_path", "get_api", "get_form"},
+            "sdk/events.py": {"eventmanager", "DownloadAddedContractData", "TransferResultContractData"},
+            "sdk/queries.py": {"list_download_history", "list_transfer_history", "QueryPageRequest"},
+            "sdk/chain.py": {"ChainBase"},
+            "sdk/services.py": {"DownloaderHelper"},
+            "api/dependencies/auth.py": {"get_current_active_superuser_async"},
+        }
+        for file, names in checks.items():
+            source = (moviepilot / "app" / file).read_text()
+            tree = ast.parse(source)
+            found = {node.name for node in ast.walk(tree) if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.alias))}
+            self.assertTrue(names <= found, (file, names - found))
