@@ -2,7 +2,7 @@
 
 面向 MoviePilot V3 的独立 Python 插件，计划复用 MoviePilot 的订阅、搜索与整理能力、qBittorrent 的下载任务信息，以及 P115StrmHelper 的上传与 STRM 功能。插件类名为 `PT115Orchestrator`，计划目录为 `plugins.v3/pt115orchestrator`，历史数据使用独立 SQLite。
 
-Phase 01 源码分析与架构设计已提交，当前正在开发 **V0.1.0**。首版将只读观察下载、整理和 115 上传结果，并提供统计数据页。后续版本依次实现云端与 STRM 校验、清理模拟与人工确认、批量订阅与预算调度。自动下载和自动删除默认关闭。
+Phase 01 源码分析与架构设计已提交，当前 **V0.1.0 本地候选版本**已提供下载、整理和 115 上传结果的只读观察及管理员统计页。正式联调和部署状态见测试报告。后续版本依次实现云端与 STRM 校验、清理模拟与人工确认、批量订阅与预算调度。自动下载和自动删除默认关闭。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -21,3 +21,5 @@ Phase 01 源码分析与架构设计已提交，当前正在开发 **V0.1.0**。
 ## 本地验证
 
 在仓库根执行 `python3 -B -m unittest discover -s tests -v`。离线测试使用临时 SQLite 和脱敏替身，不启动 MoviePilot。若修改 Vue 页面，在 `plugins.v3/pt115orchestrator` 使用 `npm ci` 和 `npm run build` 重新生成随插件打包的 `dist/assets`。
+
+固定宿主需准备 Python 3.14 及参考 MoviePilot 锁文件的运行依赖。使用该解释器运行 `tests/check_host_contract.py` 可验证真实宿主 SDK 和路由合同。另需 Playwright Chromium 与 Vue 构建依赖才能运行 `tests/check_browser.py`。两项测试均使用合成数据。

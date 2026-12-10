@@ -6,7 +6,7 @@ from threading import Event, Thread
 from time import monotonic, time
 
 from .config import Settings
-from .moviepilot import backfill, record
+from .moviepilot import backfill, record, scoped
 from .qb import poll as poll_qb
 from .store import Store
 from .upload import scan
@@ -52,7 +52,8 @@ class Collector:
                         pending = self.queue.get(timeout=0.25)
                     key, row = pending
                     with self.store.write() as db:
-                        record(db, key, row, "event")
+                        if scoped(db, row, self.settings):
+                            record(db, key, row, "event")
                     pending = None
                 except Empty:
                     pass
@@ -63,16 +64,33 @@ class Collector:
                 if monotonic() >= next_poll and not self.stopping.is_set():
                     self._poll()
                     next_poll = monotonic() + self.settings.poll_seconds
+            self._flush(pending)
         finally:
             self.store.stop()
+
+    def _flush(self, pending: tuple[str, dict] | None) -> None:
+        events = [pending] if pending is not None else []
+        while True:
+            try:
+                events.append(self.queue.get_nowait())
+            except Empty:
+                break
+        if not events:
+            return
+        try:
+            with self.store.write() as db:
+                for key, row in events:
+                    if scoped(db, row, self.settings):
+                        record(db, key, row, "event")
+        except (OSError, sqlite3.Error):
+            self._gap("mp_events", "stop_flush_failed", now_ms())
 
     def _poll(self) -> None:
         now = now_ms()
         self.health = "observing"
         for kind in ("download", "transfer") if self.settings.downloaders else ():
             try:
-                backfill(self.store, kind, self.settings.downloaders, self.settings.history_days,
-                         now, self.stopping)
+                backfill(self.store, kind, self.settings, now, self.stopping)
             except Exception:
                 self.health = "source_unavailable"
                 self._gap(f"mp_{kind}_history", "read_failed", now)

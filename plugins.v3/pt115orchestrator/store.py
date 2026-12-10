@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from tempfile import NamedTemporaryFile
 
 
 SCHEMA_V1 = (
@@ -199,6 +200,9 @@ class Store:
             db_fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             os.close(db_fd)
             with closing(self._connect()) as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if 0 < version < len(MIGRATIONS):
+                    self._backup(db, version)
                 self._migrate(db)
                 if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                     raise StoreError("插件数据库所在卷未能启用 WAL")
@@ -222,6 +226,19 @@ class Store:
             db.close()
             raise
         return db
+
+    def _backup(self, source: sqlite3.Connection, version: int) -> None:
+        target = self.path.with_name(f"{self.path.stem}.pre-v{version}.sqlite3")
+        with NamedTemporaryFile(dir=self.path.parent, prefix=".pt115-backup-", delete=False) as file:
+            staging = Path(file.name)
+        try:
+            with closing(sqlite3.connect(staging)) as copied:
+                source.backup(copied)
+                if copied.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise StoreError("迁移前备份未通过完整性检查")
+            staging.replace(target)
+        finally:
+            staging.unlink(missing_ok=True)
 
     @staticmethod
     def _migrate(db: sqlite3.Connection) -> None:

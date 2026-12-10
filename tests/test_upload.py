@@ -72,6 +72,19 @@ class UploadTests(unittest.TestCase):
             self.assertEqual({row[0] for row in db.execute("SELECT reason FROM source_gaps")},
                              {"log_truncated_or_replaced", "invalid_log_encoding", "log_line_too_long"})
 
+    def test_copytruncate_skips_proven_prefix_and_recovers_tail(self):
+        def line(name):
+            return (stamp + f"【目录上传】/source/{name} 上传网盘失败\n").encode()
+        self.log.write_bytes(line("old.mkv"))
+        self.scan()
+        self.log.with_suffix(".log.1").write_bytes(self.log.read_bytes() + line("old-tail.mkv"))
+        self.log.write_bytes(line("new.mkv"))
+        self.scan()
+        self.scan()
+        with self.store.read() as db:
+            names = [row[0] for row in db.execute("SELECT src FROM upload_events ORDER BY id")]
+            self.assertEqual(names, ["/source/old.mkv", "/source/old-tail.mkv", "/source/new.mkv"])
+
     def test_mode_needs_unambiguous_scoped_paths(self):
         observe = plugin.collector.poll_qb.__globals__["observe"]
         File = plugin.collector.poll_qb.__globals__["TorrentFile"]

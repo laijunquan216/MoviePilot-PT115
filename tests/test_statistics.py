@@ -53,6 +53,7 @@ class StatisticsTests(unittest.TestCase):
             result = stats.overview(db, filt, 2, 1)
             self.assertEqual(result["total"], 2)
             self.assertEqual([row["id"] for row in result["items"]], [1])
+            self.assertEqual(result["items"][0]["upload_summary"], "PARTIAL")
             self.assertEqual(result["summary"]["upload_rate"], {"numerator": 2, "denominator": 2})
             self.assertEqual(result["summary"]["instant_rate"]["denominator"], 0)
             self.assertEqual(result["summary"]["resource_count"], 1)

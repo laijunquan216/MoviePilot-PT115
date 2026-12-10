@@ -71,7 +71,7 @@ class MoviePilotTests(unittest.TestCase):
                 {"id": 19, "downloader": "demo", "src": "/mock/in.mkv", "status": True},
                 {"id": 20, "downloader": "other", "src": "/mock/other.mkv"},
             ], has_next=page["page"] == 1)
-        mp.backfill(self.store, "transfer", ("demo",), 7, 200, Event(), query)
+        mp.backfill(self.store, "transfer", plugin.Settings(downloaders=("demo",)), 200, Event(), query)
         self.assertEqual(requests, [1, 2])
         with self.store.read() as db:
             row, = db.execute("SELECT * FROM mp_observations").fetchall()

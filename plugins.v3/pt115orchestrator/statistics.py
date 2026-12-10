@@ -130,6 +130,8 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
             (*params, page_size, (page - 1) * page_size),
         )
     ]
+    for item in items:
+        item["upload_summary"] = _task_upload(db, item["id"], item["revision"])
     total = db.execute(cte + " SELECT count(*) FROM filtered", params).fetchone()[0]
     resource_count = db.execute(cte + """
         SELECT count(*) FROM (
@@ -219,6 +221,25 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
                 """)],
         },
     }
+
+
+def _task_upload(db: sqlite3.Connection, task_id: int, revision: int) -> str:
+    rows = db.execute(
+        f"SELECT selected, upload_result FROM ({FILES}) WHERE task_id=? AND revision=?",
+        (task_id, revision),
+    ).fetchall()
+    required = [row["upload_result"] for row in rows if row["selected"] == 1]
+    if not required or any(row["selected"] is None for row in rows):
+        return "UNKNOWN"
+    if all(result == "SUCCESS" for result in required):
+        return "ALL_OBSERVED_SUCCESS"
+    if "FAILED" in required:
+        return "FAILED"
+    if "SUCCESS" in required:
+        return "PARTIAL"
+    if all(result == "PENDING" for result in required):
+        return "PENDING"
+    return "UNKNOWN"
 
 
 def file_page(db: sqlite3.Connection, task_id: int, page: int, page_size: int) -> dict | None:

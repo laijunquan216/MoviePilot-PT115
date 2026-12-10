@@ -30,6 +30,10 @@ const downloadStates = {
   DOWNLOADING: '下载中', PAUSED: '暂停', COMPLETE: '全种完成', SELECTION_COMPLETE: '选集完成',
   UNKNOWN: '未知', ERROR: '错误', MISSING: '任务缺失',
 }
+const taskUploads = {
+  PENDING: '待上传', PARTIAL: '部分成功', FAILED: '有文件失败',
+  ALL_OBSERVED_SUCCESS: '保留文件均观察成功', UNKNOWN: '未知',
+}
 const collectionStates = {
   disabled: '已停用', configured: '已启用', invalid_config: '配置无效',
   storage_unavailable: '数据库不可用', stopping: '采集正在退出',
@@ -76,7 +80,11 @@ async function load() {
 }
 async function loadDetail() {
   detailRequest?.abort()
-  if (selected.value == null) return
+  if (selected.value == null) {
+    detailRequest = null
+    detailLoading.value = false
+    return
+  }
   const controller = new AbortController()
   detailRequest = controller
   detailLoading.value = true
@@ -94,8 +102,13 @@ async function loadDetail() {
 }
 function select(id) {
   detail.value = null
+  const alreadyOnFirstPage = detailPage.value === 1
   detailPage.value = 1
-  selected.value = id
+  if (id === selected.value && id !== null && alreadyOnFirstPage) {
+    loadDetail()
+  } else {
+    selected.value = id
+  }
 }
 function apply() {
   select(null)
@@ -122,7 +135,7 @@ onBeforeUnmount(() => {
     <form class="filters" @submit.prevent="apply">
       <label>影视名称或资源 ID<input v-model.trim="draft.resource" maxlength="256"></label>
       <label>站点名称<input v-model.trim="draft.site" maxlength="256"></label>
-      <label>上传结果<select v-model="draft.result"><option value="">全部</option>
+      <label>上传结果<select v-model="draft.result" aria-label="上传结果"><option value="">全部</option>
         <option v-for="(label, value) in states" :key="value" :value="value">{{ label }}</option>
       </select></label>
       <label>起始日期<input v-model="draft.from_day" type="date"></label>
@@ -150,6 +163,9 @@ onBeforeUnmount(() => {
           <span>{{ summary.upload[key] || 0 }}</span>
         </div>
       </section>
+      <p v-if="summary && uploadCount" class="muted">
+        <span v-for="(label, value) in modes" :key="value">{{ label }} {{ summary.upload_modes[value] || 0 }}　</span>
+      </p>
       <p class="muted">
         待 qB 观察 {{ summary.pending_qb }} 个任务 · 未归属上传结果 {{ overview.coverage.unassigned_upload_events }} 条 ·
         覆盖缺口 {{ overview.coverage.open_gaps }} 项 · 容量未知的计量区间 {{ summary.unknown_size_intervals }} 个
@@ -162,11 +178,11 @@ onBeforeUnmount(() => {
       <div v-else class="table-wrap">
         <table>
           <caption>下载任务</caption>
-          <thead><tr><th>任务</th><th>下载器 / 站点</th><th>状态</th><th>全种 / 选中 / 完成</th><th>文件</th></tr></thead>
+          <thead><tr><th>任务</th><th>下载器 / 站点</th><th>下载 / 上传</th><th>全种 / 选中 / 完成</th><th>文件</th></tr></thead>
           <tbody><tr v-for="task in overview.items" :key="task.id">
             <td>{{ task.title || task.info_hash }}<small>代次 {{ task.generation }}</small></td>
             <td>{{ task.downloader }} / {{ task.site_name || '未知' }}</td>
-            <td>{{ downloadStates[task.status] || task.status }}</td>
+            <td>{{ downloadStates[task.status] || task.status }} / {{ taskUploads[task.upload_summary] }}</td>
             <td>{{ showBytes(task.total_bytes) }} / {{ showBytes(task.selected_bytes) }} / {{ showBytes(task.completed_bytes) }}</td>
             <td><button type="button" @click="select(task.id)">查看</button></td>
           </tr></tbody>

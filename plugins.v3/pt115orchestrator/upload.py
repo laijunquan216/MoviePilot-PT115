@@ -20,6 +20,7 @@ MAX_LINE = 16_384
 MAX_BATCH = 262_144
 MAX_ROTATIONS = 20
 ANCHOR = 128
+MAX_PROVABLE_PREFIX = 8 * 1024 * 1024
 TIMEOUT = 6 * 3_600_000
 PREFIX = re.compile(r"^【\w+】(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:[,\.]\d+)?) \[([\w-]{1,128})\] - ")
 DIRECTORY = (
@@ -200,25 +201,47 @@ def _anchor(fd: int, offset: int) -> str:
     return hashlib.sha256(os.pread(fd, length, offset - length)).hexdigest()
 
 
+def _identity(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _fingerprint(fd: int, end: int) -> str | None:
+    if end > MAX_PROVABLE_PREFIX:
+        return None
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < end:
+        content = os.pread(fd, min(MAX_BATCH, end - offset), offset)
+        if not content:
+            return None
+        digest.update(content)
+        offset += len(content)
+    return digest.hexdigest()
+
+
 def _scan_file(store: Store, folder: int, name: str, source: str, cfg: Settings, now: int,
-               stopping: Event) -> bool:
+               stopping: Event, copy: dict | None = None) -> bool:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(name, flags, dir_fd=folder), "rb") as file:
         fd = file.fileno()
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise OSError("日志来源必须为常规文件")
-        identity = f"{info.st_dev}:{info.st_ino}"
-        key = f"{source}:{identity}"
+        key = f"{source}:{_identity(info)}"
         with store.read() as db:
             row = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key,)).fetchone()
         cursor = json.loads(row[0]) if row else {"offset": 0, "generation": 1, "discard": False}
+        if (row is None and copy and copy.get("digest")
+                and copy["digest"] == _fingerprint(fd, copy["offset"])):
+            cursor = dict(copy)
         offset = cursor["offset"]
         truncated = offset > info.st_size or (offset and cursor["anchor"] != _anchor(fd, offset))
         if truncated:
             cursor = {"offset": 0, "generation": cursor["generation"] + 1, "discard": False}
             offset = 0
-        stream = f"{key}:{cursor['generation']}"
+        stream = cursor.get("stream") or f"{key}:{cursor['generation']}"
+        cursor["stream"] = stream
+        initial_anchor = _anchor(fd, offset)
         file.seek(offset)
         records = []
         problems = set()
@@ -246,7 +269,9 @@ def _scan_file(store: Store, folder: int, name: str, source: str, cfg: Settings,
                 records.append((start, file.tell(), event))
         boundary = cursor["offset"]
         cursor["anchor"] = _anchor(fd, boundary)
-        if os.fstat(fd).st_size < boundary:
+        if boundary != offset or "digest" not in cursor:
+            cursor["digest"] = _fingerprint(fd, boundary)
+        if os.fstat(fd).st_size < boundary or _anchor(fd, offset) != initial_anchor:
             with store.write() as db:
                 Store.gap(db, source, "log_changed_during_read", now)
             return True
@@ -263,6 +288,32 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
     source = f"115:{location}"
     with _directory(location.parent) as folder:
         names = os.listdir(folder)
+        active = os.stat(location.name, dir_fd=folder, follow_symlinks=False)
+        identity = _identity(active)
+        with store.read() as db:
+            prior = db.execute("SELECT cursor FROM source_streams WHERE name=?", (source,)).fetchone()
+            active_cursor = db.execute("SELECT cursor FROM source_streams WHERE name=?",
+                                       (f"{source}:{identity}",)).fetchone()
+        if prior and prior[0] != identity:
+            visible = False
+            for name in names:
+                if not re.fullmatch(re.escape(location.name) + r"\.[1-9][0-9]{0,2}", name):
+                    continue
+                try:
+                    visible |= _identity(os.stat(name, dir_fd=folder, follow_symlinks=False)) == prior[0]
+                except FileNotFoundError:
+                    pass
+            if not visible:
+                with store.write() as db:
+                    Store.gap(db, source, "previous_rotation_unavailable", now)
+        copy = None
+        if prior and prior[0] == identity and active_cursor:
+            previous = json.loads(active_cursor[0])
+            with os.fdopen(os.open(location.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                   dir_fd=folder), "rb") as current:
+                if previous["offset"] and (active.st_size < previous["offset"]
+                        or previous["anchor"] != _anchor(current.fileno(), previous["offset"])):
+                    copy = previous
         rotations = re.compile(re.escape(location.name) + r"\.([1-9][0-9]{0,2})$")
         numbered = sorted(
             ((int(match[1]), name) for name in names if (match := rotations.fullmatch(name))),
@@ -273,9 +324,12 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
                 Store.gap(db, source, "rotation_limit", now)
         ordered = [name for _, name in numbered[-MAX_ROTATIONS:]] + [location.name]
         for name in ordered:
-            if stopping.is_set() or _scan_file(store, folder, name, source, cfg, now, stopping):
+            candidate = copy if name == f"{location.name}.1" else None
+            if stopping.is_set() or _scan_file(store, folder, name, source, cfg, now, stopping, candidate):
                 return
     with store.write() as db:
+        Store.cursor(db, source, identity, now)
+        _reconcile(db, source, cfg, now)
         db.execute(
             "UPDATE upload_attempts SET result='TIMED_OUT' WHERE source=? AND result='UPLOADING' AND started_at<?",
             (source, now - TIMEOUT),
@@ -284,3 +338,31 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
             "UPDATE source_gaps SET resolved_at=? WHERE source=? AND reason='read_failed' AND resolved_at IS NULL",
             (now, source),
         )
+
+
+def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> None:
+    # 已先读到日志、后收到整理历史时重试路径关联。没有同一文件版本的时间证据则保留未知。
+    key = f"{source}:reconcile"
+    cursor = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key,)).fetchone()
+    last_id = int(cursor[0]) if cursor else 0
+    events = db.execute(
+        """
+        SELECT id, src, occurred_at FROM upload_events
+        WHERE id>? AND source=? AND task_id IS NULL AND src IS NOT NULL AND occurred_at IS NOT NULL
+          AND kind IN ('success','failure','begin','metadata','metadata_failure','delete_intent')
+        ORDER BY id LIMIT 128
+        """, (last_id, source),
+    ).fetchall()
+    for event_id, origin, occurred_at in events:
+        file = _find_file(db, cfg, origin, occurred_at)
+        if file is None:
+            continue
+        db.execute("UPDATE upload_events SET task_id=?, file_key=?, revision=? WHERE id=?",
+                   (*file, event_id))
+        db.execute(
+            """
+            UPDATE upload_attempts SET task_id=?, file_key=?, revision=?
+            WHERE result_event_id=? OR (result_event_id IS NULL AND start_event_id=?)
+            """, (*file, event_id, event_id),
+        )
+    Store.cursor(db, key, str(events[-1][0]) if len(events) == 128 else "0", now)

@@ -50,6 +50,18 @@ class StoreTests(unittest.TestCase):
         with self.store.read() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM evidence").fetchone()[0], 1)
 
+    def test_sqlite_full_leaves_no_committed_cursor(self):
+        with self.assertRaises(sqlite3.OperationalError) as error:
+            with self.store.write() as db:
+                pages = db.execute("PRAGMA page_count").fetchone()[0]
+                db.execute(f"PRAGMA max_page_count={pages}")
+                Store.cursor(db, "fixture", "after-event", 1)
+                Store.evidence(db, "fixture", "oversize", 1, {"data": "x" * 100000})
+        self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+        with self.store.read() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM source_streams").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM evidence").fetchone()[0], 0)
+
     def test_writer_ownership(self):
         other = Store(self.path)
         self.addCleanup(other.stop)
@@ -60,6 +72,23 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(StoreError):
             with self.store.write():
                 pass
+
+    def test_upgrade_preserves_evidence_and_creates_verified_backup(self):
+        old = Store(self.path.with_name("older.sqlite3"))
+        self.addCleanup(old.stop)
+        with patch.object(store_module, "MIGRATIONS", store_module.MIGRATIONS[:1]):
+            old.start()
+            with old.write() as db:
+                Store.evidence(db, "fixture", "legacy", 1, {"ok": True})
+            old.stop()
+        old.start()
+        with old.read() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], len(store_module.MIGRATIONS))
+            self.assertEqual(db.execute("SELECT event_key FROM evidence").fetchone()[0], "legacy")
+        backup = Store(old.path.with_name("older.pre-v1.sqlite3"))
+        with backup.read() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT event_key FROM evidence").fetchone()[0], "legacy")
 
     def test_migration_rollback_and_newer_database(self):
         self.store.stop()

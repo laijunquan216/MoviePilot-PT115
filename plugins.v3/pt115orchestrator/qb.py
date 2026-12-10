@@ -3,10 +3,12 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import PurePosixPath
 import sqlite3
 from threading import Event
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.sdk.services import DownloaderHelper
 from qbittorrentapi import Client
@@ -45,12 +47,24 @@ class QbReader:
         host = settings.get("host")
         if not isinstance(host, str) or not host.strip():
             raise ValueError("qBittorrent 实例缺少地址")
+        host = host.strip()
+        parsed = urlsplit(host if "://" in host else f"http://{host}")
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
+            raise ValueError("qBittorrent 地址格式无效")
         api_key = settings.get("apikey")
+        inherited_credentials = (
+            (api_key, ("QBITTORRENTAPI_API_KEY",)),
+            (settings.get("username"), ("QBITTORRENTAPI_USERNAME", "PYTHON_QBITTORRENTAPI_USERNAME")),
+            (settings.get("password"), ("QBITTORRENTAPI_PASSWORD", "PYTHON_QBITTORRENTAPI_PASSWORD")),
+        )
+        if any(not value and any(os.environ.get(key) for key in names)
+               for value, names in inherited_credentials):
+            raise ValueError("qBittorrent 客户端存在非实例配置的凭据")
         self.client = Client(
-            host=host, port=settings.get("port"), username=settings.get("username"),
-            password=settings.get("password"),
-            EXTRA_HEADERS={"Authorization": f"Bearer {api_key}"} if api_key else None,
-            REQUESTS_ARGS={"timeout": (2, 4), "allow_redirects": False},
+            host=parsed.geturl(), port=settings.get("port"), username=settings.get("username"),
+            password=settings.get("password"), api_key=api_key,
+            REQUESTS_ARGS={"timeout": (2, 4), "allow_redirects": False, "verify": True},
             HTTPADAPTER_ARGS={"max_retries": 0}, FORCE_SCHEME_FROM_HOST=True,
         )
 
@@ -206,6 +220,23 @@ def observe(db: sqlite3.Connection, downloader: str, info_hash: str, raw: Any,
     prior = db.execute("SELECT * FROM download_samples WHERE task_id=? ORDER BY id DESC LIMIT 1",
                        (task_id,)).fetchone()
     revision = (prior["revision"] + (manifest != prior["manifest"])) if prior else 1
+    unchanged = (
+        prior is not None and previous["missing_count"] == 0
+        and (prior["manifest"], prior["status"], prior["total_bytes"], prior["selected_bytes"],
+             prior["completed_bytes"], prior["downloaded_bytes"])
+        == (manifest, status, total, selected, completed, downloaded)
+    )
+    if files:
+        db.executemany(
+            """
+            INSERT INTO task_files(task_id, file_key, revision, name, full_path, size, selected, complete)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id, file_key, revision) DO UPDATE SET complete=excluded.complete
+            WHERE task_files.complete IS NOT excluded.complete
+            """, [(task_id, f.key, revision, f.name, f.full_path, f.size, f.selected, f.complete) for f in files],
+        )
+    if unchanged:
+        return
     sample_id = db.execute(
         """
         INSERT INTO download_samples(task_id, observed_at, revision, manifest, status, total_bytes,
@@ -213,20 +244,12 @@ def observe(db: sqlite3.Connection, downloader: str, info_hash: str, raw: Any,
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
         """, (task_id, now, revision, manifest, status, total, selected, completed, downloaded),
     ).fetchone()[0]
-    if files:
-        db.executemany(
-            """
-            INSERT INTO task_files(task_id, file_key, revision, name, full_path, size, selected, complete)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(task_id, file_key, revision) DO UPDATE SET complete=excluded.complete
-            """, [(task_id, f.key, revision, f.name, f.full_path, f.size, f.selected, f.complete) for f in files],
-        )
     baseline = prior is None
     counted = completed if baseline else None
     if prior and completed is not None and prior["completed_bytes"] is not None:
         counted = max(0, completed - prior["completed_bytes"])
     site, multiplier = _submission(db, downloader, info_hash, added,
-                                   prior["observed_at"] if prior else now, now)
+                                   previous["last_seen"] if previous is not None else now, now)
     counter_ok = (prior is not None and counted is not None and prior["downloaded_bytes"] is not None
                   and downloaded is not None and downloaded - prior["downloaded_bytes"] == counted)
     attributable = (
@@ -253,16 +276,14 @@ def poll(store: Store, downloader: str, settings: Settings, now: int, stopping: 
     source = f"qb:{downloader}"
     with store.read() as db:
         cursor = db.execute("SELECT cursor FROM source_streams WHERE name=?", (source,)).fetchone()
-        hashes = [row[0] for row in db.execute(
-            """
+        selection = """
             SELECT DISTINCT info_hash FROM mp_observations
             WHERE kind='download' AND downloader=? AND info_hash>? ORDER BY info_hash LIMIT ?
-            """, (downloader, cursor[0] if cursor else "", MAX_TASKS),
-        )]
+        """
+        hashes = [row[0] for row in db.execute(selection, (downloader, cursor[0] if cursor else "", MAX_TASKS))]
+        if not hashes and cursor and cursor[0]:
+            hashes = [row[0] for row in db.execute(selection, (downloader, "", MAX_TASKS))]
     if not hashes:
-        if cursor and cursor[0]:
-            with store.write() as db:
-                Store.cursor(db, source, "", now)
         return
     if stopping.is_set():
         return
@@ -287,11 +308,14 @@ def poll(store: Store, downloader: str, settings: Settings, now: int, stopping: 
             return
         with store.write() as db:
             observe(db, downloader, info_hash, raw, files, now)
+            file_source = f"{source}:{info_hash}"
             if raw is not None and files is None:
-                Store.gap(db, source, "file_manifest_unavailable", now)
-            if files is not None:
-                db.execute(
-                    "UPDATE source_gaps SET resolved_at=? WHERE source=? AND reason='read_failed' AND resolved_at IS NULL",
-                    (now, source),
-                )
+                Store.gap(db, file_source, "file_manifest_unavailable", now)
+            elif files is not None:
+                db.execute("UPDATE source_gaps SET resolved_at=? WHERE source=? AND resolved_at IS NULL",
+                           (now, file_source))
+            db.execute(
+                "UPDATE source_gaps SET resolved_at=? WHERE source=? AND reason='read_failed' AND resolved_at IS NULL",
+                (now, source),
+            )
             Store.cursor(db, source, info_hash, now)

@@ -13,6 +13,7 @@ from app.api.dependencies.auth import get_current_active_superuser_async
 from app.schemas.types import EventType
 from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
+from app.sdk.security import oauth2_scheme_manual_error
 
 from .collector import Collector, now_ms
 from .config import FORM_FIELDS, Settings
@@ -24,6 +25,12 @@ from .store import Store, StoreError
 Page = Annotated[int, Query(ge=1, le=100000)]
 PageSize = Annotated[int, Query(ge=1, le=100)]
 Search = Annotated[str, Query(max_length=256)]
+
+
+def require_bearer(token: Annotated[str | None, Depends(oauth2_scheme_manual_error)]) -> None:
+    # 宿主的 bear 路由也兼容实例级 API Key。观察数据要求管理员登录会话。
+    if not token:
+        raise HTTPException(401, "需要管理员登录", headers={"WWW-Authenticate": "Bearer"})
 
 
 class PT115Orchestrator(_PluginBase):
@@ -138,7 +145,7 @@ class PT115Orchestrator(_PluginBase):
             "endpoint": endpoint,
             "methods": ["GET"],
             "auth": "bear",
-            "dependencies": [Depends(get_current_active_superuser_async)],
+            "dependencies": [Depends(require_bearer), Depends(get_current_active_superuser_async)],
             "summary": summary,
         } for path, endpoint, summary in (
             ("/status", self.read_status, "PT115 观察状态"),

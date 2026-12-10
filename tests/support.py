@@ -17,7 +17,7 @@ def load_plugin():
 
     modules = {}
     for name in ("app", "app.api", "app.api.dependencies", "app.api.dependencies.auth",
-                 "app.sdk", "app.sdk.plugin", "app.sdk.events", "app.sdk.queries", "app.sdk.services",
+                 "app.sdk", "app.sdk.plugin", "app.sdk.events", "app.sdk.queries", "app.sdk.services", "app.sdk.security",
                  "app.schemas", "app.schemas.types", "fastapi", "qbittorrentapi"):
         modules[name] = ModuleType(name)
     modules["app.api.dependencies.auth"].get_current_active_superuser_async = admin_dependency
@@ -28,6 +28,7 @@ def load_plugin():
     def deny_client(**kwargs):
         raise AssertionError("离线测试禁止创建真实下载器客户端")
     modules["qbittorrentapi"].Client = deny_client
+    modules["app.sdk.security"].oauth2_scheme_manual_error = lambda: None
     modules["app.sdk"].queries = modules["app.sdk.queries"]
     modules["app.sdk.queries"].list_download_history = lambda **kwargs: SimpleNamespace(items=[], has_next=False)
     modules["app.sdk.queries"].list_transfer_history = lambda **kwargs: SimpleNamespace(items=[], has_next=False)
@@ -37,7 +38,7 @@ def load_plugin():
     modules["app.sdk.events"].eventmanager = SimpleNamespace(register=lambda event: lambda fn: fn)
     modules["fastapi"].Query = lambda **kwargs: SimpleNamespace(**kwargs)
     class HTTPException(Exception):
-        def __init__(self, status_code, detail):
+        def __init__(self, status_code, detail, headers=None):
             super().__init__(detail)
             self.status_code = status_code
     modules["fastapi"].HTTPException = HTTPException

@@ -42,7 +42,9 @@ class Settings:
 
     @classmethod
     def load(cls, raw: dict[str, Any] | None) -> "Settings":
-        raw = raw or {}
+        raw = {} if raw is None else raw
+        if not isinstance(raw, dict):
+            raise ValueError("插件配置必须是结构化对象")
         enabled = raw.get("enabled", False)
         if type(enabled) is not bool:
             raise ValueError("观察开关必须是布尔值")

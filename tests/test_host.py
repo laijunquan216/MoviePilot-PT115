@@ -25,7 +25,8 @@ class HostContractTests(unittest.TestCase):
             self.assertEqual(route["methods"], ["GET"])
             self.assertEqual(route["auth"], "bear")
             self.assertFalse(route.get("allow_anonymous", False))
-            self.assertIs(route["dependencies"][0].dependency, admin_dependency)
+            self.assertIs(route["dependencies"][0].dependency, plugin.require_bearer)
+            self.assertIs(route["dependencies"][1].dependency, admin_dependency)
         self.assertEqual(asyncio.run(routes["/status"]["endpoint"]())["status"], "disabled")
 
     def test_config_reload_and_fail_closed(self):

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from enum import Enum
 import hashlib
 import re
 import sqlite3
@@ -10,7 +11,7 @@ from typing import Any
 
 from app.sdk import queries
 
-from .config import absolute_path
+from .config import Settings, absolute_path
 from .store import Store
 
 
@@ -34,6 +35,8 @@ def field(model: Any, name: str) -> Any:
 
 
 def text(value: object, limit: int = 1024) -> str | None:
+    if isinstance(value, Enum):
+        value = value.value
     if isinstance(value, str) and 0 < len(value) <= limit and value.strip():
         if not any(ord(c) < 32 for c in value) and not SENSITIVE.search(value):
             return value
@@ -42,6 +45,12 @@ def text(value: object, limit: int = 1024) -> str | None:
 
 def number(value: object, *, minimum: int = 0) -> int | None:
     return value if type(value) is int and minimum <= value <= 2**63 - 1 else None
+
+
+def size_bytes(value: object) -> int | None:
+    if type(value) is float and 0 <= value < 2**53 and value.is_integer():
+        return int(value)
+    return number(value)
 
 
 def normalized_hash(value: object) -> str | None:
@@ -72,13 +81,14 @@ def media(model: Any) -> dict[str, Any]:
     identity = field(model, "media_id")
     if not identity and source == "themoviedb":
         identity = field(model, "tmdb_id")
+    identity = str(identity) if number(identity, minimum=1) else text(identity, 100)
     year = field(model, "year")
     return {
         "title": text(field(model, "title"), 300),
         "media_type": text(field(model, "type"), 50),
         "year": str(year) if number(year) is not None else text(year, 20),
         "media_source": source,
-        "media_id": str(identity) if number(identity, minimum=1) else text(identity, 100),
+        "media_id": identity if source and identity != "0" else None,
     }
 
 
@@ -86,7 +96,7 @@ def project_event(kind: str, event: Any, now: int,
                   downloaders: tuple[str, ...]) -> tuple[str, dict[str, Any]] | None:
     data = field(event, "event_data")
     downloader = text(field(data, "downloader"), 200)
-    if downloader not in downloaders:
+    if not downloaders or (downloader not in downloaders and (downloader is not None or kind == "download")):
         return None
     key = field(data, "idempotency_key")
     key = key if isinstance(key, str) and 0 < len(key) <= 256 else field(event, "event_id")
@@ -112,7 +122,7 @@ def project_event(kind: str, event: Any, now: int,
             "site_id": number(field(torrent, "site"), minimum=1),
             "site_name": text(field(torrent, "site_name"), 256),
             "torrent_name": text(field(torrent, "title")),
-            "search_size": number(field(torrent, "size")),
+            "search_size": size_bytes(field(torrent, "size")),
             "multiplier_ppm": multiplier,
             "promotion_expires": milliseconds(field(torrent, "freedate")),
         }
@@ -126,6 +136,8 @@ def project_event(kind: str, event: Any, now: int,
             "success": kind == "transfer_complete",
         }
         kind = "transfer"
+    if downloader is None and not body.get("src"):
+        return None
     return event_key, {"kind": kind, "observed_at": now, **body}
 
 
@@ -150,6 +162,32 @@ def project_history(kind: str, row: Any, now: int) -> dict[str, Any] | None:
     }
 
 
+def scoped(db: sqlite3.Connection, row: dict, settings: Settings) -> bool:
+    downloader = row.get("downloader")
+    if downloader:
+        return downloader in settings.downloaders
+    if row["kind"] != "transfer" or not row.get("src"):
+        return False
+    source_path = row["src"]
+    mapped = str(settings.map_path(absolute_path(source_path)))
+    candidates = db.execute(
+        """
+        SELECT DISTINCT t.downloader,t.info_hash FROM task_files f
+        JOIN torrent_tasks t ON t.id=f.task_id
+        WHERE f.full_path IN (?,?) AND t.status<>'MISSING' AND f.selected=1
+          AND f.revision=(SELECT revision FROM download_samples WHERE task_id=t.id ORDER BY id DESC LIMIT 1)
+        LIMIT 2
+        """, (source_path, mapped),
+    ).fetchall()
+    if len(candidates) != 1 or candidates[0]["downloader"] not in settings.downloaders:
+        return False
+    candidate = candidates[0]["info_hash"]
+    if row.get("info_hash") not in (None, candidate):
+        return False
+    row.update(downloader=candidates[0]["downloader"], info_hash=candidate)
+    return True
+
+
 def record(db: sqlite3.Connection, event_key: str, row: dict, origin: str) -> None:
     kind = row["kind"]
     now = row["observed_at"]
@@ -165,23 +203,27 @@ def record(db: sqlite3.Connection, event_key: str, row: dict, origin: str) -> No
             "search_size", "multiplier_ppm", "promotion_expires", "src", "dest", "success",
         )},
     }
-    updates = ", ".join(
-        f"{col}=COALESCE(excluded.{col}, mp_observations.{col})"
-        for col in columns if col not in {"kind", "record_key", "first_observed"}
-    )
+    updates = []
+    for col in columns:
+        if col in {"kind", "record_key", "first_observed"}:
+            continue
+        incoming, saved = f"excluded.{col}", f"mp_observations.{col}"
+        if origin == "event":
+            incoming, saved = saved, incoming
+        updates.append(f"{col}=COALESCE({incoming}, {saved})")
     fields = ", ".join(columns)
     placeholders = ", ".join(f":{col}" for col in columns)
     db.execute(
         f"INSERT INTO mp_observations ({fields}) VALUES ({placeholders}) "
-        f"ON CONFLICT(kind, record_key) DO UPDATE SET {updates}", columns,
+        f"ON CONFLICT(kind, record_key) DO UPDATE SET {', '.join(updates)}", columns,
     )
 
 
-def backfill(store: Store, kind: str, downloaders: tuple[str, ...], days: int,
+def backfill(store: Store, kind: str, settings: Settings,
              now: int, stopping: Event, query: Callable | None = None) -> None:
     query = query if query is not None else HISTORY_SOURCES[kind]
     source = f"mp_{kind}_history"
-    cutoff = now - days * 86_400_000
+    cutoff = now - settings.history_days * 86_400_000
     exhausted = False
     for page in range(1, MAX_PAGES + 1):
         if stopping.is_set():
@@ -199,7 +241,7 @@ def backfill(store: Store, kind: str, downloaders: tuple[str, ...], days: int,
                 if occurred_at is not None and occurred_at < cutoff:
                     exhausted = True
                     continue
-                if row["downloader"] in downloaders:
+                if scoped(db, row, settings):
                     record(db, "", row, "history")
             Store.cursor(db, source, str(page), now)
         if exhausted or not response.has_next:
