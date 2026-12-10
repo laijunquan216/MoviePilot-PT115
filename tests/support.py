@@ -17,10 +17,11 @@ def load_plugin():
 
     modules = {}
     for name in ("app", "app.api", "app.api.dependencies", "app.api.dependencies.auth",
-                 "app.sdk", "app.sdk.plugin", "app.sdk.events", "app.sdk.queries", "app.sdk.services", "app.sdk.security",
+                 "app.sdk", "app.sdk.config", "app.sdk.plugin", "app.sdk.events", "app.sdk.queries", "app.sdk.services", "app.sdk.security",
                  "app.schemas", "app.schemas.types", "fastapi", "qbittorrentapi"):
         modules[name] = ModuleType(name)
     modules["app.api.dependencies.auth"].get_current_active_superuser_async = admin_dependency
+    modules["app.sdk.config"].settings = SimpleNamespace(TZ="Asia/Shanghai")
     modules["app.sdk.plugin"]._PluginBase = type(
         "PluginBase", (), {"get_data_path": lambda self: self.test_data_path}
     )

@@ -111,7 +111,20 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(summary["upload_rate"], {"numerator": 4, "denominator": 4})
         self.assertEqual(summary["video_upload_rate"], {"numerator": 3, "denominator": 3})
         self.assertEqual([(row["role"], row["upload_result"]) for row in files],
-                         [("subtitle", "SUCCESS"), ("attachment", "UNKNOWN")])
+                         [("subtitle", "SUCCESS"), ("attachment", "NOT_REQUIRED")])
+
+    def test_legacy_instant_mode_is_preserved_but_not_counted_as_confirmed(self):
+        with self.store.write() as db:
+            db.execute("UPDATE upload_attempts SET mode='INSTANT' WHERE task_id=1")
+        with self.store.read() as db:
+            rows = stats.file_page(db, 1, 1, 20)["items"]
+            main = next(row for row in rows if row["role"] == "video" and row["upload_result"] == "SUCCESS")
+            self.assertEqual(main["upload_mode"], "UNKNOWN")
+            self.assertEqual(main["upload_mode_reason"], "legacy_scope_evidence")
+            self.assertEqual(stats.overview(db, stats.Filters(), 1, 20)["summary"]["instant_rate"],
+                             {"numerator": 0, "denominator": 0})
+            self.assertEqual(db.execute("SELECT mode FROM upload_attempts WHERE task_id=1").fetchone()[0],
+                             "INSTANT")
 
     def test_api_query_validation_and_detail(self):
         instance = plugin.PT115Orchestrator()

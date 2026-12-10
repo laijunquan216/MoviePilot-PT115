@@ -6,6 +6,7 @@ SQLite，站点动态资源与用户查询端口使用测试替身。不会启�
 
 import asyncio
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from dataclasses import MISSING, fields
 import json
 import logging
@@ -16,6 +17,7 @@ import socket
 import sys
 from urllib.parse import urlsplit
 from tempfile import TemporaryDirectory
+from threading import Event as StopSignal
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -105,6 +107,129 @@ def verify_cloud_reader() -> None:
     listing.assert_called_once_with(root, recursion=False)
 
 
+def verify_history_and_events(instance, directory: Path) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.application.query import DataQueryService, configure_data_query_service, reset_data_query_service
+    from app.db.adapters.query import SqlAlchemyDataQueryAdapter
+    from app.db.models.downloadhistory import DownloadHistory
+    from app.db.models.transferhistory import TransferHistory
+    from app.plugins.pt115orchestrator.config import Settings
+    from app.plugins.pt115orchestrator.moviepilot import backfill, record
+    from app.plugins.pt115orchestrator.store import Store
+    from app.runtime.event.binding import EventHandlerBinding
+    from app.schemas.types import EventType
+    from app.sdk.events import DownloadAddedContractData, TransferResultContractData, eventmanager
+
+    engine = create_engine(f"sqlite:///{directory / 'history.sqlite3'}")
+    sessions = sessionmaker(bind=engine)
+    adapter = SqlAlchemyDataQueryAdapter(sessions)
+    configure_data_query_service(DataQueryService(subscriptions=adapter, histories=adapter, async_executor=None))
+    settings = Settings.load({"enabled": True, "downloaders": "fixture"})
+    moment = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    now = int(moment.timestamp() * 1000)
+    stamp = moment.isoformat()
+    info_hash = "b" * 40
+    source_path = "/downloads/fixture.mkv"
+    target_path = "/library/fixture.mkv"
+    store = Store(directory / "observations.sqlite3")
+    store.start()
+    try:
+        DownloadHistory.__table__.create(engine)
+        TransferHistory.__table__.create(engine)
+        with sessions.begin() as session:
+            session.add(DownloadHistory(id=11, downloader="fixture", download_hash=info_hash,
+                                        path=source_path, title="合成电影", type="电影", date=stamp))
+            session.add(TransferHistory(id=12, downloader="fixture", download_hash=info_hash,
+                                        src=source_path, dest=target_path, status=True, date=stamp))
+        backfill(store, "download", settings, now, StopSignal())
+        backfill(store, "transfer", settings, now, StopSignal())
+
+        received = []
+        collector = SimpleNamespace(settings=settings, offer=received.append)
+        owner = "pt115-contract-fixture"
+        eventmanager.register_handler_instance_resolver(
+            owner, lambda cls: EventHandlerBinding(instance, owner) if cls is type(instance) else None,
+        )
+        with patch.object(instance, "_collector", collector), patch.object(instance, "_status", "configured"):
+            try:
+                eventmanager.start()
+                eventmanager.enable_event_handler(type(instance))
+                eventmanager.send_event_strict(EventType.DownloadAdded, DownloadAddedContractData(
+                    hash=info_hash, context={}, downloader="fixture", task_action="created",
+                    idempotency_key="download.added:11:" + "b" * 32 + ":v1",
+                ))
+                eventmanager.send_event_strict(EventType.TransferComplete, TransferResultContractData(
+                    downloader="fixture", download_hash=info_hash, transfer_history_id=12,
+                ))
+                eventmanager.send_event_strict(EventType.TransferFailed, TransferResultContractData(
+                    downloader="fixture", download_hash=info_hash, transfer_history_id=13,
+                ))
+            finally:
+                eventmanager.disable_event_handler(type(instance))
+                eventmanager.unregister_handler_instance_resolver(owner)
+                eventmanager.stop()
+
+        assert [(row["history_id"], row.get("success")) for _, row in received] == [
+            (11, None), (12, True), (13, False),
+        ]
+        with store.write() as connection:
+            for key, row in received:
+                record(connection, key, row, "event")
+        with store.read() as connection:
+            results = connection.execute(
+                "SELECT history_id, src, dest, action, success FROM mp_observations ORDER BY history_id"
+            ).fetchall()
+        assert [tuple(row) for row in results] == [
+            (11, source_path, None, "created", None),
+            (12, source_path, target_path, None, 1),
+            (13, None, None, None, 0),
+        ]
+    finally:
+        store.stop()
+        engine.dispose()
+        reset_data_query_service()
+
+
+def verify_package(name: str, manifest: dict, directory: Path) -> None:
+    from app.adapters.external.plugin.client import PluginMarketTransport, PluginPackageSourceClient
+    from app.adapters.system.plugin.package import PluginPackageManager
+    from app.domain.plugin import build_plugin_release_install_plan
+    from app.runtime.config import settings
+    from app.runtime.settings import configure_runtime_setting_provider
+    from packaging.version import Version
+    from version import APP_VERSION
+
+    assert PluginPackageSourceClient.check_plugin_install_compatibility(manifest) == (True, "")
+    if Version(APP_VERSION) == Version("3.3.0"):
+        old_manifest = {**manifest, "system_version": ">=3.3.2,<4"}
+        assert not PluginPackageSourceClient.check_plugin_install_compatibility(old_manifest)[0]
+    plan, message = build_plugin_release_install_plan(
+        plugin_id=name, metadata=manifest, release_version=None, release_items=(), current_version=APP_VERSION,
+    )
+    assert plan is not None and plan.release_tag is None, message
+
+    configure_runtime_setting_provider(
+        lambda key: str(ROOT) if key == "PLUGIN_LOCAL_REPO_PATHS" else getattr(settings, key)
+    )
+    transport = PluginMarketTransport()
+    candidate = transport.get_local_plugin_candidates()[name]
+    assert candidate["version"] == manifest["version"] and candidate["system_version_compatible"]
+    source = PluginPackageSourceClient(transport=transport)
+    destination = directory / "managed-plugins"
+    destination.mkdir()
+    packages = PluginPackageManager(source=source, plugin_root=destination)
+    source_url = source.make_local_repo_url(name, ROOT, "v3")
+    success, message = packages.install_local_raw(name, repo_url=source_url)
+    assert success, message
+    relative = Path("dist/assets/remoteEntry.js")
+    installed = destination / name.lower()
+    original = ROOT / "plugins.v3" / name.lower()
+    assert (installed / "__init__.py").read_bytes() == (original / "__init__.py").read_bytes()
+    assert (installed / relative).read_bytes() == (original / relative).read_bytes()
+
+
 def run() -> None:
     sys.path.insert(0, str(REFERENCE))
     with isolated() as directory:
@@ -154,6 +279,8 @@ def run() -> None:
         from app.plugins.pt115orchestrator import qb
         verify_downloader(qb)
         verify_cloud_reader()
+        verify_history_and_events(instance, directory)
+        verify_package(name, manifest[name], directory)
         log = directory / "assistant.log"
         log.touch()
         instance.init_plugin({"enabled": True, "upload_logs": str(log)})
@@ -192,7 +319,7 @@ def run() -> None:
                     # Even administrator claims cannot override the currently loaded account role.
                     token = create_access_token(user, "actor", super_user=True)
                     header = {"Authorization": f"Bearer {token}"}
-                    for route in ("/status", "/overview", "/cloud/items", "/cloud/scans", "/settings/discovery"):
+                    for route in ("/status", "/overview", "/cloud/items", "/cloud/scans", "/settings/discovery", "/sources", "/upload-events"):
                         response = await client.get(base + route, headers=header)
                         assert response.status_code == expected, (route, user, response.status_code)
                     queued = await client.post(base + "/cloud/scans", params={"root_id": 1}, headers=header)
@@ -203,6 +330,8 @@ def run() -> None:
                         response = await client.post(base + "/settings/" + action, json=payload, headers=header)
                         status = {"validate": 200, "test-log": 422, "test-downloader": 422}[action] if user == 1 else expected
                         assert response.status_code == status, (action, user, response.status_code)
+                    replay = await client.post(base + "/sources/replay", params={"source": "/fixture/log"}, headers=header)
+                    assert replay.status_code == (409 if user == 1 else expected)
                     if user == 1:
                         invalid = await client.get(base + "/overview", params={"page": 0}, headers=header)
                         missing = await client.get(base + "/tasks/1/files", headers=header)

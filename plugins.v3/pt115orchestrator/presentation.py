@@ -7,7 +7,7 @@ import sqlite3
 from urllib.parse import urlsplit
 
 
-VIDEO = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".iso", ".m4v"}
+VIDEO = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".iso", ".m4v", ".mpg", ".mpeg", ".rmvb", ".flv", ".vob"}
 SUBTITLE = {".srt", ".ass", ".ssa", ".vtt", ".sup", ".idx", ".sub"}
 AUDIO = {".aac", ".ac3", ".eac3", ".dts", ".dtshd", ".flac", ".mka", ".mp3", ".wav"}
 RESOLUTION = re.compile(r"(?<![a-z0-9])(4320p|2160p|1080[pi]|720p|4k|8k)(?![a-z0-9])", re.I)

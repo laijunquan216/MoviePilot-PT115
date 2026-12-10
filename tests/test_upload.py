@@ -153,7 +153,7 @@ class UploadTests(unittest.TestCase):
         self.scan()
         with self.store.read() as db:
             row, = db.execute("SELECT mode,result,task_id,file_key FROM upload_attempts").fetchall()
-            self.assertEqual(tuple(row), ("INSTANT", "SUCCESS", 1, "id:0"))
+            self.assertEqual(tuple(row), ("UNKNOWN", "SUCCESS", 1, "id:0"))
             task = plugin.statistics.file_page(db, 1, 1, 20)["task"]
             self.assertEqual(task["events"], dict.fromkeys(("begin", "success", "strm", "delete_intent"), time))
 

@@ -6,10 +6,10 @@ from datetime import date, datetime, time, timedelta
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from .presentation import decorate_task, file_role
+from .presentation import VIDEO, decorate_task, file_role
 
 
-RESULTS = {"PENDING", "UPLOADING", "SUCCESS", "FAILED", "TIMED_OUT", "UNKNOWN"}
+RESULTS = {"PENDING", "UPLOADING", "SUCCESS", "FAILED", "TIMED_OUT", "UNKNOWN", "NO_SOURCE", "NOT_REQUIRED"}
 BYTE_FIELDS = ("total_bytes", "selected_bytes", "completed_bytes")
 TASKS = """
     SELECT t.*, s.revision, s.total_bytes, s.selected_bytes, s.completed_bytes,
@@ -21,14 +21,22 @@ TASKS = """
     )
 """
 # A source path with several reported remote targets has ambiguous upload coverage.
-FILES = """
+VIDEO_FILE = " OR ".join(f"lower(f.name) LIKE '%{suffix}'" for suffix in sorted(VIDEO))
+FILES = f"""
     SELECT f.*, CASE
+        WHEN f.selected=0 THEN 'NOT_REQUIRED'
         WHEN (SELECT count(DISTINCT alt.dest) FROM upload_attempts alt
               WHERE alt.task_id=f.task_id AND alt.file_key=f.file_key AND alt.revision=f.revision
                 AND alt.result='SUCCESS') > 1 THEN 'UNKNOWN'
         WHEN a.id IS NOT NULL THEN a.result
+        WHEN instr(f.name,'.')>0 AND NOT ({VIDEO_FILE}) THEN 'NOT_REQUIRED'
+        WHEN f.selected=1 THEN {{otherwise}}
         ELSE 'UNKNOWN' END AS upload_result,
-        COALESCE(a.mode, 'UNKNOWN') AS upload_mode,
+        CASE WHEN a.mode IN ('INSTANT','NORMAL_TO_INSTANT') THEN 'UNKNOWN'
+             ELSE COALESCE(a.mode, 'UNKNOWN') END AS upload_mode,
+        CASE WHEN a.mode IN ('INSTANT','NORMAL_TO_INSTANT') THEN 'legacy_scope_evidence'
+             WHEN a.result='SUCCESS' AND a.mode='UNKNOWN' THEN 'no_attempt_identifier'
+        END AS upload_mode_reason,
         a.ended_at, a.started_at
     FROM task_files f LEFT JOIN upload_attempts a ON a.id=(
         SELECT u.id FROM upload_attempts u
@@ -36,6 +44,10 @@ FILES = """
         ORDER BY COALESCE(u.ended_at, u.started_at, 0) DESC, u.id DESC LIMIT 1
     )
 """
+
+
+def _files(has_source: bool) -> str:
+    return FILES.format(otherwise="'UNKNOWN'" if has_source else "'NO_SOURCE'")
 
 
 @dataclass(frozen=True)
@@ -99,7 +111,7 @@ def _filtered(filters: Filters) -> tuple[str, list]:
             params.append(filters.result)
         file_clause = f"""EXISTS (
             SELECT 1 FROM files f WHERE f.task_id=t.id AND f.revision=t.revision
-                AND f.selected=1 AND {when} AND {result}
+                AND {when} AND {result}
         )"""
         if filters.result:
             clauses.append(file_clause)
@@ -121,9 +133,9 @@ def _bytes(row: dict, fields=BYTE_FIELDS) -> dict:
     return row
 
 
-def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int) -> dict:
+def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int, has_source: bool = True) -> dict:
     clause, params = _filtered(filters)
-    cte = f"""WITH tasks AS ({TASKS}), files AS ({FILES}),
+    cte = f"""WITH tasks AS ({TASKS}), files AS ({_files(has_source)}),
               filtered AS (SELECT t.* FROM tasks t WHERE {clause})"""
     items = [
         _bytes(dict(row)) for row in db.execute(
@@ -132,7 +144,7 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
         )
     ]
     for item in items:
-        item["upload_summary"] = _task_upload(db, item["id"], item["revision"])
+        item["upload_summary"] = _task_upload(db, item["id"], item["revision"], has_source)
         decorate_task(db, item)
     total = db.execute(cte + " SELECT count(*) FROM filtered", params).fetchone()[0]
     resource_count = db.execute(cte + """
@@ -221,7 +233,16 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
             if row[name] is not None:
                 task_totals[name] += row[name]
                 task_totals[name + "_coverage"] += 1
-    instant = count_formats["INSTANT"] + count_formats["NORMAL_TO_INSTANT"]
+    # Current providers expose no per-attempt provenance for historical or new instant modes.
+    log_params = []
+    observed = _time_clause("occurred_at", filters, log_params)
+    log_kinds = dict(db.execute(
+        f"SELECT kind,count(*) FROM upload_events WHERE {observed} GROUP BY kind", log_params
+    ))
+    unassigned = db.execute(f"""
+        SELECT count(*) FROM upload_events
+        WHERE task_id IS NULL AND kind IN ('success','failure') AND {observed}
+        """, log_params).fetchone()[0]
     return {
         "items": items, "total": total, "page": page, "page_size": page_size,
         "summary": {
@@ -232,7 +253,7 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
             } for name in BYTE_FIELDS},
             "upload": dict(upload), "upload_modes": dict(count_formats),
             "upload_rate": {"numerator": upload["SUCCESS"], "denominator": upload["SUCCESS"] + upload["FAILED"]},
-            "instant_rate": {"numerator": instant, "denominator": instant + count_formats["NORMAL"]},
+            "instant_rate": {"numerator": 0, "denominator": 0},
             "video_upload_rate": {"numerator": video_upload["SUCCESS"],
                                   "denominator": video_upload["SUCCESS"] + video_upload["FAILED"]},
             "estimated_bytes": str(sums["estimated_bytes"] + sums["remainder"] // 1000000)
@@ -250,9 +271,8 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
         },
         "coverage": {
             "open_gaps": db.execute("SELECT count(*) FROM source_gaps WHERE resolved_at IS NULL").fetchone()[0],
-            "unassigned_upload_events": db.execute("""
-                SELECT count(*) FROM upload_events WHERE task_id IS NULL AND kind IN ('success','failure')
-                """).fetchone()[0],
+            "unassigned_upload_events": unassigned,
+            "log_events": log_kinds,
             "gaps": [dict(row) for row in db.execute("""
                 SELECT source, reason, first_seen, last_seen FROM source_gaps
                 WHERE resolved_at IS NULL ORDER BY last_seen DESC,id DESC LIMIT 20
@@ -261,14 +281,17 @@ def overview(db: sqlite3.Connection, filters: Filters, page: int, page_size: int
     }
 
 
-def _task_upload(db: sqlite3.Connection, task_id: int, revision: int) -> str:
+def _task_upload(db: sqlite3.Connection, task_id: int, revision: int, has_source: bool) -> str:
     rows = db.execute(
-        f"SELECT selected, upload_result FROM ({FILES}) WHERE task_id=? AND revision=?",
+        f"SELECT name, selected, upload_result FROM ({_files(has_source)}) WHERE task_id=? AND revision=?",
         (task_id, revision),
     ).fetchall()
-    required = [row["upload_result"] for row in rows if row["selected"] == 1]
-    if not required or any(row["selected"] is None for row in rows):
+    videos = [row for row in rows if file_role(row["name"]) == "video"]
+    required = [row["upload_result"] for row in videos if row["selected"] == 1]
+    if any(row["selected"] is None for row in videos):
         return "UNKNOWN"
+    if not required:
+        return "NOT_REQUIRED" if rows else "UNKNOWN"
     if all(result == "SUCCESS" for result in required):
         return "ALL_OBSERVED_SUCCESS"
     if "FAILED" in required:
@@ -281,22 +304,24 @@ def _task_upload(db: sqlite3.Connection, task_id: int, revision: int) -> str:
         return "TIMED_OUT"
     if all(result == "PENDING" for result in required):
         return "PENDING"
+    if all(result == "NO_SOURCE" for result in required):
+        return "NO_SOURCE"
     return "UNKNOWN"
 
 
-def file_page(db: sqlite3.Connection, task_id: int, page: int, page_size: int) -> dict | None:
+def file_page(db: sqlite3.Connection, task_id: int, page: int, page_size: int, has_source: bool = True) -> dict | None:
     task = db.execute(f"SELECT * FROM ({TASKS}) WHERE id=?", (task_id,)).fetchone()
     if task is None:
         return None
     identity = (task_id, task["revision"])
     total = db.execute("SELECT count(*) FROM task_files WHERE task_id=? AND revision=?", identity).fetchone()[0]
     rows = db.execute(
-        f"SELECT * FROM ({FILES}) WHERE task_id=? AND revision=? ORDER BY name,file_key LIMIT ? OFFSET ?",
+        f"SELECT * FROM ({_files(has_source)}) WHERE task_id=? AND revision=? ORDER BY name,file_key LIMIT ? OFFSET ?",
         (*identity, page_size, (page - 1) * page_size),
     )
     task_data = _bytes(dict(task))
     decorate_task(db, task_data)
-    task_data["upload_summary"] = _task_upload(db, task_id, task["revision"])
+    task_data["upload_summary"] = _task_upload(db, task_id, task["revision"], has_source)
     events = {row["kind"]: row["observed"] for row in db.execute("""
         SELECT kind,max(occurred_at) AS observed FROM upload_events
         WHERE task_id=? AND revision=? AND kind IN ('strm','delete_intent','success','failure','begin','metadata')
@@ -307,3 +332,18 @@ def file_page(db: sqlite3.Connection, task_id: int, page: int, page_size: int) -
         "task": task_data, "total": total, "page": page, "page_size": page_size,
         "items": [{**_bytes(dict(row), ("size",)), "role": file_role(row["name"])} for row in rows],
     }
+
+
+def log_events(db: sqlite3.Connection, filters: Filters, page: int, page_size: int, unassigned: bool) -> dict:
+    parameters = []
+    observed = _time_clause("occurred_at", filters, parameters)
+    clause = f"WHERE ({observed})"
+    if unassigned:
+        clause += " AND task_id IS NULL"
+    columns = "id, source, kind, occurred_at, src, dest, name, task_id"
+    items = db.execute(
+        f"SELECT {columns} FROM upload_events {clause} ORDER BY occurred_at DESC,id DESC LIMIT ? OFFSET ?",
+        (*parameters, page_size, (page - 1) * page_size),
+    )
+    total = db.execute(f"SELECT count(*) FROM upload_events {clause}", parameters).fetchone()[0]
+    return {"items": [dict(row) for row in items], "total": total, "page": page, "page_size": page_size}

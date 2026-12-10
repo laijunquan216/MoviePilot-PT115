@@ -109,3 +109,18 @@
 MP 日志使用 `RotatingFileHandler` 输出主日志和数字后缀备份。采集器按编号由旧到新处理，保存文件身份、偏移和前缀证据。日志、游标和缺口同事务提交。超过保留窗口、前缀无法证明或现场读取失败时保留缺口。实际样本的 `[-]` 秒传与目录终态保留独立证据，后者产生唯一上传尝试，方式保留 UNKNOWN。使用能闭合的关联号、完整路径和名称时才归并方式。302 取址事件不会保存 PickCode 或文件名，也没有媒体读取结论。当前插件记录外部清理的日志意图。
 
 构建插件时在插件目录执行 `npm ci` 和 `npm run build`。隔离 Chromium 的依赖及入口为 `tests/build_frontend_host.sh`、`tests/frontend_host.mjs`、`tests/check_browser.py`。构建脚本依次接收官方版本、独立 npm 依赖目录和输出路径。测试用 Vue 3.5.44、Vuetify 3.7.3、Module Federation Enhanced 2.9.3，并为离线截图供应中文字体。运行时通过 `PT115_FRONTEND_HOST`、`PT115_FRONTEND_FONT` 传入各目录，可通过 `PT115_SCREENSHOTS` 输出截图。浏览器测试独立装配官方运行时，合成接口和保存事件用于验证插件页面。此轮未启动正式 MoviePilot 应用或部署候选。
+
+## V0.2.2 集成候选
+
+| 环境 | 实际结果 |
+| --- | --- |
+| Python 3.13.5 | 55 项离线测试通过。 |
+| Python 3.14.0 | MoviePilot 3.3.0、3.3.2 的锁定环境各通过同一套 55 项离线测试。 |
+| 旧版数据库直升 | 用四个旧标签各自的真实源码创建样本。V0.1.1、V0.1.2 从 V4 升到 V5，V0.2.0、V0.2.1 保持 V5。旧表逐行一致，续读无重复。全新 V5 安装、SQLite 完整性及 V4 备份通过。独立矩阵在 Python 3.13 和 3.14 复跑。 |
+| 助手历史回补 | 用精确为 2,235,936 B 的模拟主日志，旧偏移为 2,098,123 B，初始两上传表均为零并保留 qB 样本。恢复进入数据库后识别 11 条事件与 2 次尝试。同日期第二次回放无新增，重叠请求返回 409。另验证主日志暂缺、末端锚相同但历史前缀已变化、合法关联号、并行同名、未归属以及旧秒传分类降为 UNKNOWN。 |
+| 两版官方后端合同 | 3.3.0 和 3.3.2 均通过本地仓安装、事件、真实历史读取投影、管理员鉴权、只读诊断、存储 DTO 及配置重新加载。使用临时 SQLite 与网络替身。 |
+| Chromium 与静态产物 | Vite 构建和 Node 语法检查通过。两版 Chromium 加载各自官方 Vue、Vuetify、联邦与样式运行时，测试桌面浅色和深色、移动、空状态、错误、长路径、分页、日志证据、重扫提交及冲突。日志诊断夹具来自本地恢复后的实际查询输出。 |
+
+执行 `python3 -B -m unittest discover -s tests -q` 和 `python3 -B tests/check_upgrade_matrix.py`。双宿主合同使用 `tests/check_host_contract.py`。浏览器按上一节装配；可运行 `PT115_MAINTENANCE_BROWSER_DATA=/临时目录/log-tests.json python3 -B -m unittest discover -s tests -p test_log_maintenance.py`，再将同一变量传入 `tests/check_browser.py`，显示实际离线恢复证据。
+
+本轮的 2.2 MB 模拟复现说明旧游标与空表可以同时出现。正式 NAS 现场根因、真实 115 传播链、Range 与 Emby 仍待授权验证。详见 [集成清单](V022_INTEGRATION.md) 和 [NAS 直升及回滚](NAS_ACCEPTANCE_V022.md)。

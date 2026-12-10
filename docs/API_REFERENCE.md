@@ -111,3 +111,13 @@
 | POST | `/settings/test-downloader?name=...` | 复用已启用的宿主 qB 实例配置，读取 Web API 版本。返回 `connected`。 |
 
 以上路由要求当前有效管理员的 Bearer 会话。数据源发现不返回下载器连接配置或凭据。配置验证只检查格式与必填项，可读性和连接测试独立执行。
+
+### 管理员助手日志诊断
+
+| HTTP | 路径 | 行为 |
+| --- | --- | --- |
+| GET | `/sources` | 返回已配置日志的可读性、实时偏移、回补进度、最近入库和异常。 |
+| GET | `/upload-events` | 按业务日期和是否归属筛选日志证据，支持分页。默认仅列出未归属证据。 |
+| POST | `/sources/replay` | 给已启用的日志提交本地历史重扫。使用 `source`、可选 `from_day` 和 `to_day`。正在回补时返回 409。 |
+
+沿用 V0.2.1 的 `/settings/discovery`、`/settings/validate`、`/settings/test-log` 和 `/settings/test-downloader`。配置新增 `log_timezone`，兼容 V0.1.2 的 `mp_history` 及 `logs_enabled`。

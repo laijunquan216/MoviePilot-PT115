@@ -60,12 +60,14 @@ class ObservationTests(unittest.TestCase):
             try:
                 with (patch.dict(plugin.moviepilot.HISTORY_SOURCES, {"download": history}),
                       patch.object(plugin.collector, "poll_qb", read_qb),
-                      patch.object(plugin.collector, "now_ms", side_effect=[occurred_at - 1000, occurred_at + 1000])):
+                      patch.object(plugin.collector, "now_ms", side_effect=[occurred_at - 1000, occurred_at + 1000, occurred_at + 1000])):
                     collector._poll()
                     log.write_text(stamp + "【目录上传】/source/video.mkv 上传到网盘 /remote/video.mkv 成功\n")
                     collector._poll()
+                    collector._scan_log(log)
                 instance = plugin.PT115Orchestrator()
                 instance.test_data_path = path
+                instance._settings = settings
                 result = instance.read_overview(result="SUCCESS")
                 self.assertEqual(result["summary"]["resource_count"], 1)
                 self.assertEqual(result["coverage"]["unassigned_upload_events"], 0)

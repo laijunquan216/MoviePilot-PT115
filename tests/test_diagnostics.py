@@ -39,7 +39,7 @@ class DiagnosticTests(unittest.TestCase):
                 result = plugin.discover()
             self.assertEqual(result, {"assistant_installed": True, "downloaders": ["qb"],
                                       "logs": [str(main)], "path_suggestions": ["/qb/media => /mp/media"]})
-            self.assertFalse(plugin.readable_log(PurePosixPath(log_root / "p115strmhelper-other.log")))
+            self.assertFalse(plugin.diagnostics.readable_log(PurePosixPath(log_root / "p115strmhelper-other.log")))
 
     def test_source_switches_preserve_old_configuration_and_can_disable_independently(self):
         config = {"enabled": True, "downloaders": "qb", "upload_logs": "/fixture/assistant.log"}

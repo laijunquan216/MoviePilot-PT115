@@ -8,7 +8,7 @@ const props = defineProps({
 const emit = defineEmits(['save', 'close', 'switch'])
 const defaults = {
   enabled: false, history_enabled: true, qb_enabled: true, upload_enabled: true,
-  downloaders: '', history_days: 7, poll_seconds: 60, path_maps: '', upload_logs: '',
+  downloaders: '', log_timezone: 'Asia/Shanghai', history_days: 7, poll_seconds: 60, path_maps: '', upload_logs: '',
   cloud_enabled: false, cloud_roots_json: '', cloud_strm_origin: '',
 }
 const form = reactive({ ...defaults })
@@ -133,6 +133,7 @@ function addSuggestions() {
       <v-card variant="outlined">
         <v-card-title>115 助手日志</v-card-title>
         <v-card-text class="config-group">
+          <v-text-field v-model="form.log_timezone" label="日志时区（IANA）" maxlength="80" />
           <v-select v-if="logs.length" v-model="selectedLogs" label="发现的日志" :items="logs" multiple chips closable-chips />
           <v-textarea v-model="form.upload_logs" rows="2" label="日志绝对路径" hint="每行一个当前日志。轮转文件由采集器自动处理。" persistent-hint />
           <div class="diagnose-row">

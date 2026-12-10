@@ -33,7 +33,8 @@ export const uploads = {
   TIMED_OUT: ['超时待核查', 'warning'],
   UNKNOWN: ['未知', undefined],
   NOT_OBSERVED: ['未接入观察数据源', undefined],
-  NOT_REQUIRED: ['无需上传 · 未选中', undefined],
+  NO_SOURCE: ['未接入观察数据源', undefined],
+  NOT_REQUIRED: ['无需上传', undefined],
 }
 export const roles = {
   video: '主视频', subtitle: '字幕', audio: '音轨', nfo: 'NFO', checksum: '校验文件', attachment: '其他附属文件',
@@ -47,9 +48,9 @@ export function uploadDisplay(item, observing, task = false) {
   return observing === false ? uploads.NOT_OBSERVED : uploads.UNKNOWN
 }
 
-export function asDate(value) {
+export function asDate(value, timezone) {
   return value == null ? '—' : new Intl.DateTimeFormat('zh-CN', {
-    dateStyle: 'medium', timeStyle: 'medium', hour12: false,
+    dateStyle: 'medium', timeStyle: 'medium', hour12: false, timeZone: timezone,
   }).format(value)
 }
 

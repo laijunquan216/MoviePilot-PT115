@@ -3,13 +3,15 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import ByteValue from './ByteValue.vue'
 import CloudIndex from './CloudIndex.vue'
 import Dashboard from './Dashboard.vue'
+import LogEvidence from './LogEvidence.vue'
 import { asDate, downloads, modes, progress, roles, uploadDisplay, uploads } from './presentation.js'
 import './workspace.css'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const tab = ref('dashboard')
 const url = path => `plugin/${props.pluginId}${path}`
-const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+const timezone = computed(() => status.value?.log_timezone || browserTimezone)
 const emptyFilters = { resource: '', site: '', result: '', from_day: '', to_day: '' }
 const draft = reactive({ ...emptyFilters })
 const filters = ref({ ...emptyFilters })
@@ -36,7 +38,7 @@ const collectionStates = {
   storage_unavailable: '数据库不可用', stopping: '采集正在退出',
 }
 const choice = Object.entries(uploads).filter(([key]) =>
-  ['UNKNOWN', 'UPLOADING', 'SUCCESS', 'FAILED', 'TIMED_OUT', 'PENDING'].includes(key)
+  ['UNKNOWN', 'UPLOADING', 'SUCCESS', 'FAILED', 'TIMED_OUT', 'PENDING', 'NO_SOURCE', 'NOT_REQUIRED'].includes(key)
 ).map(([value, [title]]) => ({ value, title }))
 const headers = [
   { title: '资源', key: 'title', sortable: false },
@@ -81,7 +83,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const params = { page: page.value, page_size: pageSize, timezone }
+    const params = { page: page.value, page_size: pageSize }
     for (const [key, value] of Object.entries(filters.value)) if (value) params[key] = value
     const options = { signal: controller.signal, feedback: 'silent' }
     const [health, result] = await Promise.all([
@@ -159,9 +161,11 @@ onBeforeUnmount(() => {
     <v-tabs v-model="tab" color="primary" aria-label="PT115 功能">
       <v-tab value="dashboard" prepend-icon="mdi-view-dashboard-outline">总览</v-tab>
       <v-tab value="downloads" prepend-icon="mdi-download-outline">下载管理</v-tab>
+      <v-tab value="logs" prepend-icon="mdi-text-box-search-outline">日志诊断</v-tab>
       <v-tab value="cloud" prepend-icon="mdi-cloud-outline">115 资源索引</v-tab>
     </v-tabs>
     <CloudIndex v-if="tab === 'cloud'" :api="api" :plugin-id="pluginId" embedded />
+    <LogEvidence v-else-if="tab === 'logs'" :api="api" :plugin-id="pluginId" :timezone="timezone" />
     <template v-else>
       <v-alert v-if="status?.configuration_error || status?.collector === 'source_unavailable' || status?.collector === 'storage_unavailable'"
                type="warning" variant="tonal" density="comfortable">
@@ -270,7 +274,7 @@ onBeforeUnmount(() => {
             <div class="lifecycle" aria-label="资源生命周期">
               <div v-for="stage in lifecycle" :key="stage.name">
                 <v-icon :icon="stage.icon" :color="stage.state[1]" />
-                <div><strong>{{ stage.name }}</strong><small>{{ stage.state[0] }}</small><small v-if="stage.when">{{ asDate(stage.when) }}</small></div>
+                <div><strong>{{ stage.name }}</strong><small>{{ stage.state[0] }}</small><small v-if="stage.when">{{ asDate(stage.when, timezone) }}</small></div>
               </div>
             </div>
             <v-empty-state v-if="!detail.total" icon="mdi-file-search-outline" headline="暂无文件清单" />
@@ -282,12 +286,14 @@ onBeforeUnmount(() => {
               <template #item.upload_result="{ item }">
                 <v-chip size="small" variant="tonal" :color="uploadDisplay(item, isObservingUpload)[1]">{{ uploadDisplay(item, isObservingUpload)[0] }}</v-chip>
                 <small v-if="modes[item.upload_mode]">{{ modes[item.upload_mode] }}</small>
+                <small v-else-if="item.upload_mode_reason">方式未知 · 缺少逐次上传标识</small>
               </template>
             </v-data-table-server>
             <v-list v-else density="compact">
               <v-list-item v-for="item in detail.items" :key="item.file_key">
                 <div class="file-name">{{ item.name }}</div>
                 <small>{{ roles[item.role] || '附属文件' }} · <ByteValue :value="item.size" /> · {{ uploadDisplay(item, isObservingUpload)[0] }}</small>
+                <small v-if="item.upload_mode_reason">方式未知 · 缺少逐次上传标识</small>
               </v-list-item>
             </v-list>
             <v-pagination v-if="detailPages > 1" v-model="detailPage" :length="detailPages"

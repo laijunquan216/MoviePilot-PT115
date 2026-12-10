@@ -1,5 +1,6 @@
 """在隔离 Chromium 中验证签入的 Vue 联邦资源。所有请求由测试夹具响应。"""
 
+import json
 import os
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -12,6 +13,8 @@ ASSETS = PLUGIN / "dist" / "assets"
 HOST = Path(os.environ["PT115_FRONTEND_HOST"])
 FONT = Path(os.environ["PT115_FRONTEND_FONT"])
 SCREENSHOTS = os.environ.get("PT115_SCREENSHOTS")
+MAINTENANCE = os.environ.get("PT115_MAINTENANCE_BROWSER_DATA")
+MAINTENANCE_DATA = json.loads(Path(MAINTENANCE).read_text()) if MAINTENANCE else None
 HTML = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/host.css"><link rel="stylesheet" href="/font/400.css">
@@ -70,6 +73,7 @@ COVERAGE = {"unassigned_upload_events": 0, "open_gaps": 0, "gaps": []}
 def run() -> None:
     requests = []
     errors = []
+    replays = []
 
     def fixture(route):
         url = urlsplit(route.request.url)
@@ -116,6 +120,20 @@ def run() -> None:
             return route.fulfill(json={"readable": True})
         if url.path == PREFIX + "/settings/test-downloader":
             return route.fulfill(json={"connected": True})
+        if url.path == PREFIX + "/sources":
+            source = (MAINTENANCE_DATA or {}).get("sources", {"items": [{
+                "path": "/fixture/p115strmhelper.log", "backfill": "caught_up", "size": 2235936,
+                "offset": 2235936, "readable": True, "enabled": True, "recognized": 11, "unassigned": 1,
+            }]})
+            return route.fulfill(json=source)
+        if url.path == PREFIX + "/upload-events":
+            events = (MAINTENANCE_DATA or {}).get("events", {"items": [{
+                "id": 1, "src": "/fixture/independent/fixture-test.mkv", "kind": "success",
+            }], "total": 1})
+            return route.fulfill(json=events)
+        if url.path == PREFIX + "/sources/replay":
+            replays.append(parse_qs(url.query))
+            return route.fulfill(status=200 if len(replays) == 1 else 409, json={"status": "queued"})
         if url.path == PREFIX + "/status":
             return route.fulfill(json={"status": "configured", "collector": "observing",
                                        "sources": {"upload": True}})
@@ -183,6 +201,17 @@ def run() -> None:
                 page.get_by_label("影视名称或资源 ID").fill(field)
                 page.get_by_role("button", name="查询", exact=True).click()
                 expect(page.get_by_text(expected, exact=False)).to_be_visible()
+            page.get_by_role("tab", name="日志诊断").click()
+            expect(page.get_by_text("11 条已入库", exact=False)).to_be_visible()
+            expect(page.get_by_text("/fixture/independent/fixture-test.mkv", exact=True).first).to_be_visible()
+            page.get_by_label("日志起始日期").fill("2026-12-10")
+            page.get_by_label("日志结束日期").fill("2026-12-10")
+            page.get_by_role("button", name="重扫历史日志").click()
+            expect(page.get_by_text("历史重扫已排队", exact=False)).to_be_visible()
+            assert replays[0]["from_day"] == replays[0]["to_day"] == ["2026-12-10"]
+            capture(page, "log-diagnostics-light")
+            page.get_by_role("button", name="重扫历史日志").click()
+            expect(page.get_by_text("重扫提交失败", exact=False)).to_be_visible()
             page.goto("http://pt115.test/?config", timeout=15000)
             expect(page.get_by_text("P115StrmHelper 已安装", exact=True)).to_be_visible()
             expect(page.get_by_text("115 日志 · 未接入", exact=True)).to_be_visible()
@@ -223,6 +252,10 @@ def run() -> None:
             active_page = mobile.locator(".v-pagination__item--is-active .v-btn__content")
             expect(active_page).to_have_css("color", "rgb(255, 255, 255)")
             capture(mobile, "downloads-dark-mobile")
+            mobile.get_by_role("tab", name="日志诊断").click()
+            expect(mobile.get_by_text("11 条已入库", exact=False)).to_be_visible()
+            assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            capture(mobile, "log-diagnostics-dark-mobile")
             mobile.goto("http://pt115.test/?cloud&dark")
             expect(mobile.get_by_text("云端示例.mkv", exact=True)).to_be_visible()
             assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

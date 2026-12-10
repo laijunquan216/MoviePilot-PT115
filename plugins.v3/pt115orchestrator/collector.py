@@ -1,8 +1,10 @@
 """单写入器后台采集，宿主事件只传递白名单投影。"""
 
+from collections import deque
+from pathlib import PurePosixPath
 from queue import Empty, Full, Queue
 import sqlite3
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, time
 
 from .cloud_scan import CloudWorker
@@ -10,7 +12,10 @@ from .config import Settings
 from .moviepilot import backfill, record, scoped
 from .qb import poll as poll_qb
 from .store import Store
-from .upload import scan
+from .upload import replay_pending, request_replay, scan
+
+
+ReplayJob = tuple[PurePosixPath, int | None, int | None]
 
 
 def now_ms() -> int:
@@ -22,6 +27,9 @@ class Collector:
         self.store = store
         self.settings = settings
         self.queue: Queue[tuple[str, dict]] = Queue(maxsize=256)
+        self.replay_jobs: Queue[ReplayJob] = Queue(maxsize=16)
+        self._replay_guard = Lock()
+        self._replay_waiting: set[PurePosixPath] = set()
         self.stopping = Event()
         self.dropped = Event()
         self.thread = Thread(target=self._run, name="PT115-collector", daemon=True)
@@ -38,6 +46,19 @@ class Collector:
             except Full:
                 self.dropped.set()
 
+    def offer_replay(self, location: PurePosixPath, start: int | None, end: int | None) -> bool:
+        if self.stopping.is_set():
+            return False
+        with self._replay_guard:
+            if location in self._replay_waiting or replay_pending(self.store, location):
+                return False
+            try:
+                self.replay_jobs.put_nowait((location, start, end))
+            except Full:
+                return False
+            self._replay_waiting.add(location)
+        return True
+
     def stop(self) -> bool:
         self.stopping.set()
         if self.thread.ident is not None:
@@ -47,6 +68,9 @@ class Collector:
     def _run(self) -> None:
         next_poll = monotonic()
         pending = None
+        logs = deque()
+        next_log = next_poll
+        replay = None
         cloud_thread = None
         try:
             if self.cloud is not None:
@@ -70,7 +94,30 @@ class Collector:
                 if monotonic() >= next_poll and not self.stopping.is_set():
                     self._poll()
                     next_poll = monotonic() + self.settings.poll_seconds
+                    logs.extend(location for location in self.settings.active_logs if location not in logs)
+                if self.stopping.is_set():
+                    break
+                try:
+                    if replay is None:
+                        replay = self.replay_jobs.get_nowait()
+                    location, start, end = replay
+                    request_replay(self.store, location, start, end, now_ms())
+                    with self._replay_guard:
+                        self._replay_waiting.discard(location)
+                    if location not in logs:
+                        logs.append(location)
+                    replay = None
+                except Empty:
+                    pass
+                except (OSError, sqlite3.Error):
+                    self.health = "storage_unavailable"
+                if logs and monotonic() >= next_log:
+                    location = logs.popleft()
+                    if self._scan_log(location):
+                        logs.append(location)
+                    next_log = monotonic() + 0.25
             self._flush(pending)
+            self._flush_replays(replay)
         finally:
             self.stopping.set()
             if cloud_thread is not None and cloud_thread.ident is not None:
@@ -94,10 +141,24 @@ class Collector:
         except (OSError, sqlite3.Error):
             self._gap("mp_events", "stop_flush_failed", now_ms())
 
+    def _flush_replays(self, pending: ReplayJob | None) -> None:
+        # Journal accepted commands before handing the writer to the next collector generation.
+        jobs = [pending] if pending is not None else []
+        while True:
+            try:
+                jobs.append(self.replay_jobs.get_nowait())
+            except Empty:
+                break
+        for location, start, end in jobs:
+            try:
+                request_replay(self.store, location, start, end, now_ms())
+            except (OSError, sqlite3.Error):
+                self._gap(f"115:{location}", "log_replay_request_failed", now_ms())
+
     def _poll(self) -> None:
         now = now_ms()
         self.health = "observing"
-        for kind in ("download", "transfer") if self.settings.history_enabled and self.settings.downloaders else ():
+        for kind in ("download", "transfer") if self.settings.downloaders and self.settings.history_enabled else ():
             try:
                 backfill(self.store, kind, self.settings, now, self.stopping)
             except Exception:
@@ -113,17 +174,22 @@ class Collector:
             except Exception:
                 self.health = "source_unavailable"
                 self._gap(f"qb:{downloader}", "read_failed", now)
-        for location in self.settings.upload_logs if self.settings.upload_enabled else ():
-            if self.stopping.is_set():
-                return
-            try:
-                scan(self.store, location, self.settings, now, self.stopping)
-            except (OSError, sqlite3.Error, ValueError):
-                self.health = "source_unavailable"
-                self._gap(f"115:{location}", "read_failed", now)
         if self.dropped.is_set():
             self.dropped.clear()
             self._gap("mp_events", "event_queue_full", now)
+
+    def _scan_log(self, location: PurePosixPath) -> bool:
+        try:
+            return scan(self.store, location, self.settings, now_ms(), self.stopping)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self.health = "source_unavailable"
+            reason = {
+                FileNotFoundError: "log_missing", PermissionError: "log_permission_denied",
+                sqlite3.Error: "log_database_error", ValueError: "log_state_error",
+            }
+            with_reason = next((name for cls, name in reason.items() if isinstance(error, cls)), "log_read_error")
+            self._gap(f"115:{location}", with_reason, now_ms())
+            return False
 
     def _gap(self, source: str, reason: str, now: int) -> None:
         try:

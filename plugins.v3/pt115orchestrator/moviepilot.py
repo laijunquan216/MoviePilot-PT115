@@ -8,6 +8,7 @@ import re
 import sqlite3
 from threading import Event
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.sdk import queries
 
@@ -68,10 +69,13 @@ def path(value: object) -> str | None:
     return None
 
 
-def milliseconds(value: object) -> int | None:
+def milliseconds(value: object, timezone: str | None = None) -> int | None:
     if isinstance(value, str):
         try:
-            return int(datetime.fromisoformat(value).timestamp() * 1000)
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is None and timezone is not None:
+                stamp = stamp.replace(tzinfo=ZoneInfo(timezone))
+            return int(stamp.replace(microsecond=0).timestamp()) * 1000 + stamp.microsecond // 1000
         except (ValueError, OverflowError, OSError):
             pass
     return None
@@ -144,7 +148,7 @@ def project_event(kind: str, event: Any, now: int,
     return event_key, {"kind": kind, "observed_at": now, **body}
 
 
-def project_history(kind: str, row: Any, now: int) -> dict[str, Any] | None:
+def project_history(kind: str, row: Any, now: int, timezone: str | None = None) -> dict[str, Any] | None:
     history_id = number(field(row, "id"), minimum=1)
     if history_id is None:
         return None
@@ -152,7 +156,7 @@ def project_history(kind: str, row: Any, now: int) -> dict[str, Any] | None:
         **media(row), "kind": kind, "observed_at": now, "history_id": history_id,
         "downloader": text(field(row, "downloader"), 200),
         "info_hash": normalized_hash(field(row, "download_hash")),
-        "occurred_at": milliseconds(field(row, "date")),
+        "occurred_at": milliseconds(field(row, "date"), timezone),
     }
     if kind == "download":
         return {**body, "site_name": text(field(row, "torrent_site"), 256),
@@ -238,7 +242,7 @@ def backfill(store: Store, kind: str, settings: Settings,
             return
         with store.write() as db:
             for item in response.items:
-                row = project_history(kind, item, now)
+                row = project_history(kind, item, now, settings.log_timezone)
                 if row is None:
                     continue
                 occurred_at = row["occurred_at"]

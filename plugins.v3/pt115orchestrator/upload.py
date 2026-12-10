@@ -10,9 +10,11 @@ import re
 import sqlite3
 import stat
 from threading import Event
+from uuid import uuid4
 
 from .config import Settings
 from .moviepilot import milliseconds, path, text
+from .presentation import VIDEO
 from .store import Store
 
 
@@ -22,10 +24,13 @@ MAX_ROTATIONS = 20
 ANCHOR = 128
 MAX_PROVABLE_PREFIX = 8 * 1024 * 1024
 TIMEOUT = 6 * 3_600_000
-PREFIX = re.compile(r"^【\w+】(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:[,\.]\d+)?) \[([\w-]{1,128})\] - ")
+PARSER_VERSION = 3
+MARKER = re.compile(r"【(目录上传|P115Open|P115Disk|115|302跳转服务)】")
+PREFIX = re.compile(r"^【\w+】(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:[,\.]\d+)?) \[([\w.:-]{1,128})\] - ")
 DIRECTORY = (
     ("success", re.compile(r"(.+) 上传到网盘 (.+) 成功")),
     ("failure", re.compile(r"(.+) 上传网盘失败")),
+    ("pending", re.compile(r"(.+) 已等待 \d+s 仍未稳定，继续等待")),
     ("strm", re.compile(r"生成 STRM 成功: (.+)")),
     ("metadata", re.compile(r"(.+) 复制到 (.+) 成功")),
     ("metadata_failure", re.compile(r"(.+) 复制失败: .+")),
@@ -53,20 +58,25 @@ class UploadEvent:
     name: str | None = None
 
 
-def parse(line: str) -> UploadEvent | None:
-    prefix = PREFIX.match(line)
-    event_time = milliseconds(prefix[1]) if prefix else None
-    scope = hashlib.sha256(prefix[2].encode()).hexdigest() if prefix and prefix[2] != "-" else None
-    content = line[prefix.end():] if prefix else line
-    marker = re.search(r"【(目录上传|P115Open|P115Disk|115|302跳转服务)】", content)
+def parse(line: str, timezone: str = "Asia/Shanghai") -> UploadEvent | None:
+    line = line.removeprefix("\ufeff")
+    marker = MARKER.search(line)
     if not marker:
         return None
+    prefix = PREFIX.match(line)
+    event_time = milliseconds(prefix[1], timezone) if prefix else None
+    scope = hashlib.sha256(prefix[2].encode()).hexdigest() if prefix and prefix[2] != "-" else None
+    if prefix and marker.start() < prefix.end():
+        marker = MARKER.search(line, prefix.end())
+        if not marker:
+            return None
     backend = marker[1]
-    message = content[marker.end():].strip()
+    message = line[marker.end():].strip()
     if backend == "302跳转服务":
-        if re.fullmatch(r"从 115 获取下载地址成功[：:]\s*\S+(?:\s+.+)?", message):
-            return UploadEvent("redirect_resolved", event_time, scope)
-        return None
+        # Download URLs and pickcodes are deliberately never projected.
+        return UploadEvent("redirect_resolved", event_time, scope) if re.fullmatch(
+            r"从 115 获取下载地址成功[：:]\s*\S+.*", message
+        ) else None
     for kind, pattern in DIRECTORY if backend == "目录上传" else DRIVER:
         match = pattern.fullmatch(message)
         if not match:
@@ -96,17 +106,24 @@ def _find_file(db: sqlite3.Connection, settings: Settings,
             SELECT max(s.id) FROM download_samples s WHERE s.task_id=t.id
         ) AND current.revision=f.revision
         WHERE t.status NOT IN ('MISSING', 'ERROR') AND f.selected=1
-          AND EXISTS (SELECT 1 FROM download_samples s
-                      WHERE s.task_id=t.id AND s.revision=f.revision AND s.observed_at<=?)
-          AND (f.full_path=? OR EXISTS (
+          AND ((f.full_path=? AND EXISTS (
+                SELECT 1 FROM download_samples s
+                WHERE s.task_id=t.id AND s.revision=f.revision AND s.observed_at<=?
+          )) OR EXISTS (
               SELECT 1 FROM mp_observations m WHERE m.kind='transfer' AND m.success=1
                 AND m.dest=? AND m.src=f.full_path
                 AND (m.downloader=t.downloader OR m.downloader IS NULL)
                 AND (m.info_hash=t.info_hash OR m.info_hash IS NULL)
                 AND m.occurred_at IS NOT NULL AND m.occurred_at<=?
+                AND (EXISTS (SELECT 1 FROM download_samples s
+                             WHERE s.task_id=t.id AND s.revision=f.revision AND s.observed_at<=?)
+                     OR (f.revision=1 AND m.downloader=t.downloader AND m.info_hash=t.info_hash
+                         AND t.added_at IS NOT NULL AND t.added_at<=m.occurred_at
+                         AND (SELECT count(*) FROM torrent_tasks g
+                              WHERE g.downloader=t.downloader AND g.info_hash=t.info_hash)=1))
           ))
         LIMIT 2
-        """, (occurred_at, normalized, normalized, occurred_at),
+        """, (normalized, occurred_at, normalized, occurred_at, occurred_at),
     ).fetchall()
     return tuple(candidates[0]) if len(candidates) == 1 else None
 
@@ -135,22 +152,24 @@ def _apply(db: sqlite3.Connection, settings: Settings, source: str, stream: str,
         """, (source, stream, offset, end, event.time, now, event.kind, event.scope, event.driver,
               event.src, event.dest, event.name, *(file or (None, None, None))),
     ).fetchone()
-    if inserted is None or event.kind not in {"begin", "success", "failure"}:
+    if inserted is None or event.kind not in {"pending", "begin", "success", "failure"}:
+        return
+    if not event.src or (event.kind in {"pending", "begin"} and PurePosixPath(event.src).suffix.lower() not in VIDEO):
         return
     attempt = None
-    if event.scope and event.time is not None:
+    if event.scope and event.time is not None and event.kind in {"success", "failure"}:
         matches = db.execute(
             """
             SELECT id FROM upload_attempts
-            WHERE source=? AND scope=? AND src=? AND ended_at IS NULL
+            WHERE source=? AND scope=? AND src=? AND ended_at IS NULL AND result='UPLOADING'
               AND (dest=? OR ? IS NULL) AND started_at BETWEEN ? AND ?
             LIMIT 2
             """, (source, event.scope, event.src, event.dest, event.dest,
                   event.time - TIMEOUT, event.time),
         ).fetchall()
         attempt = matches[0][0] if len(matches) == 1 else None
-    result = {"begin": "UPLOADING", "success": "SUCCESS", "failure": "FAILED"}[event.kind]
-    if attempt is not None and event.kind != "begin":
+    result = {"pending": "PENDING", "begin": "UPLOADING", "success": "SUCCESS", "failure": "FAILED"}[event.kind]
+    if attempt is not None:
         mode = _mode(db, attempt, source, event)
         db.execute(
             """
@@ -160,16 +179,17 @@ def _apply(db: sqlite3.Connection, settings: Settings, source: str, stream: str,
             """, (event.time, result, mode, inserted[0], *(file or (None, None, None)), attempt),
         )
         return
+    terminal = event.kind in {"success", "failure"}
     db.execute(
         """
         INSERT INTO upload_attempts(source, scope, src, dest, driver, started_at, ended_at, result,
                                     mode, start_event_id, result_event_id, task_id, file_key, revision)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (source, event.scope, event.src, event.dest, event.driver,
-              event.time if event.kind == "begin" else None,
-              event.time if event.kind != "begin" else None, result, "UNKNOWN",
-              inserted[0] if event.kind == "begin" else None,
-              inserted[0] if event.kind != "begin" else None, *(file or (None, None, None))),
+              None if terminal else event.time,
+              event.time if terminal else None, result, "UNKNOWN",
+              None if terminal else inserted[0],
+              inserted[0] if terminal else None, *(file or (None, None, None))),
     )
 
 
@@ -196,7 +216,8 @@ def _mode(db: sqlite3.Connection, attempt: int, source: str, event: UploadEvent)
         LIMIT 2
         """, (attempt, source, event.scope, PurePosixPath(event.dest).name, event.time),
     ).fetchall()
-    return markers[0][0].upper() if len(markers) == 1 else "UNKNOWN"
+    # The production direct/converted instant markers carry a basename, not an upload-attempt ID.
+    return "NORMAL" if len(markers) == 1 and markers[0][0] == "normal" else "UNKNOWN"
 
 
 @contextmanager
@@ -236,8 +257,42 @@ def _fingerprint(fd: int, end: int) -> str | None:
     return digest.hexdigest()
 
 
+def _replay_cursor(cursor: dict, request: dict | None) -> dict | None:
+    target = request["id"] if request else None
+    if cursor["offset"] == 0:
+        return None
+    automatic = cursor.get("parser", 1) < PARSER_VERSION
+    if not automatic and (target is None or cursor.get("replay_done") == target):
+        return None
+    current = cursor.get("replay")
+    if current and current["id"] == target and current["automatic"] == automatic:
+        return current
+    return {"id": target, "automatic": automatic, "offset": 0, "discard": False}
+
+
+def replay_pending(store: Store, location: PurePosixPath) -> bool:
+    with store.read() as db:
+        row = db.execute(
+            "SELECT cursor FROM source_streams WHERE name=?", (f"115:{location}:request",)
+        ).fetchone()
+        return bool(row and json.loads(row[0]).get("pending"))
+
+
+def request_replay(store: Store, location: PurePosixPath, start: int | None,
+                   end: int | None, now: int) -> bool:
+    key = f"115:{location}:request"
+    with store.write() as db:
+        row = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key,)).fetchone()
+        if row and json.loads(row[0]).get("pending"):
+            return False
+        Store.cursor(db, key, json.dumps({
+            "id": uuid4().hex, "start": start, "end": end, "pending": True,
+        }), now)
+    return True
+
+
 def _scan_file(store: Store, folder: int, name: str, source: str, cfg: Settings, now: int,
-               stopping: Event, copy: dict | None = None) -> bool:
+               stopping: Event, copy: dict | None = None, request: dict | None = None) -> bool:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(name, flags, dir_fd=folder), "rb") as file:
         fd = file.fileno()
@@ -247,71 +302,129 @@ def _scan_file(store: Store, folder: int, name: str, source: str, cfg: Settings,
         key = f"{source}:{_identity(info)}"
         with store.read() as db:
             row = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key,)).fetchone()
-        cursor = json.loads(row[0]) if row else {"offset": 0, "generation": 1, "discard": False}
+        cursor = json.loads(row[0]) if row else {"offset": 0, "generation": 1, "discard": False, "parser": PARSER_VERSION}
         if (row is None and copy and copy.get("digest")
                 and copy["digest"] == _fingerprint(fd, copy["offset"])):
             cursor = dict(copy)
         offset = cursor["offset"]
         truncated = offset > info.st_size or (offset and cursor["anchor"] != _anchor(fd, offset))
         if truncated:
-            cursor = {"offset": 0, "generation": cursor["generation"] + 1, "discard": False}
+            cursor = {"offset": 0, "generation": cursor["generation"] + 1, "discard": False,
+                      "parser": PARSER_VERSION}
             offset = 0
         stream = cursor.get("stream") or f"{key}:{cursor['generation']}"
         cursor["stream"] = stream
-        initial_anchor = _anchor(fd, offset)
+        live_offset = offset
+        initial_anchor = _anchor(fd, live_offset)
+        replay = _replay_cursor(cursor, request)
+        proof_problem = False
+        if replay is not None:
+            # The tail anchor proves continuity at the live offset, not the historical prefix being replayed.
+            prior_digest = cursor.get("digest")
+            if not prior_digest or _fingerprint(fd, live_offset) != prior_digest:
+                cursor.pop("replay", None)
+                cursor["parser"] = PARSER_VERSION
+                if request is not None:
+                    cursor["replay_done"] = request["id"]
+                replay, proof_problem = None, True
+        reader = replay if replay is not None else cursor
+        offset = reader["offset"]
         file.seek(offset)
-        records = []
-        problems = set()
+        records, problems = [], set()
+        lines = unknown = 0
         if truncated:
             problems.add("log_truncated_or_replaced")
+        if proof_problem:
+            problems.add("log_replay_prefix_unverified")
         while file.tell() - offset < MAX_BATCH and not stopping.is_set():
             start = file.tell()
+            if replay is not None and start >= live_offset:
+                break
             line = file.readline(MAX_LINE + 1)
             if not line:
                 break
-            if cursor["discard"] or len(line) > MAX_LINE:
-                cursor["discard"] = not line.endswith(b"\n")
-                cursor["offset"] = file.tell()
+            if reader["discard"] or len(line) > MAX_LINE:
+                reader["discard"] = not line.endswith(b"\n")
+                reader["offset"] = file.tell()
+                if not reader["discard"]:
+                    lines += 1
+                    unknown += 1
                 problems.add("log_line_too_long")
                 continue
             if not line.endswith(b"\n"):
                 break
-            cursor["offset"] = file.tell()
+            reader["offset"] = file.tell()
+            lines += 1
             try:
-                event = parse(line.decode("utf-8").rstrip("\r\n"))
+                event = parse(line.decode("utf-8").rstrip("\r\n"), cfg.log_timezone)
             except UnicodeDecodeError:
+                event = None
                 problems.add("invalid_log_encoding")
-                continue
-            if event is not None:
+            if event is None:
+                unknown += 1
+            elif replay is None or replay["automatic"] or (
+                (request["start"] is None or (event.time is not None and event.time >= request["start"]))
+                and (request["end"] is None or (event.time is not None and event.time < request["end"]))
+            ):
                 records.append((start, file.tell(), event))
-        boundary = cursor["offset"]
-        cursor["anchor"] = _anchor(fd, boundary)
-        if boundary != offset or "digest" not in cursor:
-            cursor["digest"] = _fingerprint(fd, boundary)
-        if os.fstat(fd).st_size < boundary or _anchor(fd, offset) != initial_anchor:
+        boundary = reader["offset"]
+        if replay is not None:
+            if boundary >= live_offset:
+                cursor.pop("replay", None)
+                cursor["parser"] = PARSER_VERSION
+                if request is not None:
+                    cursor["replay_done"] = request["id"]
+            else:
+                cursor["replay"] = replay
+        else:
+            cursor["anchor"] = _anchor(fd, boundary)
+            if boundary != offset or "digest" not in cursor:
+                cursor["digest"] = _fingerprint(fd, boundary)
+            if request is not None:
+                cursor["replay_done"] = request["id"]
+        final = os.fstat(fd)
+        prefix_changed = (replay is not None and final.st_mtime_ns != info.st_mtime_ns
+                          and _fingerprint(fd, live_offset) != cursor["digest"])
+        if final.st_size < max(boundary, live_offset) or _anchor(fd, live_offset) != initial_anchor or prefix_changed:
             with store.write() as db:
                 Store.gap(db, source, "log_changed_during_read", now)
             return True
+        cursor["bytes_scanned"] = cursor.get("bytes_scanned", 0) + boundary - offset
+        cursor["lines"] = cursor.get("lines", 0) + lines
+        cursor["unknown"] = cursor.get("unknown", 0) + unknown
+        cursor["size"] = info.st_size
+        more = replay is not None or file.tell() - offset >= MAX_BATCH
+        cursor["more"] = more
         with store.write() as db:
+            before = db.total_changes
             for start, end, event in records:
                 _apply(db, cfg, source, stream, start, end, event, now)
+            if db.total_changes != before:
+                cursor["last_recognized_at"] = now
             for problem in problems:
                 Store.gap(db, source, problem, now)
             Store.cursor(db, key, json.dumps(cursor), now)
-        return file.tell() - offset >= MAX_BATCH
+        return more
 
 
-def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stopping: Event) -> None:
+def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stopping: Event) -> bool:
     source = f"115:{location}"
     with _directory(location.parent) as folder:
         names = os.listdir(folder)
-        active = os.stat(location.name, dir_fd=folder, follow_symlinks=False)
-        identity = _identity(active)
+        try:
+            active = os.stat(location.name, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            active = None
+        identity = _identity(active) if active is not None else None
         with store.read() as db:
             prior = db.execute("SELECT cursor FROM source_streams WHERE name=?", (source,)).fetchone()
+            queued = db.execute("SELECT cursor FROM source_streams WHERE name=?", (f"{source}:request",)).fetchone()
             active_cursor = db.execute("SELECT cursor FROM source_streams WHERE name=?",
                                        (f"{source}:{identity}",)).fetchone()
-        if prior and prior[0] != identity:
+        request = json.loads(queued[0]) if queued else None
+        if request and not request["pending"]:
+            request = None
+        if identity is not None and prior and prior[0] != identity:
             visible = False
             for name in names:
                 if not re.fullmatch(re.escape(location.name) + r"\.[1-9][0-9]{0,2}", name):
@@ -324,7 +437,7 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
                 with store.write() as db:
                     Store.gap(db, source, "previous_rotation_unavailable", now)
         copy = None
-        if prior and prior[0] == identity and active_cursor:
+        if active is not None and active_cursor:
             previous = json.loads(active_cursor[0])
             with os.fdopen(os.open(location.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                                    dir_fd=folder), "rb") as current:
@@ -339,22 +452,51 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
         if len(numbered) > MAX_ROTATIONS:
             with store.write() as db:
                 Store.gap(db, source, "rotation_limit", now)
-        ordered = [name for _, name in numbered[-MAX_ROTATIONS:]] + [location.name]
+        ordered = [name for _, name in numbered[-MAX_ROTATIONS:]]
+        if active is not None:
+            ordered.append(location.name)
+        elif not ordered:
+            raise FileNotFoundError(location)
+        else:
+            with store.write() as db:
+                Store.gap(db, source, "log_missing", now)
         for name in ordered:
             candidate = copy if name == f"{location.name}.1" else None
-            if stopping.is_set() or _scan_file(store, folder, name, source, cfg, now, stopping, candidate):
-                return
+            if stopping.is_set():
+                return False
+            if _scan_file(store, folder, name, source, cfg, now, stopping, candidate, request):
+                with store.write() as db:
+                    if identity is not None:
+                        Store.cursor(db, source, identity, now)
+                    Store.cursor(db, f"{source}:pass", name, now)
+                return True
     with store.write() as db:
-        Store.cursor(db, source, identity, now)
+        if identity is not None:
+            Store.cursor(db, source, identity, now)
+        Store.cursor(db, f"{source}:pass", "", now)
+        if request is not None:
+            request["pending"] = False
+            Store.cursor(db, f"{source}:request", json.dumps(request), now)
         _reconcile(db, source, cfg, now)
         db.execute(
             "UPDATE upload_attempts SET result='TIMED_OUT' WHERE source=? AND result='UPLOADING' AND started_at<?",
             (source, now - TIMEOUT),
         )
         db.execute(
-            "UPDATE source_gaps SET resolved_at=? WHERE source=? AND reason='read_failed' AND resolved_at IS NULL",
+            """
+            UPDATE source_gaps SET resolved_at=? WHERE source=? AND reason IN (
+                'read_failed','log_permission_denied','log_database_error','log_state_error','log_read_error'
+            ) AND resolved_at IS NULL
+            """,
             (now, source),
         )
+        if identity is not None:
+            db.execute("""
+                UPDATE source_gaps SET resolved_at=?
+                WHERE source=? AND reason='log_missing' AND resolved_at IS NULL
+                """, (now, source))
+
+    return False
 
 
 def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> None:
@@ -366,7 +508,7 @@ def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> 
         """
         SELECT id, src, occurred_at FROM upload_events
         WHERE id>? AND source=? AND task_id IS NULL AND src IS NOT NULL AND occurred_at IS NOT NULL
-          AND kind IN ('success','failure','begin','metadata','metadata_failure','delete_intent')
+          AND kind IN ('success','failure','pending','begin','metadata','metadata_failure','delete_intent')
         ORDER BY id LIMIT 128
         """, (last_id, source),
     ).fetchall()
@@ -383,3 +525,82 @@ def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> 
             """, (*file, event_id, event_id),
         )
     Store.cursor(db, key, str(events[-1][0]) if len(events) == 128 else "0", now)
+
+
+def probe(location: PurePosixPath) -> dict:
+    try:
+        with _directory(location.parent) as folder:
+            info = os.stat(location.name, dir_fd=folder, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                return {"exists": True, "readable": False, "error": "log_not_regular"}
+            fd = os.open(location.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    return {"exists": True, "readable": False, "error": "log_not_regular"}
+                os.pread(fd, 1, 0)
+                return {"exists": True, "readable": True, "size": info.st_size,
+                        "identity": _identity(info), "error": None}
+            finally:
+                os.close(fd)
+    except FileNotFoundError:
+        return {"exists": False, "readable": False, "error": "log_missing"}
+    except PermissionError:
+        return {"exists": None, "readable": False, "error": "log_permission_denied"}
+    except OSError:
+        return {"exists": None, "readable": False, "error": "log_read_error"}
+
+
+def diagnostics(db: sqlite3.Connection | None, location: PurePosixPath, enabled: bool) -> dict:
+    info = probe(location)
+    identity = info.pop("identity", None)
+    source = f"115:{location}"
+    result = {"path": str(location), "enabled": enabled, **info, "offset": 0, "bytes_scanned": 0,
+              "lines": 0, "unknown": 0, "recognized": 0, "unassigned": 0, "files_seen": 0,
+              "last_scan": None, "last_commit": None, "last_error": None, "rotation": None,
+              "scanning_file": None, "replay_offset": None, "replay_target": None, "backfill": "waiting" if enabled else "disabled"}
+    if db is None:
+        return result
+    key = f"{source}:"
+    files = []
+    latest_replay = None
+    for row in db.execute(
+        "SELECT name,cursor,updated_at FROM source_streams WHERE name>=? AND name<?", (key, f"{source};")
+    ):
+        suffix = row["name"].removeprefix(key)
+        if re.fullmatch(r"\d+:\d+", suffix):
+            cursor = json.loads(row["cursor"])
+            files.append(cursor)
+            result["last_scan"] = max(result["last_scan"] or 0, row["updated_at"])
+            if cursor.get("replay") and (latest_replay is None or latest_replay[0] < row["updated_at"]):
+                latest_replay = (row["updated_at"], cursor["replay"]["offset"], cursor["offset"])
+            if suffix == identity:
+                result["offset"] = cursor["offset"]
+                result["rotation"] = cursor["generation"]
+    queued = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key + "request",)).fetchone()
+    scan_state = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key + "pass",)).fetchone()
+    result["scanning_file"] = (scan_state[0] or None) if scan_state else None
+    pending = bool(queued and json.loads(queued[0])["pending"])
+    recovering = bool(result["scanning_file"] and latest_replay)
+    if recovering and latest_replay:
+        _, result["replay_offset"], result["replay_target"] = latest_replay
+    catching_up = bool(result["scanning_file"])
+    if enabled and not info["readable"]:
+        result["backfill"] = "unavailable"
+    elif enabled and (pending or recovering or catching_up or (not files and info.get("size"))):
+        result["backfill"] = "replaying" if pending or recovering else "catching_up"
+    elif enabled:
+        result["backfill"] = "caught_up"
+    result["files_seen"] = len(files)
+    for count in ("bytes_scanned", "lines", "unknown"):
+        result[count] = sum(cursor.get(count, 0) for cursor in files)
+    result["last_commit"] = max((cursor.get("last_recognized_at", 0) for cursor in files), default=0) or None
+    result["recognized"], result["unassigned"] = db.execute("""
+        SELECT count(*), count(CASE WHEN task_id IS NULL AND kind IN ('success','failure') THEN 1 END)
+        FROM upload_events WHERE source=?
+        """, (source,)).fetchone()
+    gap = db.execute("""
+        SELECT reason,last_seen,resolved_at FROM source_gaps WHERE source=? ORDER BY last_seen DESC,id DESC LIMIT 1
+        """, (source,)).fetchone()
+    result["last_error"] = dict(gap) if gap else None
+    return result
