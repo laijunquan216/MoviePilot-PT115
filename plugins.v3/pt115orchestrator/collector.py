@@ -9,6 +9,7 @@ from .config import Settings
 from .moviepilot import backfill, record
 from .qb import poll as poll_qb
 from .store import Store
+from .upload import scan
 
 
 def now_ms() -> int:
@@ -85,6 +86,14 @@ class Collector:
             except Exception:
                 self.health = "source_unavailable"
                 self._gap(f"qb:{downloader}", "read_failed", now)
+        for location in self.settings.upload_logs:
+            if self.stopping.is_set():
+                return
+            try:
+                scan(self.store, location, self.settings, now, self.stopping)
+            except (OSError, sqlite3.Error, ValueError):
+                self.health = "source_unavailable"
+                self._gap(f"115:{location}", "read_failed", now)
         if self.dropped.is_set():
             self.dropped.clear()
             self._gap("mp_events", "event_queue_full", now)

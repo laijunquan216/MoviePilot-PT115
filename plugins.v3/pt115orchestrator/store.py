@@ -129,7 +129,52 @@ SCHEMA_V3 = (
     )
     """,
 )
-MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3)
+SCHEMA_V4 = (
+    """
+    CREATE TABLE upload_events (
+        id INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        stream TEXT NOT NULL,
+        byte_start INTEGER NOT NULL,
+        byte_end INTEGER NOT NULL,
+        occurred_at INTEGER,
+        observed_at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        scope TEXT,
+        driver TEXT,
+        src TEXT,
+        dest TEXT,
+        name TEXT,
+        task_id INTEGER REFERENCES torrent_tasks(id),
+        file_key TEXT,
+        revision INTEGER,
+        UNIQUE (stream, byte_start)
+    )
+    """,
+    "CREATE INDEX upload_events_scope ON upload_events(source, scope, occurred_at)",
+    """
+    CREATE TABLE upload_attempts (
+        id INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        scope TEXT,
+        src TEXT,
+        dest TEXT,
+        driver TEXT,
+        started_at INTEGER,
+        ended_at INTEGER,
+        result TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        start_event_id INTEGER REFERENCES upload_events(id),
+        result_event_id INTEGER REFERENCES upload_events(id),
+        task_id INTEGER REFERENCES torrent_tasks(id),
+        file_key TEXT,
+        revision INTEGER
+    )
+    """,
+    "CREATE INDEX upload_attempt_scope ON upload_attempts(source, scope, src)",
+    "CREATE INDEX upload_attempt_file ON upload_attempts(task_id, file_key, revision, id)",
+)
+MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4)
 
 
 class StoreError(RuntimeError):
