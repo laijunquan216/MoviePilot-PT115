@@ -7,6 +7,7 @@ from time import monotonic, time
 
 from .config import Settings
 from .moviepilot import backfill, record
+from .qb import poll as poll_qb
 from .store import Store
 
 
@@ -76,6 +77,14 @@ class Collector:
                 self._gap(f"mp_{kind}_history", "read_failed", now)
             if self.stopping.is_set():
                 return
+        for downloader in self.settings.downloaders:
+            if self.stopping.is_set():
+                return
+            try:
+                poll_qb(self.store, downloader, self.settings, now, self.stopping)
+            except Exception:
+                self.health = "source_unavailable"
+                self._gap(f"qb:{downloader}", "read_failed", now)
         if self.dropped.is_set():
             self.dropped.clear()
             self._gap("mp_events", "event_queue_full", now)

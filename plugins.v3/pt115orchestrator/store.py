@@ -69,7 +69,67 @@ SCHEMA_V2 = (
     "CREATE INDEX mp_by_task ON mp_observations(downloader, info_hash, kind)",
     "CREATE INDEX mp_by_source ON mp_observations(src, kind)",
 )
-MIGRATIONS = (SCHEMA_V1, SCHEMA_V2)
+SCHEMA_V3 = (
+    """
+    CREATE TABLE torrent_tasks (
+        id INTEGER PRIMARY KEY,
+        downloader TEXT NOT NULL,
+        info_hash TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        title TEXT,
+        status TEXT NOT NULL,
+        last_seen INTEGER NOT NULL,
+        missing_count INTEGER NOT NULL DEFAULT 0,
+        added_at INTEGER,
+        completed_at INTEGER,
+        first_active INTEGER,
+        first_complete INTEGER,
+        UNIQUE (downloader, info_hash, generation)
+    )
+    """,
+    """
+    CREATE TABLE task_files (
+        task_id INTEGER NOT NULL REFERENCES torrent_tasks(id),
+        file_key TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        full_path TEXT,
+        size INTEGER,
+        selected INTEGER,
+        complete INTEGER,
+        PRIMARY KEY (task_id, file_key, revision)
+    ) WITHOUT ROWID
+    """,
+    "CREATE INDEX task_files_by_path ON task_files(full_path)",
+    """
+    CREATE TABLE download_samples (
+        id INTEGER PRIMARY KEY,
+        task_id INTEGER NOT NULL REFERENCES torrent_tasks(id),
+        observed_at INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        manifest TEXT,
+        status TEXT NOT NULL,
+        total_bytes INTEGER,
+        selected_bytes INTEGER,
+        completed_bytes INTEGER,
+        downloaded_bytes INTEGER
+    )
+    """,
+    "CREATE INDEX downloads_by_task ON download_samples(task_id, id)",
+    """
+    CREATE TABLE pt_usage (
+        sample_id INTEGER PRIMARY KEY REFERENCES download_samples(id),
+        site_name TEXT,
+        counted_bytes INTEGER,
+        multiplier_ppm INTEGER,
+        estimated_bytes INTEGER,
+        estimated_remainder INTEGER,
+        attribution TEXT NOT NULL,
+        actual_billed_bytes INTEGER CHECK(actual_billed_bytes IS NULL)
+    )
+    """,
+)
+MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3)
 
 
 class StoreError(RuntimeError):

@@ -17,13 +17,17 @@ def load_plugin():
 
     modules = {}
     for name in ("app", "app.api", "app.api.dependencies", "app.api.dependencies.auth",
-                 "app.sdk", "app.sdk.plugin", "app.sdk.events", "app.sdk.queries",
-                 "app.schemas", "app.schemas.types", "fastapi"):
+                 "app.sdk", "app.sdk.plugin", "app.sdk.events", "app.sdk.queries", "app.sdk.services",
+                 "app.schemas", "app.schemas.types", "fastapi", "qbittorrentapi"):
         modules[name] = ModuleType(name)
     modules["app.api.dependencies.auth"].get_current_active_superuser_async = admin_dependency
     modules["app.sdk.plugin"]._PluginBase = type(
         "PluginBase", (), {"get_data_path": lambda self: self.test_data_path}
     )
+    modules["app.sdk.services"].DownloaderHelper = lambda: SimpleNamespace(get_config=lambda name: None)
+    def deny_client(**kwargs):
+        raise AssertionError("离线测试禁止创建真实下载器客户端")
+    modules["qbittorrentapi"].Client = deny_client
     modules["app.sdk"].queries = modules["app.sdk.queries"]
     modules["app.sdk.queries"].list_download_history = lambda **kwargs: SimpleNamespace(items=[], has_next=False)
     modules["app.sdk.queries"].list_transfer_history = lambda **kwargs: SimpleNamespace(items=[], has_next=False)
