@@ -35,6 +35,12 @@ def load_plugin():
         DownloadAdded="download", TransferComplete="complete", TransferFailed="failed")
     modules["app.sdk.events"].Event = SimpleNamespace
     modules["app.sdk.events"].eventmanager = SimpleNamespace(register=lambda event: lambda fn: fn)
+    modules["fastapi"].Query = lambda **kwargs: SimpleNamespace(**kwargs)
+    class HTTPException(Exception):
+        def __init__(self, status_code, detail):
+            super().__init__(detail)
+            self.status_code = status_code
+    modules["fastapi"].HTTPException = HTTPException
     modules["fastapi"].Depends = lambda func: SimpleNamespace(dependency=func)
     with patch.dict(sys.modules, modules), patch.object(sys, "path", [str(ROOT / "plugins.v3"), *sys.path]):
         plugin = importlib.import_module("pt115orchestrator")

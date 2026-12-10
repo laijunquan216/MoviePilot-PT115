@@ -17,3 +17,7 @@ Phase 01 源码分析与架构设计已提交，当前正在开发 **V0.1.0**。
 | [参考版本](docs/REFERENCE_VERSIONS.md) | 四个本地参考版本和 Phase 01 核对记录 |
 
 开发与测试遵守 [AGENTS.md](AGENTS.md)。仅处理用户具有合法使用权限的资源，下载及清理遵守相应 PT 站点规则。
+
+## 本地验证
+
+在仓库根执行 `python3 -B -m unittest discover -s tests -v`。离线测试使用临时 SQLite 和脱敏替身，不启动 MoviePilot。若修改 Vue 页面，在 `plugins.v3/pt115orchestrator` 使用 `npm ci` 和 `npm run build` 重新生成随插件打包的 `dist/assets`。

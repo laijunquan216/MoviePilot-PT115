@@ -1,11 +1,13 @@
 """MoviePilot V3 插件入口。"""
 
+from datetime import date
 from pathlib import Path
 import sqlite3
 from threading import RLock
-from typing import Any
+from typing import Annotated, Any
+from zoneinfo import ZoneInfoNotFoundError
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException, Query
 
 from app.api.dependencies.auth import get_current_active_superuser_async
 from app.schemas.types import EventType
@@ -15,7 +17,13 @@ from app.sdk.plugin import _PluginBase
 from .collector import Collector, now_ms
 from .config import FORM_FIELDS, Settings
 from .moviepilot import project_event
+from .statistics import Filters, file_page, overview
 from .store import Store, StoreError
+
+
+Page = Annotated[int, Query(ge=1, le=100000)]
+PageSize = Annotated[int, Query(ge=1, le=100)]
+Search = Annotated[str, Query(max_length=256)]
 
 
 class PT115Orchestrator(_PluginBase):
@@ -119,15 +127,58 @@ class PT115Orchestrator(_PluginBase):
             "props": {"type": "info", "text": self._config_error or labels[self._status]},
         }]
 
+    @staticmethod
+    def get_render_mode() -> tuple[str, str | None]:
+        assets = Path(__file__).parent / "dist" / "assets"
+        return ("vue", "dist/assets") if (assets / "remoteEntry.js").is_file() else ("vuetify", None)
+
     def get_api(self) -> list[dict[str, Any]]:
         return [{
-            "path": "/status",
-            "endpoint": self.read_status,
+            "path": path,
+            "endpoint": endpoint,
             "methods": ["GET"],
             "auth": "bear",
             "dependencies": [Depends(get_current_active_superuser_async)],
-            "summary": "PT115 观察状态",
-        }]
+            "summary": summary,
+        } for path, endpoint, summary in (
+            ("/status", self.read_status, "PT115 观察状态"),
+            ("/overview", self.read_overview, "PT115 统计"),
+            ("/tasks/{task_id}/files", self.read_files, "PT115 任务文件"),
+        )]
+
+    def _read_store(self) -> Store | None:
+        # 数据目录名称由 MoviePilot 按插件实例分配，停用后管理员仍可查询已有历史。
+        path = Path(self.get_data_path()) / "pt115.sqlite3"
+        return Store(path) if path.is_file() else None
+
+    def read_overview(self, page: Page = 1, page_size: PageSize = 20,
+                      resource: Search = "", site: Search = "", result: Search = "",
+                      from_day: date | None = None, to_day: date | None = None,
+                      timezone: Search = "Asia/Shanghai") -> dict[str, Any]:
+        try:
+            filters = Filters.load(resource, site, result, from_day, to_day, timezone)
+        except (ValueError, ZoneInfoNotFoundError, OverflowError) as exc:
+            raise HTTPException(422, "无效的上传状态、日期范围或时区") from exc
+        store = self._read_store()
+        try:
+            if store is not None:
+                with store.read() as db:
+                    return {"available": True, **overview(db, filters, page, page_size)}
+            return {"available": False, "items": [], "total": 0}
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, "PT115 观察数据库暂时不可用") from exc
+
+    def read_files(self, task_id: int, page: Page = 1, page_size: PageSize = 20) -> dict[str, Any]:
+        store = self._read_store()
+        if store is not None and 1 <= task_id <= 2**63 - 1:
+            try:
+                with store.read() as db:
+                    result = file_page(db, task_id, page, page_size)
+                if result is not None:
+                    return result
+            except (OSError, sqlite3.Error) as exc:
+                raise HTTPException(503, "PT115 观察数据库暂时不可用") from exc
+        raise HTTPException(404, "未找到对应的 PT115 下载任务")
 
     async def read_status(self) -> dict[str, Any]:
         collector = self._collector
