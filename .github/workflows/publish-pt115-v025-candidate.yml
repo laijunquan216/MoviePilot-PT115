@@ -1,0 +1,39 @@
+name: Publish PT115 V0.2.5 candidate
+on:
+  push:
+    branches: [release-assets/pt115-v025-candidate]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'laijunquan216/MoviePilot-PT115'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: laijunquan216/MoviePilot-PT115
+      RELEASE_TAG: v0.2.5-candidate
+      CANDIDATE: 00045de94e92b490656e4843df8ca8c478144fee
+    steps:
+      - name: Verify the approved assets and publish the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q payload
+          git -C payload fetch --quiet --depth=1 "https://github.com/${GH_REPO}.git" "$GITHUB_SHA"
+          git -C payload checkout --quiet --detach FETCH_HEAD
+          cd payload/v025-release-attachments
+          printf '%s  %s\n' 9f2b0e790beb55b8400084b432cbe1d94482c9986dde0a5bc79e09b2b4cf83ef SHA256SUMS |
+            sha256sum --strict -c -
+          sha256sum --strict -c SHA256SUMS
+          test "$(git ls-remote "https://github.com/${GH_REPO}.git" refs/heads/main | cut -f1)" = f9cf96658a77ad9af0bb66e21881536bf2a74995
+          test "$(git ls-remote "https://github.com/${GH_REPO}.git" "refs/tags/${RELEASE_TAG}^{}" | cut -f1)" = "$CANDIDATE"
+          test "$(git ls-remote "https://github.com/${GH_REPO}.git" refs/heads/develop/pt115-v025-fixes | cut -f1)" = "$CANDIDATE"
+          cat > /tmp/pt115-v025-note.md <<'NOTES'
+          PT115 V0.2.5 候选验收，基于 4be6ffa，公开提交仅对验收文档脱敏。V7 直开。
+          仅适用于已完成恢复 r2 的指定 0.2.4 持久候选仓环境。先执行 diagnose，待维护窗口再换版。真实 NAS 换版和重启待验。
+          NOTES
+          gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease --latest=false --title "PT115 V0.2.5 候选验收" --notes-file /tmp/pt115-v025-note.md
+          gh release upload "$RELEASE_TAG" MoviePilot-PT115-v0.2.5-candidate.zip pt115-nas-v025.py SHA256SUMS
+          gh release view "$RELEASE_TAG" --json isDraft,assets |
+            jq -e '.isDraft and ([.assets[].name]|sort)==(["MoviePilot-PT115-v0.2.5-candidate.zip","pt115-nas-v025.py","SHA256SUMS"]|sort)'
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
