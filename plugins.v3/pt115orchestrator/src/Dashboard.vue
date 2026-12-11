@@ -44,9 +44,12 @@ const breakdown = [
     <v-card-text class="capacity-grid">
       <div><small>观察到的视频尝试</small>{{ globalUpload.attempts }}</div>
       <div><small>成功 / 失败 / 上传中</small>{{ globalUpload.results.SUCCESS || 0 }} / {{ globalUpload.results.FAILED || 0 }} / {{ globalUpload.results.UPLOADING || 0 }}</div>
-      <div><small>视频终态成功率</small>{{ ratio(globalUpload.success_rate) }}</div>
+      <div><small>视频终态成功率（成功 / 成功与失败）</small>{{ ratio(globalUpload.success_rate) }}</div>
       <div><small>普通上传 / 方式未知</small>{{ globalUpload.modes.NORMAL || 0 }} / {{ globalUpload.modes.UNKNOWN || 0 }}</div>
-      <div><small>确定秒传及转秒传</small>无可证实样本</div>
+      <div><small>实际唯一文件数</small>{{ globalUpload.unique_files ?? '未知，重试可能重复' }}</div>
+      <div><small>确定秒传及转秒传</small>未知，缺少可靠尝试标识</div>
+      <div><small>直接秒传 / 转秒传日志（所有类型）</small>{{ globalUpload.instant_markers ?? '未知' }} / {{ globalUpload.converted_markers ?? '未知' }}</div>
+      <div><small>302 地址解析（不计上传）</small>{{ globalUpload.redirect_markers ?? '未知' }}</div>
       <div><small>独立秒传证据</small>{{ globalUpload.instant_evidence }}</div>
       <div><small>已关联 / 未归属视频终态</small>{{ globalUpload.linked_terminals }} / {{ globalUpload.unassigned_terminals }}</div>
       <div><small>可确认的上传容量</small><ByteValue :value="globalUpload.confirmed_bytes" /></div>

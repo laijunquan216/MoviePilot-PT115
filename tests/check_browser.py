@@ -29,13 +29,13 @@ const api = {
   async get(path, options = {}) {
     const params = new URLSearchParams(options.params || {})
     const response = await fetch('/api/' + path + '?' + params, { signal: options.signal })
-    if (!response.ok) throw new Error('test response failed')
+    if (!response.ok) throw {response: {status: response.status, data: await response.json()}}
     return response.json()
   },
   async post(path, body, options = {}) {
     const params = new URLSearchParams(options.params || {})
     const response = await fetch('/api/' + path + '?' + params, { method: 'POST', body: JSON.stringify(body) })
-    if (!response.ok) throw new Error('test response failed')
+    if (!response.ok) throw {response: {status: response.status, data: await response.json()}}
     return response.json()
   },
 }
@@ -74,6 +74,7 @@ def run() -> None:
     requests = []
     errors = []
     replays = []
+    scan = {"active": False, "paused": False, "polls": 0}
 
     def fixture(route):
         url = urlsplit(route.request.url)
@@ -94,6 +95,8 @@ def run() -> None:
             if file.is_file():
                 return route.fulfill(content_type="text/css" if file.suffix == ".css" else "text/javascript",
                                      path=file)
+        if url.path == PREFIX + "/cloud/items/8/verify":
+            return route.fulfill(status=429, json={"message": "远程字节校验全局间隔 10 秒，剩余 7 秒"})
         if url.path == PREFIX + "/cloud/items/8":
             return route.fulfill(json={
                 "id": 8, "kind": "file", "adapter": "native", "path": "/films/云端示例.mkv", "provider_id": "44",
@@ -122,14 +125,21 @@ def run() -> None:
                                                   "members": [{"id": 8, "path": "/films/云端示例.mkv"}]}]})
         if url.path == PREFIX + "/cloud/native/items/8/detail":
             return route.fulfill(json={"outcome": "matched"})
+        if url.path == PREFIX + "/cloud/scans/78/control":
+            scan["paused"] = parse_qs(url.query)["paused"] == ["true"]
+            return route.fulfill(json={"paused": scan["paused"]})
         if url.path == PREFIX + "/cloud/scans":
             if route.request.method == "POST":
+                scan["active"] = True
                 return route.fulfill(json={"scan_id": 78})
+            scan["polls"] += 1
             return route.fulfill(json={"enabled": True, "native_enabled": True, "native_rpm": 12,
                 "native_sha1": {"known": 1, "files": 2}, "roots": [{
                 "id": 1, "role": "library", "storage": "mock-115", "path": "/films", "coverage": "partial",
                 "adapter": "native", "coverage_level": 1, "account_identity": "confirmed",
-            }], "scans": []})
+            }], "scans": [{"id": 78, "root_id": 1, "state": "running", "target_path": "/films",
+                  "observed": scan["polls"], "pending": 1, "paused": scan["paused"], "reader_batches": 1,
+                  "native_requests": 5, "files": 1, "directories": 1, "failure_count": 0}] if scan["active"] else []})
         if url.path == PREFIX + "/settings/discovery":
             return route.fulfill(json={"downloaders": ["demo", "qb-media"], "assistant_installed": True,
                                        "database": {"status": "readable", "version": 5},
@@ -231,7 +241,7 @@ def run() -> None:
             for field, expected in [("empty", "没有符合条件的任务"), ("error", "读取 PT115 数据失败")]:
                 page.get_by_label("影视名称或资源 ID").fill(field)
                 page.get_by_role("button", name="查询", exact=True).click()
-                expect(page.get_by_text(expected, exact=False)).to_be_visible()
+                expect(page.get_by_text(expected, exact=False).first).to_be_visible()
             page.get_by_role("tab", name="日志诊断").click()
             expect(page.get_by_text("11 条已入库", exact=False)).to_be_visible()
             expect(page.get_by_text("/fixture/independent/fixture-test.mkv", exact=True).first).to_be_visible()
@@ -242,15 +252,28 @@ def run() -> None:
             assert replays[0]["from_day"] == replays[0]["to_day"] == ["2026-12-10"]
             capture(page, "log-diagnostics-light")
             page.get_by_role("button", name="重扫历史日志").click()
-            expect(page.get_by_text("重扫提交失败", exact=False)).to_be_visible()
+            expect(page.locator(".v-snackbar").get_by_text("重扫提交失败", exact=False)).to_be_visible()
             page.goto("http://pt115.test/?config", timeout=15000)
             expect(page.get_by_text("P115StrmHelper 已安装", exact=True)).to_be_visible()
             expect(page.get_by_text("115 日志 · 未接入", exact=True)).to_be_visible()
             page.get_by_label("启用只读观察").check()
             page.get_by_label("路径映射", exact=True).fill("invalid path mapping")
             page.get_by_role("button", name="验证并保存").click()
-            expect(page.get_by_text("配置校验未通过", exact=False)).to_be_visible()
+            expect(page.locator(".v-snackbar").get_by_text("配置校验未通过", exact=False)).to_be_visible()
             assert page.evaluate("window.saved") is None
+            assert page.evaluate("window.scrollY > 0")
+            toast = page.locator(".v-snackbar__content")
+            expect(toast).to_be_in_viewport()
+            assert "Noto Sans SC" in toast.locator("span").evaluate("node => getComputedStyle(node).fontFamily")
+            page.evaluate("""() => {
+              const mask = document.createElement('div')
+              mask.id = 'dialog-overlay'
+              mask.setAttribute('role','dialog')
+              mask.style.cssText = 'position:fixed;inset:0;z-index:2500;background:white'
+              document.body.appendChild(mask)
+            }""")
+            page.get_by_role("button", name="关闭通知").click(timeout=4000)
+            page.evaluate("document.getElementById('dialog-overlay').remove()")
             page.get_by_label("路径映射", exact=True).clear()
             page.get_by_label("轮询间隔（秒）").fill("90")
             page.get_by_role("button", name="读取已配置的 115 存储").click()
@@ -268,6 +291,11 @@ def run() -> None:
             expect(page.get_by_text("云端示例.mkv", exact=True)).to_be_visible()
             page.get_by_role("button", name="云端示例.mkv").click()
             expect(page.get_by_text("STRM 定位 · 通过")).to_be_visible()
+            button = page.get_by_role("button", name="远程字节校验")
+            button.evaluate("button => {button.click(); button.click()}")
+            expect(page.locator(".v-snackbar").get_by_text("剩余 7 秒", exact=False)).to_be_in_viewport()
+            assert sum(path.endswith("/8/verify") for path, _ in requests) == 1
+            expect(page.get_by_text("STRM 定位 · 通过")).to_be_visible()
             capture(page, "cloud-detail-light")
             expect(page.get_by_text("部分覆盖", exact=True)).to_be_visible()
             with page.expect_response(lambda response: "tmdb_id=101" in response.url):
@@ -278,11 +306,24 @@ def run() -> None:
             ):
                 page.get_by_role("button", name="重新扫描").click()
             expect(page.get_by_text("扫描任务 #78 已提交")).to_be_visible()
+            page.get_by_role("button", name="暂停", exact=True).click()
+            expect(page.get_by_text("已暂停", exact=True)).to_be_visible()
+            page.get_by_role("button", name="续扫", exact=True).click()
+            expect(page.get_by_text("扫描中", exact=True)).to_be_visible()
+            baseline = len(requests)
+            with page.expect_response(lambda response: "/cloud/scans" in response.url, timeout=7000):
+                pass
+            assert [path for path, _ in requests[baseline:] if path.startswith(PREFIX)] == [PREFIX + "/cloud/scans"]
+            scan["active"] = False
+            page.get_by_role("button", name="刷新状态", exact=True).click()
+            expect(page.get_by_role("button", name="暂停", exact=True)).to_have_count(0)
             capture(page, "cloud-light")
             page.get_by_role("button", name="读取诊断与精确重复候选").click()
             expect(page.get_by_text("宿主风控冷却", exact=True)).to_be_visible()
             expect(page.get_by_text("2 个相同内容候选", exact=False)).to_be_visible()
             expect(page.get_by_text("可信 SHA1 1 / 2 个增强文件", exact=True)).to_be_visible()
+            page.get_by_role("button", name="读取诊断与精确重复候选").click()
+            expect(page.locator(".v-snackbar").get_by_text("本页 1 组", exact=False)).to_be_in_viewport()
             capture(page, "native-index-light")
 
             mobile = create(browser, 390, 844, "dark")
@@ -310,6 +351,7 @@ def run() -> None:
             expect(mobile.get_by_text("宿主风控冷却", exact=True)).to_be_visible()
             expect(mobile.get_by_text("2 个相同内容候选", exact=False)).to_be_visible()
             assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            expect(mobile.locator(".v-snackbar__content")).to_be_in_viewport()
             capture(mobile, "native-index-dark-mobile")
             mobile.goto("http://pt115.test/?config&dark")
             expect(mobile.get_by_text("P115StrmHelper 已安装", exact=True)).to_be_visible()

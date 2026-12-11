@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -99,7 +100,7 @@ class StoreTests(unittest.TestCase):
         with self.store.read() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], len(store_module.MIGRATIONS))
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='must_roll_back'").fetchone())
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             db.execute("PRAGMA user_version=999")
         with self.assertRaisesRegex(StoreError, "数据库版本"):
             self.store.start()

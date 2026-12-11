@@ -48,6 +48,8 @@ def query_index(db: sqlite3.Connection, page: int, page_size: int, role: str = "
                       WHERE other.until IS NULL AND other.path=p.path AND owner.scope_id=o.scope_id
                         AND other.object_id<>o.id) AS path_conflict,
                COALESCE(n.storage,s.storage) AS storage,
+               CASE WHEN EXISTS(SELECT 1 FROM cloud_scope_accounts a WHERE a.scope_id=o.scope_id
+                         AND a.invalidated=0) THEN 'confirmed' ELSE 'unknown' END AS account_identity,
                CASE WHEN n.scope_id IS NULL THEN 'public' ELSE 'native' END AS adapter,v.id AS revision_id,v.size,CASE WHEN v.sha1_source IN ('mp_u115_fileitem','host_u115_open_list','host_u115_open_detail')
                     AND NOT EXISTS(SELECT 1 FROM cloud_native_checks x WHERE x.revision_id=v.id AND x.outcome='mismatch') THEN v.sha1 END AS sha1,v.sha1_source,v.sha1_checked_at,v.pickcode IS NOT NULL AS has_pickcode,p.since AS path_since,
                CASE WHEN n.scope_id IS NOT NULL AND v.sha1 IS NOT NULL AND v.size IS NOT NULL
@@ -86,13 +88,37 @@ def query_index(db: sqlite3.Connection, page: int, page_size: int, role: str = "
         item["facts"] = [dict(fact) for fact in db.execute("""
             SELECT field,value,source FROM cloud_media_facts WHERE revision_id=? ORDER BY field
         """, (row["revision_id"],))]
+        item["parallel_observation"] = None
+        if item["kind"] == "file" and item["size"] is not None:
+            other = db.execute("""
+                SELECT twin.id,CASE WHEN n.scope_id IS NOT NULL AND a.invalidated=0
+                    AND v.sha1_source IN ('host_u115_open_list','host_u115_open_detail')
+                    AND d.outcome IS NOT 'mismatch' THEN v.sha1 END AS native_sha1
+                FROM cloud_objects twin JOIN cloud_scopes s ON s.id=twin.scope_id
+                JOIN cloud_paths p ON p.object_id=twin.id AND p.until IS NULL
+                JOIN cloud_revisions v ON v.id=p.revision_id
+                LEFT JOIN cloud_native_scopes n ON n.scope_id=s.id
+                LEFT JOIN cloud_scope_accounts a ON a.scope_id=s.id
+                LEFT JOIN cloud_native_checks d ON d.revision_id=v.id
+                LEFT JOIN cloud_scope_accounts own ON own.scope_id=(SELECT scope_id FROM cloud_objects WHERE id=?)
+                WHERE s.storage=? AND twin.provider_id=? AND twin.kind='file' AND p.path=? AND v.size=?
+                  AND COALESCE(a.invalidated,0)=0 AND COALESCE(own.invalidated,0)=0
+                  AND (own.account_fingerprint IS NULL OR a.account_fingerprint IS NULL
+                       OR own.account_fingerprint=a.account_fingerprint)
+                  AND (v.sha1 IS NULL OR ? IS NULL OR v.sha1=?)
+                  AND EXISTS(SELECT 1 FROM cloud_memberships m JOIN cloud_roots r ON r.id=m.root_id
+                    WHERE m.object_id=twin.id AND r.active=1 AND substr(p.path,1,length(r.path)+1)=r.path||'/')
+            """, (item["id"], ("native:" if item["adapter"] == "public" else "") + item["storage"],
+                  item["provider_id"], item["path"], row["size"], item["sha1"], item["sha1"])).fetchone()
+            if other:
+                item["parallel_observation"] = dict(other)
         items.append(item)
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 def scan_overview(db: sqlite3.Connection) -> dict:
     roots = [dict(row) for row in db.execute("""
-        SELECT r.id,r.provider_id,r.role,r.path,COALESCE(n.storage,c.storage) AS storage,r.scope_id,last.state AS coverage,last.updated_at,last.problem,
+        SELECT r.id,r.provider_id,r.role,r.path,COALESCE(n.storage,c.storage) AS storage,r.scope_id,last.paused AS paused,last.state AS coverage,last.updated_at,last.problem,
                COALESCE(last.coverage_level,0) AS coverage_level,
                CASE WHEN n.scope_id IS NULL THEN 'public' ELSE 'native' END AS adapter
         FROM cloud_roots r JOIN cloud_scopes c ON c.id=r.scope_id
@@ -108,7 +134,7 @@ def scan_overview(db: sqlite3.Connection) -> dict:
                (SELECT sum(d.observed) FROM cloud_scan_dirs d WHERE d.scan_id=s.id) AS observed,
                (SELECT count(*) FROM cloud_scan_dirs d WHERE d.scan_id=s.id AND d.state='queued') AS pending
         FROM cloud_scans s JOIN cloud_roots r ON r.id=s.root_id
-        WHERE r.active=1 ORDER BY s.id DESC LIMIT 50
+        WHERE r.active=1 ORDER BY s.state IN ('queued','running') DESC,s.id DESC LIMIT 50
     """)]
     for scan in scans:
         directories = files = bytes_known = sizes_missing = 0

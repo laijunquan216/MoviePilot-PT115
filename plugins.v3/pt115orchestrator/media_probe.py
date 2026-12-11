@@ -80,6 +80,8 @@ def inspect_range(url: str, origin: str, allowed: tuple[str, ...], size: int | N
                 if target_origin != origin:
                     raise ProbeError("unapproved_initial_origin")
             elif parsed.scheme != "https" or target_origin not in allowed:
+                if parsed.scheme == "https" and LABEL_HOST.fullmatch(parsed.hostname) and "." in parsed.hostname:
+                    checks["pending_origin"] = ("unknown", target_origin)
                 raise ProbeError("unapproved_redirect_origin")
             connection, response = _request(parsed, hop == 0)
             with closing(connection), closing(response):

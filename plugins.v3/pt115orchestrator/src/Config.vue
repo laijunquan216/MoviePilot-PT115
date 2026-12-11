@@ -1,4 +1,6 @@
 <script setup>
+import Feedback from './Feedback.vue'
+import { apiFor, failure } from './feedback.js'
 import { computed, reactive, ref, watch } from 'vue'
 import './workspace.css'
 
@@ -14,6 +16,7 @@ const defaults = {
 }
 const form = reactive({ ...defaults })
 const discovered = ref(null)
+const api = apiFor(props)
 const error = ref('')
 const notice = ref('')
 const busy = ref('')
@@ -45,25 +48,41 @@ const visualRoots = computed(() => {
   } catch { return null }
 })
 const cloudUrl = action => `plugin/${props.pluginId}/cloud/${action}`
+const discovering = ref(false)
 async function discoverStorages() {
+  if (discovering.value) return
+  discovering.value = true
+  notice.value = ''
   error.value = ''
   try {
-    const result = await props.api.get(cloudUrl('storages'), { feedback: 'silent' })
+    const result = await api.get(cloudUrl('storages'), { feedback: 'silent' })
     storages.value = result.items
-  } catch { error.value = '读取宿主存储配置失败' }
+    notice.value = '存储列表已刷新'
+  } catch (cause) { error.value = failure(cause, '读取宿主存储配置失败') }
+  finally { discovering.value = false }
 }
 async function loadFolder(path = '/', offset = 0) {
   if (!storage.value || browsing.value) return
   const instance = storage.value
   browsing.value = true
+  notice.value = ''
   error.value = ''
   try {
-    const result = await props.api.get(cloudUrl('browse'), { params: { storage: instance, path, offset }, feedback: 'silent' })
+    const result = await api.get(cloudUrl('browse'), { params: { storage: instance, path, offset }, feedback: 'silent' })
     if (instance !== storage.value) return
+    if (result.directory?.path !== path || !Array.isArray(result.items)) throw new Error('invalid_directory')
     directory.value = result.directory
     folders.value = offset ? [...folders.value, ...result.items] : result.items
     nextFolderOffset.value = result.next_offset
-  } catch { error.value = '目录读取失败或请求过快，请重试' }
+    notice.value = `目录已读取，共 ${folders.value.length} 个子目录`
+  } catch (cause) {
+    if (instance === storage.value) {
+      directory.value = null
+      folders.value = []
+      nextFolderOffset.value = null
+      error.value = failure(cause, '目录读取失败')
+    }
+  }
   finally { browsing.value = false }
 }
 watch(storage, () => { directory.value = null; folders.value = []; nextFolderOffset.value = null })
@@ -71,6 +90,8 @@ function addRoot() {
   if (!visualRoots.value || !directory.value || directory.value.path === '/') return
   const current = { storage: storage.value, ...directory.value, role: rootRole.value }
   if (strmRoot.value.trim()) current.strm_root = strmRoot.value.trim()
+  error.value = ''
+  notice.value = '已加入配置草稿，请验证并保存'
   form.cloud_roots_json = JSON.stringify([...visualRoots.value.filter(item =>
     item.storage !== current.storage || item.id !== current.id || item.role !== current.role), current], null, 2)
 }
@@ -88,13 +109,18 @@ const logs = computed(() => [...new Set([...(discovered.value?.logs || []), ...s
 watch(() => props.initialConfig, config => {
   for (const [key, value] of Object.entries(defaults)) form[key] = config[key] ?? value
 }, { immediate: true })
+const refreshing = ref(false)
 async function refresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  notice.value = ''
   error.value = ''
   try {
-    discovered.value = await props.api.get(url('discovery'), { feedback: 'silent' })
-  } catch {
-    error.value = '数据源自动发现暂不可用，可继续手动填写。'
-  }
+    discovered.value = await api.get(url('discovery'), { feedback: 'silent' })
+    notice.value = '数据源已刷新'
+  } catch (cause) {
+    error.value = failure(cause, '数据源自动发现暂不可用，可继续手动填写。')
+  } finally { refreshing.value = false }
 }
 watch(() => [props.pluginId, props.api], ([id, api]) => {
   if (id && api) refresh()
@@ -102,19 +128,26 @@ watch(() => [props.pluginId, props.api], ([id, api]) => {
 async function action(key, body, params, receive) {
   if (busy.value) return
   busy.value = key
-  error.value = ''
   notice.value = ''
+  error.value = ''
   try {
-    const response = await props.api.post(url(key), body, { params, feedback: 'silent' })
+    const response = await api.post(url(key), body, { params, feedback: 'silent' })
     receive(response)
+    if (response.readable === false || response.connected === false) {
+      error.value = notice.value
+      notice.value = ''
+    }
   } catch (cause) {
-    error.value = cause?.response?.data?.detail || '诊断失败，请检查配置或重试。'
+    error.value = failure(cause, key === 'validate' ? '配置校验失败' : '诊断失败')
   } finally { busy.value = '' }
 }
 function save() {
   const snapshot = { ...form }
   action('validate', snapshot, undefined, result => {
-    if (result.valid) emit('save', snapshot)
+    if (result.valid === true) {
+      notice.value = '校验通过，已提交宿主保存'
+      emit('save', snapshot)
+    }
     else error.value = '配置校验未通过，请检查输入内容。'
   })
 }
@@ -125,9 +158,10 @@ function addSuggestions() {
 
 <template>
   <section class="pt115-workspace config-workspace">
+    <Feedback :error="error" :notice="notice" :pending="!!(busy || browsing || discovering || refreshing)" />
     <header class="workspace-header">
       <div><h1>PT115 设置</h1><p>配置 MoviePilot、下载器及 115 助手的只读观察范围</p></div>
-      <v-btn variant="tonal" prepend-icon="mdi-refresh" @click="refresh">刷新数据源</v-btn>
+      <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="refreshing" @click="refresh">刷新数据源</v-btn>
     </header>
     <div v-if="discovered" class="health-chips">
       <v-chip variant="tonal" :color="discovered.database?.status === 'readable' ? 'success' : 'secondary'"
@@ -142,8 +176,6 @@ function addSuggestions() {
         {{ collectorStates[discovered.collector]?.[0] || '采集器未运行' }}
       </v-chip>
     </div>
-    <v-alert v-if="error" type="error" variant="tonal" density="comfortable">{{ error }}</v-alert>
-    <v-alert v-if="notice" type="info" variant="tonal" density="comfortable" role="status">{{ notice }}</v-alert>
     <v-form class="config-form" @submit.prevent="save">
       <v-card variant="outlined">
         <v-card-title>观察开关</v-card-title>
@@ -205,7 +237,7 @@ function addSuggestions() {
           <v-text-field v-if="form.cloud_native" v-model.number="form.cloud_native_rpm"
                         label="增强索引每分钟请求上限" type="number" :min="3" :max="30" />
           <div class="config-group">
-            <v-btn variant="tonal" @click="discoverStorages">读取已配置的 115 存储</v-btn>
+            <v-btn variant="tonal" :loading="discovering" @click="discoverStorages">读取已配置的 115 存储</v-btn>
             <div v-if="storages.length" class="storage-picker">
               <v-select v-model="storage" label="115 存储实例" :items="storages"
                         item-title="name" item-value="id" hint="账号身份需独立验收；选择后可按需读取当前目录。" persistent-hint />
@@ -243,6 +275,7 @@ function addSuggestions() {
                       rows="2" hint="一行一个精确源站。只读取一个媒体字节。" persistent-hint />
         </v-card-text>
       </v-card>
+      <v-alert v-if="error" type="error" variant="tonal" density="comfortable">{{ error }}</v-alert>
       <div class="action-row">
         <v-btn type="button" variant="text" @click="emit('switch')">查看数据</v-btn>
         <v-btn type="button" variant="text" @click="emit('close')">取消</v-btn>

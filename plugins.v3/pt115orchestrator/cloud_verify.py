@@ -50,7 +50,15 @@ def save_checks(db: sqlite3.Connection, revision: int, kind: str, reference: str
         ON CONFLICT(revision_id,kind,reference) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at
         RETURNING id
     """, (revision, kind, reference, status, now)).fetchone()[0]
-    db.execute("DELETE FROM cloud_verifications WHERE link_id=?", (link,))
+    if kind == "strm":
+        db.execute("""
+            INSERT OR IGNORE INTO cloud_verifications(link_id,check_kind,outcome,reason,checked_at)
+            SELECT link_id,'last_range_success',outcome,reason,checked_at FROM cloud_verifications
+            WHERE link_id=? AND check_kind='range' AND outcome='pass'
+        """, (link,))
+        if checks.get("range", (None,))[0] == "pass":
+            checks = {**checks, "last_range_success": checks["range"]}
+    db.execute("DELETE FROM cloud_verifications WHERE link_id=? AND check_kind<>'last_range_success'", (link,))
     db.executemany("""
         INSERT INTO cloud_verifications(link_id,check_kind,outcome,reason,checked_at) VALUES (?,?,?,?,?)
         ON CONFLICT(link_id,check_kind) DO UPDATE SET

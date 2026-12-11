@@ -47,6 +47,32 @@ class NativeTests(unittest.TestCase):
         return scan.Page(items, None if end == count else str(end), None, count, False, account,
                          scan.NativeReceipt(offset, scan.PAGE_SIZE, count, end == count), 3)
 
+    def test_cold_public_lookup_then_existing_client(self):
+        from unittest.mock import Mock
+        host = Mock()
+        host.client_type.get_existing_instances.return_value = []
+        initialize = Mock()
+        reader = native.NativeReader(12, self.event, lambda: host, initialize)
+        with patch.object(native, "client_preflight", side_effect=[({}, "existing_exact_client_unavailable"),
+                          ({}, None), ({}, None)]), patch.object(native, "resolve_client"), patch.object(native, "NativeSession"):
+            reader.session("fixture", "/films")
+            reader.session("fixture", "/films")
+        initialize.assert_called_once_with("fixture", "/films")
+        self.assertEqual(reader.calls, 0)
+
+    def test_dual_observation_keeps_independent_scopes(self):
+        with self.store.write() as db:
+            for root in db.execute("SELECT * FROM cloud_roots WHERE id<=3"):
+                index.observe(db, root, index.Item("100", "42", "file", "/films/a.mkv", 10, 0, "a"*40,
+                              sha1_source="host_u115_open_list" if root["id"] == 2 else None), 1)
+            db.execute("INSERT INTO cloud_scope_accounts VALUES(2,'fixture',1,0)")
+            rows = plugin.cloud_queries.query_index(db, 1, 10)["items"]
+            self.assertEqual(sum(bool(row["parallel_observation"]) for row in rows), 2)
+            self.assertIsNone(next(row for row in rows if row["storage"] == "other")["parallel_observation"])
+            self.assertEqual(duplicate_groups(db)["items"], [])
+            db.execute("UPDATE cloud_scope_accounts SET invalidated=1")
+            self.assertFalse(any(row["parallel_observation"] for row in plugin.cloud_queries.query_index(db, 1, 10)["items"]))
+
     def test_checkpoint_reopen_c2_c3(self):
         target = self.start()
         self.assertTrue(scan.scan_once(self.store, self.page, 2, self.event))

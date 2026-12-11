@@ -18,7 +18,7 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
 from . import cloud_index
-from .cloud_provider import MoviePilotReader, browse, configured_storages
+from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, REDIRECT_PATH, save_checks, validate_strm
 from .media_probe import inspect_range
@@ -50,7 +50,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.4"
+    plugin_version = "0.2.5"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -299,6 +299,8 @@ class PT115Orchestrator(_PluginBase):
                 raise HTTPException(429, "目录浏览请求过快")
             self._last_request["browse"] = monotonic()
             return browse(storage, path, offset)
+        except BrowseUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, "存储或目录身份无法核对") from exc
         except HTTPException:
@@ -330,8 +332,12 @@ class PT115Orchestrator(_PluginBase):
         if not self._probe_lock.acquire(blocking=False):
             raise HTTPException(429, "另一个媒体校验正在执行")
         try:
-            if remote and monotonic() - self._last_request["probe"] < 10:
-                raise HTTPException(429, "远程媒体校验请求过快")
+            remaining = 10 - (monotonic() - self._last_request["probe"])
+            if remote and remaining > 0:
+                from math import ceil
+                wait = ceil(remaining)
+                raise HTTPException(429, f"远程字节校验全局间隔 10 秒，剩余 {wait} 秒",
+                                    headers={"Retry-After": str(wait)})
             if remote:
                 self._last_request["probe"] = monotonic()
             with collector.store.read() as db:
@@ -343,6 +349,8 @@ class PT115Orchestrator(_PluginBase):
             if not cfg.strm_origin or any(row["kind"] != "file" or not row["strm_root"]
                                           or PurePosixPath(row["path"]).suffix.lower() not in MEDIA_TYPES for row in rows):
                 raise HTTPException(422, "文件没有可核对的 STRM 根或支持的媒体格式")
+            pending = {}
+            attempts = {}
             for row in rows:
                 if collector.stopping.is_set():
                     raise HTTPException(409, "采集实例已停止")
@@ -356,13 +364,22 @@ class PT115Orchestrator(_PluginBase):
                     # Reconstruct a minimal request; never forward arbitrary STRM query parameters.
                     url = f"{cfg.strm_origin}{REDIRECT_PATH}?{urlencode({'pickcode': row['pickcode']})}"
                     checks.update(inspect_range(url, cfg.strm_origin, cfg.strm_redirects, row["size"]))
+                    if "pending_origin" in checks:
+                        pending[row["id"]] = checks.pop("pending_origin")[1]
                 checks["playback"] = ("unknown", "emby_playback_not_tested")
                 with self._lifecycle, collector.store.write() as db:
                     current = media_row(db, row["id"], row["root_id"])
                     if self._collector is not collector or cfg != self._cloud or current != row:
                         raise HTTPException(409, "校验期间索引对象或配置发生变化")
                     save_checks(db, row["revision_id"], "strm", str(local), checks, now_ms())
-            return {"items": [self.read_cloud_item(item) for item in ids]}
+                attempts[row["id"]] = [
+                    {"check_kind": kind, "outcome": outcome, "reason": reason}
+                    for kind, (outcome, reason) in checks.items()
+                ]
+            return {"items": [
+                {**self.read_cloud_item(item), "pending_origin": pending.get(item), "attempt": attempts[item]}
+                for item in ids
+            ]}
         except (sqlite3.Error, StoreError) as exc:
             raise HTTPException(503, "无法保存 STRM 校验") from exc
         finally:

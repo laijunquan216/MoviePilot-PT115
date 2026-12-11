@@ -148,3 +148,18 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(report["unassigned_terminals"], 2)
         self.assertEqual(report["success_rate"]["denominator"] - report["success_rate"]["numerator"], 1)
         self.assertIsNone(report["confirmed_bytes"])
+
+    def test_redirect_and_instant_markers_do_not_inflate_attempts(self):
+        with self.store.write() as db:
+            before = stats.global_upload(db, stats.Filters())
+            for i, marker in enumerate(("redirect_resolved", "instant", "normal_to_instant")):
+                uploads["_apply"](db, plugin.Settings(), "fixture", "sample:5", i, i+1,
+                                  uploads["UploadEvent"](marker, self.now + i, None, name="file.mkv"), self.now + 100)
+            after = stats.global_upload(db, stats.Filters())
+            self.assertEqual(after["attempts"], before["attempts"])
+            self.assertEqual(after["success_rate"], before["success_rate"])
+            self.assertEqual(after["instant_evidence"], before["instant_evidence"] + 2)
+            self.assertIsNone(after["confirmed_bytes"])
+            for field in ("instant_markers", "converted_markers", "redirect_markers"):
+                self.assertEqual(after[field], before[field] + 1)
+            self.assertIsNone(after["unique_files"])

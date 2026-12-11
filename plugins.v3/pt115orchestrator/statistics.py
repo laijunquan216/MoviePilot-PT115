@@ -356,13 +356,18 @@ def global_upload(db, filters):
             modes["NORMAL" if row["mode"] == "NORMAL" else "UNKNOWN"] += 1
     event_params = []
     event_filter = _time_clause("occurred_at", filters, event_params)
-    independent = db.execute(f"""
-        SELECT count(*) FROM upload_events WHERE kind IN ('instant','normal_to_instant') AND {event_filter}
-    """, event_params).fetchone()[0]
+    evidence = Counter(dict(db.execute(f"""
+        SELECT kind,count(*) FROM upload_events
+        WHERE kind IN ('instant','normal_to_instant','redirect_resolved','redirect_address') AND {event_filter}
+        GROUP BY kind
+    """, event_params)))
+    independent = evidence["instant"] + evidence["normal_to_instant"]
     return {"attempts": sum(totals.values()), "results": dict(totals), "modes": dict(modes),
             "success_rate": {"numerator": totals["SUCCESS"], "denominator": totals["SUCCESS"] + totals["FAILED"]},
             "instant_evidence": independent, "linked_terminals": associated, "unassigned_terminals": unassigned,
-            "confirmed_bytes": None,
+            "instant_markers": evidence["instant"], "converted_markers": evidence["normal_to_instant"],
+            "redirect_markers": evidence["redirect_resolved"] + evidence["redirect_address"],
+            "unique_files": None, "confirmed_bytes": None,
             "window": {"start": filters.start, "end": filters.end},
             "open_gaps": db.execute("SELECT COUNT(*) FROM source_gaps WHERE resolved_at IS NULL").fetchone()[0]}
 

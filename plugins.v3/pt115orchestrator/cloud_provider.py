@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .config import absolute_path
 from .cloud_index import Item, bounded_int, identifier
 from .cloud_scan import CoverageError, PAGE_SIZE, Page
 
@@ -85,27 +86,46 @@ def configured_storages() -> list[dict]:
             if conf.id and conf.type == "u115"]
 
 
+class BrowseUnavailable(RuntimeError):
+    pass
+
+
 def browse(storage: str, parent: str, offset: int) -> dict:
-    from pathlib import PurePosixPath
     from app.chain.storage import StorageChain
-    from .config import absolute_path
+    from app.schemas.file import FileItem
 
     if storage not in {entry["id"] for entry in configured_storages()}:
-        raise ValueError("必须选择已配置的 u115 实例")
-    path = "/" if parent == "/" else str(absolute_path(parent))
+        raise ValueError("存储实例未匹配")
+    path = "/" if parent in ("/", "//") else str(absolute_path(parent))
     chain = StorageChain()
-    directory = chain.get_file_item_strict(storage, Path(path))
+    if path == "/":
+        directory = FileItem(storage=storage, path="/", type="dir", fileid="0")
+    else:
+        try:
+            directory = chain.get_file_item_strict(storage, Path(path))
+        except Exception as exc:
+            raise BrowseUnavailable("宿主目录详情读取失败") from exc
     if (directory is None or directory.type != "dir" or directory.storage != storage
-            or str(PurePosixPath(directory.path)) != path):
-        raise ValueError("目录无法确认")
+            or not directory.path or str(Path(directory.path)) != path):
+        raise ValueError("目录身份不匹配")
     parent_id = identifier(directory.fileid)
-    rows = chain.list_files(directory, recursion=False)
-    if rows is None or len(rows) > 100_000:
-        raise ValueError("目录响应不可用或超出客户端容量")
-    items = sorted((entry.normalized(parent_id, path) if path != "/" else entry
-                    for row in rows if row.type == "dir"
-                    for entry in [MoviePilotReader.project(row, storage)]
-                    if str(PurePosixPath(entry.path).parent) == path), key=lambda row: row.path)
+    if (parent_id == "0") != (path == "/"):
+        raise ValueError("目录 ID 不匹配")
+    try:
+        rows = chain.list_files(directory, recursion=False)
+    except Exception as exc:
+        raise BrowseUnavailable("宿主单层列表读取失败") from exc
+    if not isinstance(rows, list) or len(rows) > 100_000:
+        raise BrowseUnavailable("目录响应不可用或超出客户端容量")
+    items = []
+    for row in rows:
+        if row.type != "dir":
+            continue
+        entry = MoviePilotReader.project(row, storage).normalized(parent_id, path)
+        if entry.provider_id in ("0", parent_id) or row.parent_fileid is None:
+            raise ValueError("子目录身份不匹配")
+        items.append(entry)
+    items.sort(key=lambda row: row.path)
     return {"directory": {"id": parent_id, "path": path}, "items": [
         {"id": row.provider_id, "path": row.path} for row in items[offset:offset + PAGE_SIZE]
     ], "next_offset": offset + PAGE_SIZE if offset + PAGE_SIZE < len(items) else None,

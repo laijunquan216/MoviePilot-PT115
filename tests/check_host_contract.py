@@ -105,6 +105,17 @@ def verify_cloud_reader() -> None:
     assert not page.authoritative and page.expected is None and tail.next_cursor is None
     assert all(item.sha1 is None for item in page.items + tail.items)
     listing.assert_called_once_with(root, recursion=False)
+    from app.plugins.pt115orchestrator.cloud_provider import browse
+    record = SimpleNamespace(id="mock-u115", name="fixture", type="u115")
+    with (patch.object(StorageHelper, "get_storagies", return_value=[record]),
+          patch.object(StorageChain, "get_file_item_strict", side_effect=AssertionError("unexpected lookup")),
+          patch.object(StorageChain, "list_files", return_value=[root]) as listing):
+        root.parent_fileid = "0"
+        for path in ("/", "//"):
+            assert browse(record.id, path, 0)["items"] == [{"path": "/films", "id": "42"}]
+            directory = listing.call_args.args[0]
+            assert directory.storage == record.id and directory.fileid == "0" and directory.path == "/"
+
 
 
 def verify_native_reader() -> None:

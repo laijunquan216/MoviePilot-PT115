@@ -47,6 +47,12 @@ class MediaProbeTests(unittest.TestCase):
         self.assertEqual(media.read_count, 1)
         self.assertNotIn("fixture", repr(checks))
 
+    def test_origin_requires_explicit_approval(self):
+        checks, count = self.examine(Response(302, Location="https://cdn.example.org/path?token=hidden"), Response(206))
+        self.assertEqual(count, 1)
+        self.assertEqual(checks["pending_origin"], ("unknown", "https://cdn.example.org"))
+        self.assertNotIn("hidden", repr(checks))
+
     def test_bad_redirect_is_never_requested(self):
         for url in ("http://cdn.fixture.invalid/a", "https://127.0.0.1/a",
                     "https://evil.fixture.invalid/a", "https://user@cdn.fixture.invalid/a"):

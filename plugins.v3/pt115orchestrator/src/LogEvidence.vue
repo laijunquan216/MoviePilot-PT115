@@ -1,4 +1,6 @@
 <script setup>
+import Feedback from './Feedback.vue'
+import { apiFor, failure } from './feedback.js'
 import { onBeforeUnmount, reactive, ref, watch } from 'vue'
 import ByteValue from './ByteValue.vue'
 import { asDate } from './presentation.js'
@@ -12,6 +14,7 @@ const unassigned = ref(true)
 const dates = reactive({ from_day: '', to_day: '' })
 const applied = ref({})
 const search = ref('')
+const api = apiFor(props)
 const busy = ref('')
 const error = ref('')
 const notice = ref('')
@@ -22,8 +25,8 @@ const labels = {
   success: '目录上传成功', failure: '目录上传失败', pending: '等待文件稳定', begin: '开始上传',
   strm: '生成 STRM', metadata: '复制元数据', metadata_failure: '元数据复制失败',
   delete_intent: '助手删除源文件意图', delete_directory_intent: '助手清理空目录意图',
-  delete_empty_directory: '助手清理空目录意图', redirect_resolved: '302 已获取地址',
-  redirect_address: '302 已获取地址', driver_failure: '底层上传失败',
+  delete_empty_directory: '助手清理空目录意图', redirect_resolved: '播放地址解析 · 不计上传',
+  redirect_address: '播放地址解析 · 不计上传', driver_failure: '底层上传失败',
 }
 const states = {
   disabled: '观察已停用', waiting: '等待采集', replaying: '历史回补中',
@@ -49,19 +52,23 @@ const columns = [
   { title: '文件证据', key: 'paths', sortable: false },
 ]
 function apply() {
+  if (reading.value) return
   page.value = 1
   applied.value = { ...queryDates(), ...(search.value.trim() ? { search: search.value.trim() } : {}) }
 }
-async function refresh() {
+const reading = ref(false)
+async function refresh(silent = false) {
+  reading.value = !silent
+  if (!silent) notice.value = ''
   request?.abort()
   const controller = new AbortController()
   request = controller
-  error.value = ''
+  if (!silent) error.value = ''
   const options = { signal: controller.signal, feedback: 'silent' }
   try {
     const [report, evidence] = await Promise.all([
-      props.api.get(url('sources'), options),
-      props.api.get(url('upload-events'), { ...options, params: {
+      api.get(url('sources'), options),
+      api.get(url('upload-events'), { ...options, params: {
         ...applied.value, unassigned: unassigned.value, page: page.value, page_size: size,
       } }),
     ])
@@ -69,10 +76,11 @@ async function refresh() {
       reports.value = report.items
       items.value = evidence.items
       total.value = evidence.total
+      if (!silent) notice.value = '日志证据已刷新'
     }
   } catch (cause) {
-    if (!controller.signal.aborted) error.value = cause?.response?.data?.detail || '读取日志诊断或证据失败。'
-  }
+    if (!controller.signal.aborted) error.value = failure(cause, '读取日志诊断或证据失败。')
+  } finally { if (request === controller) reading.value = false }
 }
 async function replay(row) {
   if (busy.value) return
@@ -81,28 +89,33 @@ async function replay(row) {
   error.value = ''
   notice.value = ''
   try {
-    await props.api.post(url('sources/replay'), undefined, {
+    const receipt = await api.post(url('sources/replay'), undefined, {
       params: { source: row.path, ...queryDates() }, feedback: 'silent',
     })
+    if (receipt.status !== 'queued') throw new Error('invalid_replay_receipt')
     if (props.pluginId === instance) {
       await refresh()
       notice.value = '历史重扫已排队。刷新诊断可查看进度。'
     }
   } catch (cause) {
-    if (props.pluginId === instance) error.value = cause?.response?.data?.detail || '重扫提交失败，日志可能已有回补任务。'
+    if (props.pluginId === instance) error.value = failure(cause, '重扫提交失败，日志可能已有回补任务。')
   } finally { busy.value = '' }
 }
 async function cancel(row) {
+  if (busy.value) return
+  busy.value = row.path
+  error.value = notice.value = ''
   try {
-    await props.api.post(url('sources/replay/cancel'), undefined, {params: {source: row.path}, feedback: 'silent'})
+    await api.post(url('sources/replay/cancel'), undefined, {params: {source: row.path}, feedback: 'silent'})
     await refresh()
     notice.value = '已请求取消。当前批次提交后停止。'
-  } catch { error.value = '无法取消，任务可能尚未持久化或已结束。' }
+  } catch (cause) { error.value = failure(cause, '无法取消重扫') }
+  finally { busy.value = '' }
 }
-watch([() => props.pluginId, page, unassigned, applied], refresh, { immediate: true })
+watch([() => props.pluginId, page, unassigned, applied], () => refresh(), { immediate: true })
 watch(unassigned, () => { page.value = 1 })
 const refreshTimer = window.setInterval(() => {
-  if (reports.value.some(row => row.replay_job?.pending || row.backfill === 'replaying')) refresh()
+  if (!reading.value && !busy.value && !document.hidden && reports.value.some(row => row.replay_job?.pending || row.backfill === 'replaying')) refresh(true)
 }, 4000)
 onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
 </script>
@@ -110,7 +123,7 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
 <template>
   <div class="log-workspace">
     <v-alert v-if="error" type="error" variant="tonal" role="alert">{{ error }}</v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" role="status">{{ notice }}</v-alert>
+    <Feedback :error="error" :notice="notice" :pending="!!busy || reading" />
     <v-card variant="outlined">
       <v-card-title>115 日志采集诊断</v-card-title>
       <v-card-text>
@@ -119,7 +132,7 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
           <v-text-field v-model="dates.to_day" label="日志结束日期" type="date" hide-details />
           <v-text-field v-model="search" label="文件名或路径" maxlength="256" hide-details />
           <v-btn type="submit" variant="tonal">筛选日志证据</v-btn>
-          <v-btn variant="text" prepend-icon="mdi-refresh" @click="refresh">刷新诊断</v-btn>
+          <v-btn variant="text" prepend-icon="mdi-refresh" :loading="reading" @click="refresh()">刷新诊断</v-btn>
         </v-form>
         <small>按 {{ timezone || '插件配置时区' }} 解释日期。历史重扫使用上方日期范围，留空读取可验证的保留区间。</small>
         <v-empty-state v-if="!reports.length && !error" compact headline="尚无已配置的助手日志" />
@@ -140,13 +153,14 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
               <strong>最近重扫 · {{ ({queued: '排队中', running: '执行中', complete: '已完成',
                 failed: '失败', cancelled: '已取消'})[row.replay_job.phase] || '历史状态未知' }}</strong>
               <small>{{ asDate(row.replay_job.start, timezone) }} 至 {{ asDate(row.replay_job.end, timezone) }}（结束边界不含）</small>
+              <small>申请 {{ asDate(row.replay_job.requested_at, timezone) }} · {{ row.replay_job.cancel_requested ? '已申请取消' : row.replay_job.pending ? '尚未结束' : '已结束' }}</small>
               <small>开始 {{ asDate(row.replay_job.started_at, timezone) }} · 完成 {{ asDate(row.replay_job.finished_at, timezone) }}</small>
               <small>本次扫描 <ByteValue :value="row.replay_job.bytes" /> · {{ row.replay_job.lines ?? '未知' }} 行</small>
               <small>新增事件 {{ row.replay_job.events ?? '未知' }} · 新增尝试 {{ row.replay_job.attempts ?? '未知' }} · 去重 {{ row.replay_job.duplicates ?? '未知' }}</small>
               <small>重新关联 {{ row.replay_job.reassociated ?? '未知' }} · 剩余未归属终态 {{ row.replay_job.unassigned_terminals ?? '未知' }}</small>
               <small v-if="row.replay_job.error">{{ problems[row.replay_job.error] || row.replay_job.error }}</small>
             </div>
-            <small v-if="row.lines">累计读取 {{ row.lines }} 行 · 无关 {{ row.irrelevant || 0 }} · 疑似业务 {{ row.suspected || 0 }} · 损坏编码 {{ row.malformed || 0 }}</small>
+            <small v-if="row.lines">累计读取 {{ row.lines }} 行 · 无关 {{ row.irrelevant ?? '未知' }} · 疑似业务 {{ row.suspected ?? '未知' }} · 损坏编码 {{ row.malformed ?? '未知' }}</small>
             <small v-if="row.rotation">日志代次 {{ row.rotation }}</small>
             <small v-if="row.last_error || row.error" :class="{ 'text-warning': !row.last_error?.resolved_at }">
               {{ row.last_error?.resolved_at ? '已恢复 · ' : '' }}{{ problems[row.last_error?.reason || row.error] || row.last_error?.reason || row.error }}
@@ -159,7 +173,8 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
       </v-card-text>
     </v-card>
     <v-card variant="outlined">
-      <v-card-title>上传日志证据</v-card-title>
+      <v-card-title>助手日志证据</v-card-title>
+      <v-card-text>包含上传、辅助操作和播放地址解析。日志条数不能代表上传文件数。</v-card-text>
       <v-card-text><v-switch v-model="unassigned" label="仅显示未归属证据" hide-details color="primary" /></v-card-text>
       <v-empty-state v-if="!items.length && !error" compact headline="当前范围没有日志证据" />
       <v-data-table-server v-else class="log-table" :headers="columns" :items="items" :items-length="total" :page="page"

@@ -1,4 +1,6 @@
 <script setup>
+import Feedback from './Feedback.vue'
+import { apiFor, failure } from './feedback.js'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import ByteValue from './ByteValue.vue'
 import CloudIndex from './CloudIndex.vue'
@@ -23,6 +25,8 @@ const overview = ref(null)
 const detail = ref(null)
 const loading = ref(false)
 const detailLoading = ref(false)
+const notice = ref('')
+const api = apiFor(props)
 const error = ref('')
 const detailError = ref('')
 const mobileQuery = window.matchMedia('(max-width: 720px)')
@@ -74,25 +78,28 @@ const lifecycle = computed(() => {
   ]
 })
 function errorText(cause) {
-  return cause?.response?.data?.detail || '读取 PT115 数据失败，请重试。'
+  return failure(cause, '读取 PT115 数据失败，请重试。')
 }
 async function load() {
   request?.abort()
   const controller = new AbortController()
   request = controller
+  detailError.value = ''
   loading.value = true
+  notice.value = ''
   error.value = ''
   try {
     const params = { page: page.value, page_size: pageSize }
     for (const [key, value] of Object.entries(filters.value)) if (value) params[key] = value
     const options = { signal: controller.signal, feedback: 'silent' }
     const [health, result] = await Promise.all([
-      props.api.get(url('/status'), options),
-      props.api.get(url('/overview'), { ...options, params }),
+      api.get(url('/status'), options),
+      api.get(url('/overview'), { ...options, params }),
     ])
     if (request === controller) {
       status.value = health
       overview.value = result
+      notice.value = '观察数据已刷新'
       if (page.value > 1 && !result.items.length) page.value = Math.max(1, Math.ceil(result.total / pageSize))
     }
   } catch (cause) {
@@ -110,13 +117,17 @@ async function loadDetail() {
   }
   const controller = new AbortController()
   detailRequest = controller
+  notice.value = ''
   detailLoading.value = true
   detailError.value = ''
   try {
-    const result = await props.api.get(url(`/tasks/${selected.value}/files`), {
+    const result = await api.get(url(`/tasks/${selected.value}/files`), {
       signal: controller.signal, feedback: 'silent', params: { page: detailPage.value, page_size: pageSize },
     })
-    if (detailRequest === controller) detail.value = result
+    if (detailRequest === controller) {
+      detail.value = result
+      notice.value = '文件明细已刷新'
+    }
   } catch (cause) {
     if (!controller.signal.aborted) detailError.value = errorText(cause)
   } finally {
@@ -130,6 +141,7 @@ function select(id) {
   selected.value = id
 }
 function apply() {
+  if (loading.value) return
   select(null)
   page.value = 1
   filters.value = { ...draft }
@@ -148,6 +160,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="pt115-workspace" :aria-busy="loading">
+    <Feedback :error="detailError || error" :notice="notice" :pending="!!(loading || detailLoading)" />
     <header class="workspace-header">
       <div>
         <h1>PT115 自动化管理中心</h1>
@@ -164,8 +177,8 @@ onBeforeUnmount(() => {
       <v-tab value="logs" prepend-icon="mdi-text-box-search-outline">日志诊断</v-tab>
       <v-tab value="cloud" prepend-icon="mdi-cloud-outline">115 资源索引</v-tab>
     </v-tabs>
-    <CloudIndex v-if="tab === 'cloud'" :api="api" :plugin-id="pluginId" embedded />
-    <LogEvidence v-else-if="tab === 'logs'" :api="api" :plugin-id="pluginId" :timezone="timezone" />
+    <CloudIndex v-if="tab === 'cloud'" :api="props.api" :plugin-id="pluginId" embedded />
+    <LogEvidence v-else-if="tab === 'logs'" :api="props.api" :plugin-id="pluginId" :timezone="timezone" />
     <template v-else>
       <v-alert v-if="status?.configuration_error || status?.collector === 'source_unavailable' || status?.collector === 'storage_unavailable'"
                type="warning" variant="tonal" density="comfortable">
