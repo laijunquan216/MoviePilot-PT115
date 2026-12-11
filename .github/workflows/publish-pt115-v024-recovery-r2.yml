@@ -1,0 +1,81 @@
+name: Publish PT115 V0.2.4 P0 recovery r2
+on:
+  push:
+    branches: [release-assets/pt115-v024-recovery-r2]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'laijunquan216/MoviePilot-PT115'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: laijunquan216/MoviePilot-PT115
+      RELEASE_TAG: pt115-v024-recovery-r2
+      CANDIDATE: bd4c2974b6db21ad7b3707d2e339539534a3caf7
+      MANIFEST_SHA: 3828f5b140368ed180e72528281a8581709c403a46698cf6e07843b70e92b524
+    steps:
+      - name: Publish new prerelease and re-download attachments
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          repo="https://github.com/${GH_REPO}.git"
+          files=(API_CONTRACT_REPORT.md NAS_RECOVERY_V024_P0.md ROOT_CAUSE_REPORT.md SHA256SUMS TEST_REPORT_RECOVERY.md pt115-nas-v024-recover.py)
+          verify_download() {
+            local dir=$1
+            printf '%s  %s\n' "$MANIFEST_SHA" "$dir/SHA256SUMS" | sha256sum --strict -c -
+            (cd "$dir" && sha256sum --strict -c SHA256SUMS)
+          }
+          existing_refs() {
+            git ls-remote "$repo" refs/heads/main refs/heads/develop/pt115-v024-native-index 'refs/tags/*' |
+              awk -v tag="refs/tags/$RELEASE_TAG" '$2 != tag && $2 != tag "^{}"' | sort
+          }
+          existing_releases() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" | jq -c --arg tag "$RELEASE_TAG" \
+              '.[] | select(.tag_name != $tag) | {id,tag_name,name,body,target_commitish,draft,prerelease,published_at,assets:[.assets[]|{id,name,size,digest,updated_at}]}' | sort
+          }
+          git init -q "$temp/code"
+          git -C "$temp/code" fetch -q --depth=1 "$repo" "$GITHUB_SHA"
+          git -C "$temp/code" checkout -q --detach FETCH_HEAD
+          verify_download "$temp/code/recovery-r2-attachments"
+          test "$(git ls-remote "$repo" 'refs/tags/v0.2.4-candidate^{}' | cut -f1)" = "$CANDIDATE"
+          test -z "$(git ls-remote "$repo" "refs/tags/$RELEASE_TAG")"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release already exists"
+            exit 1
+          fi
+          existing_refs > "$temp/refs-before"
+          existing_releases > "$temp/releases-before"
+          cat > "$temp/notes.md" <<'NOTES'
+          PT115 V0.2.4 P0 恢复工具 r2，供同一容器重启后回退为 0.2.2、数据库仍为 V7 的现场使用。
+          修复 P115StrmHelper 状态响应包装误判，沿用阶段 A r2 的按端点验证合同并输出逐接口脱敏报告。
+          分阶段执行只读诊断、V7 快照和源码恢复、维护窗口重启验收。
+          继续使用 bd4c297 对应的原 V0.2.4 候选 ZIP。正式市场和历史候选维持原发布状态。
+          固定宿主离线专项已通过。正式 NAS 重启验收仍待完成，P0 尚未关闭。
+          NOTES
+          gh release create "$RELEASE_TAG" --target "$CANDIDATE" --draft --prerelease --latest=false \
+            --title "PT115 V0.2.4 P0 恢复工具 r2" --notes-file "$temp/notes.md"
+          cd "$temp/code/recovery-r2-attachments"
+          gh release upload "$RELEASE_TAG" "${files[@]}"
+          gh release view "$RELEASE_TAG" --json isDraft,assets |
+            jq -e --argjson expected "$(printf '%s\n' "${files[@]}" | jq -R . | jq -s .)" \
+              '.isDraft and ([.assets[].name]|sort)==($expected|sort)'
+          mkdir "$temp/draft-download" "$temp/public-download"
+          gh release download "$RELEASE_TAG" --dir "$temp/draft-download"
+          verify_download "$temp/draft-download"
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,tagName,url |
+            jq -e --arg tag "$RELEASE_TAG" '.isPrerelease and (.isDraft|not) and (.tagName==$tag)'
+          test "$(git ls-remote "$repo" "refs/tags/$RELEASE_TAG" | cut -f1)" = "$CANDIDATE"
+          for name in "${files[@]}"; do
+            curl -fsSL --retry 4 --retry-all-errors --proto '=https' --proto-redir '=https' \
+              --output "$temp/public-download/$name" \
+              "https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/$name"
+            cmp "$name" "$temp/public-download/$name"
+          done
+          verify_download "$temp/public-download"
+          existing_refs > "$temp/refs-after"
+          existing_releases > "$temp/releases-after"
+          cmp "$temp/refs-before" "$temp/refs-after"
+          cmp "$temp/releases-before" "$temp/releases-after"
