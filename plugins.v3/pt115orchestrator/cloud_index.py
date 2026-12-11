@@ -50,23 +50,26 @@ class Root:
                    role, str(absolute_path(local)) if local else None)
 
 
-def register_roots(db: sqlite3.Connection, roots: tuple[Root, ...]) -> None:
+def register_roots(db: sqlite3.Connection, roots: tuple[Root, ...], native: bool = False) -> None:
     db.execute("UPDATE cloud_roots SET active=0")
     for root in roots:
-        db.execute("INSERT INTO cloud_scopes(storage) VALUES (?) ON CONFLICT DO NOTHING", (root.storage,))
-        scope_id = db.execute("SELECT id FROM cloud_scopes WHERE storage=?", (root.storage,)).fetchone()[0]
-        db.execute(
-            """
-            INSERT INTO cloud_roots(scope_id,provider_id,path,role,strm_root) VALUES (?,?,?,?,?)
-            ON CONFLICT(scope_id,provider_id,role) DO UPDATE SET
-                path=excluded.path,strm_root=excluded.strm_root,active=1
-            """, (scope_id, root.provider_id, root.path, root.role, root.strm_root),
-        )
+        for enhanced in ((False, True) if native else (False,)):
+            storage = f"native:{root.storage}" if enhanced else root.storage
+            db.execute("INSERT INTO cloud_scopes(storage) VALUES (?) ON CONFLICT DO NOTHING", (storage,))
+            scope_id = db.execute("SELECT id FROM cloud_scopes WHERE storage=?", (storage,)).fetchone()[0]
+            if enhanced:
+                db.execute("INSERT INTO cloud_native_scopes VALUES (?,?) ON CONFLICT DO NOTHING",
+                           (scope_id, root.storage))
+            db.execute("""
+                INSERT INTO cloud_roots(scope_id,provider_id,path,role,strm_root) VALUES (?,?,?,?,?)
+                ON CONFLICT(scope_id,provider_id,role) DO UPDATE SET
+                    path=excluded.path,strm_root=excluded.strm_root,active=1
+            """, (scope_id, root.provider_id, root.path, root.role, root.strm_root))
     db.execute("""
         UPDATE cloud_scans SET state='cancelled',problem='root_configuration_changed'
         WHERE state IN ('queued','running') AND NOT EXISTS (
             SELECT 1 FROM cloud_roots r WHERE r.id=cloud_scans.root_id AND r.active=1
-            AND (cloud_scans.target_path=r.path OR substr(cloud_scans.target_path,1,length(r.path)+1)=r.path||'/')
+            AND (r.path='/' OR cloud_scans.target_path=r.path OR substr(cloud_scans.target_path,1,length(r.path)+1)=r.path||'/')
         )
     """)
 

@@ -1,0 +1,137 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+import sys
+import sqlite3
+from unittest.mock import patch
+
+from support import load_plugin
+
+plugin, _ = load_plugin()
+scan = plugin.cloud_scan
+index = plugin.cloud_index
+from importlib import import_module
+
+duplicate_groups = plugin.cloud_queries.duplicate_groups
+with patch.dict(sys.modules, {"pt115orchestrator": plugin, "pt115orchestrator.cloud_scan": scan,
+                              "pt115orchestrator.cloud_index": index}):
+    native = import_module("pt115orchestrator.native_provider")
+    project, ProbeStop = native.project, native.ProbeStop
+
+
+class NativeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = plugin.Store(Path(tmp.name) / "index.sqlite3")
+        self.addCleanup(self.store.stop)
+        self.store.start()
+        self.event = Event()
+        with self.store.write() as db:
+            index.register_roots(db, (index.Root("fixture", "42", "/films", "library"),
+                                      index.Root("other", "42", "/films", "library")), native=True)
+
+    def start(self, root=2, now=1):
+        with self.store.write() as db:
+            return scan.enqueue(db, root, None, "rescan", now)
+
+    @staticmethod
+    def page(job, count=201, account="71", duplicate=False, reverse=False):
+        offset = int(job["cursor"] or 0)
+        end = min(offset+scan.PAGE_SIZE, count)
+        ids = range(count - offset - 1, count - end - 1, -1) if reverse else range(offset, end)
+        items = tuple(index.Item(str(1000+i if not duplicate else 1000), "42", "file",
+                                 f"/films/{i}.mkv", 10, 0, "a"*40, None,
+                                 "host_u115_open_list") for i in ids)
+        return scan.Page(items, None if end == count else str(end), None, count, False, account,
+                         scan.NativeReceipt(offset, scan.PAGE_SIZE, count, end == count), 3)
+
+    def test_checkpoint_reopen_c2_c3(self):
+        target = self.start()
+        self.assertTrue(scan.scan_once(self.store, self.page, 2, self.event))
+        with self.store.read() as db:
+            self.assertEqual(db.execute("SELECT coverage_level FROM cloud_scans").fetchone()[0], 1)
+        self.store.stop()
+        self.store.start()
+        scan.scan_once(self.store, self.page, 3, self.event)
+        with self.store.read() as db:
+            self.assertEqual(tuple(db.execute("SELECT state,coverage_level,native_requests FROM cloud_scans WHERE id=?",
+                                              (target,)).fetchone()), ("complete", 2, 6))
+            self.assertEqual(db.execute("SELECT count(*) FROM cloud_native_pages").fetchone()[0], 2)
+        self.start(now=4)
+        scan.scan_once(self.store, self.page, 5, self.event)
+        scan.scan_once(self.store, self.page, 6, self.event)
+        with self.store.read() as db:
+            self.assertEqual(db.execute("SELECT max(coverage_level) FROM cloud_scans").fetchone()[0], 3)
+
+    def test_equal_counts_different_manifest_remain_c2(self):
+        self.start()
+        scan.scan_once(self.store, lambda job: self.page(job, count=3), 2, self.event)
+        self.start(now=3)
+        scan.scan_once(self.store, lambda job: self.page(job, count=3, reverse=True), 4, self.event)
+        with self.store.read() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT coverage_level FROM cloud_scans")], [2, 2])
+
+    def test_duplicate_entries_rollback_page(self):
+        self.start()
+        scan.scan_once(self.store, lambda job: self.page(job, duplicate=True), 2, self.event)
+        with self.store.read() as db:
+            self.assertEqual(tuple(db.execute("SELECT coverage_level,problem FROM cloud_scans").fetchone()),
+                             (0, "native_duplicate_entry"))
+            self.assertEqual(db.execute("SELECT count(*) FROM cloud_objects").fetchone()[0], 0)
+
+    def test_account_changed_and_account_isolated_duplicates(self):
+        self.start()
+        scan.scan_once(self.store, lambda job: self.page(job, count=2), 2, self.event)
+        self.start(root=4, now=3)
+        scan.scan_once(self.store, lambda job: self.page(job, count=2, account="72"), 4, self.event)
+        with self.store.read() as db:
+            groups = duplicate_groups(db)["items"]
+            self.assertEqual([(g["storage"], g["files"]) for g in groups], [("fixture", 2), ("other", 2)])
+        self.start(now=5)
+        scan.scan_once(self.store, lambda job: self.page(job, count=2, account="72"), 6, self.event)
+        with self.store.read() as db:
+            self.assertEqual(db.execute("SELECT problem FROM cloud_scans ORDER BY id DESC").fetchone()[0],
+                             "provider_account_changed")
+            self.assertEqual([g["storage"] for g in duplicate_groups(db)["items"]], ["other"])
+
+    def test_paused_checkpoint_and_bad_provider_parent(self):
+        target = self.start()
+        scan.scan_once(self.store, self.page, 2, self.event)
+        with self.store.write() as db:
+            db.execute("UPDATE cloud_scans SET paused=1 WHERE id=?", (target,))
+        self.assertFalse(scan.scan_once(self.store, self.page, 3, self.event))
+        with self.store.write() as db:
+            db.execute("UPDATE cloud_scans SET paused=0 WHERE id=?", (target,))
+        self.assertTrue(scan.scan_once(self.store, self.page, 4, self.event))
+        with self.assertRaises(ProbeStop):
+            project({"fc": "1", "pid": "99"}, 42, "/films")
+
+    def test_failed_v7_rolls_back_schema_and_keeps_v6_snapshot(self):
+        path = self.store.path.with_name("migration.sqlite3")
+        subject = plugin.Store(path)
+        owners = plugin.Store._migrate.__globals__
+        migrations = owners["MIGRATIONS"]
+        with patch.dict(owners, {"MIGRATIONS": migrations[:6]}):
+            subject.start()
+            with subject.write() as db:
+                db.execute("INSERT INTO cloud_scopes(storage) VALUES ('legacy')")
+            subject.stop()
+        with patch.dict(owners, {"MIGRATIONS": (*migrations[:6], (*migrations[6], "INVALID"))}):
+            with self.assertRaises(sqlite3.OperationalError):
+                subject.start()
+        with subject.read() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_schema WHERE name='cloud_native_pages'").fetchone())
+            self.assertEqual(db.execute("SELECT storage FROM cloud_scopes").fetchone()[0], "legacy")
+        snapshot = plugin.Store(path.with_name("migration.pre-v6.sqlite3"))
+        with snapshot.read() as db:
+            self.assertEqual(db.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        subject.start()
+        subject.stop()
+
+    def test_missing_sha1_keeps_unknown(self):
+        item = project({"fc": "1", "pid": "42", "fid": "43", "fn": "样本.mkv", "fs": "12"}, 42, "/films")
+        self.assertIsNone(item.sha1)
+        self.assertEqual(item.size, 12)

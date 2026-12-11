@@ -9,7 +9,7 @@ const emit = defineEmits(['save', 'close', 'switch'])
 const defaults = {
   enabled: false, history_enabled: true, qb_enabled: true, upload_enabled: true,
   downloaders: '', log_timezone: 'Asia/Shanghai', history_days: 7, poll_seconds: 60, path_maps: '', upload_logs: '',
-  cloud_enabled: false, cloud_roots_json: '', cloud_strm_origin: '',
+  cloud_enabled: false, cloud_native: false, cloud_native_rpm: 12, cloud_roots_json: '', cloud_strm_origin: '',
   cloud_strm_probe: false, cloud_strm_redirects: '',
 }
 const form = reactive({ ...defaults })
@@ -201,6 +201,9 @@ function addSuggestions() {
         <v-card-title>115 资源索引</v-card-title>
         <v-card-text>
           <v-switch v-model="form.cloud_enabled" label="启用云端索引扫描" color="primary" />
+          <v-switch v-model="form.cloud_native" :disabled="!form.cloud_enabled" label="启用宿主增强索引" color="primary" />
+          <v-text-field v-if="form.cloud_native" v-model.number="form.cloud_native_rpm"
+                        label="增强索引每分钟请求上限" type="number" :min="3" :max="30" />
           <div class="config-group">
             <v-btn variant="tonal" @click="discoverStorages">读取已配置的 115 存储</v-btn>
             <div v-if="storages.length" class="storage-picker">

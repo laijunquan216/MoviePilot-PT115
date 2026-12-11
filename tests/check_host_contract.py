@@ -107,6 +107,99 @@ def verify_cloud_reader() -> None:
     listing.assert_called_once_with(root, recursion=False)
 
 
+def verify_native_reader() -> None:
+    from threading import Event
+    from time import time
+    from requests import Response
+    from app.application.storage import StorageConf, StorageHelper
+    from app.modules.filemanager.storages.u115 import U115Pan
+    from app.plugins.pt115orchestrator.native_provider import NativeReader
+    from app.plugins.pt115orchestrator.cloud_scan import CoverageError
+
+    records = [StorageConf(id=name, type="u115", config={
+       "refresh_token": "fixture-refresh", "access_token": "fixture-access",
+       "expires_in": 7200, "refresh_time": int(time()),
+    }) for name in ("fixture-native-a", "fixture-native-b")]
+    requests = []
+    user = {"active": 71}
+    def reply(method, url, **kwargs):
+        endpoint = urlsplit(url).path.removeprefix("/open/")
+        requests.append((method, endpoint))
+        if endpoint == "user/info":
+            value = {"data": {"user_id": user["active"]}}
+        elif endpoint == "folder/get_info":
+            if method == "POST":
+                assert kwargs["data"] == {"path": "/fixture"}
+                value = {"data": {"file_id": "42", "file_category": "0"}}
+            else:
+                assert kwargs["params"] == {"file_id": 58}
+                value = {"data": {"file_id": "58", "file_category": "1", "size_byte": "25",
+                                  "file_name": "sample.mkv", "pick_code": "fixture", "sha1": "a"*40,
+                                  "paths": [{"file_id": "42"}]}}
+        else:
+            assert endpoint == "ufile/files" and kwargs["params"]["record_open_time"] == 0
+            offset = kwargs["params"]["offset"]
+            value = {"cid": "42", "offset": offset, "limit": 200, "count": 1,
+                     "data": [] if offset else [{"fid": "58", "fc": "1", "pid": "42", "fn": "sample.mkv",
+                                                  "fs": "25", "pc": "fixture", "sha1": "a"*40}]}
+        result = Response()
+        result.status_code = 200
+        result._content = json.dumps({"code": 0, "state": True, **value}).encode()
+        return result
+
+    reader = NativeReader(30, Event())
+    reader.interval = 0
+    job = {"storage": "fixture-native-a", "provider_id": "42", "cursor": None,
+           "path": "/fixture", "root_path": None, "account_fingerprint": None}
+    with patch.object(StorageHelper, "get_storagies", return_value=records):
+        try:
+            reader(job)
+        except CoverageError as error:
+            assert error.code == "existing_exact_client_unavailable" and not requests
+        else:
+            raise AssertionError("本机没有现存客户端")
+        warmed = []
+        def initialize(storage, path):
+            assert path == "/fixture"
+            warmed.append(U115Pan(storage))
+        reader.initialize = initialize
+        assert reader.session(records[0].id, "/fixture").client is warmed[0]
+        client = warmed[0]
+        assert len(warmed) == 1
+        other = U115Pan(records[1].id)
+        try:
+            with patch.object(client._request_utils, "request", side_effect=reply):
+                page = reader(job)
+                assert page.verified_account == "71" and page.native.terminal
+                assert page.native_calls == 5 and page.items[0].sha1 == "a"*40
+                from hashlib import sha256
+                account = sha256(b"u115:account:71").hexdigest()
+                row = {**job, "provider_id": "58", "parent_provider_id": "42", "size": 25,
+                       "path": "/fixture/sample.mkv", "pickcode": "fixture"}
+                assert reader.detail(row, account) == "a"*40
+                user["active"] = 72
+                try:
+                    reader({**job, "account_fingerprint": account})
+                except CoverageError as error:
+                    assert error.code == "provider_account_changed"
+                else:
+                    raise AssertionError("账号变化后不得索引")
+                client._token_lock.acquire()
+                try:
+                    try:
+                        reader(job)
+                    except CoverageError as error:
+                        assert error.code == "host_authorization_or_refresh_busy" and error.native_calls == 0
+                    else:
+                        raise AssertionError("刷新锁占用时不得调用")
+                finally:
+                    client._token_lock.release()
+            assert [method for method, endpoint in requests if endpoint == "folder/get_info"] == ["POST", "GET"]
+        finally:
+            U115Pan.release_existing_instance(client)
+            U115Pan.release_existing_instance(other)
+
+
 def verify_history_and_events(instance, directory: Path) -> None:
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -279,6 +372,7 @@ def run() -> None:
         from app.plugins.pt115orchestrator import qb
         verify_downloader(qb)
         verify_cloud_reader()
+        verify_native_reader()
         verify_history_and_events(instance, directory)
         verify_package(name, manifest[name], directory)
         log = directory / "assistant.log"
@@ -319,7 +413,7 @@ def run() -> None:
                     # Even administrator claims cannot override the currently loaded account role.
                     token = create_access_token(user, "actor", super_user=True)
                     header = {"Authorization": f"Bearer {token}"}
-                    for route in ("/status", "/overview", "/cloud/items", "/cloud/scans", "/settings/discovery", "/sources", "/upload-events"):
+                    for route in ("/status", "/overview", "/cloud/items", "/cloud/scans", "/cloud/native/duplicates", "/cloud/native/diagnostics", "/settings/discovery", "/sources", "/upload-events"):
                         response = await client.get(base + route, headers=header)
                         assert response.status_code == expected, (route, user, response.status_code)
                     queued = await client.post(base + "/cloud/scans", params={"root_id": 1}, headers=header)
@@ -338,7 +432,11 @@ def run() -> None:
                         mutation = await client.post(base + "/status", headers=header)
                         assert (invalid.status_code, missing.status_code, mutation.status_code) == (422, 404, 405)
 
-        asyncio.run(asyncio.wait_for(verify_http(), 20))
+        async def run_direct(function, *args, **kwargs):
+            return function(*args, **kwargs)
+        with (patch("fastapi.dependencies.utils.run_in_threadpool", run_direct),
+              patch("fastapi.routing.run_in_threadpool", run_direct)):
+            asyncio.run(asyncio.wait_for(verify_http(), 20))
         registration.update(name, "remove")
         assert not any(route.path.startswith(base) for route in api.routes)
         print("MoviePilot SDK 导入、插件发现、配置重载、只读 HTTP 路由、认证、qB 客户端查询与 115 存储投影合同通过")

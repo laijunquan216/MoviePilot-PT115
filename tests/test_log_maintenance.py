@@ -162,7 +162,7 @@ class LogMaintenanceTests(unittest.TestCase):
             else:
                 self.fail("同日重复回补未完成")
             with self.store.read() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM upload_events").fetchone()[0], len(SAMPLES))
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM upload_attempts").fetchone()[0], 2)
                 self.assertEqual(db.execute(

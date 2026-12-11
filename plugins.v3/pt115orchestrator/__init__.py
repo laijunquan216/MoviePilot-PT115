@@ -50,7 +50,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.3"
+    plugin_version = "0.2.4"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -103,7 +103,7 @@ class PT115Orchestrator(_PluginBase):
         try:
             if self._cloud.enabled:
                 with store.write() as db:
-                    cloud_index.register_roots(db, self._cloud.roots)
+                    cloud_index.register_roots(db, self._cloud.roots, self._cloud.native)
                 collector.cloud = CloudWorker(store, self._cloud, collector.stopping, MoviePilotReader())
             collector.start()
         except (RuntimeError, sqlite3.Error):
@@ -137,6 +137,8 @@ class PT115Orchestrator(_PluginBase):
             for component, key, label, props in FORM_FIELDS
         ]
         for key, label, component in (
+            ("cloud_native", "启用增强 115 只读索引", "VSwitch"),
+            ("cloud_native_rpm", "每分钟增强查询上限", "VTextField"),
             ("cloud_enabled", "启用云端索引扫描", "VSwitch"),
             ("cloud_roots_json", "云端索引根（JSON 数组）", "VTextarea"),
             ("cloud_strm_origin", "STRM 跳转源站", "VTextField"),
@@ -151,6 +153,7 @@ class PT115Orchestrator(_PluginBase):
         return [{"component": "VForm", "content": [
             {"component": "VRow", "content": fields}
         ]}], {**self._settings.model(), "cloud_enabled": self._cloud.enabled,
+               "cloud_native": self._cloud.native, "cloud_native_rpm": self._cloud.native_rpm,
                "cloud_roots_json": self._cloud.roots_json, "cloud_strm_origin": self._cloud.strm_origin,
                "cloud_strm_probe": self._cloud.strm_probe,
                "cloud_strm_redirects": "\n".join(self._cloud.strm_redirects)}
@@ -194,6 +197,8 @@ class PT115Orchestrator(_PluginBase):
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
             ("/cloud/browse", self.browse_cloud, "PT115 单层目录浏览"),
             ("/cloud/scans", self.read_cloud_scans, "PT115 索引覆盖和任务"),
+            ("/cloud/native/duplicates", self.native_duplicates, "115 精确内容重复候选"),
+            ("/cloud/native/diagnostics", self.native_diagnostics, "115 增强索引诊断"),
             ("/settings/discovery", self.discover_settings, "PT115 数据源发现"),
             ("/sources", self.read_sources, "PT115 日志采集诊断"),
             ("/upload-events", self.read_upload_events, "PT115 上传日志证据"),
@@ -203,6 +208,8 @@ class PT115Orchestrator(_PluginBase):
             "summary": summary,
         } for path, endpoint, summary in (
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
+            ("/cloud/scans/{scan_id}/control", self.control_scan, "暂停或恢复索引扫描"),
+            ("/cloud/native/items/{object_id}/detail", self.check_native_detail, "按文件 ID 校验原生详情"),
             ("/cloud/items/{object_id}/verify", self.verify_cloud_item, "PT115 手动校验 STRM"),
             ("/cloud/verify", self.verify_cloud_batch, "PT115 小批量手动校验 STRM"),
             ("/settings/validate", self.validate_settings, "配置格式校验"),
@@ -363,7 +370,54 @@ class PT115Orchestrator(_PluginBase):
 
     def read_cloud_scans(self) -> dict[str, Any]:
         return {"enabled": self._cloud.enabled and self.get_state(),
+                "native_enabled": self._cloud.native, "native_rpm": self._cloud.native_rpm,
                 **self._query_cloud(scan_overview, {"roots": [], "scans": []})}
+
+    def native_duplicates(self, page: Page = 1) -> dict[str, Any]:
+        from .cloud_queries import duplicate_groups
+        return self._query_cloud(lambda db: duplicate_groups(db, page), {"items": []})
+
+    def native_diagnostics(self, reason: Search = "", page: Page = 1) -> dict[str, Any]:
+        from .cloud_queries import native_diagnostics
+        from .native_host import Unsupported, client_preflight, host_contract
+
+        states = []
+        if self._cloud.native:
+            try:
+                host = host_contract()
+            except Unsupported as exc:
+                states.append({"state": "fallback", "reason": str(exc), "fingerprints": exc.diagnostic})
+            else:
+                for storage in sorted({root.storage for root in self._cloud.roots}):
+                    evidence, problem = client_preflight(host, storage)
+                    states.append({"state": "ready" if problem is None else "waiting",
+                                   "reason": problem, "checks": evidence})
+        return {"adapters": states,
+                **self._query_cloud(lambda db: native_diagnostics(db, reason, page), {"items": []})}
+
+    def control_scan(self, scan_id: int, paused: bool) -> dict[str, Any]:
+        collector = self._collector
+        if collector is None or collector.cloud is None:
+            raise HTTPException(409, "云端索引扫描未启用")
+        with collector.store.write() as db:
+            if not db.execute("""
+                UPDATE cloud_scans SET paused=?,updated_at=? WHERE id=? AND state IN ('queued','running')
+            """, (paused, now_ms(), scan_id)).rowcount:
+                raise HTTPException(409, "扫描已结束或不存在")
+        return {"paused": paused}
+
+    def check_native_detail(self, object_id: int) -> dict[str, Any]:
+        from .native_detail import verify_detail
+        collector = self._collector
+        worker = collector.cloud if collector else None
+        if worker is None or worker.native is None or collector.stopping.is_set():
+            raise HTTPException(409, "增强索引尚未启用")
+        if not worker.native_lock.acquire(blocking=False):
+            raise HTTPException(409, "增强索引正在执行元数据请求")
+        try:
+            return verify_detail(collector.store, worker.native, object_id, now_ms())
+        finally:
+            worker.native_lock.release()
 
     def request_cloud_scan(self, root_id: Annotated[int, Query(ge=1, le=2**63-1)],
                            mode: Search = "incremental", target_id: Search = "") -> dict[str, Any]:

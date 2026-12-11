@@ -14,6 +14,15 @@ const total = ref(0)
 const roots = ref([])
 const scans = ref([])
 const enabled = ref(false)
+const nativeEnabled = ref(false)
+const nativeRpm = ref(12)
+const diagnosticSearch = ref('')
+const diagnostics = ref([])
+const adapters = ref([])
+const duplicateGroups = ref([])
+const duplicatePage = ref(1)
+const moreDuplicates = ref(false)
+const nativeRequests = ref(null)
 const root = ref('')
 const target = ref('')
 const loading = ref(false)
@@ -61,13 +70,24 @@ const problems = {
   provider_unavailable: '存储暂不可用',
   snapshot_changed: '断点后的目录快照已变化',
   directory_identity_changed: '目录身份与配置不一致',
+  existing_exact_client_unavailable: '等待宿主初始化。可先执行同一存储的公开扫描',
+  host_u115_symbols_unavailable: '宿主文件管理模块尚未就绪',
+  host_authorization_in_progress: '宿主正在交互式授权',
+  host_authorization_or_refresh_busy: '宿主正在维护授权',
+  host_cooldown: '宿主风控冷却',
+  provider_account_changed: '授权账号已变化，旧索引继续隔离',
+  native_duplicate_entry: '分页出现重复对象',
+  native_budget_backoff: '增强请求暂缓',
+  native_page_parameters: '原生分页返回参数不一致',
+  native_page_length: '原生分页返回条目数不一致',
+  native_terminal_unconfirmed: '终点回执未确认',
 }
 const url = tail => `plugin/${props.pluginId}/cloud/${tail}`
 const formatDate = value => value ? new Date(value).toLocaleString('zh-CN') : '尚未扫描'
 const tmdb = row => row.facts.find(fact => fact.field === 'tmdb_id')
 const ranges = [{ value: '', title: '全部范围' }, ...Object.entries(roles).map(([value, title]) => ({ value, title }))]
 const rootOptions = computed(() => roots.value.map(item => ({
-  value: String(item.id), title: [roles[item.role], item.storage, item.path.split('/').pop()].join(' · '),
+  value: String(item.id), title: [roles[item.role], item.adapter === 'native' ? '增强' : '公开', item.storage, item.path.split('/').pop()].join(' · '),
 })))
 const columns = definitions => definitions.map(([key, title]) => ({ key, title, sortable: false }))
 const indexColumns = columns([
@@ -99,6 +119,9 @@ async function refresh() {
     roots.value = coverage.roots
     scans.value = coverage.scans
     enabled.value = coverage.enabled
+    nativeEnabled.value = !!coverage.native_enabled
+    nativeRpm.value = coverage.native_rpm ?? 12
+    nativeRequests.value = coverage.native_sha1 ?? null
     if (!coverage.roots.some(item => String(item.id) === root.value)) {
       root.value = coverage.roots.length ? String(coverage.roots[0].id) : ''
     }
@@ -139,6 +162,40 @@ async function submit(mode) {
   } finally {
     submitting.value = false
   }
+}
+async function loadNative() {
+  const instance = props.pluginId
+  try {
+    const [diagnostic, groups] = await Promise.all([
+      props.api.get(url('native/diagnostics'), { params: { reason: diagnosticSearch.value }, feedback: 'silent' }),
+      props.api.get(url('native/duplicates'), { params: { page: duplicatePage.value }, feedback: 'silent' }),
+    ])
+    if (instance !== props.pluginId) return
+    diagnostics.value = diagnostic.items
+    adapters.value = diagnostic.adapters || []
+    duplicateGroups.value = groups.items
+    moreDuplicates.value = groups.has_more
+  } catch {
+    error.value = '读取增强索引统计失败。'
+  }
+}
+async function control(item) {
+  try {
+    await props.api.post(url(`scans/${item.id}/control`), undefined, {params: {paused: !item.paused}, feedback: 'silent'})
+    await refresh()
+  } catch { error.value = '扫描状态已变化，请刷新。' }
+}
+async function detailNative() {
+  const id = selected.value
+  if (!id || checking.value) return
+  checking.value = true
+  try {
+    const result = await props.api.post(url(`native/items/${id}/detail`), undefined, {feedback: 'silent'})
+    notice.value = problems[result.reason] || ({matched:'列表与详情摘要一致', detail_only:'已取得详情摘要',
+      mismatch:'列表与详情摘要冲突', unknown:'详情摘要未知'}[result.outcome])
+    await showDetails(id)
+  } catch { error.value = '当前无法校验增强文件详情。' }
+  finally { checking.value = false }
 }
 watch([() => props.pluginId, page, filters], refresh, { immediate: true })
 watch(root, () => { target.value = '' })
@@ -212,6 +269,8 @@ onBeforeUnmount(() => { active?.abort(); detailRequest?.abort() })
         <small>SHA1 {{ details.sha1 || '未知' }}{{ details.sha1_source ? ' · ' + details.sha1_source + ' · ' + formatDate(details.sha1_checked_at) : '' }}</small>
         <small>PickCode {{ details.has_pickcode ? '已记录（隐藏）' : '未知' }}</small>
         <div class="scan-actions" v-if="details.kind === 'file'">
+          <v-btn v-if="details.adapter === 'native'" variant="tonal" :loading="checking" @click="detailNative">校验原生文件详情</v-btn>
+          <v-chip v-if="details.detail_check" size="small">{{ details.detail_check }}</v-chip>
           <v-btn variant="tonal" :disabled="checking" @click="showDetails(selected, true)">本地校验</v-btn>
           <v-btn variant="tonal" :disabled="checking" @click="showDetails(selected, true, true)">远程字节校验</v-btn>
         </div>
@@ -250,7 +309,7 @@ onBeforeUnmount(() => { active?.abort(); detailRequest?.abort() })
       <v-list v-if="roots.length" density="compact">
         <v-list-item v-for="item in roots" :key="item.id">
           <strong>{{ item.path }}</strong>
-          <small>{{ roles[item.role] }} · {{ formatDate(item.updated_at) }}</small>
+          <small>{{ roles[item.role] }} · {{ item.adapter === 'native' ? '增强 · C' + item.coverage_level : '公开' }} · {{ item.account_identity === 'confirmed' ? '账号已确认' : '账号待确认' }} · {{ formatDate(item.updated_at) }}</small>
           <template #append><v-chip size="small" variant="tonal">{{ states[item.coverage] || '未扫描' }}</v-chip></template>
         </v-list-item>
       </v-list>
@@ -258,19 +317,51 @@ onBeforeUnmount(() => { active?.abort(); detailRequest?.abort() })
         <v-card-subtitle>最近扫描</v-card-subtitle>
         <v-data-table :headers="scanColumns" :items="scans" :items-per-page="-1" hide-default-footer>
           <template #item.id="{ item }">#{{ item.id }}</template>
-          <template #item.state="{ item }"><v-chip size="small" variant="tonal">{{ states[item.state] || item.state }}</v-chip></template>
+          <template #item.state="{ item }">
+            <v-chip size="small" variant="tonal">{{ item.paused ? '已暂停' : states[item.state] || item.state }}</v-chip>
+            <v-btn v-if="['queued','running'].includes(item.state)" size="small" variant="text"
+                   @click="control(item)">{{ item.paused ? '续扫' : '暂停' }}</v-btn>
+          </template>
           <template #item.observed="{ item }">{{ item.observed ?? '未知' }} / {{ item.pending ?? '未知' }}
             <small v-if="item.reader_batches != null">{{ item.directories }} 个目录 · {{ item.files ?? '未知' }} 个文件 · <ByteValue :value="item.known_bytes" /></small>
-            <small v-if="item.reader_batches != null">{{ item.reader_batches }} 次读取批次 · {{ item.failure_count }} 次异常</small></template>
+            <small v-if="item.reader_batches != null">{{ item.reader_batches }} 次读取批次 · {{ item.native_requests || 0 }} 次原生请求 · {{ item.failure_count }} 次异常</small></template>
           <template #item.problem="{ item }">{{ problems[item.problem] || item.problem || '—' }}</template>
         </v-data-table>
       </template>
+    </v-card>
+    <v-card v-if="nativeEnabled" variant="outlined">
+      <v-card-title>115 增强索引</v-card-title>
+      <v-card-text>
+        <div>{{ nativeRpm }} 次/分钟 · C2 为分页遍历证据 · C3 为两次遍历一致</div>
+        <div v-if="nativeRequests">可信 SHA1 {{ nativeRequests.known }} / {{ nativeRequests.files }} 个增强文件</div>
+        <v-text-field v-model.trim="diagnosticSearch" label="搜索诊断原因" clearable @keyup.enter="loadNative" />
+        <v-btn variant="text" @click="loadNative">读取诊断与精确重复候选</v-btn>
+        <v-chip v-for="(adapter, position) in adapters" :key="position" size="small" variant="tonal">
+          {{ adapter.state === 'ready' ? '宿主可用' : problems[adapter.reason] || adapter.reason }}
+        </v-chip>
+        <v-list v-if="diagnostics.length" density="compact">
+          <v-list-item v-for="entry in diagnostics" :key="entry.id"
+            :title="problems[entry.reason] || entry.reason" :subtitle="formatDate(entry.checked_at)" />
+        </v-list>
+        <v-list v-if="duplicateGroups.length" density="compact">
+          <v-list-item v-for="group in duplicateGroups" :key="group.example_id">
+            <strong>{{ group.files }} 个相同内容候选 · <ByteValue :value="group.size" /></strong>
+            <small>{{ group.sha1 }}</small>
+            <v-btn v-for="member in group.members" :key="member.id" variant="text" size="small"
+                   class="text-truncate" @click="showDetails(member.id)">{{ member.path }}</v-btn>
+          </v-list-item>
+        </v-list>
+        <v-btn v-if="duplicatePage > 1" variant="text" @click="duplicatePage--; loadNative()">上一页</v-btn>
+        <v-btn v-if="moreDuplicates" variant="text" @click="duplicatePage++; loadNative()">下一页</v-btn>
+      </v-card-text>
     </v-card>
   </section>
 </template>
 
 <style scoped>
 .cloud-index { display: grid; gap: 1rem; min-width: 0; }
+.cloud-index :deep(.v-list-item__content) { min-width: 0; overflow-wrap: anywhere; }
+.cloud-index :deep(.v-list-item__content .v-btn) { max-width: 100%; }
 .cloud-controls { display: grid; grid-template-columns: repeat(auto-fit,minmax(9rem,1fr)); gap: .65rem; align-items: center; }
 .scan-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
 .index-table :deep(.v-table__wrapper table) { min-width: 40rem; }

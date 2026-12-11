@@ -17,6 +17,7 @@ TAGS = {
     "v0.2.0-candidate": 5,
     "v0.2.1-candidate": 5,
     "v0.2.2-candidate": 5,
+    "v0.2.3-candidate": 6,
 }
 STAMP = "【INFO】2026-12-10 09:00:00,000 [-] - "
 NOW = 1796864410000
@@ -54,7 +55,7 @@ def seed(directory, version):
             qb["TorrentFile"]("id:0", "影片.mkv", "/fixture/qb/影片.mkv", 10, True, True),
         ), NOW - 15000)
         store.gap(db, "fixture", "synthetic_gap", NOW)
-        if version == 5:
+        if version >= 5:
             index = plugin.cloud_index
             index.register_roots(db, (index.Root("fixture", "42", "/fixture/115", "library"),))
             root = db.execute("SELECT * FROM cloud_roots").fetchone()
@@ -75,11 +76,11 @@ def verify(directory, version):
     expected = json.loads((directory / "snapshot.json").read_text())
     store.start()
     with store.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
         assert rows(db, expected) == expected
         assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    if version in (4, 5):
+    if version in (4, 5, 6):
         backup = plugin.Store(directory / f"pt115.pre-v{version}.sqlite3")
         with backup.read() as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == version
@@ -109,16 +110,16 @@ def main():
             script.write_bytes(Path(__file__).read_bytes())
             subprocess.run([sys.executable, "-B", str(script), "seed", str(baseline), str(version)], check=True)
             verify(baseline, version)
-            print(f"{tag}: V{version} → V6，旧表逐行一致，续读无重复")
+            print(f"{tag}: V{version} → V7，旧表逐行一致，续读无重复")
         plugin, _ = load_plugin()
         store = plugin.Store(root / "fresh.sqlite3")
         store.start()
         with store.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
             assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             assert db.execute("SELECT count(*) FROM cloud_objects").fetchone()[0] == 0
         store.stop()
-        print("全新 V6 安装通过")
+        print("全新 V7 安装通过")
 
 
 if __name__ == "__main__":

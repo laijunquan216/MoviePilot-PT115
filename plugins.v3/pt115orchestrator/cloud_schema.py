@@ -159,3 +159,48 @@ SCHEMA_V6 = (
     "ALTER TABLE cloud_scan_dirs ADD COLUMN bytes_known TEXT",
     "ALTER TABLE cloud_scan_dirs ADD COLUMN unknown_sizes INTEGER",
 )
+
+SCHEMA_V7 = (
+    """
+    CREATE TABLE cloud_native_scopes (
+        scope_id INTEGER PRIMARY KEY REFERENCES cloud_scopes(id),
+        storage TEXT NOT NULL UNIQUE
+    )
+    """,
+    "ALTER TABLE cloud_scans ADD COLUMN coverage_level INTEGER NOT NULL DEFAULT 0 CHECK(coverage_level BETWEEN 0 AND 3)",
+    "ALTER TABLE cloud_scans ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE cloud_scans ADD COLUMN native_requests INTEGER NOT NULL DEFAULT 0",
+    """
+    CREATE TABLE cloud_native_pages (
+        scan_id INTEGER NOT NULL,
+        directory_id TEXT NOT NULL,
+        page_offset INTEGER NOT NULL,
+        page_limit INTEGER NOT NULL,
+        total INTEGER NOT NULL,
+        entry_count INTEGER NOT NULL,
+        terminal INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        observed_at INTEGER NOT NULL,
+        PRIMARY KEY(scan_id,directory_id,page_offset),
+        FOREIGN KEY(scan_id,directory_id) REFERENCES cloud_scan_dirs(scan_id,provider_id)
+    ) WITHOUT ROWID
+    """,
+    "CREATE INDEX cloud_scan_seen_by_object ON cloud_scan_entries(scan_id,provider_id)",
+    """
+    CREATE TABLE cloud_native_checks (
+        revision_id INTEGER PRIMARY KEY REFERENCES cloud_revisions(id),
+        outcome TEXT NOT NULL CHECK(outcome IN ('matched','detail_only','unknown','mismatch')),
+        checked_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE cloud_native_diagnostics (
+        id INTEGER PRIMARY KEY,
+        scope_id INTEGER NOT NULL REFERENCES cloud_scopes(id),
+        scan_id INTEGER REFERENCES cloud_scans(id),
+        reason TEXT NOT NULL,
+        checked_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX cloud_native_diagnostic_reason ON cloud_native_diagnostics(reason,id)",
+)

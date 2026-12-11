@@ -38,7 +38,7 @@ class CloudIndexTests(unittest.TestCase):
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='cloud_objects'").fetchone())
         self.store.start()
         with self.store.read() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
             self.assertEqual(db.execute("PRAGMA quick_check").fetchone()[0], "ok")
             self.assertEqual(db.execute("SELECT cursor FROM source_streams").fetchone()[0], "12")
             self.assertEqual(db.execute("SELECT count(*) FROM upload_attempts").fetchone()[0], 1)

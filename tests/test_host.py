@@ -21,6 +21,8 @@ class HostContractTests(unittest.TestCase):
         instance = plugin.PT115Orchestrator()
         routes = {(route["path"], route["methods"][0]): route for route in instance.get_api()}
         self.assertEqual(set(routes), {
+            ("/cloud/scans/{scan_id}/control", "POST"), ("/cloud/native/diagnostics", "GET"),
+            ("/cloud/native/duplicates", "GET"), ("/cloud/native/items/{object_id}/detail", "POST"),
             ("/status", "GET"), ("/overview", "GET"), ("/tasks/{task_id}/files", "GET"),
             ("/cloud/items", "GET"), ("/cloud/scans", "GET"), ("/cloud/scans", "POST"),
             ("/settings/discovery", "GET"), ("/settings/validate", "POST"),

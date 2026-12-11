@@ -129,3 +129,11 @@
 - `GET /cloud/items/{object_id}` 查询路径和版本历史、摘要证据以及逐项校验记录。仅返回是否存在 PickCode。
 - `POST /cloud/items/{object_id}/verify?remote=false` 执行本地校验；远程需要管理员预先启用。批量入口 `POST /cloud/verify` 接收 `ids` 和 `remote`，上限三项。
 - `POST /sources/replay/cancel?source=...` 请求停止已持久化的重扫，当前批次提交后生效。`GET /upload-events` 的 `search` 参数可筛选文件名及路径。
+
+## V0.2.4 增强索引
+
+- `GET /cloud/scans` 增加增强适配、覆盖等级、已提交 SHA1 覆盖、请求预算和暂停标记。
+- `POST /cloud/scans/{scan_id}/control?paused=true|false` 保留提交断点的暂停与恢复。
+- `GET /cloud/native/diagnostics?reason=&page=1` 查询脱敏诊断和当前兼容条件。
+- `GET /cloud/native/duplicates?page=1` 返回账号空间内精确候选及部分成员，可按对象详情继续核对。
+- `POST /cloud/native/items/{object_id}/detail` 受预算和同一账号校验约束，返回匹配、仅详情可用、未知或冲突。所有路由沿用管理员 Bearer 鉴权。

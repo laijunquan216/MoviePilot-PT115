@@ -96,7 +96,7 @@ def run() -> None:
                                      path=file)
         if url.path == PREFIX + "/cloud/items/8":
             return route.fulfill(json={
-                "id": 8, "kind": "file", "path": "/films/云端示例.mkv", "provider_id": "44",
+                "id": 8, "kind": "file", "adapter": "native", "path": "/films/云端示例.mkv", "provider_id": "44",
                 "storage": "mock-115", "size": "123", "account_identity": "unknown", "has_pickcode": True,
                 "paths": [], "revisions": [], "checks": [{"kind": "strm", "check_kind": "locator",
                     "outcome": "pass", "reason": "pickcode_matches", "reference": "/fixture/demo.strm", "checked_at": 1764800000000}],
@@ -114,11 +114,21 @@ def run() -> None:
                 "facts": [{"field": "tmdb_id", "value": "101", "source": "pt_upload_candidate"}],
                 "links": [{"kind": "strm", "status": "candidate", "count": 1}],
             }]})
+        if url.path == PREFIX + "/cloud/native/diagnostics":
+            return route.fulfill(json={"items": [{"id": 1, "reason": "host_cooldown", "checked_at": 1764800000000}],
+                                       "adapters": [{"state": "ready"}]})
+        if url.path == PREFIX + "/cloud/native/duplicates":
+            return route.fulfill(json={"items": [{"example_id": 8, "files": 2, "sha1": "a"*40, "size": "123",
+                                                  "members": [{"id": 8, "path": "/films/云端示例.mkv"}]}]})
+        if url.path == PREFIX + "/cloud/native/items/8/detail":
+            return route.fulfill(json={"outcome": "matched"})
         if url.path == PREFIX + "/cloud/scans":
             if route.request.method == "POST":
                 return route.fulfill(json={"scan_id": 78})
-            return route.fulfill(json={"enabled": True, "roots": [{
+            return route.fulfill(json={"enabled": True, "native_enabled": True, "native_rpm": 12,
+                "native_sha1": {"known": 1, "files": 2}, "roots": [{
                 "id": 1, "role": "library", "storage": "mock-115", "path": "/films", "coverage": "partial",
+                "adapter": "native", "coverage_level": 1, "account_identity": "confirmed",
             }], "scans": []})
         if url.path == PREFIX + "/settings/discovery":
             return route.fulfill(json={"downloaders": ["demo", "qb-media"], "assistant_installed": True,
@@ -269,6 +279,11 @@ def run() -> None:
                 page.get_by_role("button", name="重新扫描").click()
             expect(page.get_by_text("扫描任务 #78 已提交")).to_be_visible()
             capture(page, "cloud-light")
+            page.get_by_role("button", name="读取诊断与精确重复候选").click()
+            expect(page.get_by_text("宿主风控冷却", exact=True)).to_be_visible()
+            expect(page.get_by_text("2 个相同内容候选", exact=False)).to_be_visible()
+            expect(page.get_by_text("可信 SHA1 1 / 2 个增强文件", exact=True)).to_be_visible()
+            capture(page, "native-index-light")
 
             mobile = create(browser, 390, 844, "dark")
             mobile.goto("http://pt115.test/?dark", timeout=15000)
@@ -291,6 +306,11 @@ def run() -> None:
             mobile.goto("http://pt115.test/?cloud&dark")
             expect(mobile.get_by_text("云端示例.mkv", exact=True)).to_be_visible()
             assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            mobile.get_by_role("button", name="读取诊断与精确重复候选").click()
+            expect(mobile.get_by_text("宿主风控冷却", exact=True)).to_be_visible()
+            expect(mobile.get_by_text("2 个相同内容候选", exact=False)).to_be_visible()
+            assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            capture(mobile, "native-index-dark-mobile")
             mobile.goto("http://pt115.test/?config&dark")
             expect(mobile.get_by_text("P115StrmHelper 已安装", exact=True)).to_be_visible()
             assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
