@@ -214,7 +214,9 @@ def advance(job, state):
     channel.pin(job, channel.approved())
     # 比较内容树，文档追加和来回撤销均不能持续刷新进展。
     paths = ["plugins.v3/pt115orchestrator", "tests", "docs", ":(exclude)docs/BACKGROUND_PROGRESS.md"]
-    tree = hashlib.sha256(git("ls-tree", "-r", "HEAD", "--", *paths).encode()).hexdigest()
+    rows = git("ls-tree", "-r", "HEAD", "--", *paths[:3]).splitlines()
+    content = "\n".join(row for row in rows if not row.endswith("\tdocs/BACKGROUND_PROGRESS.md"))
+    tree = hashlib.sha256(content.encode()).hexdigest()
     recent = state.get("recent", [])
     stale = state.get("stale", 0) + 1 if tree in recent else 0
     new = dict(step=step, checkpoint=head, recent=(recent + [tree])[-16:], stale=stale,
