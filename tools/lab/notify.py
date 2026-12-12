@@ -11,11 +11,14 @@ import time
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
 CONFIG = Path(__file__).resolve().parents[2] / "runtime/telegram.json"
-STAGES = dict(worker="VPS 后台开发", contract="G1 双宿主合同及迁移", matrix="历史版本升级", quota="开发额度",
+STAGES = dict(close="G5 封账与 CPA 部署", worker="VPS 后台开发", contract="G1 双宿主合同及迁移", matrix="历史版本升级", quota="开发额度",
               setup="初始化", python="Python 回归", bundle="候选打包", baseline="隔离基线",
               dependencies="测试依赖", live="真实网页", browser="浏览器回归", recovery="恢复演练",
               database="数据库检查", logs="日志检查", complete="全部回归")
-EVENTS = dict(alert="后台任务异常，请检查任务状态", drill="后台异常提醒演练，服务正常", done="后台任务完成，结果已保存", working="后台任务开始", pause="剩余额度达到暂停线，已保存进度", resume="额度已恢复，继续开发",
+EVENTS = dict(sealed="G5 电影纠错只读比较已封存，离线 518 项通过。正式开发已暂停。\n"
+                     "CPA 本地管理认证、健康检查、自动恢复和备份通过，尚无上游模型。\n"
+                     "需要组织批准 API 项目、测试模型与金额。请在 Codex 查看报告，不要发送密钥。",
+              alert="后台任务异常，请检查任务状态", drill="后台异常提醒演练，服务正常", done="后台任务完成，结果已保存", working="后台任务开始", pause="剩余额度达到暂停线，已保存进度", resume="额度已恢复，继续开发",
               start="回归开始", passed="通过", failed="失败，将检查原因", test="通知通道已连接",
               approval="需要你在 Codex 中确认操作权限", decision="需要你在 Codex 中确认开发方案",
               access="需要你检查实验室访问权限", blocked="需要你介入，请查看 Codex 会话")
