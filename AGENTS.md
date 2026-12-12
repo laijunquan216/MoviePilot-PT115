@@ -276,3 +276,5 @@ Free种下载倍率为0。
 ## 15. qaz-1 开发续接
 
 接续开发先读 [实验室记录](docs/LAB.md)，运行 `bash tools/lab/status.sh` 核对进度。保持 r2 远程字节校验停用，V0.3.0 仍在 G0。
+
+已配对 Telegram 时按 [通知约定](docs/LAB.md#telegram-私聊通知)报告进展及确需用户介入的阻塞。切勿读取或展示令牌。

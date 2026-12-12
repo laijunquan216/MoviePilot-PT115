@@ -7,13 +7,27 @@ echo "$run"
 echo "$run" >"$L/latest.tmp"
 mv "$L/latest.tmp" "$L/latest"
 stage=setup
-trap 'echo "$stage exit=$?" >>"$run/progress"' EXIT
+notify() {
+    [[ -f runtime/telegram.json ]] || return 0
+    timeout 12 python3 -IB tools/lab/notify.py "$1" "$stage" 2>>"$run/telegram.log" ||
+        echo "telegram delivery failed $stage" >>"$run/progress"
+    return 0
+}
+finish() {
+    code=$?
+    echo "$stage exit=$code" >>"$run/progress"
+    if ((code)); then notify failed; else notify passed; fi
+    exit "$code"
+}
+trap finish EXIT
+notify start
 step() {
     stage=$1
     shift
     echo "$stage started" >>"$run/progress"
     "$@" >"$run/$stage.log" 2>&1
     echo "$stage passed" >>"$run/progress"
+    case "$stage" in live|recovery) notify passed ;; esac
 }
 git rev-parse HEAD >"$run/commit"
 step python python3 -B -m unittest discover -s tests

@@ -33,3 +33,9 @@ status 只读最近报告。run 会先跑 Python 和打包，再启动或复用�
 - [x] M8 backup.xdIMCAMt，记录 runtime/lab/drill.log。宿主身份 revision 2 → 3 → 2，恢复版收据一致，V7、27 表、快检和外键通过。验证范围为版本及收据变更、快照恢复，不含业务迁移或整机灾难恢复。
 - [x] M9 版本化操作说明、阶段日志、截图和续接入口。
 - [ ] 后续可增加宿主 3.3.0 实例、非空合成库故障演练及依赖锁定。未经授权不连接 NAS、真实 PT 或助手，不恢复远程字节校验，不发布、不推送。
+
+## Telegram 私聊通知
+
+在 qaz-1 的 codexdev 交互终端执行一次 `python3 -IB tools/lab/notify.py pair`。使用专用 BotFather 机器人，隐藏输入令牌，在两分钟内向脚本显示的机器人私聊发送随机码。仅绑定成功收到测试消息的私聊。已有配置或机器人启用了 webhook 时拒绝配对。凭据保存在 runtime/telegram.json，权限 0600，不进 Git、容器和演练快照。禁止将令牌粘贴到会话或命令行。
+
+run.sh 在已配对时发送开始、真实网页及演练通过、结束、失败消息。发送失败记入报告，不更改回归退出码。日常操作尽量在项目根直接使用 `bash tools/lab/run.sh`。需要用户介入时，从项目根运行 `python3 -IB tools/lab/notify.py blocked setup`，可将 blocked 换为 approval、decision、access，将 setup 换为实际阶段。只发送固定文案，具体原因在 Codex 会话给出。通知依赖宿主网络权限，若恰好被权限阻断、会话暂停或额度耗尽，无法保证提醒送达。无常驻监听，不接收远程命令。
