@@ -49,3 +49,21 @@ run.sh 在已配对时发送开始、真实网页及演练通过、结束、失�
 - `bash tools/lab/checkpoint.sh` 仅读取当前线程最近的额度事件。0 表示两窗口有余量，75 表示触线，2 表示未知。五分钟以前的数据不能用于确认恢复。触线和恢复时各尝试一次固定文案通知。标记在 runtime/lab/quota.paused。脚本没有后台调度，等待依赖当前会话，关闭桌面端、断线或平台终止后不能保证自动唤醒。无权以其他账户或绕过审批方式续跑。
 
 G1 本轮报告 runtime/lab/reports/20261212T023627Z.jWauYEd1，complete exit=0。两版各通过宿主合同及 7 个专项用例，8 个旧候选和全新安装通过，真实页面及双夹具共 23 张截图，Telegram 无发送失败记录。统一流程当时 96 项 Python 通过，新增额度边界两例后另跑全量 98 项通过。已完成本轮 G1 验证，下一步等待用户决定，禁止自行进入 G2。
+
+## VPS 独立后台
+
+2026-12-12 在 qaz-1 使用 codexdev 用户服务 pt115-worker.service，已启用 linger。系统用户管理器加载项目下 tools/worker/pt115-worker.service。与桌面会话独立，关闭电脑后仅处理已入队任务，不接管聊天记录。手动修改服务代码后在任务空闲时重启用户服务。任务队列不是 Telegram 命令接口。
+
+在项目根以 codexdev 使用以下命令。仅将用户已批准的有限开发任务作为标准输入交给 enqueue，禁止输入凭据。尚未批准 G2。每项任务从入队时的本地 HEAD 独立克隆，不包含未提交工作，移除 origin。独立沙箱运行 codex exec，保留 work 和 result 文件供验收，禁止自动合并或推送。不同任务不会自动继承其他副本的改动。
+
+```bash
+systemctl --user status pt115-worker
+python3 -B tools/worker/worker.py status
+printf '%s\n' '仅运行 python3 -B tests/test_g1_migration.py 并报告结果' | python3 -B tools/worker/worker.py enqueue
+systemctl --user stop pt115-worker
+systemctl --user start pt115-worker
+```
+
+每 15 秒看队列，空闲不查询模型。任务前及运行中约每 30 秒经本地 app-server stdio 读取 account/rateLimits/read。任一窗口剩余 ≤2% 时停止模型进程组，保留磁盘修改，等触线窗口最晚重置时间后重新核实。未知时暂停并退避 5 分钟。采样存在延迟，不能保证永远保留 2%。续接用原任务和工作副本新开 CLI 会话，不保留模型内存，禁止队列承载外部不可逆操作。单次最长 30 分钟，异常转 blocked 等待处理，检查 runtime/worker 对应目录；私有日志不外发。Telegram 发送失败记录 undelivered，断网或主机停机无法即时提醒。
+
+实测任务 1797043233065131543-3dcc5c 在独立用户服务完成 G1 迁移 3 项。模拟测试覆盖双窗口、运行中暂停、恢复和异常。没有真实耗尽额度、整机重启或物理关机实测。

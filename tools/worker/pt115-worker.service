@@ -1,0 +1,19 @@
+[Unit]
+Description=PT115 isolated development queue
+
+[Service]
+Type=simple
+WorkingDirectory=%h/mp-dev/pt115-workspace/MoviePilot-PT115
+ExecStart=/usr/bin/python3 -B tools/worker/worker.py serve
+Restart=on-failure
+RestartSec=45
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0077
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=TZ=Asia/Shanghai
+StandardInput=null
+Nice=5
+
+[Install]
+WantedBy=default.target
