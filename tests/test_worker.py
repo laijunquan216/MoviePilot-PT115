@@ -33,8 +33,7 @@ class WorkerTests(unittest.TestCase):
         (self.job / "base").write_text("base")
         self.enterContext(patch.object(worker.channel, "pin"))
         self.enterContext(patch.object(worker.channel, "approved"))
-        self.enterContext(patch.object(worker, "check_monitor"))
-        self.subject = self.enterContext(patch.object(worker, "check_subject"))
+        self.monitor = self.enterContext(patch.object(worker, "check_monitor"))
         self.git = self.enterContext(patch.object(worker.sp, "check_output", return_value="abc"))
 
     def test_round_and_stalled_tree(self):
@@ -51,21 +50,15 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state["reason"], "no_progress")
         self.assertTrue(state["hold"])
 
-    def test_subject_wait_requires_fresh_quota(self):
+    def test_previous_scope_pause_resumes_after_quota_and_route_checks(self):
         self.auto_job()
-        self.subject.side_effect = [worker.channel.Halt("scope_mismatch"), None, None]
-        state = self.tick(dict(step=16, status="queued", checkpoint="abc"))
+        state = self.tick(dict(step=16, status="paused", checkpoint="abc",
+                               scope_paused=True, reason="scope_mismatch"))
         self.quota.assert_called_once()
-        self.run_task.assert_not_called()
-        self.assertEqual(state["retry"], 310)
-        with patch.object(worker.time, "time", return_value=311):
-            self.quota.return_value = 400
-            state = self.tick(state)
-            self.run_task.assert_not_called()
-        with patch.object(worker.time, "time", return_value=411):
-            self.quota.return_value = 0
-            self.assertEqual(self.tick(state)["status"], "done")
+        worker.channel.pin.assert_called_once()
         self.run_task.assert_called_once()
+        self.assertEqual(state["step"], 17)
+        self.alert.assert_any_call("resume", self.job)
 
     def test_native_quota_independent_of_second_enabled_identity(self):
         folder = self.job / "pt115-cpa/data/auth"
@@ -83,17 +76,16 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 limits.verify(dict(account, email="D"), data)
 
-    def test_low_quota_precedes_unverified_route(self):
+    def test_quota_recovery_checks_monitor_identity(self):
         self.auto_job()
         self.quota.return_value = pause_until([(0, 60), (98, 70)], 10)
         state = self.tick(dict(step=16, status="paused", checkpoint="abc", scope_paused=True))
         self.assertTrue(state["quota_paused"])
-        self.subject.assert_not_called()
         self.run_task.assert_not_called()
         with patch.object(worker.time, "time", return_value=81):
             self.quota.return_value = 0
-            self.subject.side_effect = worker.channel.Halt("scope_mismatch")
-            self.assertEqual(self.tick(state)["reason"], "scope_mismatch")
+            self.monitor.side_effect = worker.channel.Halt("subject")
+            self.assertEqual(self.tick(state)["reason"], "subject")
             self.run_task.assert_not_called()
 
     def test_manual_hold_survives_reset(self):

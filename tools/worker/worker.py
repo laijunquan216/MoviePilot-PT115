@@ -53,20 +53,6 @@ def check_monitor(job):
         raise channel.Halt("quota_unknown") from None
 
 
-def check_subject(job):
-    account = check_monitor(job)
-    if account is None:
-        return
-    try:
-        # CPA 未提供逐请求主体锁，不能用 A 的健康额度放行未绑定的路由。
-        active = [f for f in (Path.home() / "pt115-cpa/data/auth").glob("*.json")
-                  if metadata(f, "disabled") is False]
-        if len(active) != 1 or metadata(active[0], "account_id") != account:
-            raise channel.Halt("scope_mismatch")
-    except (OSError, ValueError, sp.SubprocessError):
-        raise channel.Halt("quota_unknown") from None
-
-
 def quota():
     route = channel.approved()
     if route.provider != "cpa":
@@ -154,7 +140,7 @@ def run_turn(job, work, prompt, route, result, audit):
     with result.with_suffix(".jsonl").open("xb+") as log, result.with_suffix(".err").open("xb+") as err:
         options = {}
         if route.provider == "cpa":
-            check_subject(job)
+            check_monitor(job)
             args, env = gateway.setup(job, route, result)
             options["preexec_fn"] = gateway.restrict_client
             audit["endpoint"] = gateway.ENDPOINT
@@ -175,7 +161,7 @@ def run_turn(job, work, prompt, route, result, audit):
                         raise TimeoutError()
                     try:
                         channel.pin(job, channel.approved())
-                        check_subject(job)
+                        check_monitor(job)
                         until = quota()
                     except channel.Halt:
                         raise
@@ -264,18 +250,8 @@ def tick(job, state):
                 raise channel.Halt("checkpoint")
         until = quota()
         if job.name.endswith("-g6auto"):
-            if until:
-                check_monitor(job)
-            else:
-                check_subject(job)
+            check_monitor(job)
     except channel.Halt as exc:
-        if exc.reason == "scope_mismatch":
-            save(job, **dict(state, status="paused", reason=exc.reason, scope_paused=True, checks=0,
-                             retry=int(time.time()) + 300))
-            if not state.get("scope_paused"):
-                channel.record(job, dict(event="pause", reason=exc.reason))
-                alert("alert", job)
-            return
         return suspend(job, state, exc)
     except Exception:
         checks = state.get("checks", 0) + 1
