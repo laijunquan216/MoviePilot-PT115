@@ -26,3 +26,20 @@ CPA main.log 中 01:42:53 至 01:53:12 共 150 个 POST 500 的请求 ID 全部�
 建议组织批准后先单次直连 https://api.openai.com/v1/responses 验证专用项目，不新增常驻服务。此项不证明 CPA 或 Codex exec 兼容。工具 project_probe.py 和 project-probe.service.example 未部署。仅准指定临时用户单元运行，复制受审的 project_probe.py、channel.py、limits.py 到独立库目录，状态目录新建且权限 0700。仅在授权后通过私有终端安全安装项目凭据及受限 approval.json（0600，绑定固定 host、model、key_sha256、scope=one-responses-request 和一小时内 expires）。不要在聊天或命令行传密钥。不得复用首次尝试目录重试。仅以假凭据测试过解析与次数上限，未验证实际联网和项目权限。
 
 固定最小合成输入、64 输出上限、无工具、单个 POST、无自动重试。直接 HTTPS 客户端固定域名且验证证书，不跟随重定向、不读代理配置。Landlock 仅限本进程 TCP 出站 443，端口限制不等于域名限制。真实 DNS、TLS 和 systemd 凭据注入待验证。首测前复核价格和用户费用许可。核对请求 ID、SSE 最终状态、用量和平台项目记录，后续 Codex 测试需另行预算及授权。维持正式 API 锁。
+
+## 2026-12-13 本地密钥轮换后的状态
+
+停止之前提出的付费项目首测路线。18318 未启用。8317 仅轮换本地客户端密钥，登录脚本从权限受限的 ~/pt115-cpa/secrets/client 读取。旧进程环境不会自动更新，不能重新允许旧密钥。未更改后台认证批准或恢复锁。旧版 CPA 启动器与旧密钥均不可覆盖现网。
+
+CPA 备份现在使用 .tar.gz.gpg，三份原备份在加密后已解密逐字节比对。原 .tar.gz.sha256 用于核实解密后的历史原件。新备份由 bin/backup.sh 流式加密。恢复时先在 ~/pt115-cpa 目录核验对应 .gpg.sha256，再用以下命令提取至新的私有目录，仅在人工复核后选择必要文件。务必将备份口令另存组织批准的安全保管库。只保存加密归档无法恢复。
+
+```bash
+set -euo pipefail
+umask 077
+cd "$HOME/pt115-cpa"
+read -r digest archive < backups/index
+sha256sum -c "$archive.sha256"
+restore=$(mktemp -d)
+vault="$HOME/.config/pt115-cpa-backup"
+gpg --homedir "$vault" --batch --no-options --pinentry-mode loopback --passphrase-file "$vault/passphrase" --no-symkey-cache --decrypt "$archive" | tar -xzf - -C "$restore"
+```
