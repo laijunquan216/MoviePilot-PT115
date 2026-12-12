@@ -122,8 +122,8 @@ def report(job, event):
             head = (job / "checkpoint").read_text()[:8]
             if not re.fullmatch("[0-9a-f]{8}", head):
                 raise ValueError()
-            return f"scope:{head}", (f"PT115 · G6 暂停 · {head}\nCPA 启用范围与账号 A 不一致，无法按 A 的双窗口安全派发。"
-                                    "请在 CPA 仅保留 A 启用。每 5 分钟复核，主体和额度通过后自动续接。")
+            return f"scope:{head}", (f"PT115 · G6 暂停 · {head}\nA 的额度检查已通过，但 CPA 无法保证请求只使用任务已绑定的主体。"
+                                    "需确认请求主体绑定。每 5 分钟复核，主体和额度通过后自动续接。")
         problems.update(no_progress="未检测到有效代码或测试进展", checkpoint="检查点与工作副本不一致",
                         scope_mismatch="在途认证范围改变")
         if reason in problems:

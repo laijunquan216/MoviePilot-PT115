@@ -19,8 +19,15 @@ def metadata(path, field):
 def verify(account, data):
     home = Path.home()
     auth = home / ".codex/auth.json"
-    active, = [f for f in (home / "pt115-cpa/data/auth").glob("*.json")
-               if metadata(f, "disabled") is False]
+    # 只关联原生登录身份，不用 CPA 的启用数量判定额度是否有效。
+    subject = metadata(auth, "account_id")
+    def matches(f):
+        try:
+            return (metadata(f, "type") == "codex" and metadata(f, "account_id") == subject
+                    and metadata(f, "email").casefold() == account["email"].casefold())
+        except (ValueError, subprocess.SubprocessError):
+            return False
+    active, = [f for f in (home / "pt115-cpa/data/auth").glob("*.json") if matches(f)]
     if not (metadata(auth, "auth_mode") == "chatgpt"
             and metadata(active, "type") == "codex"
             and metadata(active, "plan_type") == "team"

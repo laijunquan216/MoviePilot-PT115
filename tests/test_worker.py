@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch, call
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools/worker"), *sys.path]):
+    import limits
     import worker
     from limits import pause_until
 
@@ -32,6 +33,7 @@ class WorkerTests(unittest.TestCase):
         (self.job / "base").write_text("base")
         self.enterContext(patch.object(worker.channel, "pin"))
         self.enterContext(patch.object(worker.channel, "approved"))
+        self.enterContext(patch.object(worker, "check_monitor"))
         self.subject = self.enterContext(patch.object(worker, "check_subject"))
         self.git = self.enterContext(patch.object(worker.sp, "check_output", return_value="abc"))
 
@@ -53,7 +55,8 @@ class WorkerTests(unittest.TestCase):
         self.auto_job()
         self.subject.side_effect = [worker.channel.Halt("scope_mismatch"), None, None]
         state = self.tick(dict(step=16, status="queued", checkpoint="abc"))
-        self.quota.assert_not_called()
+        self.quota.assert_called_once()
+        self.run_task.assert_not_called()
         self.assertEqual(state["retry"], 310)
         with patch.object(worker.time, "time", return_value=311):
             self.quota.return_value = 400
@@ -63,6 +66,35 @@ class WorkerTests(unittest.TestCase):
             self.quota.return_value = 0
             self.assertEqual(self.tick(state)["status"], "done")
         self.run_task.assert_called_once()
+
+    def test_native_quota_independent_of_second_enabled_identity(self):
+        folder = self.job / "pt115-cpa/data/auth"
+        folder.mkdir(parents=True)
+        for name in ("A", "D"):
+            (folder / (name + ".json")).touch()
+        def field(path, key):
+            return dict(auth_mode="chatgpt", type="codex", plan_type="team",
+                        account_id="D" if path.stem == "D" else "A", email=path.stem)[key]
+        data = dict(planType="team", limitId="codex", primary=dict(windowDurationMins=300),
+                    secondary=dict(windowDurationMins=10080))
+        account = dict(type="chatgpt", planType="team", email="A")
+        with patch.object(Path, "home", return_value=self.job), patch.object(limits, "metadata", field):
+            limits.verify(account, data)
+            with self.assertRaises(ValueError):
+                limits.verify(dict(account, email="D"), data)
+
+    def test_low_quota_precedes_unverified_route(self):
+        self.auto_job()
+        self.quota.return_value = pause_until([(0, 60), (98, 70)], 10)
+        state = self.tick(dict(step=16, status="paused", checkpoint="abc", scope_paused=True))
+        self.assertTrue(state["quota_paused"])
+        self.subject.assert_not_called()
+        self.run_task.assert_not_called()
+        with patch.object(worker.time, "time", return_value=81):
+            self.quota.return_value = 0
+            self.subject.side_effect = worker.channel.Halt("scope_mismatch")
+            self.assertEqual(self.tick(state)["reason"], "scope_mismatch")
+            self.run_task.assert_not_called()
 
     def test_manual_hold_survives_reset(self):
         worker.tick(self.job, {"status": "queued", "hold": "manual-approval", "retry": 0})
