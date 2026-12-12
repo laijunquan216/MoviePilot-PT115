@@ -171,6 +171,23 @@ class LogMaintenanceTests(unittest.TestCase):
         finally:
             self.store.stop()
 
+    def test_cancel_pending_replay_preserves_collected_rows(self):
+        location = PurePosixPath(self.path)
+        self.path.write_text(SAMPLES[0] + "\n")
+        upload["scan"](self.store, location, self.settings, OBSERVED, Event())
+        with self.store.read() as db:
+            before = list(map(tuple, db.execute("SELECT * FROM upload_events")))
+        self.assertTrue(before)
+        self.assertTrue(upload["request_replay"](self.store, location, None, None, OBSERVED))
+        self.assertTrue(upload["cancel_replay"](self.store, location, OBSERVED))
+        upload["scan"](self.store, location, self.settings, OBSERVED, Event())
+        with self.store.read() as db:
+            receipt = json.loads(db.execute("SELECT cursor FROM source_streams WHERE name=?",
+                                             (f"115:{location}:request",)).fetchone()[0])
+            self.assertEqual(receipt["phase"], "cancelled")
+            self.assertFalse(receipt["pending"])
+            self.assertEqual(before, list(map(tuple, db.execute("SELECT * FROM upload_events"))))
+
     def test_manual_date_range_and_idempotence(self):
         older = SAMPLES[0].replace("2026-12-10", "2026-12-09")
         content = (older + "\n" + SAMPLES[3] + "\n").encode()
@@ -189,6 +206,8 @@ class LogMaintenanceTests(unittest.TestCase):
         for _ in range(3):
             upload["scan"](self.store, location, self.settings, OBSERVED, Event())
         with self.store.read() as db:
+            receipt = json.loads(db.execute("SELECT cursor FROM source_streams WHERE name=?", (source + ":request",)).fetchone()[0])
+            self.assertIn(receipt["examined_batch"], range(129))
             self.assertEqual([row[0] for row in db.execute("SELECT name FROM upload_events")], ["fixture-test.mkv"])
         self.assertTrue(upload["request_replay"](self.store, location, None, None, OBSERVED))
         for _ in range(3):

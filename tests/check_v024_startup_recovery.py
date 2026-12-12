@@ -338,7 +338,7 @@ else:
                 upgrade = module_from_spec(spec)
                 spec.loader.exec_module(upgrade)
                 local_url = upgrade.LOCAL_URL
-                local = PluginLocalCandidate(tool.PLUGIN, local_url, "v3", "0.2.5")
+                local = PluginLocalCandidate(tool.PLUGIN, local_url, "v3", "0.2.5.2")
                 new = Path(temp) / "candidate025"
                 files = upgrade.bundle_files((target / upgrade.BUNDLE).read_bytes())
                 for name, content in upgrade.expected_tree(files).items():
@@ -347,7 +347,7 @@ else:
                         (new / name).write_bytes(content)
                 install(tool.PLUGIN, upgrade.LOCAL_URL)
                 switched = identity
-                self.assertEqual(switched.declared_version, "0.2.5")
+                self.assertEqual(switched.declared_version, "0.2.5.2")
                 self.assertEqual(run_host(), [])
                 self.assertEqual(identity, switched)
                 self.assertEqual(tool.payload_tree(runtime), tool.payload_tree(new))

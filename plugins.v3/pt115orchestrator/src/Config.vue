@@ -144,7 +144,9 @@ async function action(key, body, params, receive) {
 function save() {
   const snapshot = { ...form }
   action('validate', snapshot, undefined, result => {
-    if (result.valid === true) {
+    if (JSON.stringify(snapshot) !== JSON.stringify(form)) {
+      error.value = '校验期间配置已变化，请重新验证并保存'
+    } else if (result.valid === true) {
       notice.value = '校验通过，已提交宿主保存'
       emit('save', snapshot)
     }
@@ -270,9 +272,9 @@ function addSuggestions() {
             </v-expansion-panels>
           </div>
           <v-text-field v-model.trim="form.cloud_strm_origin" label="STRM 跳转源站" type="url" maxlength="1024" />
-          <v-switch v-model="form.cloud_strm_probe" label="允许管理员手动执行 STRM 字节校验" color="primary" />
-          <v-textarea v-if="form.cloud_strm_probe" v-model="form.cloud_strm_redirects" label="允许的 HTTPS 跳转源站"
-                      rows="2" hint="一行一个精确源站。只读取一个媒体字节。" persistent-hint />
+          <v-alert type="info" variant="tonal">r2 已停用远程字节校验。助手跳转可能创建和清理副本。仍可本地校验 STRM，历史结果保留。</v-alert>
+          <v-switch v-if="form.cloud_strm_probe" v-model="form.cloud_strm_probe" color="warning"
+                    label="旧版网络校验开关（当前无效，可关闭后保存）" />
         </v-card-text>
       </v-card>
       <v-alert v-if="error" type="error" variant="tonal" density="comfortable">{{ error }}</v-alert>

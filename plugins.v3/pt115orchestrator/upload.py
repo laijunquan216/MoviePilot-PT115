@@ -527,7 +527,7 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
         if identity is not None:
             Store.cursor(db, source, identity, now)
         Store.cursor(db, f"{source}:pass", "", now)
-        linked = _reconcile(db, source, cfg, now)
+        linked = _reconcile(db, source, cfg, now, request)
         if request is not None:
             request["pending"] = False
             request["phase"] = ("cancelled" if _cancel_requested(db, f"{source}:request")
@@ -559,7 +559,7 @@ def scan(store: Store, location: PurePosixPath, cfg: Settings, now: int, stoppin
     return False
 
 
-def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> int:
+def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int, receipt: dict | None = None) -> int:
     # 已先读到日志、后收到整理历史时重试路径关联。没有同一文件版本的时间证据则保留未知。
     key = f"{source}:reconcile"
     cursor = db.execute("SELECT cursor FROM source_streams WHERE name=?", (key,)).fetchone()
@@ -572,6 +572,8 @@ def _reconcile(db: sqlite3.Connection, source: str, cfg: Settings, now: int) -> 
         ORDER BY id LIMIT 128
         """, (last_id, source),
     ).fetchall()
+    if receipt is not None:
+        receipt["examined_batch"] = len(events)
     linked = 0
     for event_id, origin, occurred_at in events:
         file = _find_file(db, cfg, origin, occurred_at)

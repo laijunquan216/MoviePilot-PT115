@@ -141,7 +141,7 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
             <strong class="log-path">{{ row.path }}</strong>
             <div class="log-tags">
               <v-chip size="small" variant="tonal" :color="row.readable ? 'success' : 'warning'">{{ states[row.backfill] || '状态未知' }}</v-chip>
-              <v-chip size="small" variant="outlined">{{ row.recognized }} 条已入库 · {{ row.unassigned }} 条终态未归属</v-chip>
+              <v-chip size="small" variant="outlined">{{ row.recognized }} 条已入库 · {{ row.unassigned }} 条终态未归属（本日志源全部类型）</v-chip>
             </div>
             <v-progress-linear v-if="percent(row) !== null" :model-value="percent(row)" color="primary" :bg-opacity=".12"
                                aria-label="日志读取进度" rounded />
@@ -152,12 +152,14 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
             <div v-if="row.replay_job" class="replay-receipt">
               <strong>最近重扫 · {{ ({queued: '排队中', running: '执行中', complete: '已完成',
                 failed: '失败', cancelled: '已取消'})[row.replay_job.phase] || '历史状态未知' }}</strong>
-              <small>{{ asDate(row.replay_job.start, timezone) }} 至 {{ asDate(row.replay_job.end, timezone) }}（结束边界不含）</small>
+              <small v-if="row.replay_job.start == null && row.replay_job.end == null">可验证的保留日志范围</small>
+              <small v-else>{{ asDate(row.replay_job.start, timezone) }} 至 {{ asDate(row.replay_job.end, timezone) }}（结束边界不含）</small>
               <small>申请 {{ asDate(row.replay_job.requested_at, timezone) }} · {{ row.replay_job.cancel_requested ? '已申请取消' : row.replay_job.pending ? '尚未结束' : '已结束' }}</small>
               <small>开始 {{ asDate(row.replay_job.started_at, timezone) }} · 完成 {{ asDate(row.replay_job.finished_at, timezone) }}</small>
               <small>本次扫描 <ByteValue :value="row.replay_job.bytes" /> · {{ row.replay_job.lines ?? '未知' }} 行</small>
               <small>新增事件 {{ row.replay_job.events ?? '未知' }} · 新增尝试 {{ row.replay_job.attempts ?? '未知' }} · 去重 {{ row.replay_job.duplicates ?? '未知' }}</small>
-              <small>重新关联 {{ row.replay_job.reassociated ?? '未知' }} · 剩余未归属终态 {{ row.replay_job.unassigned_terminals ?? '未知' }}</small>
+              <small>末批检查 {{ row.replay_job.examined_batch ?? '未知' }} 条事件 · 重新关联 {{ row.replay_job.reassociated ?? '未知' }} · 本源全部类型未归属终态 {{ row.replay_job.unassigned_terminals ?? '未知' }}</small>
+              <small>重新关联每批最多检查 128 条事件，后台继续轮询。末批结果不代表全量关联数。</small>
               <small v-if="row.replay_job.error">{{ problems[row.replay_job.error] || row.replay_job.error }}</small>
             </div>
             <small v-if="row.lines">累计读取 {{ row.lines }} 行 · 无关 {{ row.irrelevant ?? '未知' }} · 疑似业务 {{ row.suspected ?? '未知' }} · 损坏编码 {{ row.malformed ?? '未知' }}</small>

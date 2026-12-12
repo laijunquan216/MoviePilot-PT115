@@ -2,6 +2,10 @@
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 import unittest
+import sqlite3
+import runpy
+
+diag = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/pt115-unassigned.py"))
 
 from support import load_plugin
 
@@ -44,6 +48,11 @@ class EvidenceReview(unittest.TestCase):
             self.emit(f"【目录上传】/in/{name} 上传到网盘 /out/{name} 成功")
         for _ in range(30):
             self.emit("【302跳转服务】从 115 获取下载地址成功: fixture")
+        report = diag["analyze"](self.db, [])
+        self.assertTrue(report["符合270基线"])
+        self.assertEqual(report["全部类型秒传标记"], 279)
+        self.assertEqual(report["同日志源同文件名标记数仅线索"], {"无": 1, "单条": 269})
+        self.assertNotIn(".mkv", str(report))
         s = plugin.statistics
         r = s.global_upload(self.db, s.Filters())
         self.assertEqual((r["instant_markers"], r["redirect_markers"]), (279, 30))
@@ -67,6 +76,8 @@ class EvidenceReview(unittest.TestCase):
                    src="/alias/a.mkv", dest="/library/new.mkv")
         self.assertTrue(plugin.moviepilot.scoped(self.db, row, self.cfg))
         plugin.moviepilot.record(self.db, "example", row, "event")
+        self.emit("【目录上传】/library/new.mkv 上传网盘失败")
+        self.assertEqual(diag["analyze"](self.db, self.cfg.path_maps)["首要分类"], {"仅映射后唯一": 1})
         find = u["_find_file"]
         self.assertIsNotNone(find(self.db, self.cfg, "/alias/a.mkv", now))
         self.assertIsNone(find(self.db, self.cfg, "/library/new.mkv", now))
@@ -78,3 +89,39 @@ class EvidenceReview(unittest.TestCase):
         self.assertIsNotNone(find(self.db, self.cfg, "/in/a.mkv", now))
         self.observe("/in/a.mkv", "b")
         self.assertIsNone(find(self.db, self.cfg, "/in/a.mkv", now))
+
+    def test_readonly_and_ambiguous(self):
+        self.emit("【目录上传】/in/a.mkv 上传网盘失败")
+        self.observe("/in/a.mkv", when=now+100)
+        def summary():
+            return diag["analyze"](self.db, [])["首要分类"]
+        self.assertEqual(summary(), {"历史观测不足": 1})
+        self.observe("/in/a.mkv", "b")
+        self.assertEqual(summary(), {"当前严格唯一": 1})
+        self.observe("/in/a.mkv", "c")
+        self.assertEqual(summary(), {"严格多候选": 1})
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "plugins/PT115Orchestrator/pt115.sqlite3"
+            path.parent.mkdir(parents=True)
+            db = sqlite3.connect(path)
+            self.addCleanup(db.close)
+            db.executescript("\n".join(self.db.iterdump()))
+            db.execute("PRAGMA user_version=7")
+            self.assertEqual(diag["run"](root)["首要分类"], {"当前映射未知": 1})
+            config = sqlite3.connect(root / "user.db")
+            self.addCleanup(config.close)
+            config.executescript("""CREATE TABLE plugininstance(instance_id,source_plugin_id,config_data);
+                INSERT INTO plugininstance VALUES('PT115Orchestrator','PT115Orchestrator','{"path_maps":"","secret":"private"}');""")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("UPDATE upload_events SET occurred_at=NULL")
+            db.commit()
+            before = path.read_bytes()
+            report = diag["run"](root)
+            self.assertEqual(report["首要分类"], {"无终态时间": 1})
+            self.assertNotIn("private", str(report))
+            self.assertEqual(before, path.read_bytes())
+            conn = diag["reader"](path, float("inf"))
+            self.addCleanup(conn.close)
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("DELETE FROM upload_events")

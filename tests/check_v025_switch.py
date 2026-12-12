@@ -10,7 +10,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from check_nas_recovery_api import load
-from check_v024_startup_recovery import BUNDLE, fixture_db, tool as previous
+from check_v024_startup_recovery import fixture_db, tool as previous
 
 folder = Path(sys.argv.pop(1)).absolute()
 tool = load("candidate_switch", folder / "pt115-nas-v025.py")
@@ -22,7 +22,7 @@ class Switch(unittest.TestCase):
         self.old = self.root / "old"
         self.new = self.root / "new"
         self.enterContext(patch.multiple(tool, OLD_REPO=self.old, REPO=self.new, CONFIG=self.root))
-        with ZipFile(BUNDLE) as archive:
+        with ZipFile(Path(__file__).resolve().parents[1] / "data/v025/redownload/MoviePilot-PT115-v0.2.5-candidate.zip") as archive:
             archive.extractall(self.old)
         self.bundle = (folder / tool.BUNDLE).read_bytes()
         self.files = tool.bundle_files(self.bundle)
@@ -46,6 +46,32 @@ class Switch(unittest.TestCase):
         with self.assertRaises(tool.Stop):
             tool.check_registered_paths([str(self.new)])
 
+    def test_target_requires_runtime_policy(self):
+        tool.stage_repo(self.files)
+        receipt = tool.receipt(tool.expected_tree(self.files))
+        evidence = {"host": {"version": "0.2.5.2", "disk_receipt": receipt,
+                             "identity": {"payload_source_type": "local"}},
+                    "setting": {"value": str(self.new)}, "config": {"enabled": True},
+                    "options": {"candidates": [{"source_type": "local", "package_generation": "v3",
+                                "plugin_version": "0.2.5.2", "repo_url": f"local://{tool.PLUGIN}?version=v3"}]}}
+        status = {"status": "configured", "collector": "observing"}
+
+        class Fake:
+            bundle = self.bundle
+            expected_receipt = receipt
+
+            def inside(self, action, data):
+                if action == "verify_repo":
+                    tool.verify_repo(tool.bundle_files(data))
+
+            def api(self, path):
+                return status if path.endswith("/status") else {"scans": []}
+
+        with self.assertRaises(tool.Stop):
+            tool.NAS.check_target(Fake(), evidence)
+        status["remote_probe_policy"] = "disabled_unverified_redirect"
+        self.assertEqual(tool.NAS.check_target(Fake(), evidence), "observing")
+
     def test_cursor_fields_and_secrets(self):
         result = tool.cursor_fields("115:/private:pass", "secret", "")
         self.assertEqual(result["category"], "pass")
@@ -60,14 +86,16 @@ class Switch(unittest.TestCase):
         self.addCleanup(store.stop)
         with store.write() as db:
             db.execute("""INSERT INTO cloud_scans(id,root_id,target_id,target_path,mode,state,requested_at,updated_at,coverage_level)
-                          VALUES(10,2,'10','/single','incremental','complete',3,4,3)""")
+                          VALUES(10,2,'10','/single','incremental','complete',3,4,3),
+                          (11,2,'10','/single','incremental','complete',4,5,3),
+                          (12,4,'20','/many','incremental','complete',5,6,3)""")
         with tool.read_db(self.root / "pt115.sqlite3") as db:
             report = tool.cloud_report(db)
         roots = [{"storage": "fixture", "path": "/single", "strm_root": "/strm", "role": "library", "id": "10"},
                  {"storage": "fixture", "path": "/many", "role": "package", "id": "20"}]
         identity = {"payload_source_type": "local", "trusted_source_type": "third_party", "revision": 5}
         before = {"container": "fixture", "started_at": "time", "host": {"identity": identity,
-                  "version": "0.2.4", "disk_receipt": tool.OLD_RECEIPT, "init_sha256": tool.OLD_INIT},
+                  "version": "0.2.5", "disk_receipt": tool.OLD_RECEIPT, "init_sha256": tool.OLD_INIT},
                   "setting": {"value": f"other,{self.old}", "revision": "before"}, "db": report,
                   "config": {"cloud_roots_json": json.dumps(roots), "cloud_native_rpm": 12,
                              "cloud_native": True, "cloud_enabled": True}}
@@ -101,10 +129,10 @@ class Switch(unittest.TestCase):
                     now["setting"] = {"value": body["value"], "revision": "after"}
                 elif path.endswith("/options"):
                     return {"candidates": [{"source_type": "local", "package_generation": "v3",
-                        "plugin_version": "0.2.5", "repo_url": f"local://{tool.PLUGIN}?version=v3"}]}
+                        "plugin_version": "0.2.5.2", "repo_url": f"local://{tool.PLUGIN}?version=v3"}]}
                 else:
                     calls.append("install")
-                    now["host"].update(version="0.2.5", disk_receipt=self.expected_receipt)
+                    now["host"].update(version="0.2.5.2", disk_receipt=self.expected_receipt)
                     now["host"]["identity"]["revision"] = 6
                     raise tool.Stop("模拟中断")
 

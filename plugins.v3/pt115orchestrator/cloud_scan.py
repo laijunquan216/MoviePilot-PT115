@@ -312,12 +312,20 @@ def _accept(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int) -> N
     _finish(db, scan_id, now)
 
 
+def _count_discarded(db: sqlite3.Connection, job: sqlite3.Row, calls: int) -> None:
+    # 暂停期间只记录在途页已发生的调用，不推进检查点。
+    db.execute("UPDATE cloud_scans SET native_requests=native_requests+? WHERE id=? AND paused=1",
+               (calls, job["scan_id"]))
+
+
 def _problem(db: sqlite3.Connection, job: sqlite3.Row, code: str, now: int, retry: bool, native_calls: int = 0) -> None:
     state = db.execute("SELECT state,paused FROM cloud_scans WHERE id=?", (job["scan_id"],)).fetchone()
-    if state is None or state["state"] != "running" or state["paused"]:
-        return
     if code in {"provider_account_changed", "provider_account_unverified"}:
         db.execute("UPDATE cloud_scope_accounts SET invalidated=1 WHERE scope_id=?", (job["scope_id"],))
+    if state is None or state["state"] != "running" or state["paused"]:
+        if state and state["paused"] and native_calls:
+            _count_discarded(db, job, native_calls)
+        return
     if job["native"] is not None:
         db.execute("INSERT INTO cloud_native_diagnostics(scope_id,scan_id,reason,checked_at) VALUES (?,?,?,?)",
                    (job["scope_id"], job["scan_id"], code, now))
@@ -360,6 +368,8 @@ def scan_once(store: Store, reader: Callable[[sqlite3.Row], Page], now: int,
         with store.write() as db:
             current = db.execute("SELECT state,paused FROM cloud_scans WHERE id=?", (job["scan_id"],)).fetchone()
             if current is None or current["state"] != "running" or current["paused"]:
+                if current and current["paused"] and page.native_calls:
+                    _count_discarded(db, job, page.native_calls)
                 return False
             _accept(db, job, page, now)
     except CoverageError as exc:

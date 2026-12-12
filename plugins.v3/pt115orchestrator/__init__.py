@@ -5,7 +5,6 @@ from pathlib import Path, PurePosixPath
 import sqlite3
 from threading import Lock, RLock
 from time import monotonic
-from urllib.parse import urlencode
 from typing import Annotated, Any
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -20,8 +19,7 @@ from app.sdk.security import oauth2_scheme_manual_error
 from . import cloud_index
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
-from .cloud_verify import MEDIA_TYPES, REDIRECT_PATH, save_checks, validate_strm
-from .media_probe import inspect_range
+from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
 from .cloud_scan import CloudSettings, CloudWorker, enqueue
 from app.sdk.config import settings as host_settings
 from .upload import cancel_replay, diagnostics as log_diagnostics, probe
@@ -50,7 +48,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.5"
+    plugin_version = "0.2.5.2"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -349,7 +347,10 @@ class PT115Orchestrator(_PluginBase):
             if not cfg.strm_origin or any(row["kind"] != "file" or not row["strm_root"]
                                           or PurePosixPath(row["path"]).suffix.lower() not in MEDIA_TYPES for row in rows):
                 raise HTTPException(422, "文件没有可核对的 STRM 根或支持的媒体格式")
-            pending = {}
+            # 即使旧配置允许网络探测，助手首跳也可能复制和清理网盘副本。
+            # 单项和批量统一在读取本地文件、写入校验记录或发起请求前拒绝。
+            if remote:
+                raise HTTPException(409, "已停用远程字节校验，无法保证助手跳转只读。请使用本地校验")
             attempts = {}
             for row in rows:
                 if collector.stopping.is_set():
@@ -360,12 +361,6 @@ class PT115Orchestrator(_PluginBase):
                 item = cloud_index.Item(row["provider_id"], row["parent_provider_id"], row["kind"],
                                         row["path"], row["size"], None, pickcode=row["pickcode"])
                 checks = validate_strm(local, item, cfg.strm_origin)
-                if remote and checks["locator"][0] == "pass":
-                    # Reconstruct a minimal request; never forward arbitrary STRM query parameters.
-                    url = f"{cfg.strm_origin}{REDIRECT_PATH}?{urlencode({'pickcode': row['pickcode']})}"
-                    checks.update(inspect_range(url, cfg.strm_origin, cfg.strm_redirects, row["size"]))
-                    if "pending_origin" in checks:
-                        pending[row["id"]] = checks.pop("pending_origin")[1]
                 checks["playback"] = ("unknown", "emby_playback_not_tested")
                 with self._lifecycle, collector.store.write() as db:
                     current = media_row(db, row["id"], row["root_id"])
@@ -377,7 +372,7 @@ class PT115Orchestrator(_PluginBase):
                     for kind, (outcome, reason) in checks.items()
                 ]
             return {"items": [
-                {**self.read_cloud_item(item), "pending_origin": pending.get(item), "attempt": attempts[item]}
+                {**self.read_cloud_item(item), "attempt": attempts[item]}
                 for item in ids
             ]}
         except (sqlite3.Error, StoreError) as exc:
@@ -487,6 +482,7 @@ class PT115Orchestrator(_PluginBase):
     async def read_status(self) -> dict[str, Any]:
         collector = self._collector
         return {
+            "remote_probe_policy": "disabled_unverified_redirect",
             "status": self._status, "configuration_error": self._config_error,
             "collector": collector.health if collector is not None else None,
             "log_timezone": self._settings.log_timezone,

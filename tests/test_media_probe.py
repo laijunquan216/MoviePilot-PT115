@@ -6,7 +6,12 @@ from support import load_plugin
 
 
 plugin, _ = load_plugin()
-probe = plugin.inspect_range.__globals__
+import sys
+from importlib import import_module
+
+with patch.dict(sys.modules, {"pt115orchestrator": plugin, "pt115orchestrator.cloud_verify": plugin.cloud_verify}):
+    media = import_module("pt115orchestrator.media_probe")
+probe = media.inspect_range.__globals__
 origin = "http://192.168.10.8:3000"
 start = origin + "/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=fixture"
 allowed = ("https://cdn.fixture.invalid",)
@@ -36,7 +41,7 @@ class MediaProbeTests(unittest.TestCase):
         with patch.dict(probe, {"_request": unittest.mock.Mock(side_effect=[
             (connection, redirect), (connection, response),
         ])}):
-            checks = plugin.inspect_range(start, origin, allowed, size)
+            checks = media.inspect_range(start, origin, allowed, size)
             return checks, probe["_request"].call_count
 
     def test_exact_media_byte(self):

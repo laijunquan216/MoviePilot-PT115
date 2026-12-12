@@ -19,6 +19,6 @@ watch(() => [props.error, props.notice, props.pending, props.warning], () => {
     :timeout="pending ? -1 : error || warning ? 12000 : 3500"
     :color="pending ? 'info' : error ? 'error' : warning ? 'warning' : 'success'">
     <span :style="{ fontFamily: font }">{{ pending ? '处理中…' : error || warning || notice }}</span>
-    <template #actions><v-btn :style="{ fontFamily: font, color: 'inherit' }" variant="text" @click="open = false">关闭通知</v-btn></template>
+    <template #actions><v-btn color="white" :style="{ fontFamily: font, color: 'white' }" variant="text" @click="open = false">关闭通知</v-btn></template>
   </v-snackbar>
 </template>

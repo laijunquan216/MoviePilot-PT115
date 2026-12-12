@@ -42,11 +42,11 @@ const checking = ref(false)
 let detailRequest
 const warning = ref('')
 const lastAttempt = ref('')
-const checkNames = {last_range_success: '最近一次成功字节校验', locator: 'STRM 定位', storage_identity: '账号一致性', range: '媒体字节',
+const checkNames = {last_range_success: '历史最近一次成功字节校验', locator: 'STRM 定位', storage_identity: '账号一致性', range: '媒体字节记录',
   redirect: 'HTTP 跳转', playback: 'Emby 播放', size: '容量', sha1: '内容摘要', upload_identity: '上传身份'}
 const outcomes = {pass: '通过', fail: '失败', unknown: '未知'}
-async function showDetails(id, verify = false, remote = false) {
-  if (checking.value && (verify || selected.value === id)) return
+async function showDetails(id, verify = false) {
+  if (checking.value) return
   if (selected.value !== id) lastAttempt.value = ''
   selected.value = id
   if (!verify && details.value?.id !== id) details.value = null
@@ -60,17 +60,17 @@ async function showDetails(id, verify = false, remote = false) {
   try {
     const options = { signal: controller.signal, feedback: 'silent' }
     const result = verify ? await api.post(url(`items/${id}/verify`), undefined, {
-      ...options, params: { remote },
+      ...options, params: { remote: false },
     }) : await api.get(url(`items/${id}`), options)
     if (detailRequest !== controller || selected.value !== id) return
     if (result.id !== id || !Array.isArray(result.checks)) throw new Error('invalid_details')
     details.value = result
     if (verify) {
       const checks = result.attempt || []
-      const outcome = checks.find(check => check.check_kind === (remote ? 'range' : 'locator'))
+      const outcome = checks.find(check => check.check_kind === 'locator')
       const problem = checks.find(check => check.outcome === 'fail')
       const ok = outcome?.outcome === 'pass' && !problem
-      lastAttempt.value = `${formatDate(Date.now())} · ${remote ? '远程' : '本地'} · ${ok ? '通过' : '未通过或证据不足'} · ${problem?.reason || outcome?.reason || '未知'}`
+      lastAttempt.value = `${formatDate(Date.now())} · 本地 · ${ok ? '通过' : '未通过或证据不足'} · ${problem?.reason || outcome?.reason || '未知'}`
       if (ok) notice.value = lastAttempt.value
       else warning.value = lastAttempt.value
     } else notice.value = '文件详情已刷新'
@@ -88,7 +88,7 @@ const states = {
   queued: '排队中', running: '扫描中', complete: '覆盖已确认', partial: '部分覆盖',
   failed: '失败', cancelled: '已取消', unscanned: '未扫描', invalidated: '覆盖证据失效', changed: '目录发生变化',
 }
-const verdicts = { candidate: '待校验', unknown: '未知', verified: '已验证', mismatch: '不匹配' }
+const verdicts = { candidate: '综合证据不全', unknown: '未知', verified: '已验证', mismatch: '不匹配' }
 const checks = { strm: 'STRM', pt_upload: 'PT 上传' }
 const problems = {
   provider_coverage_unverified: '宿主列表缺少完整覆盖证据',
@@ -374,7 +374,7 @@ onBeforeUnmount(() => {
           </template>
           <template #item.observed="{ item }">{{ item.observed ?? '未知' }} / {{ item.pending ?? '未知' }}
             <small v-if="item.reader_batches != null">{{ item.directories }} 个目录 · {{ item.files ?? '未知' }} 个文件 · <ByteValue :value="item.known_bytes" /></small>
-            <small v-if="item.reader_batches != null">{{ item.reader_batches }} 次读取批次 · {{ item.native_requests ?? '未知' }} 次原生请求 · {{ item.failure_count }} 次异常</small></template>
+            <small v-if="item.reader_batches != null">{{ item.reader_batches }} 次领取 <template v-if="roots.find(r => r.id === item.root_id)?.adapter === 'native'">· {{ item.committed_pages ?? '未知' }} 页已提交 · {{ item.native_requests ?? '未知' }} 次已计原生调用</template> · {{ item.failure_count }} 次异常</small></template>
           <template #item.problem="{ item }">{{ problems[item.problem] || item.problem || '—' }}</template>
         </v-data-table>
       </template>
@@ -434,12 +434,12 @@ onBeforeUnmount(() => {
                     :total-visible="5" density="comfortable" aria-label="云端索引分页" />
     </v-card>
     <v-card v-if="selected !== null" variant="outlined" aria-label="云端文件详情">
-      <v-card-title>文件详情</v-card-title>
+      <v-card-title>文件详情 <span v-if="details">· {{ details.adapter === 'native' ? '增强索引' : '公开索引' }}</span></v-card-title>
       <v-progress-linear v-if="checking" indeterminate />
       <v-card-text v-if="details" class="detail-body">
         <strong>{{ details.path }}</strong>
         <div>{{ details.storage }} · ID {{ details.provider_id }} · 上级 ID {{ details.parent_provider_id || '未知' }}</div>
-        <div><ByteValue :value="details.size" /> · 账号身份 {{ details.account_identity === 'unknown' ? '未知' : details.account_identity === 'confirmed' ? '已确认' : '待确认' }}</div>
+        <div><ByteValue :value="details.size" /> · 当前索引账号 {{ details.account_identity === 'unknown' ? '未知' : details.account_identity === 'confirmed' ? '已确认' : '待确认' }}</div>
         <small>首次观察 {{ formatDate(details.first_seen) }} · 最后观察 {{ formatDate(details.last_seen) }}</small>
         <small>SHA1 {{ details.sha1 || '未知' }}{{ details.sha1_source ? ' · ' + details.sha1_source + ' · ' + formatDate(details.sha1_checked_at) : '' }}</small>
         <small>PickCode {{ details.has_pickcode ? '已记录（隐藏）' : '未知' }}</small>
@@ -447,13 +447,12 @@ onBeforeUnmount(() => {
           <v-btn v-if="details.adapter === 'native'" variant="tonal" :loading="checking" @click="detailNative">校验原生文件详情</v-btn>
           <v-chip v-if="details.detail_check" size="small">{{ ({matched:'已匹配', mismatch:'不一致', detail_only:'仅详情', unknown:'未知'})[details.detail_check] || '待核对' }}</v-chip>
           <v-btn variant="tonal" :disabled="checking" @click="showDetails(selected, true)">本地校验</v-btn>
-          <v-btn variant="tonal" :disabled="checking" @click="showDetails(selected, true, true)">远程字节校验</v-btn>
         </div>
-        <small>远程校验全局间隔 10 秒。助手与索引账号一致性待确认。</small>
+        <v-alert variant="tonal" type="info">远程字节校验已停用，助手跳转可能操作网盘副本。历史字节通过仅代表当时的范围请求成功。助手与索引账号一致性未知。</v-alert>
         <v-alert v-if="lastAttempt" variant="tonal">最近尝试 {{ lastAttempt }}</v-alert>
-        <v-alert v-if="details.pending_origin" type="warning">已阻止跳转至 {{ details.pending_origin }}。管理员独立确认归属后，在设置中手动添加此精确 HTTPS 源站并保存。</v-alert>
         <v-list v-if="details.checks?.length" density="compact">
           <v-list-item v-for="check in details.checks" :key="check.kind + check.reference + check.check_kind">
+            <small v-if="check.kind === 'strm' && check.check_kind === 'locator'">STRM 综合状态 · {{ verdicts[check.status] || '未知' }}</small>
             <strong>{{ checkNames[check.check_kind] || check.check_kind }} · {{ outcomes[check.outcome] }}</strong>
             <small>{{ check.reason }} · {{ formatDate(check.checked_at) }}</small>
             <small v-if="check.kind === 'strm'">{{ check.reference }}</small>

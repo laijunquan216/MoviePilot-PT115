@@ -131,6 +131,7 @@ def scan_overview(db: sqlite3.Connection) -> dict:
     """)]
     scans = [dict(row) for row in db.execute("""
         SELECT s.id,s.root_id,s.mode,s.state,s.target_id,s.target_path,s.updated_at,s.problem,s.request_count AS reader_batches,s.failure_count,s.coverage_level,s.native_requests,s.paused,
+               (SELECT count(*) FROM cloud_native_pages p WHERE p.scan_id=s.id) AS committed_pages,
                (SELECT sum(d.observed) FROM cloud_scan_dirs d WHERE d.scan_id=s.id) AS observed,
                (SELECT count(*) FROM cloud_scan_dirs d WHERE d.scan_id=s.id AND d.state='queued') AS pending
         FROM cloud_scans s JOIN cloud_roots r ON r.id=s.root_id

@@ -29,9 +29,9 @@ from zipfile import ZipFile
 PLUGIN = "PT115Orchestrator"
 LOWER = PLUGIN.lower()
 PREFIX = "plugins.v3/" + LOWER + "/"
-BUNDLE = "MoviePilot-PT115-v0.2.5-candidate.zip"
+BUNDLE = "MoviePilot-PT115-v0.2.5-candidate-r2.zip"
 DIGEST = "@BUNDLE_SHA256@"
-OLD_INIT = "8734ff59eef7994bcbd83b08dcd6b715c79fe4272403e1bd6c63088f477b674b"
+OLD_INIT = "e8298ee8148d83fcb62a065108aec586ce3ff34cfb92a5fe57632969545daab0"
 HOST = {
     "version.py": "3b92e2d989c808505054817c65f5ecead8ac87e759ffa7e4bace312a4e0bfbc3",
     "app/startup/initializers/plugins.py": "393b874027ee0a54e1fc4c22a8797a0f118068e76c8b151f8640e800d41cf8de",
@@ -44,9 +44,9 @@ HOST = {
 }
 APP = Path("/app")
 CONFIG = Path("/config")
-OLD_REPO = CONFIG / "pt115-persistent-v024-bd4c297"
-OLD_RECEIPT = "sha256:80e2596a4b559b840fccbc56f677db4886b01dfbb4d127638981e4a994dd2c6e"
-OLD_TREE = "sha256:ac4e2e6c5f9efc21f12e156fd47378efe560fd831cbb437070092548fac3cce6"
+OLD_REPO = CONFIG / "pt115-persistent-v025-c90ae85ba021"
+OLD_RECEIPT = "sha256:2c3384b14d928e889196d378fd21352c1b198aa0b0b7a22f60a21e16d2f13624"
+OLD_TREE = "sha256:e34b84e5e1a2aad54a9e8cbcb041a4627f7fb175d62eba72ca9fb87dc07cc879"
 REPO = CONFIG / ("pt115-persistent-v025-" + DIGEST[:12])
 PAYLOAD = APP / "app/plugins" / LOWER
 DATABASE = CONFIG / "plugins" / PLUGIN / "pt115.sqlite3"
@@ -99,7 +99,7 @@ def bundle_files(data):
             name == "package.v3.json" or (name.startswith(PREFIX) and
                 all(part not in {"", ".", ".."} for part in name.split("/")))
             for name in names), "候选 ZIP 路径不符")
-        require(json.loads(archive.read("package.v3.json"))[PLUGIN]["version"] == "0.2.5",
+        require(json.loads(archive.read("package.v3.json"))[PLUGIN]["version"] == "0.2.5.2",
                 "候选市场版本不符")
         return {name: archive.read(name) for name in names}
 
@@ -777,8 +777,8 @@ class NAS:
 
     def check_target(self, evidence):
         host = evidence["host"]
-        require(host["version"] == "0.2.5" and host["disk_receipt"] == self.expected_receipt
-                and host["identity"]["payload_source_type"] == "local", "未确认完整 V0.2.5 本地载荷和安装收据")
+        require(host["version"] == "0.2.5.2" and host["disk_receipt"] == self.expected_receipt
+                and host["identity"]["payload_source_type"] == "local", "未确认完整 V0.2.5 r2 本地载荷和安装收据")
         require(str(REPO) in repository_paths(evidence["setting"]["value"]), "持久候选仓未登记")
         self.inside("verify_repo", data=self.bundle)
         self.inside("persistence", data=json.dumps(evidence["setting"]["value"]).encode())
@@ -789,6 +789,7 @@ class NAS:
                 break
             time.sleep(2)
         require(status.get("configuration_error") is None
+                and status.get("remote_probe_policy") == "disabled_unverified_redirect"
                 and status.get("status") == "configured"
                 and (not evidence["config"]["enabled"] or status.get("collector") == "observing"),
                 "PT115 V7 运行状态或采集器尚未就绪")
@@ -797,7 +798,7 @@ class NAS:
         return status.get("collector")
 
 
-def local_candidate(options, version="0.2.5"):
+def local_candidate(options, version="0.2.5.2"):
     local = [row for row in options["candidates"] if row.get("source_type") == "local"]
     require(len(local) == 1 and local[0].get("package_generation") == "v3"
             and local[0].get("plugin_version") == version
@@ -808,12 +809,14 @@ def local_candidate(options, version="0.2.5"):
 def recovery_baseline(evidence):
     host, db, cfg = (evidence[key] for key in ("host", "db", "config"))
     identity = host["identity"]
-    require(host["version"] == "0.2.4" and host["init_sha256"] == OLD_INIT
+    require(host["version"] == "0.2.5" and host["init_sha256"] == OLD_INIT
             and identity["trusted_source_type"] in {"official", "third_party"}
             and identity["payload_source_type"] == "local" and host["disk_receipt"] == OLD_RECEIPT,
-            "当前载荷必须为已验证的 V0.2.4 本地候选")
-    require(db["schema"] == 7 and db["tables"] == 27 and {row[0] for row in db["scans"]} >= set(range(1, 11)),
-            "V7 表数或历史任务 #1 至 #10 不符")
+            "当前载荷必须为已验证的 V0.2.5 本地候选")
+    require(db["schema"] == 7 and db["tables"] == 27 and {row[0] for row in db["scans"]} >= set(range(1, 13)),
+            "V7 表数或历史任务 #1 至 #12 不符")
+    require(all(any(row[0] == task and row[1] == "complete" and row[2] == 3 for row in db["scans"])
+                for task in (11, 12)), "任务 #11、#12 必须保留 C3")
     require(not any(row[1] in {"queued", "running"} for row in db["scans"]), "存在未结束的索引任务")
     roots = strict_json(cfg["cloud_roots_json"])
     by_root = {}
@@ -904,15 +907,15 @@ def recover(nas, run, evidence, before):
     require(evidence["host"]["identity"] == before["host"]["identity"] or
             (paths == desired and evidence["host"]["disk_receipt"] == nas.expected_receipt), "安装身份发生并发变化")
     require(paths in (original, desired), "本地仓已发生其他改动，保留现场")
-    require(evidence["host"]["version"] == "0.2.4" or
+    require(evidence["host"]["version"] == "0.2.5" or
             evidence["host"]["disk_receipt"] == nas.expected_receipt, "恢复现场载荷已改变")
-    if evidence["host"]["version"] == "0.2.4":
+    if evidence["host"]["version"] == "0.2.5":
         recovery_baseline(evidence)
         require(evidence["started_at"] == before["started_at"], "升级期间宿主已经重启，请人工核对")
     def mark(phase):
         save(run / "journal.json", {"phase": phase})
     if (run / "after-private.json").exists():
-        require(evidence["host"]["version"] == "0.2.5", "已验证的恢复后再次回退，保留现场并停止")
+        require(evidence["host"]["version"] == "0.2.5.2", "已验证的恢复后再次回退，保留现场并停止")
         comparison = installed_matches(nas, before, evidence, run)
         return {**public_report(evidence), "result": "already_upgraded", "comparison": comparison}
     mark("stage_repository")
@@ -931,7 +934,7 @@ def recover(nas, run, evidence, before):
             and registered["revision"] != before["setting"]["revision"], "持久仓登记未生效")
     nas.inside("persistence", data=json.dumps(",".join(desired)).encode())
     local_candidate(nas.api(SOURCE_URL + "/options"))
-    if evidence["host"]["version"] == "0.2.4":
+    if evidence["host"]["version"] == "0.2.5":
         require(nas.setting() == registered and nas.read("host")["identity"] == before["host"]["identity"],
                 "安装前来源或身份已变化")
         nas.inside("verify_repo", data=nas.bundle)
@@ -985,11 +988,11 @@ def execute(main_args=None):
             if args.action == "diagnose":
                 save(run / "diagnosis-private.json", evidence)
                 report["result"] = "diagnosed"
-                if evidence["host"]["version"] == "0.2.4":
+                if evidence["host"]["version"] == "0.2.5":
                     recovery_baseline(evidence)
                     paths = repository_paths(evidence["setting"]["value"])
                     require(str(OLD_REPO) in paths and str(REPO) not in paths, "请核对原仓或继续中断事务")
-                    local_candidate(evidence["options"], "0.2.4")
+                    local_candidate(evidence["options"], "0.2.5")
                     nas.inside("persistence", data=json.dumps(evidence["setting"]["value"]).encode())
                     report["upgrade_baseline_matches"] = True
             elif args.action == "upgrade":
@@ -1003,7 +1006,7 @@ def execute(main_args=None):
                     recovery_baseline(evidence)
                     paths = repository_paths(evidence["setting"]["value"])
                     require(str(OLD_REPO) in paths and str(REPO) not in paths, "请先确认原持久仓登记")
-                    local_candidate(evidence["options"], "0.2.4")
+                    local_candidate(evidence["options"], "0.2.5")
                     nas.inside("persistence", data=json.dumps(evidence["setting"]["value"]).encode())
                     backup(nas, evidence, run)
                 report = recover(nas, run, evidence, load_backup(run))

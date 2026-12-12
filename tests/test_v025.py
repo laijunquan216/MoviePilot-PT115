@@ -68,10 +68,28 @@ class EvidenceTests(unittest.TestCase):
                 instance, "read_cloud_item", return_value=stale), patch.dict(
                 instance._verify_media.__globals__, media_row=lambda *_: row, save_checks=Mock(),
                 validate_strm=lambda *_: {"locator": ("fail", "pickcode_mismatch")}, monotonic=lambda: 120):
-            result = instance.verify_cloud_item(1, True)
+            result = instance.verify_cloud_item(1, False)
         self.assertEqual(result["checks"], stale["checks"])
         self.assertEqual(result["attempt"][0]["reason"], "pickcode_mismatch")
         self.assertNotIn("range", [entry["check_kind"] for entry in result["attempt"]])
+
+    def test_remote_denied_for_valid_single_and_batch_without_io(self):
+        instance = plugin.PT115Orchestrator()
+        instance._collector = MagicMock()
+        instance._cloud = SimpleNamespace(strm_origin="https://fixture.invalid", strm_probe=True)
+        row = dict(account_invalidated=False, kind="file", strm_root="/fixture", path="/films/a.mkv")
+        with patch.object(instance, "get_state", return_value=True), patch.dict(
+                instance._verify_media.__globals__, media_row=lambda *_: row,
+                monotonic=Mock(side_effect=[120,120,140,140])), patch("socket.getaddrinfo") as dns, \
+                patch("socket.socket.connect") as connect, patch.object(plugin, "validate_strm") as local:
+            for call in (lambda: instance.verify_cloud_item(1, True),
+                         lambda: instance.verify_cloud_batch({"ids": [1,2,3], "remote": True})):
+                with self.assertRaisesRegex(plugin.HTTPException, "无法保证助手跳转只读"):
+                    call()
+            dns.assert_not_called()
+            connect.assert_not_called()
+            local.assert_not_called()
+            instance._collector.store.write.assert_not_called()
 
     def test_limit_and_recovery(self):
         instance = plugin.PT115Orchestrator()

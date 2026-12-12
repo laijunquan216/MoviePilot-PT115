@@ -70,8 +70,39 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(sum(bool(row["parallel_observation"]) for row in rows), 2)
             self.assertIsNone(next(row for row in rows if row["storage"] == "other")["parallel_observation"])
             self.assertEqual(duplicate_groups(db)["items"], [])
+            db.execute("INSERT INTO cloud_scope_accounts VALUES(1,'different',1,0)")
+            self.assertFalse(any(row["parallel_observation"] for row in plugin.cloud_queries.query_index(db, 1, 10)["items"]))
+            db.execute("DELETE FROM cloud_scope_accounts WHERE scope_id=1")
             db.execute("UPDATE cloud_scope_accounts SET invalidated=1")
             self.assertFalse(any(row["parallel_observation"] for row in plugin.cloud_queries.query_index(db, 1, 10)["items"]))
+
+    def test_rpm_slots_and_warm_charge(self):
+        from unittest.mock import Mock
+        clock = [100]
+        delays = []
+
+        def wait(seconds):
+            delays.append(seconds)
+            clock[0] += seconds
+            return False
+
+        stop = Mock()
+        stop.wait.side_effect = wait
+        reader = native.NativeReader(12, stop, initialize=Mock())
+        host = Mock()
+        host.client_type.get_existing_instances.return_value = []
+        client = Mock()
+        client._request_api.return_value = {"state": True, "code": 0}
+        with patch.object(native, "monotonic", lambda: clock[0]), patch.object(
+                native.NativeSession, "current_marker", return_value=("fixture", 0)), patch.object(
+                native.NativeSession, "check"):
+            reader.warm(host, "fixture", "/films")
+            session = native.NativeSession(reader, host, "fixture", client)
+            for _ in range(13):
+                session.get(native.USER)
+        self.assertEqual(delays, [0, 20] + [5] * 12)
+        self.assertEqual(reader.calls, 13)
+        self.assertEqual(client._request_api.call_count, 13)
 
     def test_checkpoint_reopen_c2_c3(self):
         target = self.start()
@@ -133,6 +164,23 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(scan.scan_once(self.store, self.page, 4, self.event))
         with self.assertRaises(ProbeStop):
             project({"fc": "1", "pid": "99"}, 42, "/films")
+
+    def test_pause_during_native_read_accounts_calls_without_accepting_page(self):
+        target = self.start()
+        def pause(job):
+            with self.store.write() as db:
+                db.execute("UPDATE cloud_scans SET paused=1 WHERE id=?", (target,))
+            return self.page(job)
+        self.assertFalse(scan.scan_once(self.store, pause, 2, self.event))
+        with self.store.write() as db:
+            row = plugin.cloud_queries.scan_overview(db)["scans"][0]
+            self.assertEqual((row["reader_batches"], row["committed_pages"], row["native_requests"]), (1, 0, 3))
+            self.assertIsNone(db.execute("SELECT cursor FROM cloud_scan_dirs").fetchone()[0])
+            db.execute("UPDATE cloud_scans SET paused=0 WHERE id=?", (target,))
+        self.assertTrue(scan.scan_once(self.store, self.page, 3, self.event))
+        with self.store.read() as db:
+            row = plugin.cloud_queries.scan_overview(db)["scans"][0]
+            self.assertEqual((row["reader_batches"], row["committed_pages"], row["native_requests"]), (2, 1, 6))
 
     def test_failed_v7_rolls_back_schema_and_keeps_v6_snapshot(self):
         path = self.store.path.with_name("migration.sqlite3")

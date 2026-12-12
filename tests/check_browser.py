@@ -40,7 +40,7 @@ const api = {
   },
 }
 const props = { api, pluginId: 'PT115Orchestrator', ...(config ? {
-  initialConfig: { downloaders: 'demo' },
+  initialConfig: window.saved || { downloaders: 'demo' },
   onSave: value => { window.saved = value },
 } : {}) }
 await mount('/api/v1/plugin/file/PT115Orchestrator/dist/assets/remoteEntry.js', config ? 'Config' : flags.has('cloud') ? 'AppPageCloudIndex' : 'Page',
@@ -96,12 +96,13 @@ def run() -> None:
                 return route.fulfill(content_type="text/css" if file.suffix == ".css" else "text/javascript",
                                      path=file)
         if url.path == PREFIX + "/cloud/items/8/verify":
-            return route.fulfill(status=429, json={"message": "远程字节校验全局间隔 10 秒，剩余 7 秒"})
+            assert parse_qs(url.query)["remote"] == ["false"]
+            return route.fulfill(status=429, json={"message": "模拟请求受限，剩余 7 秒"})
         if url.path == PREFIX + "/cloud/items/8":
             return route.fulfill(json={
                 "id": 8, "kind": "file", "adapter": "native", "path": "/films/云端示例.mkv", "provider_id": "44",
                 "storage": "mock-115", "size": "123", "account_identity": "unknown", "has_pickcode": True,
-                "paths": [], "revisions": [], "checks": [{"kind": "strm", "check_kind": "locator",
+                "paths": [], "revisions": [], "checks": [{"kind": "strm", "status": "candidate", "check_kind": "locator",
                     "outcome": "pass", "reason": "pickcode_matches", "reference": "/fixture/demo.strm", "checked_at": 1764800000000}],
             })
         if url.path == PREFIX + "/cloud/storages":
@@ -287,15 +288,25 @@ def run() -> None:
             page.wait_for_function("window.saved?.enabled === true && window.saved.poll_seconds === 90")
             assert page.evaluate("JSON.parse(window.saved.cloud_roots_json)[0].id") == "11"
             capture(page, "settings-light")
+            stored = page.evaluate("window.saved")
+            page.add_init_script("window.saved = " + json.dumps(stored))
+            page.reload()
+            expect(page.get_by_label("启用只读观察")).to_be_checked()
+            expect(page.get_by_text("r2 已停用", exact=False)).to_be_visible()
             page.goto("http://pt115.test/?cloud", timeout=15000)
             expect(page.get_by_text("云端示例.mkv", exact=True)).to_be_visible()
             page.get_by_role("button", name="云端示例.mkv").click()
             expect(page.get_by_text("STRM 定位 · 通过")).to_be_visible()
-            button = page.get_by_role("button", name="远程字节校验")
+            expect(page.get_by_text("STRM 综合状态 · 综合证据不全")).to_be_visible()
+            expect(page.get_by_role("button", name="远程字节校验")).to_have_count(0)
+            expect(page.get_by_text("文件详情 · 增强索引")).to_be_visible()
+            expect(page.get_by_text("远程字节校验已停用", exact=False)).to_be_visible()
+            button = page.get_by_role("button", name="本地校验")
             button.evaluate("button => {button.click(); button.click()}")
             expect(page.locator(".v-snackbar").get_by_text("剩余 7 秒", exact=False)).to_be_in_viewport()
             assert sum(path.endswith("/8/verify") for path, _ in requests) == 1
             expect(page.get_by_text("STRM 定位 · 通过")).to_be_visible()
+            expect(page.get_by_text("STRM 综合状态 · 综合证据不全")).to_be_visible()
             capture(page, "cloud-detail-light")
             expect(page.get_by_text("部分覆盖", exact=True)).to_be_visible()
             with page.expect_response(lambda response: "tmdb_id=101" in response.url):

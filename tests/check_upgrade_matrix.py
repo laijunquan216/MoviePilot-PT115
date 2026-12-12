@@ -19,6 +19,7 @@ TAGS = {
     "v0.2.2-candidate": 5,
     "v0.2.3-candidate": 6,
     "v0.2.4-candidate": 7,
+    "v0.2.5-candidate": 7,
 }
 STAMP = "【INFO】2026-12-10 09:00:00,000 [-] - "
 NOW = 1796864410000
