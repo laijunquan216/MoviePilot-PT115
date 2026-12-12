@@ -16,7 +16,7 @@ import gateway
 ROOT = Path(__file__).resolve().parents[2]
 QUEUE = ROOT / "runtime/worker"
 POLICY = """仅在当前隔离副本处理以下授权任务，先检查已有进度。遵守 AGENTS.md 安全边界。
-调度器负责额度和通知，不执行实验室、通知及调度脚本，不访问凭据、其他目录、网络或 Docker。
+调度器负责额度和通知，不执行实验室、通知及调度脚本，仅可另行只读查阅 ../references，禁止访问凭据、其他无关目录、网络或 Docker。
 仅按明确授权阶段推进，禁止发布、推送、远程验证、修改基线或服务。只执行本任务，保留可复核的本地修改。
 最终回答首行在全部完成时写 PT115_DONE，完成一个有实质进展的小阶段且还有授权工作时写 PT115_NEXT，阻塞时写 PT115_BLOCKED，随后用中文报告结果。
 """
@@ -39,15 +39,17 @@ def alert(event, job=None):
 
 
 def quota():
-    # CPA 固定通道绝不查询桌面账号作为替代。
     route = channel.approved()
-    if route.provider == "cpa":
-        return 0  # 网关不读取桌面账号额度，退避时间由任务状态控制。
-    if route.provider != "openai":
-        raise channel.Halt("api_pending")
-    raw = sp.check_output([sys.executable, "-B", "tools/worker/limits.py", "--json"],
+    if route.provider != "cpa":
+        raise channel.Halt("route")
+    raw = sp.check_output([sys.executable, "-B", "tools/worker/limits.py", "--json", "--verified"],
                           cwd=ROOT, timeout=30, stderr=sp.DEVNULL, env=channel.environment(Path.home()))
-    return pause_until(json.loads(raw), time.time())
+    values = json.loads(raw)
+    until = pause_until(values, time.time())
+    tmp = QUEUE / "quota.tmp"
+    tmp.write_text(json.dumps(dict(sampled=int(time.time()), windows=values)))
+    tmp.replace(QUEUE / "quota.json")
+    return until
 
 
 def enqueue(task):
@@ -70,6 +72,21 @@ def stop(proc):
         except sp.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
+
+
+def checkpoint(job, work):
+    # 子进程沙箱保护 .git，调度器只提交插件、测试和文档。
+    def git(*args):
+        return sp.check_output(["git", "-c", "core.hooksPath=/dev/null", *args],
+                               cwd=work, timeout=60, stderr=sp.DEVNULL).strip()
+    if work.is_symlink() or (work / ".git").is_symlink() or not (work / ".git").is_dir():
+        raise channel.Halt("route")
+    git("add", "--", "plugins.v3/pt115orchestrator", "tests", "docs")
+    if git("diff", "--cached", "--name-only"):
+        git("diff", "--cached", "--check")
+        git("-c", "user.name=PT115 Local", "-c", "user.email=pt115@localhost",
+            "commit", "-m", "PT115 隔离开发阶段检查点")
+    (job / "checkpoint").write_bytes(git("rev-parse", "HEAD"))
 
 
 def execute(job):
@@ -95,6 +112,8 @@ def execute(job):
     channel.record(job, dict(audit, event="start"))
     try:
         answer = run_turn(job, work, prompt, route, result, audit)
+        if job.name.endswith("-g6auto"):
+            checkpoint(job, work)
     except Exception as exc:
         channel.record(job, dict(audit, event="stop", reason=getattr(exc, "reason", type(exc).__name__)))
         raise
@@ -131,8 +150,9 @@ def run_turn(job, work, prompt, route, result, audit):
                         raise
                     except Exception:
                         raise channel.Halt("quota_unknown") from None
+                    # 低额度时不再派新任务，允许在途轮次收尾，避免工具重放。
                     if until:
-                        raise channel.Halt("limited", max(0, until - int(time.time())))
+                        audit["pause_until"] = until
         finally:
             stop(proc)
         if channel.approved() != route:
@@ -173,11 +193,13 @@ def tick(job, state):
         if checks >= 3:
             return suspend(job, state, channel.Halt("quota_unknown"))
         save(job, **dict(state, status="unknown", checks=checks, retry=int(time.time()) + 300))
-        if state["status"] != "unknown":
-            alert("alert", job)
         return
     attempts = state.get("attempts", 0)
     if not until:
+        if state.get("quota_paused"):
+            alert("resume", job)
+            state = dict(state, quota_paused=False)
+        state = dict(state, checks=0)
         attempts += 1
         save(job, **dict(state, status="running", attempts=attempts))
         try:
@@ -200,7 +222,9 @@ def tick(job, state):
         save(job, status="queued", step=step)
         alert("passed", job)
     elif until:
-        save(job, **dict(state, status="paused", retry=until + 10))
+        save(job, **dict(state, status="paused", retry=until + 10, checks=0, quota_paused=True))
+        if not state.get("quota_paused"):
+            alert("pause", job)
     else:
         save(job, status="done", step=state.get("step", 0) + 1)
         alert("done", job)

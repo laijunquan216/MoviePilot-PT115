@@ -8,7 +8,33 @@ import sys
 CODEX = str(Path.home() / ".local/bin/codex")
 
 
-def windows():
+def metadata(path, field):
+    # 只提取指定的非密钥字段，不解析令牌。
+    pattern = '"' + field + '"[[:space:]]*:[[:space:]]*("[^"]+"|true|false)'
+    line, = subprocess.check_output(["/usr/bin/grep", "-oE", pattern, str(path)],
+                                    stderr=subprocess.DEVNULL, timeout=3).splitlines()
+    return json.loads(line.split(b":", 1)[1])
+
+
+def verify(account, data):
+    home = Path.home()
+    auth = home / ".codex/auth.json"
+    active, = [f for f in (home / "pt115-cpa/data/auth").glob("*.json")
+               if metadata(f, "disabled") is False]
+    if not (metadata(auth, "auth_mode") == "chatgpt"
+            and metadata(active, "type") == "codex"
+            and metadata(active, "plan_type") == "team"
+            and metadata(active, "account_id") == metadata(auth, "account_id")
+            and account["type"] == "chatgpt" and account["email"]
+            and account["email"].casefold() == metadata(active, "email").casefold()
+            and account["planType"] in ("team", "business")
+            and data["planType"] == account["planType"]
+            and data["limitId"] == "codex"
+            and [data[k]["windowDurationMins"] for k in ("primary", "secondary")] == [300, 10080]):
+        raise ValueError("unverified subject or quota")
+
+
+def windows(verified=False):
     with subprocess.Popen([CODEX, "-c", 'model_provider="openai"', "app-server", "--listen", "stdio://"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True) as proc:
@@ -27,6 +53,9 @@ def windows():
             request("initialize", {"clientInfo": {"name": "pt115", "version": "1.0"}}, 1)
             request("initialized", {})
             data = request("account/rateLimits/read", {}, 2)["rateLimits"]
+            if verified:
+                account = request("account/read", {"refreshToken": False}, 3)["account"]
+                verify(account, data)
             return [(data[k]["usedPercent"], data[k]["resetsAt"]) for k in ("primary", "secondary")]
         finally:
             proc.terminate()
@@ -39,5 +68,5 @@ def pause_until(values, now):
 
 
 if __name__ == "__main__":
-    values = windows()
+    values = windows("--verified" in sys.argv)
     print(json.dumps(values) if "--json" in sys.argv else (values, pause_until(values, time.time())))

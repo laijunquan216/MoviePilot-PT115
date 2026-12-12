@@ -40,7 +40,7 @@ class WorkerTests(unittest.TestCase):
         self.quota.return_value = 0
         with patch.object(worker.time, "time", return_value=61):
             self.assertEqual(self.tick(state)["status"], "done")
-        self.assertEqual(self.alert.call_args_list, [call("done", self.job)])
+        self.assertEqual(self.alert.call_args_list, [call("pause", self.job), call("resume", self.job), call("done", self.job)])
 
     def test_unknown_then_failure(self):
         self.quota.side_effect = [TimeoutError(), 0]
@@ -56,7 +56,7 @@ class WorkerTests(unittest.TestCase):
     def test_inflight_pause(self):
         self.run_task.return_value = 123
         self.assertEqual(self.tick({"status": "queued"})["retry"], 133)
-        self.alert.assert_not_called()
+        self.alert.assert_called_once_with("pause", self.job)
         with self.assertRaises(ValueError):
             pause_until([(1, 0), (3, 10)], 5)
 
@@ -183,8 +183,11 @@ class GatewayTests(unittest.TestCase):
             config = self.job/'approved.json'
             config.write_text(json.dumps(vars(self.route)))
             config.chmod(0o600)
-            self.assertEqual(worker.quota(), 0)
-            probe.assert_not_called()
+            probe.return_value = b"[[20, 4102444800], [98, 4102444900]]"
+            with patch.object(worker, "QUEUE", self.job):
+                self.assertEqual(worker.quota(), 4102444900)
+            self.assertIn("--verified", probe.call_args.args[0])
+            probe.reset_mock()
             args, env = self.gateway.setup(self.job, self.route, self.path)
             self.assertIn('model_provider="cpa"', args)
             self.assertIn('model_providers.cpa.base_url="http://127.0.0.1:8317/v1"', args)

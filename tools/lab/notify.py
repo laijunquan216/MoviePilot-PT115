@@ -84,6 +84,18 @@ def report(job, event):
     content = path.read_text() if path.is_file() else ""
     sections = list(HEADING.finditer(content))
     gate = sections[-1][1] if sections else None
+    if event in ("pause", "resume", "handoff"):
+        state = json.loads((job / "state.json").read_text())
+        data = json.loads((job.parent / "quota.json").read_text())
+        short, week = data["windows"]
+        head = (job / "checkpoint").read_text()[:8]
+        if not re.fullmatch("[0-9a-f]{8}", head):
+            raise ValueError()
+        title = {"pause": "额度暂停", "resume": "开发恢复", "handoff": "后台任务已开始"}[event]
+        text = f"【PT115 {title}】\n{gate or 'G6'} 隔离开发 · 检查点 {head}\n5小时剩余 {100-short[0]:g}% · 7天剩余 {100-week[0]:g}%"
+        if event == "pause":
+            text += "\n额度触及 2%，已停止派发。双窗口复核通过后自动继续。预计复核 " + time.strftime("%m-%d %H:%M UTC", time.gmtime(state["retry"]))
+        return event + str(state.get("retry", 0)), text
     if event == "alert":
         state = json.loads((job / "state.json").read_text())
         problem = {
@@ -154,7 +166,7 @@ def deliver_worker(job, event, credentials):
         if not item:
             return
         key, message = item
-        receipt = job / ("telegram-alert" if event == "alert" else "telegram-stage")
+        receipt = job / ("telegram-quota" if event in ("pause", "resume", "handoff") else "telegram-alert" if event == "alert" else "telegram-stage")
         if receipt.exists() and receipt.read_text() == key:
             return
         deliver(**credentials, text=message)
@@ -206,7 +218,7 @@ def main(args):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError()
     credentials = json.loads(CONFIG.read_text())
-    if stage == "worker" and event in ("passed", "summary", "done", "alert"):
+    if stage == "worker" and event in ("passed", "summary", "done", "alert", "pause", "resume", "handoff"):
         queue = CONFIG.parent / "worker"
         if extra:
             if len(extra) != 1 or not re.fullmatch(r"[0-9]+-[a-z0-9]+", extra[0]):
