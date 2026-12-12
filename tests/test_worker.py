@@ -34,7 +34,7 @@ class WorkerTests(unittest.TestCase):
         self.quota.return_value = 0
         with patch.object(worker.time, "time", return_value=61):
             self.assertEqual(self.tick(state)["status"], "done")
-        self.assertEqual(self.alert.call_args_list, [call("pause"), call("resume"), call("done")])
+        self.assertEqual(self.alert.call_args_list, [call("done", self.job)])
 
     def test_unknown_then_failure(self):
         self.quota.side_effect = [TimeoutError(), 0]
@@ -45,11 +45,11 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state["status"], "blocked")
         self.tick(state)
         self.run_task.assert_called_once()
-        self.alert.assert_called_with("alert")
+        self.alert.assert_called_with("alert", self.job)
 
     def test_inflight_pause(self):
         self.run_task.return_value = 123
         self.assertEqual(self.tick({"status": "queued"})["retry"], 133)
-        self.alert.assert_called_with("pause")
+        self.alert.assert_not_called()
         with self.assertRaises(ValueError):
             pause_until([(1, 0), (3, 10)], 5)

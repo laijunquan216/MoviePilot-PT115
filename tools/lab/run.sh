@@ -16,18 +16,16 @@ notify() {
 finish() {
     code=$?
     echo "$stage exit=$code" >>"$run/progress"
-    if ((code)); then notify failed; else notify passed; fi
+    if ((code)); then notify failed; fi
     exit "$code"
 }
 trap finish EXIT
-notify start
 step() {
     stage=$1
     shift
     echo "$stage started" >>"$run/progress"
     "$@" >"$run/$stage.log" 2>&1
     echo "$stage passed" >>"$run/progress"
-    case "$stage" in live|recovery|contract) notify passed ;; esac
 }
 git rev-parse HEAD >"$run/commit"
 step python python3 -B -m unittest discover -s tests

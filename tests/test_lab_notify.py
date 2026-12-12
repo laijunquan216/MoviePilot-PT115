@@ -36,3 +36,45 @@ class LabNotifyTest(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 notify.pair()
             self.assertFalse(notify.CONFIG.exists())
+
+
+class MilestoneTests(unittest.TestCase):
+    def setUp(self):
+        self.job = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.job / "work/docs/BACKGROUND_PROGRESS.md"
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("## 2026-12-12 · G4 第一步 · 跨页\n403 项全部通过\n私有数据不发送")
+        self.send = self.enterContext(patch.object(notify, "deliver"))
+
+    def test_one_per_stage(self):
+        notify.deliver_worker(self.job, "summary", {})
+        self.path.write_text(self.path.read_text() + "\n## G4 第二步 · 正式库\n")
+        notify.deliver_worker(self.job, "passed", {})
+        self.send.assert_called_once()
+        self.path.write_text(self.path.read_text() + "\n## G5 第一步 · 未知文本\n")
+        notify.deliver_worker(self.job, "passed", {})
+        notify.deliver_worker(self.job, "passed", {})
+        self.assertEqual(self.send.call_count, 2)
+        text = self.send.call_args.kwargs["text"]
+        for word in ("G4", "G5", "403", "正式库"):
+            self.assertIn(word, text)
+        for word in ("私有数据", "未知文本"):
+            self.assertNotIn(word, text)
+
+    def test_failure_does_not_consume_stage(self):
+        self.send.side_effect = [TimeoutError, None]
+        with self.assertRaises(TimeoutError):
+            notify.deliver_worker(self.job, "passed", {})
+        notify.deliver_worker(self.job, "passed", {})
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_silent_intermediate_events_and_separate_block(self):
+        with patch.object(notify, "CONFIG", self.job / "absent"), patch.object(notify.os, "umask"):
+            for name in ("working", "start", "pause", "resume"):
+                self.assertIsNone(notify.main([name, "worker"]))
+        notify.deliver_worker(self.job, "passed", {})
+        (self.job / "state.json").write_text('{"status":"blocked","reason":"TimeoutError"}')
+        for _ in range(2):
+            notify.deliver_worker(self.job, "alert", {})
+        self.assertEqual(self.send.call_count, 2)
+        self.assertIn("30 分钟", self.send.call_args.kwargs["text"])

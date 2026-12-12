@@ -26,9 +26,10 @@ def save(job, **state):
     tmp.replace(job / "state.json")
 
 
-def alert(event):
+def alert(event, job=None):
     try:
-        sp.run([sys.executable, "-IB", "tools/lab/notify.py", event, "worker"],
+        sp.run([sys.executable, "-IB", "tools/lab/notify.py", event, "worker",
+                *([job.name] if job else [])],
                cwd=ROOT, timeout=15, check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     except (sp.SubprocessError, OSError):
         with (QUEUE / "undelivered").open("a") as out:
@@ -113,12 +114,11 @@ def tick(job, state):
         until = quota()
     except Exception:
         if state["status"] != "unknown":
-            alert("alert")
+            alert("alert", job)
         save(job, status="unknown", retry=int(time.time()) + 300)
         return
     attempts = state.get("attempts", 0)
     if not until:
-        alert("resume" if state["status"] in ("paused", "unknown", "running") else "working")
         attempts += 1
         save(job, status="running", attempts=attempts)
         try:
@@ -127,21 +127,19 @@ def tick(job, state):
             until = execute(job)
         except Exception as exc:
             save(job, status="blocked", reason=type(exc).__name__)
-            alert("alert")
+            alert("alert", job)
             return
     if until == -2:
         save(job, status="queued")
-        alert("passed")
+        alert("passed", job)
     elif until == -1:
         save(job, status="unknown", retry=int(time.time()) + 300)
-        alert("alert")
+        alert("alert", job)
     elif until:
         save(job, status="paused", retry=until + 10, attempts=state.get("attempts", 0))
-        if state["status"] != "paused":
-            alert("pause")
     else:
         save(job, status="done")
-        alert("done")
+        alert("done", job)
 
 
 def main():

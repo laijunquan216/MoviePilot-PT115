@@ -1,4 +1,4 @@
-"""专用 Telegram 私聊。仅发送固定文案，不接受远程命令。"""
+"""专用 Telegram 私聊。仅发送受限阶段摘要和固定文案，不接受远程命令。"""
 import getpass
 import json
 import os
@@ -49,6 +49,96 @@ def recipient(updates, code):
 
 def send(token, chat, event, stage):
     text = f"PT115 · {STAGES[stage]}\n{EVENTS[event]}"
+    deliver(token, chat, text)
+
+
+# 仅将预定义阶段、能力及汇总数字送出。工作副本里的自由文本不进入消息。
+GATES = {
+    "G1": "宿主合同与迁移",
+    "G2": "资源包发现与清单快照",
+    "G3": "影视识别与附件归组",
+    "G4": "跨包查重、版本比较与模拟计划",
+    "G5": "计划复核、冲突与失效处理",
+    "G6": "兼容性与压力验证",
+    "G7": "现场验收（需单独授权）",
+}
+FEATURES = {
+    "G2": [("手动发现", "手动发现"), ("封存", "冻结清单"), ("多层树", "多层目录与断点恢复")],
+    "G3": [("剧集", "剧集编号核对"), ("字幕", "字幕归属"), ("外音", "外音匹配"), ("原盘", "原盘保护")],
+    "G4": [("跨页", "跨页查重"), ("正式库", "正式库覆盖核对"), ("占用", "并发冲突保护"),
+           ("处置入库", "逐文件模拟去向"), ("父链", "授权范围留证")],
+    "G5": [("复核", "人工复核"), ("失效", "计划失效"), ("冲突", "冲突处理"), ("回滚", "事务回滚")],
+    "G6": [("浏览器", "网页回归"), ("压力", "压力测试"), ("兼容", "版本兼容")],
+}
+HEADING = re.compile(r"^## (?:\d{4}-\d{2}-\d{2} · )?(G[1-7])(?=\s|$).*", re.M)
+
+
+def report(job, event):
+    path = job / "work/docs/BACKGROUND_PROGRESS.md"
+    content = path.read_text() if path.is_file() else ""
+    sections = list(HEADING.finditer(content))
+    gate = sections[-1][1] if sections else None
+    if event == "alert":
+        state = json.loads((job / "state.json").read_text())
+        problem = {
+            "unknown": "额度暂时无法读取，系统将自动重试。连续失败时请检查 VPS 的 Codex 登录。",
+            "blocked": "任务已停止，工作副本保留。请在 Codex 查看阻塞原因后决定如何继续。",
+        }.get(state["status"], "后台服务异常，请检查 VPS 用户服务及任务状态。")
+        if state.get("reason") == "TimeoutError":
+            problem = "单轮超过 30 分钟，已停止。请检查耗时测试并拆分任务。"
+        return "alert:" + state["status"], f"PT115 · {gate or '后台'} 需要关注\n{problem}"
+    if not gate:
+        if event == "done":
+            return "done", "PT115 · 后台任务已结束，结果保存在 VPS。未自动合并或发布。"
+        return None
+    current = [m for m in sections if m[1] == gate]
+    prior = [m for m in sections if m[1] != gate]
+    source = prior[-1][1] if prior and event == "passed" else gate
+    records = [m for m in sections if m[1] == source]
+    titles = " ".join(m[0] for m in records)
+    labels = [label for keyword, label in FEATURES.get(source, []) if keyword in titles]
+    lines = [f"PT115 · {gate} {GATES[gate]}" + ("｜任务已结束" if event == "done" else "｜开发中")]
+    if source != gate:
+        lines.append(f"上一阶段 {source} · {GATES[source]}")
+    if event == "summary" and gate == "G4" and "401 个文件" in content and "30/30" in content and "20/20" in content:
+        lines.extend(["G2 · 合成目录中 401 个文件已逐项核对，覆盖暂停和恢复。",
+                      "G3 · 合成样本中明确可匹配的附件 30/30 命中，20 个歧义项留待人工复核。"])
+    lines.append(f"{source} 已记录 {len(records)} 个开发步骤" + ("，涉及" + "、".join(labels) + "。" if labels else "。"))
+    end = next((m.start() for m in sections if m.start() > records[-1].start()), len(content))
+    body = content[records[0].start():end]
+    counts = re.findall(r"(?<!\d)([1-9]\d{1,5}) 项全部通过", body)
+    if counts:
+        lines.append(f"最近记录的一轮离线回归通过 {int(counts[-1])} 项，后续新增改动另验。")
+    else:
+        lines.append("尚无可汇总的整轮回归通过数。")
+    if event == "done":
+        lines.append("下一步 · 复核副本和验收结果，未自动合并或发布。")
+    elif gate == "G4" and "逐根存储与父链" in current[-1][0]:
+        lines.append("下一步 · 复核历史模拟报告能否用原始证据重算。")
+    else:
+        lines.append(f"当前重点 · {GATES[gate]}。")
+    lines.append("仅限隔离副本，未在 NAS 验收。无需操作。")
+    return ("done" if event == "done" else gate), "\n".join(lines)
+
+
+def deliver_worker(job, event, credentials):
+    import fcntl
+    with (job / "telegram.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        item = report(job, event)
+        if not item:
+            return
+        key, message = item
+        receipt = job / ("telegram-alert" if event == "alert" else "telegram-stage")
+        if receipt.exists() and receipt.read_text() == key:
+            return
+        deliver(**credentials, text=message)
+        tmp = receipt.with_suffix(".tmp")
+        tmp.write_text(key)
+        tmp.replace(receipt)
+
+
+def deliver(token, chat, text):
     result = call(token, "sendMessage", chat_id=chat, text=text)
     if result["chat"]["id"] != chat:
         raise ValueError()
@@ -81,14 +171,27 @@ def main(args):
     os.umask(0o077)
     if args == ["pair"]:
         return pair()
-    event, stage = args
+    event, stage, *extra = args
+    if event in ("working", "start", "pause", "resume") or (event == "passed" and stage != "worker"):
+        return
     if not CONFIG.exists():
         print("Telegram 未配对", file=sys.stderr)
         return 2
     info = CONFIG.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError()
-    send(**json.loads(CONFIG.read_text()), event=event, stage=stage)
+    credentials = json.loads(CONFIG.read_text())
+    if stage == "worker" and event in ("passed", "summary", "done", "alert"):
+        queue = CONFIG.parent / "worker"
+        if extra:
+            if len(extra) != 1 or not re.fullmatch(r"[0-9]+-[a-z0-9]+", extra[0]):
+                raise ValueError()
+            return deliver_worker(queue / extra[0], event, credentials)
+        # 兼容正在运行、尚未传入任务 ID 的旧服务。
+        jobs = list(queue.glob("*-roadmap"))
+        if len(jobs) == 1:
+            return deliver_worker(jobs[0], event, credentials)
+    send(**credentials, event=event, stage=stage)
 
 
 if __name__ == "__main__":
