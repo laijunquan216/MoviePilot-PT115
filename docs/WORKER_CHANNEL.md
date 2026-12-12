@@ -18,3 +18,11 @@ CPA main.log 中 01:42:53 至 01:53:12 共 150 个 POST 500 的请求 ID 全部�
 临时 systemd 单元 pt115-protocol-fixture，调用标识 d113a46b71ba4f4995fa31d9173015cd。真实 CLI 在临时 HOME 使用合成 Responses 接口与无价值凭据，Landlock 仅准 TCP 连接替身端口。两次请求完成工具调用及文件内容核验，另一次恢复同一线程并验证历史标记。401、429、HTTP 200 内嵌 response.failed、缺少流终止事件各一次，均非零退出。无真实推理，模拟用量无计费意义。正式任务仍为 ephemeral，靠任务状态和工作树续接，临时持久会话测试单独进行。未验证真实模型、真实 CPA SSE、长上下文压缩、真实 API 预算、异常时真实 TG 端到端以及跨服务逐请求对账。
 
 参考 [Codex 配置](https://developers.openai.com/codex/config-reference/)、[CLI JSON 事件](https://developers.openai.com/codex/noninteractive/)、[Responses 流事件](https://developers.openai.com/api/docs/guides/streaming-responses/)。
+
+## 真实上游首次授权入口 · 2026-12-13
+
+18318 仅是早期样例，取消默认使用它的计划。本机 8317 继续保留，不把个人 OAuth 池、管理密钥或本地访问密钥视为项目授权。现服务加权路由、最多 3 个重试凭据、用量统计关闭。仅凭前缀或客户端密钥尚无法证明专用主体隔离。若指定必须经 8317，先单独核实服务端强制绑定、无跨主体重试及独立计量，未批准不得改现有服务。
+
+建议组织批准后先单次直连 https://api.openai.com/v1/responses 验证专用项目，不新增常驻服务。此项不证明 CPA 或 Codex exec 兼容。工具 project_probe.py 和 project-probe.service.example 未部署。仅准指定临时用户单元运行，复制受审的 project_probe.py、channel.py、limits.py 到独立库目录，状态目录新建且权限 0700。仅在授权后通过私有终端安全安装项目凭据及受限 approval.json（0600，绑定固定 host、model、key_sha256、scope=one-responses-request 和一小时内 expires）。不要在聊天或命令行传密钥。不得复用首次尝试目录重试。仅以假凭据测试过解析与次数上限，未验证实际联网和项目权限。
+
+固定最小合成输入、64 输出上限、无工具、单个 POST、无自动重试。直接 HTTPS 客户端固定域名且验证证书，不跟随重定向、不读代理配置。Landlock 仅限本进程 TCP 出站 443，端口限制不等于域名限制。真实 DNS、TLS 和 systemd 凭据注入待验证。首测前复核价格和用户费用许可。核对请求 ID、SSE 最终状态、用量和平台项目记录，后续 Codex 测试需另行预算及授权。维持正式 API 锁。

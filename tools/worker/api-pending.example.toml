@@ -1,3 +1,4 @@
+# 历史备选，18318 未启用。当前首测方案见 docs/WORKER_CHANNEL.md。
 # 仅为待验收配置样例。禁止加载到全局配置或以个人凭据代替专用上游。
 model_provider = "pt115_api"
 [model_providers.pt115_api]

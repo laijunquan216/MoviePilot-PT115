@@ -1,0 +1,20 @@
+# 仅在组织和费用授权后，复制受审脚本至隔离目录并通过受限凭据传入项目 Key。
+[Unit]
+Description=PT115 one authorized project API response
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/state/pt115-probe
+LoadCredential=probe-key:%h/.config/pt115-probe/project-key
+ExecStart=/usr/bin/python3 -EBs %h/.local/lib/pt115-probe/project_probe.py
+UnsetEnvironment=CPA_API_KEY OPENAI_API_KEY OPENAI_BASE_URL CODEX_HOME PYTHONPATH SSL_CERT_FILE SSL_CERT_DIR
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/.local/lib/pt115-probe
+BindPaths=%h/.local/state/pt115-probe
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+TimeoutStartSec=50
+Restart=no
