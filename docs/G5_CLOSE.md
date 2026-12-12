@@ -1,4 +1,5 @@
 # PT115 2026-12-13 封账
+> 最新检查点见 [G5 最终离线封账](G5_FINAL.md)，旧恢复入口停用。
 
 控制仓 develop/pt115-v025-r2，封账前 5d6f163。Worker 独立仓从 26d9ecd 分离，任务 1797043422330728042-roadmap，工作树 runtime/worker/1797043422330728042-roadmap/work。未发布的 V0.3.0 开发副本仍用候选声明 0.2.5.2，数据库 V30。独立仓本地标签 pt115-g5-close-20261213，提交 89bc72a5f5a19f4ee66d5fbfbd93381ef652e901。46 个改动和新增文件已在该副本提交，无远程，不覆盖控制仓。逐步测试及未验项见副本 docs/BACKGROUND_PROGRESS.md。
 
