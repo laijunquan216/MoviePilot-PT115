@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 QUEUE = ROOT / "runtime/worker"
 POLICY = """仅在当前隔离副本处理以下授权任务，先检查已有进度。遵守 AGENTS.md 安全边界。
 调度器负责额度和通知，不执行实验室、通知及调度脚本，不访问凭据、其他目录、网络或 Docker。
-禁止 G2 及后续功能、发布、推送、远程验证、修改基线或服务。只执行本任务，保留可复核的本地修改。
-最终回答首行仅在成功时写 PT115_DONE，否则写 PT115_BLOCKED，随后用中文报告结果。
+仅按明确授权阶段推进，禁止发布、推送、远程验证、修改基线或服务。只执行本任务，保留可复核的本地修改。
+最终回答首行在全部完成时写 PT115_DONE，完成一个有实质进展的小阶段且还有授权工作时写 PT115_NEXT，阻塞时写 PT115_BLOCKED，随后用中文报告结果。
 """
 
 
@@ -96,6 +96,8 @@ def execute(job):
                         return until
         finally:
             stop(proc)
+    if not proc.returncode and result.exists() and result.read_text().splitlines()[:1] == ["PT115_NEXT"]:
+        return -2
     if proc.returncode or not result.exists() or result.read_text().splitlines()[:1] != ["PT115_DONE"]:
         until = quota()
         if until:
@@ -127,7 +129,10 @@ def tick(job, state):
             save(job, status="blocked", reason=type(exc).__name__)
             alert("alert")
             return
-    if until == -1:
+    if until == -2:
+        save(job, status="queued")
+        alert("passed")
+    elif until == -1:
         save(job, status="unknown", retry=int(time.time()) + 300)
         alert("alert")
     elif until:
