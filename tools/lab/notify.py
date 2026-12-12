@@ -118,6 +118,14 @@ def report(job, event):
             "step_limit": "已到阶段轮次上限", "upstream": "模型调用失败",
         }
         reason = state.get("reason")
+        if reason == "scope_mismatch" and state.get("scope_paused") and state["status"] == "paused":
+            head = (job / "checkpoint").read_text()[:8]
+            if not re.fullmatch("[0-9a-f]{8}", head):
+                raise ValueError()
+            return f"scope:{head}", (f"PT115 · G6 暂停 · {head}\nCPA 启用范围与账号 A 不一致，无法按 A 的双窗口安全派发。"
+                                    "请在 CPA 仅保留 A 启用。每 5 分钟复核，主体和额度通过后自动续接。")
+        problems.update(no_progress="未检测到有效代码或测试进展", checkpoint="检查点与工作副本不一致",
+                        scope_mismatch="在途认证范围改变")
         if reason in problems:
             problem = problems[reason] + "。已保留工作副本并锁定，未切换认证。请核对后人工恢复。"
             if type(state.get("retry")) is int:
@@ -154,6 +162,12 @@ def report(job, event):
         lines.append("下一步 · 复核历史模拟报告能否用原始证据重算。")
     else:
         lines.append(f"当前重点 · {GATES[gate]}。")
+    if job.name.endswith("-g6auto"):
+        head = (job / "checkpoint").read_text()[:8]
+        short, week = json.loads((job.parent / "quota.json").read_text())["windows"]
+        if not re.fullmatch("[0-9a-f]{8}", head):
+            raise ValueError()
+        lines.append(f"检查点 {head} · 最近额度 5小时 {100-short[0]:g}% / 7天 {100-week[0]:g}%")
     lines.append("仅限隔离副本，未在 NAS 验收。无需操作。")
     return ("done" if event == "done" else gate), "\n".join(lines)
 
@@ -209,7 +223,7 @@ def main(args):
     if args == ["pair"]:
         return pair()
     event, stage, *extra = args
-    if event in ("working", "start", "pause", "resume") or (event == "passed" and stage != "worker"):
+    if event in ("working", "start") or (event in ("passed", "pause", "resume") and (stage != "worker" or not extra)):
         return
     if not CONFIG.exists():
         print("Telegram 未配对", file=sys.stderr)

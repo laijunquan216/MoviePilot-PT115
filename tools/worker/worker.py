@@ -1,5 +1,6 @@
 """串行处理显式入队的 PT115 任务，保留每个任务的独立工作副本。"""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 import time
 from uuid import uuid4
 
-from limits import pause_until
+from limits import pause_until, metadata
 import channel
 import gateway
 
@@ -36,6 +37,23 @@ def alert(event, job=None):
     except (sp.SubprocessError, OSError):
         with (QUEUE / "undelivered").open("a") as out:
             print(event, file=out)
+
+
+def check_subject(job):
+    pin = job / "subject.sha256"
+    if not job.name.endswith("-g6auto"):
+        return
+    home = Path.home()
+    try:
+        account = metadata(home / ".codex/auth.json", "account_id")
+        if hashlib.sha256(account.encode()).hexdigest() != channel.private(pin):
+            raise channel.Halt("subject")
+        active = [f for f in (home / "pt115-cpa/data/auth").glob("*.json")
+                  if metadata(f, "disabled") is False]
+        if len(active) != 1 or metadata(active[0], "account_id") != account:
+            raise channel.Halt("scope_mismatch")
+    except (OSError, ValueError, sp.SubprocessError):
+        raise channel.Halt("quota_unknown") from None
 
 
 def quota():
@@ -145,6 +163,7 @@ def run_turn(job, work, prompt, route, result, audit):
                         raise TimeoutError()
                     try:
                         channel.pin(job, channel.approved())
+                        check_subject(job)
                         until = quota()
                     except channel.Halt:
                         raise
@@ -177,6 +196,43 @@ def suspend(job, state, exc):
     alert("alert", job)
 
 
+def advance(job, state):
+    step = state.get("step", 0) + 1
+    if not job.name.endswith("-g6auto"):
+        if step >= 16:
+            return suspend(job, dict(state, step=step), channel.Halt("step_limit"))
+        save(job, status="queued", step=step)
+        return alert("passed", job)
+
+    work = job / "work"
+    def git(*args):
+        return sp.check_output(["git", *args], cwd=work, text=True, timeout=30).strip()
+
+    head = (job / "checkpoint").read_text().strip()
+    if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+        raise channel.Halt("checkpoint")
+    channel.pin(job, channel.approved())
+    # 比较内容树，文档追加和来回撤销均不能持续刷新进展。
+    paths = ["plugins.v3/pt115orchestrator", "tests", "docs", ":(exclude)docs/BACKGROUND_PROGRESS.md"]
+    tree = hashlib.sha256(git("ls-tree", "-r", "HEAD", "--", *paths).encode()).hexdigest()
+    recent = state.get("recent", [])
+    stale = state.get("stale", 0) + 1 if tree in recent else 0
+    new = dict(step=step, checkpoint=head, recent=(recent + [tree])[-16:], stale=stale,
+               round_base=state.get("round_base", (job / "base").read_text().strip()))
+    if stale >= 3:
+        return suspend(job, new, channel.Halt("no_progress"))
+    if step % 16 == 0:
+        base = new["round_base"]
+        git("merge-base", "--is-ancestor", base, head)
+        if not git("diff", "--name-only", base, head, "--", *paths):
+            return suspend(job, new, channel.Halt("no_progress"))
+        new["round_base"] = head
+        channel.record(job, dict(event="round_sealed", step=step, base=base, checkpoint=head))
+    # 下一次 tick 必须重新核对主体、额度和路由。
+    save(job, status="queued", **new)
+    alert("passed", job)
+
+
 def tick(job, state):
     if state.get("hold"):
         return
@@ -185,8 +241,22 @@ def tick(job, state):
     if state["status"] == "running":
         return suspend(job, state, channel.Halt("interrupted"))
     try:
+        if job.name.endswith("-g6auto"):
+            channel.pin(job, channel.approved())
+            check_subject(job)
+            head = sp.check_output(["git", "rev-parse", "HEAD"], cwd=job / "work",
+                                   text=True, timeout=15).strip()
+            if head != state.get("checkpoint") or head != (job / "checkpoint").read_text().strip():
+                raise channel.Halt("checkpoint")
         until = quota()
     except channel.Halt as exc:
+        if exc.reason == "scope_mismatch":
+            save(job, **dict(state, status="paused", reason=exc.reason, scope_paused=True,
+                             retry=int(time.time()) + 300))
+            if not state.get("scope_paused"):
+                channel.record(job, dict(event="pause", reason=exc.reason))
+                alert("alert", job)
+            return
         return suspend(job, state, exc)
     except Exception:
         checks = state.get("checks", 0) + 1
@@ -196,9 +266,10 @@ def tick(job, state):
         return
     attempts = state.get("attempts", 0)
     if not until:
-        if state.get("quota_paused"):
+        if state.get("quota_paused") or state.get("scope_paused"):
             alert("resume", job)
-            state = dict(state, quota_paused=False)
+            state = dict(state, quota_paused=False, scope_paused=False)
+            state.pop("reason", None)
         state = dict(state, checks=0)
         attempts += 1
         save(job, **dict(state, status="running", attempts=attempts))
@@ -216,11 +287,10 @@ def tick(job, state):
         except Exception as exc:
             return suspend(job, dict(state, attempts=attempts), exc)
     if until == -2:
-        step = state.get("step", 0) + 1
-        if step >= 16:
-            return suspend(job, dict(state, step=step), channel.Halt("step_limit"))
-        save(job, status="queued", step=step)
-        alert("passed", job)
+        try:
+            advance(job, state)
+        except Exception as exc:
+            suspend(job, dict(state, step=state.get("step", 0) + 1), exc)
     elif until:
         save(job, **dict(state, status="paused", retry=until + 10, checks=0, quota_paused=True))
         if not state.get("quota_paused"):

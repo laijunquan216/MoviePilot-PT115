@@ -25,6 +25,45 @@ class WorkerTests(unittest.TestCase):
         worker.tick(self.job, state)
         return json.loads((self.job / "state.json").read_text())
 
+    def auto_job(self):
+        self.job = self.job / "1-g6auto"
+        self.job.mkdir()
+        (self.job / "checkpoint").write_text("abc")
+        (self.job / "base").write_text("base")
+        self.enterContext(patch.object(worker.channel, "pin"))
+        self.enterContext(patch.object(worker.channel, "approved"))
+        self.subject = self.enterContext(patch.object(worker, "check_subject"))
+        self.git = self.enterContext(patch.object(worker.sp, "check_output", return_value="abc"))
+
+    def test_round_and_stalled_tree(self):
+        self.auto_job()
+        self.git.side_effect = ["abc", "", "tree", "", "tests/test.py"]
+        worker.advance(self.job, dict(step=15))
+        state = json.loads((self.job / "state.json").read_text())
+        self.assertEqual((state["step"], state["round_base"], state["status"]), (16, "abc", "queued"))
+        self.assertIn("round_sealed", (self.job / "channel.jsonl").read_text())
+        self.git.side_effect = ["abc", "", "tree"] * 3
+        for _ in range(3):
+            worker.advance(self.job, state)
+            state = json.loads((self.job / "state.json").read_text())
+        self.assertEqual(state["reason"], "no_progress")
+        self.assertTrue(state["hold"])
+
+    def test_subject_wait_requires_fresh_quota(self):
+        self.auto_job()
+        self.subject.side_effect = [worker.channel.Halt("scope_mismatch"), None, None]
+        state = self.tick(dict(step=16, status="queued", checkpoint="abc"))
+        self.quota.assert_not_called()
+        self.assertEqual(state["retry"], 310)
+        with patch.object(worker.time, "time", return_value=311):
+            self.quota.return_value = 400
+            state = self.tick(state)
+            self.run_task.assert_not_called()
+        with patch.object(worker.time, "time", return_value=411):
+            self.quota.return_value = 0
+            self.assertEqual(self.tick(state)["status"], "done")
+        self.run_task.assert_called_once()
+
     def test_manual_hold_survives_reset(self):
         worker.tick(self.job, {"status": "queued", "hold": "manual-approval", "retry": 0})
         self.quota.assert_not_called()
