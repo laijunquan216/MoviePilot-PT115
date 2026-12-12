@@ -39,3 +39,13 @@ status 只读最近报告。run 会先跑 Python 和打包，再启动或复用�
 在 qaz-1 的 codexdev 交互终端执行一次 `python3 -IB tools/lab/notify.py pair`。使用专用 BotFather 机器人，隐藏输入令牌，在两分钟内向脚本显示的机器人私聊发送随机码。仅绑定成功收到测试消息的私聊。已有配置或机器人启用了 webhook 时拒绝配对。凭据保存在 runtime/telegram.json，权限 0600，不进 Git、容器和演练快照。禁止将令牌粘贴到会话或命令行。
 
 run.sh 在已配对时发送开始、真实网页及演练通过、结束、失败消息。发送失败记入报告，不更改回归退出码。日常操作尽量在项目根直接使用 `bash tools/lab/run.sh`。需要用户介入时，从项目根运行 `python3 -IB tools/lab/notify.py blocked setup`，可将 blocked 换为 approval、decision、access，将 setup 换为实际阶段。只发送固定文案，具体原因在 Codex 会话给出。通知依赖宿主网络权限，若恰好被权限阻断、会话暂停或额度耗尽，无法保证提醒送达。无常驻监听，不接收远程命令。
+
+## G1 及额度续接
+
+2026-12-12 用户批准 G1，未批准 G2。运行 `bash tools/lab/run.sh g1` 在常规回归中加入历史候选矩阵及官方双镜像断网合同。当前基线仍为 r2，未安装 V8。
+
+- 依据 app/sdk/media.py、app/domain/metainfo.py、app/schemas/media.py 验证本地名称、年份、来源和无效身份。首次在未装配系统配置服务的测试宿主触发异常，按 app/application/recognition.py 与 configuration.py 注入空规则配置。HTTP 认证使用宿主路由与测试账号，单项和批量禁用路径保留 409，旧配置通过独立替身验证。宿主合同期间阻断并统计 Python connect 和 DNS，容器禁用外网。
+- tests/test_g1_migration.py 调用候选 store.py 的备份和迁移代码，仅在测试进程追加两张临时合同表与一个索引。以 check_upgrade_matrix.seed 生成非空 V7，核对原 27 张表、快检及外键。覆盖三处语句错误、提交前子进程退出、重复打开、旧代码拒绝高版本、新路径恢复及保留高版本副本。没有冻结正式 V8 DDL，不代表完整业务迁移通过。
+- `bash tools/lab/checkpoint.sh` 仅读取当前线程最近的额度事件。0 表示两窗口有余量，75 表示触线，2 表示未知。五分钟以前的数据不能用于确认恢复。触线和恢复时各尝试一次固定文案通知。标记在 runtime/lab/quota.paused。脚本没有后台调度，等待依赖当前会话，关闭桌面端、断线或平台终止后不能保证自动唤醒。无权以其他账户或绕过审批方式续跑。
+
+G1 本轮报告 runtime/lab/reports/20261212T023627Z.jWauYEd1，complete exit=0。两版各通过宿主合同及 7 个专项用例，8 个旧候选和全新安装通过，真实页面及双夹具共 23 张截图，Telegram 无发送失败记录。统一流程当时 96 项 Python 通过，新增额度边界两例后另跑全量 98 项通过。已完成本轮 G1 验证，下一步等待用户决定，禁止自行进入 G2。

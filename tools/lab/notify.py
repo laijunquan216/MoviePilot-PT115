@@ -11,10 +11,12 @@ import time
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
 CONFIG = Path(__file__).resolve().parents[2] / "runtime/telegram.json"
-STAGES = dict(setup="初始化", python="Python 回归", bundle="候选打包", baseline="隔离基线",
+STAGES = dict(contract="G1 双宿主合同及迁移", matrix="历史版本升级", quota="开发额度",
+              setup="初始化", python="Python 回归", bundle="候选打包", baseline="隔离基线",
               dependencies="测试依赖", live="真实网页", browser="浏览器回归", recovery="恢复演练",
               database="数据库检查", logs="日志检查", complete="全部回归")
-EVENTS = dict(start="回归开始", passed="通过", failed="失败，将检查原因", test="通知通道已连接",
+EVENTS = dict(pause="剩余额度达到暂停线，已保存进度", resume="额度已恢复，继续开发",
+              start="回归开始", passed="通过", failed="失败，将检查原因", test="通知通道已连接",
               approval="需要你在 Codex 中确认操作权限", decision="需要你在 Codex 中确认开发方案",
               access="需要你检查实验室访问权限", blocked="需要你介入，请查看 Codex 会话")
 

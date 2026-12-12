@@ -28,7 +28,9 @@ REFERENCE = Path(os.environ.get("PT115_HOST_REFERENCE", ROOT.parent / "reference
 
 @contextmanager
 def isolated():
+    blocked = []
     def deny_network(*args, **kwargs):
+        blocked.append(True)
         raise AssertionError("宿主合同测试不得连接网络")
 
     with (TemporaryDirectory(prefix="pt115-host-") as directory,
@@ -36,6 +38,7 @@ def isolated():
           patch.object(socket.socket, "connect", deny_network),
           patch.object(socket, "getaddrinfo", deny_network)):
         yield Path(directory)
+        assert not blocked, f"发现 {len(blocked)} 次网络调用"
 
 
 def verify_downloader(qb) -> None:
@@ -358,6 +361,20 @@ def run() -> None:
         from fastapi import Depends, FastAPI
         from httpx import ASGITransport, AsyncClient
 
+        from app.sdk.media import MetaInfo, build_media_key, resolve_media_identity
+        from version import APP_VERSION
+        if os.getenv("PT115_EXPECT_VERSION"):
+            assert APP_VERSION == os.environ["PT115_EXPECT_VERSION"]
+        from app.application.configuration import configure_system_config
+        configure_system_config(SimpleNamespace(get=lambda *_: None))
+        meta = MetaInfo("Fixture.Movie.2024.1080p.mkv")
+        assert str(meta.year) == "2024" and "Fixture" in meta.name
+        assert build_media_key("tmdb", 42) == "tmdb:42"
+        source, media_id = resolve_media_identity(media_source="tmdb", media_id=42)
+        assert build_media_key(source, media_id) == "tmdb:42"
+        assert resolve_media_identity(media_source="tmdb", media_id=0) == (None, None)
+        assert build_media_key(None, 42) == ""
+        print(APP_VERSION, "本地标题、年份及带来源身份合同通过")
         assert all((ChainBase, eventmanager, QueryPageRequest, DownloaderHelper))
         required = {field.name: None for field in fields(ChainRuntimeContext)
                     if field.default is MISSING and field.default_factory is MISSING}
@@ -427,6 +444,10 @@ def run() -> None:
                     for route in ("/status", "/overview", "/cloud/items", "/cloud/scans", "/cloud/native/duplicates", "/cloud/native/diagnostics", "/settings/discovery", "/sources", "/upload-events"):
                         response = await client.get(base + route, headers=header)
                         assert response.status_code == expected, (route, user, response.status_code)
+                    for endpoint, body in (("/cloud/items/1/verify?remote=true", None),
+                                           ("/cloud/verify", {"ids": [1], "remote": True})):
+                        denied = await client.post(base + endpoint, json=body, headers=header)
+                        assert denied.status_code == (409 if user == 1 else expected)
                     queued = await client.post(base + "/cloud/scans", params={"root_id": 1}, headers=header)
                     assert queued.status_code == (409 if user == 1 else expected)
                     for action, payload in (

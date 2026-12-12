@@ -27,7 +27,7 @@ step() {
     echo "$stage started" >>"$run/progress"
     "$@" >"$run/$stage.log" 2>&1
     echo "$stage passed" >>"$run/progress"
-    case "$stage" in live|recovery) notify passed ;; esac
+    case "$stage" in live|recovery|contract) notify passed ;; esac
 }
 git rev-parse HEAD >"$run/commit"
 step python python3 -B -m unittest discover -s tests
@@ -36,6 +36,10 @@ step bundle python3 -B tools/build-v025-candidate.py "$run/package"
 step baseline bash tools/lab/start.sh
 if [[ ! -x $L/ui/node_modules/.bin/vite || ! -d $L/wheels/playwright ]]; then
     step dependencies bash tools/lab/deps.sh
+fi
+if [[ ${1:-} == g1 ]]; then
+    step matrix python3 -B tests/check_upgrade_matrix.py
+    step contract bash tools/lab/g1.sh
 fi
 step live bash tools/lab/live.sh "$run"
 step browser bash tools/lab/ui.sh "$run"
