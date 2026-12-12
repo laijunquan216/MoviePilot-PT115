@@ -9,7 +9,7 @@ CODEX = str(Path.home() / ".local/bin/codex")
 
 
 def windows():
-    with subprocess.Popen([CODEX, "app-server", "--listen", "stdio://"],
+    with subprocess.Popen([CODEX, "-c", 'model_provider="openai"', "app-server", "--listen", "stdio://"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True) as proc:
         def request(method, params, number=None):

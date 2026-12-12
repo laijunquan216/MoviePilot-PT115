@@ -15,7 +15,10 @@ STAGES = dict(close="G5 封账与 CPA 部署", worker="VPS 后台开发", contra
               setup="初始化", python="Python 回归", bundle="候选打包", baseline="隔离基线",
               dependencies="测试依赖", live="真实网页", browser="浏览器回归", recovery="恢复演练",
               database="数据库检查", logs="日志检查", complete="全部回归")
-EVENTS = dict(sealed="G5 电影纠错只读比较已封存，离线 518 项通过。正式开发已暂停。\n"
+EVENTS = dict(g5final="G5 已独立提交 6a1e828，181 个文件恢复比对一致，恢复仓 528 项回归通过。\n"
+                      "后台通道已加锁。真实 CLI 通过本机模拟接口完成工具和文件测试，未接入付费上游。\n"
+                      "需要组织批准独立 API、模型与测试金额。G6 未启动，请勿发送密钥。",
+              sealed="G5 电影纠错只读比较已封存，离线 518 项通过。正式开发已暂停。\n"
                      "CPA 本地管理认证、健康检查、自动恢复和备份通过，尚无上游模型。\n"
                      "需要组织批准 API 项目、测试模型与金额。请在 Codex 查看报告，不要发送密钥。",
               alert="后台任务异常，请检查任务状态", drill="后台异常提醒演练，服务正常", done="后台任务完成，结果已保存", working="后台任务开始", pause="剩余额度达到暂停线，已保存进度", resume="额度已恢复，继续开发",
@@ -89,6 +92,24 @@ def report(job, event):
         }.get(state["status"], "后台服务异常，请检查 VPS 用户服务及任务状态。")
         if state.get("reason") == "TimeoutError":
             problem = "单轮超过 30 分钟，已停止。请检查耗时测试并拆分任务。"
+        problems = {
+            "unapproved": "后台通道未获批准或凭据缺失",
+            "api_pending": "后台 API 尚未验收，禁止自动改用官方订阅",
+            "permissions": "认证配置文件权限不符合要求",
+            "route": "通道、模型或任务绑定不匹配",
+            "subject": "官方认证主体发生变化",
+            "auth": "认证失败", "model": "模型不受支持", "limited": "上游限额",
+            "overload": "上游过载", "stream": "响应流未正常结束",
+            "marker": "任务完成标记缺失", "blocked_task": "开发任务报告阻塞",
+            "quota_unknown": "额度检查失败", "interrupted": "上一轮异常中断，禁止自动重放",
+            "step_limit": "已到阶段轮次上限", "upstream": "模型调用失败",
+        }
+        reason = state.get("reason")
+        if reason in problems:
+            problem = problems[reason] + "。已保留工作副本并锁定，未切换认证。请核对后人工恢复。"
+            if type(state.get("retry")) is int:
+                problem += "最早复核时间 " + time.strftime("%m-%d %H:%M UTC", time.gmtime(state["retry"]))
+            return "alert:" + reason, f"PT115 · {gate or '后台'} 需要关注\n{problem}"
         return "alert:" + state["status"], f"PT115 · {gate or '后台'} 需要关注\n{problem}"
     if not gate:
         if event == "done":

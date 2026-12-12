@@ -47,7 +47,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.tick({"status": "queued"})["status"], "unknown")
         self.run_task.assert_not_called()
         self.run_task.side_effect = RuntimeError()
-        state = self.tick({"status": "running"})
+        state = self.tick({"status": "queued"})
         self.assertEqual(state["status"], "blocked")
         self.tick(state)
         self.run_task.assert_called_once()
@@ -59,3 +59,103 @@ class WorkerTests(unittest.TestCase):
         self.alert.assert_not_called()
         with self.assertRaises(ValueError):
             pause_until([(1, 0), (3, 10)], 5)
+
+    def test_interrupted_never_replay(self):
+        state = self.tick({"status": "running", "step": 3})
+        self.assertEqual((state["reason"], state["step"]), ("interrupted", 3))
+        self.tick(state)
+        self.run_task.assert_not_called()
+        self.quota.assert_not_called()
+
+    def test_pause_backoff(self):
+        for msg, reason in [('401 Unauthorized', 'auth'), ('model_not_found', 'model'),
+                            ('429 rate limit', 'limited'), ('server_is_overloaded', 'overload')]:
+            self.run_task.side_effect = worker.channel.failure(msg + ' retry-after: 364')
+            state = self.tick({"status": "queued", "step": 3})
+            self.assertEqual((state["reason"], state["step"], state["retry"]), (reason, 3, 375))
+            self.assertEqual(state["hold"], "manual-approval")
+            self.tick(state)
+            self.alert.assert_called_with("alert", self.job)
+        self.assertEqual(self.run_task.call_count, 4)
+
+    def test_route_required(self):
+        self.quota.side_effect = worker.channel.Halt("api_pending")
+        state = self.tick({"status": "queued"})
+        self.assertEqual(state["reason"], "api_pending")
+        self.run_task.assert_not_called()
+
+
+class ChannelTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.result = self.path / "result"
+        self.result.write_text("PT115_DONE")
+
+    def test_unapproved_or_api_no_official_probe(self):
+        with patch.object(worker.channel, "BASE", self.path), patch.object(worker.sp, "check_output") as probe:
+            with self.assertRaisesRegex(worker.channel.Halt, "unapproved"):
+                worker.quota()
+            config = self.path / "approved.json"
+            config.write_text('{"provider":"pt115_api","model":"test","subject":"fixture"}')
+            config.chmod(0o600)
+            with self.assertRaisesRegex(worker.channel.Halt, "api_pending"):
+                worker.quota()
+            probe.assert_not_called()
+
+    def test_missing_end_or_failure_after_success(self):
+        for events, reason in [([], "stream"), (['{"type":"response.failed"}'], "stream"),
+                               (['{"type":"turn.completed","usage":{}}',
+                                 '{"type":"error","message":"502 overloaded"}'], "overload")]:
+            with self.assertRaisesRegex(worker.channel.Halt, reason):
+                worker.channel.outcome(events, "", self.result, 0, {})
+
+    def test_reject_credential_or_route_change(self):
+        channel = worker.channel
+        route = channel.Route("openai", "test", "user")
+        fp = self.path / "route.sha256"
+        fp.write_text(route.stamp())
+        fp.chmod(0o600)
+        channel.pin(self.path, route)
+        with self.assertRaisesRegex(channel.Halt, "route"):
+            channel.pin(self.path, channel.Route("openai", "test", "other"))
+        fp.chmod(0o644)
+        with self.assertRaisesRegex(channel.Halt, "permissions"):
+            channel.pin(self.path, route)
+        with patch.dict("os.environ", {"CPA_API_KEY":"fixture","OPENAI_API_KEY":"fixture"}):
+            self.assertFalse({"OPENAI_API_KEY", "CPA_API_KEY"} & channel.environment(self.path).keys())
+
+    def test_cli_errors_and_marker(self):
+        for text, reason in [("Missing environment variable: CPA_API_KEY", "auth"),
+                             ("model is not supported", "model")]:
+            with self.assertRaisesRegex(worker.channel.Halt, reason):
+                worker.channel.outcome([], text, self.result, 1, {})
+        self.result.write_text("")
+        with self.assertRaisesRegex(worker.channel.Halt, "marker"):
+            worker.channel.outcome(['{"type":"turn.completed","usage":{}}'], "", self.result, 0, {})
+
+    def test_approved_official_subject_and_job_pin(self):
+        import hashlib
+        channel = worker.channel
+        subject = hashlib.sha256(b"example").hexdigest()
+        config = self.path / "approved.json"
+        config.write_text(json.dumps(dict(provider="openai", model="test", subject=subject)))
+        config.chmod(0o600)
+        auth = self.path / ".codex/auth.json"
+        auth.parent.mkdir()
+        auth.write_text('{"auth_mode":"chatgpt","tokens":{"account_id":"example"}}')
+        auth.chmod(0o600)
+        with patch.object(channel, "BASE", self.path), patch.object(Path, "home", return_value=self.path):
+            route = channel.approved()
+            self.assertIn('model_provider="openai"', channel.command(route, self.result))
+            with self.assertRaisesRegex(channel.Halt, "route"):
+                channel.pin(self.path, route)
+            auth.write_text('{"auth_mode":"chatgpt","tokens":{"account_id":"another"}}')
+            with self.assertRaisesRegex(channel.Halt, "subject"):
+                channel.approved()
+
+    def test_accounting_excludes_model_messages(self):
+        audit = {}
+        events = ['{"type":"item.completed","text":"private"}',
+                  '{"type":"turn.completed","usage":{"input_tokens":17,"other":"private"}}']
+        self.assertEqual(worker.channel.outcome(events, "", self.result, 0, audit), 0)
+        self.assertEqual(audit, dict(exit=0, usage=dict(input_tokens=17)))

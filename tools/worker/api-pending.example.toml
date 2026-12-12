@@ -1,0 +1,10 @@
+# 仅为待验收配置样例。禁止加载到全局配置或以个人凭据代替专用上游。
+model_provider = "pt115_api"
+[model_providers.pt115_api]
+name = "PT115 isolated API"
+base_url = "http://127.0.0.1:18318/v1"
+env_key = "PT115_WORKER_CLIENT_KEY"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0

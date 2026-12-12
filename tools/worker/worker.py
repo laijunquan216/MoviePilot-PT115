@@ -9,7 +9,8 @@ import sys
 import time
 from uuid import uuid4
 
-from limits import CODEX, pause_until
+from limits import pause_until
+import channel
 
 ROOT = Path(__file__).resolve().parents[2]
 QUEUE = ROOT / "runtime/worker"
@@ -22,7 +23,7 @@ POLICY = """仅在当前隔离副本处理以下授权任务，先检查已有�
 
 def save(job, **state):
     tmp = job / "state.tmp"
-    tmp.write_text(json.dumps(dict(updated=int(time.time()), **state)))
+    tmp.write_text(json.dumps(dict(state, updated=int(time.time()))))
     tmp.replace(job / "state.json")
 
 
@@ -37,8 +38,12 @@ def alert(event, job=None):
 
 
 def quota():
+    # API 未验收时绝不查询桌面账号作为替代。
+    route = channel.approved()
+    if route.provider != "openai":
+        raise channel.Halt("api_pending")
     raw = sp.check_output([sys.executable, "-B", "tools/worker/limits.py", "--json"],
-                          cwd=ROOT, timeout=30, stderr=sp.DEVNULL)
+                          cwd=ROOT, timeout=30, stderr=sp.DEVNULL, env=channel.environment(Path.home()))
     return pause_until(json.loads(raw), time.time())
 
 
@@ -65,6 +70,11 @@ def stop(proc):
 
 
 def execute(job):
+    route = channel.approved()
+    channel.pin(job, route)
+    state = json.loads((job / "state.json").read_text())
+    if state.get("hold") or state["status"] != "running":
+        raise channel.Halt("unapproved")
     work = job / "work"
     if not work.exists():
         temp = job / ("clone-" + uuid4().hex[:6])
@@ -75,10 +85,22 @@ def execute(job):
         temp.rename(work)
     result = job / f"result-{time.time_ns()}.txt"
     prompt = POLICY + (job / "task").read_text()
-    with (job / "private.log").open("ab") as log:
-        proc = sp.Popen([CODEX, "exec", "--sandbox", "workspace-write", "--ephemeral",
-                         "-o", str(result), "-"], cwd=work, start_new_session=True,
-                        stdin=sp.PIPE, stdout=log, stderr=log)
+    attempt = result.stem
+    audit = dict(attempt=attempt, provider=route.provider, model=route.model, route=route.stamp())
+    channel.record(job, dict(audit, event="start"))
+    try:
+        answer = run_turn(job, work, prompt, route, result, audit)
+    except Exception as exc:
+        channel.record(job, dict(audit, event="stop", reason=getattr(exc, "reason", type(exc).__name__)))
+        raise
+    channel.record(job, dict(audit, event="done" if answer == 0 else "next"))
+    return answer
+
+
+def run_turn(job, work, prompt, route, result, audit):
+    with result.with_suffix(".jsonl").open("xb+") as log, result.with_suffix(".err").open("xb+") as err:
+        proc = sp.Popen(channel.command(route, result), cwd=work, start_new_session=True,
+                        stdin=sp.PIPE, stdout=log, stderr=err, env=channel.environment(Path.home()))
         try:
             proc.stdin.write(prompt.encode())
             proc.stdin.close()
@@ -90,21 +112,33 @@ def execute(job):
                     if time.monotonic() >= deadline:
                         raise TimeoutError()
                     try:
+                        channel.pin(job, channel.approved())
                         until = quota()
+                    except channel.Halt:
+                        raise
                     except Exception:
-                        return -1
+                        raise channel.Halt("quota_unknown") from None
                     if until:
-                        return until
+                        raise channel.Halt("limited", max(0, until - int(time.time())))
         finally:
             stop(proc)
-    if not proc.returncode and result.exists() and result.read_text().splitlines()[:1] == ["PT115_NEXT"]:
-        return -2
-    if proc.returncode or not result.exists() or result.read_text().splitlines()[:1] != ["PT115_DONE"]:
-        until = quota()
-        if until:
-            return until
-        raise RuntimeError("incomplete")
-    return 0
+        if channel.approved() != route:
+            raise channel.Halt("route")
+        channel.pin(job, route)
+        log.seek(0)
+        err.seek(max(0, err.tell() - 8192))
+        return channel.outcome(log, err.read().decode(errors="replace"), result, proc.returncode, audit)
+
+
+def suspend(job, state, exc):
+    reason = getattr(exc, "reason", type(exc).__name__)
+    delay = getattr(exc, "delay", 0)
+    checkpoint = dict(state, status="blocked", hold="manual-approval", reason=reason)
+    if delay:
+        checkpoint["retry"] = max(state.get("retry", 0), int(time.time()) + delay + 1)
+    save(job, **checkpoint)
+    channel.record(job, dict(event="hold", reason=reason, retry=checkpoint.get("retry")))
+    alert("alert", job)
 
 
 def tick(job, state):
@@ -112,35 +146,40 @@ def tick(job, state):
         return
     if state["status"] in ("done", "blocked") or state.get("retry", 0) > time.time():
         return
+    if state["status"] == "running":
+        return suspend(job, state, channel.Halt("interrupted"))
     try:
         until = quota()
+    except channel.Halt as exc:
+        return suspend(job, state, exc)
     except Exception:
+        checks = state.get("checks", 0) + 1
+        if checks >= 3:
+            return suspend(job, state, channel.Halt("quota_unknown"))
+        save(job, **dict(state, status="unknown", checks=checks, retry=int(time.time()) + 300))
         if state["status"] != "unknown":
             alert("alert", job)
-        save(job, status="unknown", retry=int(time.time()) + 300)
         return
     attempts = state.get("attempts", 0)
     if not until:
         attempts += 1
-        save(job, status="running", attempts=attempts)
+        save(job, **dict(state, status="running", attempts=attempts))
         try:
             if attempts > 5:
                 raise RuntimeError("repeated interruptions")
             until = execute(job)
         except Exception as exc:
-            save(job, status="blocked", reason=type(exc).__name__)
-            alert("alert", job)
-            return
+            return suspend(job, dict(state, attempts=attempts), exc)
     if until == -2:
-        save(job, status="queued")
+        step = state.get("step", 0) + 1
+        if step >= 16:
+            return suspend(job, dict(state, step=step), channel.Halt("step_limit"))
+        save(job, status="queued", step=step)
         alert("passed", job)
-    elif until == -1:
-        save(job, status="unknown", retry=int(time.time()) + 300)
-        alert("alert", job)
     elif until:
-        save(job, status="paused", retry=until + 10, attempts=state.get("attempts", 0))
+        save(job, **dict(state, status="paused", retry=until + 10))
     else:
-        save(job, status="done")
+        save(job, status="done", step=state.get("step", 0) + 1)
         alert("done", job)
 
 

@@ -1,4 +1,5 @@
 """只用模拟 Telegram 消息，不接触实验室密钥。"""
+import json
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import tempfile
@@ -78,3 +79,13 @@ class MilestoneTests(unittest.TestCase):
             notify.deliver_worker(self.job, "alert", {})
         self.assertEqual(self.send.call_count, 2)
         self.assertIn("30 分钟", self.send.call_args.kwargs["text"])
+
+    def test_channel_alarm_is_redacted_and_deduplicated(self):
+        for reason in ("auth", "overload", "overload", "route"):
+            (self.job / "state.json").write_text(json.dumps(dict(status="blocked", reason=reason,
+                                                                 retry=1797101048, raw="私有数据")))
+            notify.deliver_worker(self.job, "alert", {})
+        self.assertEqual(self.send.call_count, 3)
+        for sent in self.send.call_args_list:
+            self.assertIn("已保留工作副本", sent.kwargs["text"])
+            self.assertNotIn("私有数据", sent.kwargs["text"])

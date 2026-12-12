@@ -5,6 +5,7 @@ Description=PT115 isolated development queue
 Type=simple
 WorkingDirectory=%h/mp-dev/pt115-workspace/MoviePilot-PT115
 ExecStart=/usr/bin/python3 -B tools/worker/worker.py serve
+UnsetEnvironment=CPA_API_KEY OPENAI_API_KEY OPENAI_BASE_URL CODEX_HOME PT115_WORKER_CLIENT_KEY
 Restart=on-failure
 RestartSec=45
 KillMode=control-group

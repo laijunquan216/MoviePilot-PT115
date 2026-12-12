@@ -1,5 +1,7 @@
 # PT115 封账与 CPA 部署验收记录
 
+> 这是初次部署记录。最新通道限制见 [后台通道验收](WORKER_CHANNEL.md)，G5 检查点见 [最终封账](G5_FINAL.md)。
+
 2026-12-13，上海时间，qaz-1。当前通过范围为离线封账、独立网关部署及认证方案评估。**组织 API 授权尚缺，未通过端到端验收。正式 Worker 保持停止，未经用户再次确认不得恢复。**
 
 ## 1–2 开发状态
@@ -93,29 +95,4 @@ CPA 技术上提供 [Codex OAuth](https://help.router-for.me/configuration/provi
 
 测试顺序为官方最小请求、同输入经独立 CPA 比对、合成代码任务、模拟断点和恢复、人工审核报告。任何关键项失败均继续停止。尚无上游调用、API 账单或 Provider 切换需要回滚。可单独停 CPA，原 ChatGPT 认证保留。后续切换前另行备份新旧配置和队列；失败只回到暂停检查点，等待批准。
 
-### 原模式恢复命令，仅供用户明确批准后使用，本轮未执行
-
-仅适用于仍为本次封存 HEAD 和队列状态、决定恢复原 ChatGPT 模式的情况。先确认剩余权限、额度及历史任务。命令不会切换到 API。如要恢复新 API，须在通过独立验收后另外签发操作步骤。
-
-```bash
-set -eu
-cd ~/mp-dev/pt115-workspace/MoviePilot-PT115
-job=runtime/worker/1797043422330728042-roadmap
-test "$(git -C "$job/work" rev-parse HEAD)" = 89bc72a5f5a19f4ee66d5fbfbd93381ef652e901
-test -z "$(git -C "$job/work" status --porcelain)"
-if systemctl --user is-active --quiet pt115-worker; then exit 1; fi
-python3 -B - "$job" <<'PY'
-import json, os, sys
-from pathlib import Path
-p=Path(sys.argv[1])/"state.json"
-v=json.loads(p.read_bytes())
-if v.get("hold")!="manual-approval" or v["status"]!="queued" or v["updated"]!=1797093466:
-    raise SystemExit("队列已变化，停止")
-del v["hold"],v["retry"]
-os.umask(0o077)
-tmp=p.with_suffix(".resume")
-tmp.write_text(json.dumps(v))
-tmp.replace(p)
-PY
-systemctl --user enable --now "$PWD/tools/worker/pt115-worker.service"
-```
+旧版恢复命令已停用。严禁解除旧 roadmap 的人工锁或重跑 G5。
