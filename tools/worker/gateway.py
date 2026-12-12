@@ -70,6 +70,7 @@ def observe(start, audit):
         match = re.search(r'\] \[([a-f0-9]{8})\]', x)
         if match:
             ids.add(match[1])
+    audit["window_ids"] = sorted(ids)[:64]
     if len(posts) == len(ids) == 1:
         audit["window_id"] = next(iter(ids))
     errors = [x for x in rows if "upstream execution failed" in x and x[23:31] in ids]
@@ -99,6 +100,9 @@ def outcome(start, log, errors, result, code, audit):
                     not any(json.loads(line).get("type") in ("item.started", "turn.completed")
                             for line in log) and (not result.exists() or not result.stat().st_size)):
                 raise Retryable(issue.reason, max(issue.delay, exc.delay) or 360) from None
+        if issue and issue.delay > exc.delay:
+            # 工具已执行的轮次不自动重放，但必须在检查点保留最长可见退避。
+            raise channel.Halt(exc.reason, issue.delay) from None
         raise
     if not audit.get("window_posts"):
         raise channel.Halt("audit_gap")

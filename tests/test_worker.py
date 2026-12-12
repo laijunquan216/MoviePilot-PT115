@@ -224,6 +224,7 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaises(worker.channel.Halt) as halted:
             self.gateway.outcome(self.pos,io.BytesIO(b'{"type":"item.started"}\n'+line),'',self.path,1,{})
         self.assertNotIsInstance(halted.exception,self.gateway.Retryable)
+        self.assertEqual(halted.exception.delay,327)
 
     def test_gateway_usage(self):
         import io
