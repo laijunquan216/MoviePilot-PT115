@@ -1,0 +1,45 @@
+name: Publish PT115 V0.2.5 candidate r2
+on:
+  push:
+    branches: [release-assets/pt115-v025-candidate-r2]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'laijunquan216/MoviePilot-PT115'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: laijunquan216/MoviePilot-PT115
+      RELEASE_TAG: v0.2.5-candidate-r2
+      CANDIDATE: b3fc699f5f52adc1ab4a58cca0bf283c6d79e608
+    steps:
+      - name: Verify the approved assets and publish the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q payload
+          git -C payload fetch --quiet --depth=1 "https://github.com/${GH_REPO}.git" "$GITHUB_SHA"
+          git -C payload checkout --quiet --detach FETCH_HEAD
+          cd payload/v025-release-attachments
+          printf '%s  %s\n' e4012c9fc59c3657dd690932127c69134e2a70b82613c0f3aa5335203934c588 SHA256SUMS |
+            sha256sum --strict -c -
+          sha256sum --strict -c SHA256SUMS
+          test "$(git ls-remote "https://github.com/${GH_REPO}.git" refs/heads/main | cut -f1)" = f9cf96658a77ad9af0bb66e21881536bf2a74995
+          test "$(git ls-remote "https://github.com/${GH_REPO}.git" "refs/tags/${RELEASE_TAG}^{}" | cut -f1)" = "$CANDIDATE"
+          test "$(git ls-remote "https://github.com/${GH_REPO}.git" refs/heads/release/v025-r2-public | cut -f1)" = "$CANDIDATE"
+          cat > /tmp/pt115-v025-note.md <<'NOTES'
+          PT115 V0.2.5 候选修订 r2，独立公开快照 b3fc699，运行文件取自 a27d9b1，内部版本 0.2.5.2，沿用 V7。仅供验收。
+          因助手跳转可能产生副本操作，已停用远程字节校验。旧候选请保持该通道关闭。
+          本阶段仅运行校验过的 pt115-unassigned.sh 做本机只读聚合，无需管理员令牌。不要执行升级或重启。
+          pt115-nas-v025.py 仅适用于指定原 0.2.5 持久候选仓基线。真实换版和重启均待验收。
+          NOTES
+          gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease --latest=false --title "PT115 V0.2.5 候选修订 r2" --notes-file /tmp/pt115-v025-note.md
+          gh release upload "$RELEASE_TAG" MoviePilot-PT115-v0.2.5-candidate-r2.zip pt115-nas-v025.py pt115-unassigned.sh SHA256SUMS
+          gh release view "$RELEASE_TAG" --json isDraft,assets |
+            jq -e '.isDraft and ([.assets[].name]|sort)==(["MoviePilot-PT115-v0.2.5-candidate-r2.zip","pt115-nas-v025.py","pt115-unassigned.sh","SHA256SUMS"]|sort)'
+          gh api "repos/$GH_REPO/releases/$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)" --jq '.assets[] | [.name,.digest] | @tsv' > /tmp/digests
+          for f in *; do
+            grep -Fxq "$(printf '%s\tsha256:%s' "$f" "$(sha256sum "$f" | cut -d' ' -f1)")" /tmp/digests
+          done
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
