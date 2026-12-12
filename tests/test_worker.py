@@ -159,3 +159,77 @@ class ChannelTests(unittest.TestCase):
                   '{"type":"turn.completed","usage":{"input_tokens":17,"other":"private"}}']
         self.assertEqual(worker.channel.outcome(events, "", self.result, 0, audit), 0)
         self.assertEqual(audit, dict(exit=0, usage=dict(input_tokens=17)))
+
+
+class GatewayTests(unittest.TestCase):
+    def setUp(self):
+        self.gateway = worker.gateway
+        self.job = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(self.gateway, 'CPA', self.job))
+        (self.job/'secrets').mkdir()
+        self.key = self.job/'secrets/client'
+        self.key.write_text('fixture-key-only-for-tests')
+        self.key.chmod(0o600)
+        self.route, _ = self.gateway.route_and_key()
+        (self.job/'logs').mkdir()
+        self.log = self.job/'logs/main.log'
+        self.log.touch()
+        self.pos = self.gateway.position()
+        self.path = self.job/'result'
+        self.alert = self.enterContext(patch.object(worker, "alert"))
+
+    def test_gateway_only(self):
+        with patch.object(worker.channel, 'BASE', self.job), patch.object(worker.sp, 'check_output') as probe:
+            config = self.job/'approved.json'
+            config.write_text(json.dumps(vars(self.route)))
+            config.chmod(0o600)
+            self.assertEqual(worker.quota(), 0)
+            probe.assert_not_called()
+            args, env = self.gateway.setup(self.job, self.route, self.path)
+            self.assertIn('model_provider="cpa"', args)
+            self.assertIn('model_providers.cpa.base_url="http://127.0.0.1:8317/v1"', args)
+            self.assertIn("model_providers.cpa.request_max_retries=0", args)
+            self.assertIn("model_providers.cpa.stream_max_retries=0", args)
+            self.assertNotIn(self.key.read_text(), str(args))
+            self.assertNotIn('OPENAI_API_KEY', env)
+            self.assertFalse((Path(env['CODEX_HOME'])/'auth.json').exists())
+            self.key.write_text('another-fixture-key-for-tests')
+            with self.assertRaisesRegex(worker.channel.Halt,'route'):
+                worker.quota()
+            probe.assert_not_called()
+
+    def test_cooldown_bound_and_resume(self):
+        state = dict(status='queued', step=5)
+        with patch.object(worker, 'quota', return_value=0), patch.object(worker, 'execute') as run:
+            run.side_effect = self.gateway.Retryable('overload', 327)
+            for i in range(3):
+                now = 1000+i*330
+                with patch.object(worker.time,'time',return_value=now):
+                    worker.tick(self.job,state)
+                    state = json.loads((self.job/'state.json').read_text())
+                    self.assertEqual(state['step'],5)
+                    worker.tick(self.job,state)
+                    self.assertEqual(run.call_count,i+1)
+            self.assertEqual(state['hold'],'manual-approval')
+            self.alert.assert_called_once()
+
+    def test_200_with_upstream_error_never_replay_tool(self):
+        import io
+        self.log.write_text('[2026-12-13 03:39:51] [061df4e5] [warn ] 502 | upstream execution failed: server_is_overloaded "retry-after":"327"\n'
+                            '[2026-12-13 03:39:51] [061df4e5] [info ] 200 | POST "/v1/responses"\n')
+        line=b'{"type":"turn.failed","error":{"message":"at capacity"}}\n'
+        with self.assertRaises(self.gateway.Retryable) as retried:
+            self.gateway.outcome(self.pos,io.BytesIO(line),'',self.path,1,{})
+        self.assertEqual(retried.exception.delay,327)
+        with self.assertRaises(worker.channel.Halt) as halted:
+            self.gateway.outcome(self.pos,io.BytesIO(b'{"type":"item.started"}\n'+line),'',self.path,1,{})
+        self.assertNotIsInstance(halted.exception,self.gateway.Retryable)
+
+    def test_gateway_usage(self):
+        import io
+        self.log.write_text('[2026-12-13 03:50:43] [5f35bb52] [info ] 200 | POST "/v1/responses"\n')
+        self.path.write_text("PT115_DONE")
+        audit = {}
+        self.assertEqual(self.gateway.outcome(self.pos,io.BytesIO(b'{"type":"turn.completed","usage":{"input_tokens":8}}\n'),
+                                              '',self.path,0,audit),0)
+        self.assertEqual(audit['window_id'],'5f35bb52')

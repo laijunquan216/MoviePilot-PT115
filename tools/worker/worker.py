@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from limits import pause_until
 import channel
+import gateway
 
 ROOT = Path(__file__).resolve().parents[2]
 QUEUE = ROOT / "runtime/worker"
@@ -38,8 +39,10 @@ def alert(event, job=None):
 
 
 def quota():
-    # API 未验收时绝不查询桌面账号作为替代。
+    # CPA 固定通道绝不查询桌面账号作为替代。
     route = channel.approved()
+    if route.provider == "cpa":
+        return 0  # 网关不读取桌面账号额度，退避时间由任务状态控制。
     if route.provider != "openai":
         raise channel.Halt("api_pending")
     raw = sp.check_output([sys.executable, "-B", "tools/worker/limits.py", "--json"],
@@ -85,6 +88,8 @@ def execute(job):
         temp.rename(work)
     result = job / f"result-{time.time_ns()}.txt"
     prompt = POLICY + (job / "task").read_text()
+    if state.get("step") and route.provider == "cpa":
+        prompt += "\n先检查副本及已有检查点，禁止重复已通过步骤。"
     attempt = result.stem
     audit = dict(attempt=attempt, provider=route.provider, model=route.model, route=route.stamp())
     channel.record(job, dict(audit, event="start"))
@@ -99,8 +104,16 @@ def execute(job):
 
 def run_turn(job, work, prompt, route, result, audit):
     with result.with_suffix(".jsonl").open("xb+") as log, result.with_suffix(".err").open("xb+") as err:
-        proc = sp.Popen(channel.command(route, result), cwd=work, start_new_session=True,
-                        stdin=sp.PIPE, stdout=log, stderr=err, env=channel.environment(Path.home()))
+        options = {}
+        if route.provider == "cpa":
+            args, env = gateway.setup(job, route, result)
+            options["preexec_fn"] = gateway.restrict_client
+            audit["endpoint"] = gateway.ENDPOINT
+            start = gateway.position()
+        else:
+            args, env = channel.command(route, result), channel.environment(Path.home())
+        proc = sp.Popen(args, cwd=work, start_new_session=True,
+                        stdin=sp.PIPE, stdout=log, stderr=err, env=env, **options)
         try:
             proc.stdin.write(prompt.encode())
             proc.stdin.close()
@@ -127,7 +140,10 @@ def run_turn(job, work, prompt, route, result, audit):
         channel.pin(job, route)
         log.seek(0)
         err.seek(max(0, err.tell() - 8192))
-        return channel.outcome(log, err.read().decode(errors="replace"), result, proc.returncode, audit)
+        errors = err.read().decode(errors="replace")
+        if route.provider == "cpa":
+            return gateway.outcome(start, log, errors, result, proc.returncode, audit)
+        return channel.outcome(log, errors, result, proc.returncode, audit)
 
 
 def suspend(job, state, exc):
@@ -168,6 +184,13 @@ def tick(job, state):
             if attempts > 5:
                 raise RuntimeError("repeated interruptions")
             until = execute(job)
+        except gateway.Retryable as exc:
+            if attempts >= 3:
+                return suspend(job, dict(state, attempts=attempts), exc)
+            retry = int(time.time()) + max(60, exc.delay) + 3
+            save(job, **dict(state, status="cooldown", reason=exc.reason, retry=retry, attempts=attempts))
+            channel.record(job, dict(event="cooldown", reason=exc.reason, retry=retry))
+            return
         except Exception as exc:
             return suspend(job, dict(state, attempts=attempts), exc)
     if until == -2:

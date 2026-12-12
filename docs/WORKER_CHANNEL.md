@@ -43,3 +43,11 @@ restore=$(mktemp -d)
 vault="$HOME/.config/pt115-cpa-backup"
 gpg --homedir "$vault" --batch --no-options --pinentry-mode loopback --passphrase-file "$vault/passphrase" --no-symkey-cache --decrypt "$archive" | tar -xzf - -C "$restore"
 ```
+
+## 2026-12-13 最新授权：固定 CPA 8317
+
+仅批准本地 cpa、http://127.0.0.1:8317/v1、gpt-6.3-astra。历史 API Project、18318 和原官方启动器均不用于 G6。后台配置绑定 CPA 入口和受限客户端密钥指纹，不能据此推断网关背后的账号。授权记录只写指纹，不保存密钥副本。每个新任务需独立 route.sha256，凭据变更会暂停；禁止解除旧队列的人工锁。Landlock 子进程仅准 TCP 8317，隔离 HOME、关闭 CLI 两类自动重试、禁用 WebSocket 以便审计 POST。无法由此证明网关内部没有重试。额度以实际限流和退避为准，没有跨账号使用量数据，不读桌面账号作为替代。
+
+明确拒绝且尚未执行工具、没有结果、时间窗只观察到一个 POST 时，按上游退避加 3 秒再试，缺时间则等 360 秒加 3 秒，单步最多三次。结果不明、工具已启动、流中断或认证错误保留现场告警。多请求并发窗口日志不可作账号归属证明。不要在失败后直接重放工作树。
+
+G6 检查点见 runtime/g6-cpa/work 的 3f9f54f 和 runtime/g6-cpa/g6.bundle。真实 exec 指标提取试点的请求、退避、用量、TG 回执时间见 runtime/g6-cpa/channel.jsonl。首轮和第二轮 502，第三轮 turn.completed。原 Lab 控制 socket 离线，所有测试只使用独立副本。不可回退到控制仓 HEAD 当作插件开发基线。

@@ -97,6 +97,7 @@ def report(job, event):
             "api_pending": "后台 API 尚未验收，禁止自动改用官方订阅",
             "permissions": "认证配置文件权限不符合要求",
             "route": "通道、模型或任务绑定不匹配",
+            "audit_gap": "网关日志与任务结果无法可靠核对",
             "subject": "官方认证主体发生变化",
             "auth": "认证失败", "model": "模型不受支持", "limited": "上游限额",
             "overload": "上游过载", "stream": "响应流未正常结束",

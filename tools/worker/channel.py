@@ -1,4 +1,4 @@
-"""后台专用通道。当前只开放本地替身验收，生产 API 无默认凭据或通道。"""
+"""后台专用通道。仅按独立审批选择通道，无隐式回退。"""
 from dataclasses import dataclass
 import hashlib
 import json
@@ -62,9 +62,14 @@ class Route:
 
 
 def approved():
-    # 只有单独人工批准的官方回滚通道可用。API 仍待上游验收。
+    # 官方回滚必须另外批准，当前网关绑定入口和本地客户端密钥。
     try:
         route = Route(**json.loads(private(BASE / "approved.json")))
+        if route.provider == "cpa":
+            import gateway
+            if gateway.route_and_key()[0] != route:
+                raise Halt("route")
+            return route
         if route.provider == PROVIDER:
             raise Halt("api_pending")
         if route.provider != "openai" or not re.fullmatch(r'[a-z0-9.-]{1,80}', route.model):
