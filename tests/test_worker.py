@@ -25,6 +25,12 @@ class WorkerTests(unittest.TestCase):
         worker.tick(self.job, state)
         return json.loads((self.job / "state.json").read_text())
 
+    def test_manual_hold_survives_reset(self):
+        worker.tick(self.job, {"status": "queued", "hold": "manual-approval", "retry": 0})
+        self.quota.assert_not_called()
+        self.run_task.assert_not_called()
+        self.alert.assert_not_called()
+
     def test_suspend_recheck_and_resume(self):
         self.quota.return_value = pause_until([(98, 21), (99, 50)], 10)
         state = self.tick({"status": "queued"})

@@ -108,6 +108,8 @@ def execute(job):
 
 
 def tick(job, state):
+    if state.get("hold"):
+        return
     if state["status"] in ("done", "blocked") or state.get("retry", 0) > time.time():
         return
     try:
