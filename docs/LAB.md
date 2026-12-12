@@ -1,0 +1,35 @@
+# qaz-1 隔离开发环境与续接记录
+
+2026-12-12 上海时间。分支 develop/pt115-v025-r2，接管点 429e64b，候选 0.2.5.2，V7。V0.3.0 停留在 G0，业务进度沿用约 28%。本文件只授权范围内的实验室流程，正式环境继续冻结。
+
+## 续接入口
+
+在 MoviePilot-PT115 根目录执行。先读 AGENTS.md、本文、DEVELOPMENT.md 和本轮涉及的验收文档。参考目录为文件快照，不具备独立 Git HEAD 证据。
+
+```bash
+bash tools/lab/status.sh
+bash tools/lab/run.sh
+# 需要重演升级及回退时改用
+bash tools/lab/run.sh drill
+```
+
+status 只读最近报告。run 会先跑 Python 和打包，再启动或复用专属引擎、检查基线、运行真实网页和两套浏览器夹具、复查数据库并分类日志。首次准备依赖需要网络和正常的用户命名空间，Codex 受限沙箱内需授权以 codexdev 在沙箱外执行。不要 sudo。引擎未注册为系统服务，重启后按需启动。无额外定时任务。
+
+每次回归单独写 runtime/lab/reports，latest 记录路径。commit 记录当时 HEAD，progress 逐阶段追加，只有 complete exit=0 表示整个流程通过。额度耗尽后，下一次会话先运行 status，检查工作树、未完成阶段及对应日志。如果任务仍持锁则等原任务结束，非正常中断先检查容器，保留失败目录，再运行 run 重新验证。脚本没有额度查询或自行唤醒 Codex 的能力。缺少明确的新授权时不推进 G0。
+
+## 隔离与接口
+
+- 固定 qaz-1、codexdev 和项目路径。runtime/lab 为私有目录，含测试密码、配置、引擎、备份、截图及日志，禁止提交或原样分享。专属 socket 为 /run/user/1002/pt115/docker.sock。只在项目根通过 source tools/lab/env.sh 使用。只针对 pt115-mp 及本轮 pt115-drill 容器操作。
+- Rootless Docker 29.10.2，禁用默认网桥。仅拉镜像和安装 npm、pip 依赖需要外网。依赖准备容器使用 Rootless 引擎的网络，未挂载测试配置。宿主与构建、夹具使用 none，真实浏览器只共享 pt115-mp 的断网命名空间。无端口发布。官方镜像绕过入口更新器，按 docker/backend.sh 启动 app/main.py。静态文件取镜像 /public，浏览器拦截本地资源，真实 API 经容器回环 3001 访问。未验证 Nginx、TLS 或公网代理。
+- 对照 MoviePilot app/api/endpoints/login.py 的 initialization、access-token 和 app/schemas/initialization.py 生成测试用户。app/runtime/config.py 的 PLUGIN_LOCAL_REPO_PATHS 配合 app/api/endpoints/plugin.py 的 install、GET/PUT 配置。仅 lab-only 虚构下载器历史，关闭 qB、助手、云扫描及远程校验。插件 __init__.py 的 status 检查 disabled_unverified_redirect，store.py 对应 pt115.sqlite3。前端路由来自 MoviePilot-Frontend/src/router/index.ts 与 pages/plugin/app.vue。
+- 首次安装只允许基线清单，更新工作树不会自动覆盖实验室。drill 短暂停止基线，复制 state 与 repo 并逐文件校验 SHA256。副本只改两个版本字段为 0.2.5.99，通过真实本地安装接口更新。检查预期版本不符后，用原快照在新目录及新容器重建，验证后停止，退出时启动原容器。绝不回退到有风险的旧候选。保留所有副本，演练前留意磁盘。中断后如有残留试验容器，按本次日志对应 ID 核实后仅停止该容器。不要全局清理。
+- 若真实回归失败，查看报告内阶段名和日志。logs.py 汇总整个当前 moviepilot.log，断网 TMDB 报错单计，插件错误或 traceback 阻断，其余错误需审核。新装依赖的间接版本仍可能变化，两个镜像及宿主镜像均按摘要固定。
+
+## 验收记录与待办
+
+- [x] M5 官方镜像后端 v3.3.2、内置前端 v3.3.3，healthy，none，端口绑定为空。无管理员操作。
+- [x] M6 重建候选包，清单 e4012c9f…，真实宿主安装、配置回读及重启通过。入口 1e63d1fa…、收据 fed15b88… 与 r2 记录一致。合成空库，未导入 NAS 数据。
+- [x] M7 Python 90 项、Node 消息、双构建、Chromium 3.3.0 和 3.3.2 前端夹具、真实登录及云端索引刷新 HTTP 200。夹具 22 图，真实页面 1 图。两次构建一致，签入版和重建版仅 remoteEntry.js 不同，单字母标识符归一后文本相同。entry.sh 限定已验摘要对，不改签入产物。
+- [x] M8 backup.xdIMCAMt，记录 runtime/lab/drill.log。宿主身份 revision 2 → 3 → 2，恢复版收据一致，V7、27 表、快检和外键通过。验证范围为版本及收据变更、快照恢复，不含业务迁移或整机灾难恢复。
+- [x] M9 版本化操作说明、阶段日志、截图和续接入口。
+- [ ] 后续可增加宿主 3.3.0 实例、非空合成库故障演练及依赖锁定。未经授权不连接 NAS、真实 PT 或助手，不恢复远程字节校验，不发布、不推送。
