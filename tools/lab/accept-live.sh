@@ -1,7 +1,10 @@
 #!/bin/bash
 source "$(dirname "$0")/env.sh"
 w=$PWD/runtime/worker/1797112306143939212-g6auto/work
-sha=$(git -C "$w" rev-parse --short HEAD)
+rev=${PT115_REV:-HEAD}
+[[ $rev == HEAD || $rev =~ ^[0-9a-f]{40}$ ]]
+git -C "$w" merge-base --is-ancestor "$rev" HEAD
+sha=$(git -C "$w" rev-parse --short "$rev")
 a=$PWD/runtime/accept96/$sha
 [[ -e $a/build.ok ]]
 exec 9>"$a/live.lock"; flock -n 9

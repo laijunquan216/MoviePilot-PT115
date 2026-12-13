@@ -2,16 +2,19 @@
 source "$(dirname "$0")/env.sh"
 d=$PWD/runtime/worker/1797112306143939212-g6auto
 w=$d/work
-sha=$(git -C "$w" rev-parse --short HEAD)
+rev=${PT115_REV:-HEAD}
+[[ $rev == HEAD || $rev =~ ^[0-9a-f]{40}$ ]]
+git -C "$w" merge-base --is-ancestor "$rev" HEAD
+sha=$(git -C "$w" rev-parse --short "$rev")
 a=$PWD/runtime/accept96/$sha
 p=plugins.v3/pt115orchestrator
 mkdir -p "$a"
 exec 9>"$a/accept.lock"
 flock -n 9
-[[ -z $(git -C "$w" status --porcelain) ]]
+[[ $rev != HEAD || -z $(git -C "$w" status --porcelain) ]]
 if [[ ! -e $a/project ]]; then
  mkdir "$a/staging"
- git -C "$w" archive HEAD package.v3.json plugins.v3 tests | tar -xf - -C "$a/staging"
+ git -C "$w" archive "$rev" package.v3.json plugins.v3 tests | tar -xf - -C "$a/staging"
  mv "$a/staging" "$a/project"
 fi
 mkdir -p "$a"/{ui/node_modules,media,output}
@@ -77,9 +80,10 @@ if [[ ${1:-} == browser ]]; then
 fi
 step build build
 for v in 3.3.0 3.3.2; do step contract-$v contract; done
-step media media
+if [[ ${1:-} != ui ]]; then step media media; fi
 if [[ -f $a/build.ok ]]; then
  for v in 3.3.0 3.3.2; do step browser-$v browser 0; step perf-$v browser 1; done
 fi
+if [[ ${1:-} == ui ]]; then exit 0; fi
 step matrix matrix
 for count in 10000 100000; do step scale-$count scale "$count"; done
