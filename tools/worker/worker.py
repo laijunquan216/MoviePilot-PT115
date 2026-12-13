@@ -13,6 +13,8 @@ from uuid import uuid4
 from limits import pause_until, metadata
 import channel
 import gateway
+import outbox
+import acceptance
 
 ROOT = Path(__file__).resolve().parents[2]
 QUEUE = ROOT / "runtime/worker"
@@ -31,10 +33,13 @@ def save(job, **state):
 
 def alert(event, job=None):
     try:
+        if job:
+            outbox.notice(job,event)
+            return
         sp.run([sys.executable, "-IB", "tools/lab/notify.py", event, "worker",
                 *([job.name] if job else [])],
                cwd=ROOT, timeout=15, check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-    except (sp.SubprocessError, OSError):
+    except Exception:
         with (QUEUE / "undelivered").open("a") as out:
             print(event, file=out)
 
@@ -120,6 +125,8 @@ def execute(job):
         temp.rename(work)
     result = job / f"result-{time.time_ns()}.txt"
     prompt = POLICY + (job / "task").read_text()
+    if state.get("fix"):
+        prompt += "\n调度器发现本次验收失败，先修复再结束本轮。仅处理以下离线测试，禁止降低标准：" + state["fix"]
     if state.get("step") and route.provider == "cpa":
         prompt += "\n先检查副本及已有检查点，禁止重复已通过步骤。"
     attempt = result.stem
@@ -161,6 +168,8 @@ def run_turn(job, work, prompt, route, result, audit):
                         raise TimeoutError()
                     try:
                         channel.pin(job, channel.approved())
+                        outbox.pulse(job)
+                        outbox.flush()
                         check_monitor(job)
                         until = quota()
                     except channel.Halt:
@@ -187,8 +196,13 @@ def suspend(job, state, exc):
     reason = getattr(exc, "reason", type(exc).__name__)
     delay = getattr(exc, "delay", 0)
     checkpoint = dict(state, status="blocked", hold="manual-approval", reason=reason)
+    if job.name.endswith("-g6auto") and (job/"work").is_dir():
+        changes=sp.run(["git","status","--porcelain"],cwd=job/"work",capture_output=True,timeout=10)
+        checkpoint["uncommitted"]=bool(changes.stdout) or changes.returncode!=0
     if delay:
         checkpoint["retry"] = max(state.get("retry", 0), int(time.time()) + delay + 1)
+    if job.name.endswith("-g6auto") and reason in ("interrupted","TimeoutError","no_progress","repeated interruptions"):
+        checkpoint["status"]="failed"
     save(job, **checkpoint)
     channel.record(job, dict(event="hold", reason=reason, retry=checkpoint.get("retry")))
     alert("alert", job)
@@ -211,13 +225,12 @@ def advance(job, state):
         raise channel.Halt("checkpoint")
     channel.pin(job, channel.approved())
     # 比较内容树，文档追加和来回撤销均不能持续刷新进展。
-    paths = ["plugins.v3/pt115orchestrator", "tests", "docs", ":(exclude)docs/BACKGROUND_PROGRESS.md"]
-    rows = git("ls-tree", "-r", "HEAD", "--", *paths[:3]).splitlines()
-    content = "\n".join(row for row in rows if not row.endswith("\tdocs/BACKGROUND_PROGRESS.md"))
+    paths = ["plugins.v3/pt115orchestrator", "tests"]
+    content = git("ls-tree", "-r", "HEAD", "--", *paths)
     tree = hashlib.sha256(content.encode()).hexdigest()
     recent = state.get("recent", [])
     stale = state.get("stale", 0) + 1 if tree in recent else 0
-    new = dict(step=step, checkpoint=head, recent=(recent + [tree])[-16:], stale=stale,
+    new = dict(step=step, auto_gate=state.get("auto_gate",False), checkpoint=head, recent=(recent + [tree])[-16:], stale=stale,
                round_base=state.get("round_base", (job / "base").read_text().strip()))
     if stale >= 3:
         return suspend(job, new, channel.Halt("no_progress"))
@@ -229,12 +242,18 @@ def advance(job, state):
         new["round_base"] = head
         channel.record(job, dict(event="round_sealed", step=step, base=base, checkpoint=head))
     # 下一次 tick 必须重新核对主体、额度和路由。
+    new["repairs"]=state.get("repairs",0)
     save(job, status="queued", **new)
-    alert("passed", job)
+    if not new["auto_gate"]:
+        alert("passed", job)
 
 
 def tick(job, state):
-    if state.get("hold"):
+    if not state.get("hold") and state["status"] in ("pending_acceptance","blocked_environment"):
+        if state.get("lab_checks",0)<3:
+            acceptance.assess(job,state,save)
+        return
+    if state.get("hold") or state["status"] in ("waiting_authorization","failed"):
         return
     if state["status"] in ("done", "blocked") or state.get("retry", 0) > time.time():
         return
@@ -287,10 +306,22 @@ def tick(job, state):
         except Exception as exc:
             suspend(job, dict(state, step=state.get("step", 0) + 1), exc)
     elif until:
-        save(job, **dict(state, status="paused", retry=until + 10, checks=0, quota_paused=True))
+        save(job, **dict(state, status="waiting_quota" if job.name.endswith("-g6auto") else "paused", retry=until + 10, checks=0, quota_paused=True))
         if not state.get("quota_paused"):
             alert("pause", job)
     else:
+        if job.name.endswith("-g6auto"):
+            head=(job/"checkpoint").read_text().strip()
+            finished=dict(state,status="pending_acceptance",checkpoint=head,step=state.get("step",0)+1)
+            finished.pop("retry",None)
+            finished.pop("fix",None)
+            finished.pop("attempts",None)
+            if finished["step"]%16==0:
+                channel.record(job,dict(event="round_sealed",checkpoint=head,step=finished["step"]))
+            save(job, **finished)
+            channel.record(job,dict(event="pending_acceptance",checkpoint=head))
+            outbox.enqueue(f"{job.name}/review/{head}",f"PT115 · 开发轮结束，等待独立验收。检查点 {head[:8]}，未放行。")
+            return
         save(job, status="done", step=state.get("step", 0) + 1)
         alert("done", job)
 
@@ -309,6 +340,8 @@ def main():
         lock = (QUEUE / "lock").open("w")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     while True:
+        if mode=="serve":
+            outbox.flush()
         for path in sorted(QUEUE.glob("*/state.json")):
             state = json.loads(path.read_text())
             if mode == "status":

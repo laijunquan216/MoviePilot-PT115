@@ -17,6 +17,7 @@ class WorkerTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.job = Path(tmp.name)
+        self.enterContext(patch.object(worker.outbox, "ROOT", self.job / "test-outbox"))
         self.alert = self.enterContext(patch.object(worker, "alert"))
         self.run_task = self.enterContext(patch.object(worker, "execute", return_value=0))
         self.quota = self.enterContext(patch.object(worker, "quota", return_value=0))
