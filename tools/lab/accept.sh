@@ -54,10 +54,11 @@ media(){
  echo /media/sample.mkv >/output/sample.strm'
 }
 offline(){
- "${run[@]}" -v "$a/project:/project:ro" -v "$w/.git:/project/.git:ro" -w /project --entrypoint /opt/venv/bin/python3 "$mp:3.3.2" -B "$@"
+ "${run[@]}" -v "$a/project:/project:ro" "${history[@]}" -w /project --entrypoint /opt/venv/bin/python3 "$mp:3.3.2" -B "$@"
 }
+history=()
 scale(){ offline tests/check_package_scale.py "$1" --manual-pause; }
-matrix(){ offline tests/check_upgrade_matrix.py; }
+matrix(){ local -a history=(-v "$w/.git:/history:ro" -e GIT_DIR=/history -e GIT_WORK_TREE=/project); offline tests/check_upgrade_matrix.py; }
 step(){
  local label=$1; shift
  if [[ -f $a/$label.ok ]]; then sha256sum -c "$a/$label.ok"; return; fi
