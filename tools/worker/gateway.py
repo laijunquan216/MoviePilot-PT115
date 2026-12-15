@@ -58,10 +58,14 @@ def observe(start, audit):
         with logfile.open("rb") as f:
             f.seek(start[1])
             rows = f.read(4_000_000).decode(errors="replace").splitlines()
-        posts = [x for x in rows if re.search(r'POST\s+"/v1/responses"', x)]
-        if posts:
+        if any(re.search(r'POST\s+"/v1/responses"', x) for x in rows):
             break
         time.sleep(0.25)
+    return window_issue(rows, audit)
+
+
+def window_issue(rows, audit):
+    posts = [x for x in rows if re.search(r'POST\s+"/v1/responses"', x)]
     audit["window_posts"] = len(posts)
     if not posts:
         return None
@@ -81,6 +85,12 @@ def observe(start, audit):
     delays.extend((int(n)+999)//1000 for n in re.findall(r'(?i)retry-after-ms"\s*:\s*"?(\d{1,13})', joined))
     codes = re.findall(r'\] (\d{3}) \|', joined)
     audit["window_errors"] = codes
+    # 网关在同一请求内可能先收到 429，再正常返回。只记录可按 ID 核对的情况。
+    if (len(codes) == len(errors) and set(codes) == {"429"}
+            and len(ids) == len(posts)):
+        completed = {x[23:31] for x in posts if re.search(r"\] 200 \|", x)}
+        if all(x[23:31] in completed for x in errors):
+            audit["quota_http_recovered"] = True
     kind = channel.failure(" ".join(codes) + (" overloaded" if "server_is_overloaded" in joined else ""))
     return channel.Halt(kind.reason, max(delays, default=0))
 
@@ -90,7 +100,10 @@ class Retryable(channel.Halt):
 
 
 def outcome(start, log, errors, result, code, audit):
-    issue = observe(start, audit)
+    return checked_outcome(observe(start, audit), log, errors, result, code, audit)
+
+
+def checked_outcome(issue, log, errors, result, code, audit):
     try:
         answer = channel.outcome(log, errors, result, code, audit)
     except channel.Halt as exc:
@@ -111,5 +124,8 @@ def outcome(start, log, errors, result, code, audit):
     if not audit.get("window_posts"):
         raise channel.Halt("audit_gap")
     if issue:
-        raise channel.Halt("audit_gap")
+        # 只有完整回合、退出码 0 和合法结果标记通过 channel.outcome 后才接纳。
+        if issue.reason != "limited" or not audit.get("quota_http_recovered"):
+            raise channel.Halt("audit_gap")
+        audit["quota_continued"] = True
     return answer

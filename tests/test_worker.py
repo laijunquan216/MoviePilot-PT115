@@ -424,6 +424,42 @@ class GatewayTests(unittest.TestCase):
             self.gateway.outcome(self.pos,io.BytesIO(line),'',self.path,1,{})
         self.assertNotIsInstance(halted.exception,self.gateway.Retryable)
 
+    def test_completed_turn_after_quota_warning(self):
+        import io
+        prefix = '[2026-12-16 04:22:42] [db71943d] '
+        warning = prefix + '[warn ] [source] 429 | upstream execution failed: usage_limit_reached\n'
+        success = prefix + '[info ] [source] 200 | POST "/v1/responses"\n'
+        other = success.replace("db71943d", "43314d1a")
+        completed = b'{"type":"item.started"}\n{"type":"turn.completed","usage":{"input_tokens":8}}\n'
+        for marker, expected in (("PT115_NEXT", -2), ("PT115_DONE", 0)):
+            self.path.write_text(marker)
+            for posts in (success, success + other):
+                audit = {}
+                self.log.write_text(warning + posts)
+                self.assertEqual(self.gateway.outcome(self.pos, io.BytesIO(completed), "", self.path, 0, audit), expected)
+                self.assertTrue(audit["quota_continued"])
+                self.assertEqual(audit["window_errors"], ["429"])
+        for bad in (warning + success.replace("200 |", "429 |") + other,
+                    warning + success + success,
+                    warning + warning.replace("429 |", "403 |") + success):
+            self.log.write_text(bad)
+            with self.assertRaisesRegex(worker.channel.Halt, "audit_gap"):
+                self.gateway.outcome(self.pos, io.BytesIO(completed), "", self.path, 0, {})
+
+    def test_quota_http_200_does_not_override_failed_turn(self):
+        import io
+        self.log.write_text('[2026-12-16 04:22:42] [db71943d] [warn ] 429 | upstream execution failed: usage_limit_reached\n'
+                            '[2026-12-16 04:22:52] [db71943d] [info ] 200 | POST "/v1/responses"\n')
+        self.path.write_text("PT115_NEXT")
+        for code, events, reason in (
+                (1, b'{"type":"item.started"}\n{"type":"turn.failed","error":"usage_limit_reached"}\n', "limited"),
+                (0, b'{"type":"turn.failed","error":"unauthorized"}\n', "auth"),
+                (0, b'{"type":"item.started"}\n', "limited")):
+            audit = {}
+            with self.assertRaisesRegex(worker.channel.Halt, reason):
+                self.gateway.outcome(self.pos, io.BytesIO(events), "", self.path, code, audit)
+            self.assertNotIn("quota_continued", audit)
+
     def test_gateway_usage(self):
         import io
         self.log.write_text('[2026-12-13 03:50:43] [5f35bb52] [info ] 200 | POST "/v1/responses"\n')
