@@ -27,15 +27,23 @@ def failure(message):
     delay = int(wait[2][:12]) if wait else 0
     if wait and wait[1]:
         delay = (delay + 999) // 1000
+    # Retry-After 的数值可能恰好等于某个 HTTP 状态码。
+    text = re.sub(r'retry[-_ ]after(?:-ms)?[^0-9]{0,10}\d+', '', text)
+    codes = {"auth": (401, 403), "limited": (429,), "overload": (502, 503, 504), "stream": (408,)}
     for reason, words in (
         ("model", ("not supported", "model_not_found", "unsupported model")),
-        ("auth", ("401", "403", "unauthorized", "authentication", "missing environment variable",
+        ("auth", ("unauthorized", "forbidden", "authentication", "missing environment variable",
                   "invalid_api_key", "invalid api key")),
-        ("limited", ("429", "rate_limit", "rate limit", "quota", "usage limit")),
-        ("overload", ("overloaded", "at capacity", "502", "503", "504", "retry-after", "retry_after")),
-        ("stream", ("stream", "response.failed", "response.incomplete")),
+        ("limited", ("rate_limit", "rate limit", "quota", "usage limit", "usage_limit",
+                     "usage cap", "out of credits", "credit balance", "too many requests")),
+        ("overload", ("overloaded", "at capacity", "over capacity")),
+        ("stream", ("stream disconnected", "response.failed", "response.incomplete", "timeout", "timed out",
+                    "connection reset", "connection closed", "unexpected eof", "broken pipe",
+                    "connection refused", "error sending request", "stream ended", "stream error",
+                    "stream closed", "deadline exceeded")),
     ):
-        if any(word in text for word in words):
+        if (any(word in text for word in words)
+                or any(re.search(rf"(?<![a-z0-9]){code}(?![a-z0-9])", text) for code in codes.get(reason, ()))):
             return Halt(reason, delay)
     return Halt("upstream", delay)
 
@@ -130,7 +138,9 @@ def outcome(events, errors, result, code, audit):
             audit["thread"] = event["thread_id"]
         if kind in ("error", "turn.failed", "response.incomplete", "response.failed"):
             current = failure(json.dumps(event, ensure_ascii=False))
-            if problem is None or current.delay > problem.delay:
+            priority = {"model": 4, "auth": 4, "limited": 3, "overload": 2, "stream": 1}
+            if problem is None or (priority.get(current.reason, 0), current.delay) > (
+                    priority.get(problem.reason, 0), problem.delay):
                 problem = current
         if kind == "turn.completed":
             usage = event.get("usage")

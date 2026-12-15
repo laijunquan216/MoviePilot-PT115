@@ -167,8 +167,12 @@ def execute(job):
     result = job / f"result-{time.time_ns()}.txt"
     prompt = POLICY + (job / "task").read_text()
     prompt += assistant_report(job, state)
-    if state.get("reason") == "overload":
-        prompt += "\n上一轮因上游过载中断。先检查已有未提交差异、结果日志和检查点，不重放已执行命令，只从未完成处继续。"
+    if state.get("reason") in TRANSIENT:
+        prompt += ("\n上一轮因" + TRANSIENT[state["reason"]] + "中断。先核对 HEAD、git status、"
+                   "已暂存和未暂存差异、新文件及进度记录。保留已有成果，不重放已执行的操作。"
+                   "如有未完成的修改，先验证并完成该步，补齐记录后再推进。")
+        if state.get("verified_tests"):
+            prompt += f"控制层已在同一工作树复测 {state['verified_tests']} 项通过。"
     if state.get("fix"):
         prompt += "\n调度器发现本次验收失败，先修复再结束本轮。仅处理以下离线测试，禁止降低标准：" + state["fix"]
     if state.get("step") and route.provider == "cpa":
@@ -208,7 +212,7 @@ def run_turn(job, work, prompt, route, result, audit):
                     proc.wait(timeout=30)
                 except sp.TimeoutExpired:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError()
+                        raise channel.Halt("stream")
                     channel.pin(job, channel.approved())
                     outbox.pulse(job)
                     outbox.flush()
@@ -282,28 +286,70 @@ def advance(job, state):
         alert("passed", job)
 
 
-OVERLOAD_RETRIES = 3
-OVERLOAD_INTERVAL = 180
+TRANSIENT = {"overload": "上游过载", "stream": "响应中断或超时", "limited": "额度耗尽或限流"}
+RETRIES = 3
+RETRY_INTERVAL = 180
+LIMIT_INTERVAL = 1800
 
 
-def cooldown_overload(job, state, attempts, exc):
-    # attempts 包含首次请求，第三次重试仍过载才结束本轮。
-    cycle_done = attempts > OVERLOAD_RETRIES
+def work_signature(job):
+    """只读核对受控副本。包括已暂存、未暂存及新增文件，不提交半成品。"""
+    work = job / "work"
+    if work.is_symlink() or (work / ".git").is_symlink() or not (work / ".git").is_dir():
+        raise channel.Halt("checkpoint")
+
+    def git(*args):
+        return sp.check_output(["git", *args], cwd=work, timeout=30, stderr=sp.DEVNULL)
+
+    if git("ls-files", "-u"):
+        raise channel.Halt("checkpoint")
+    digest = hashlib.sha256()
+    for args in (("diff", "--cached"), ("diff",)):
+        raw = git(*args, "--binary", "--no-ext-diff", "--no-textconv")
+        digest.update(hashlib.sha256(raw).digest())
+    for name in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+        if name:
+            path = work / os.fsdecode(name)
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(work.resolve()):
+                raise channel.Halt("checkpoint")
+            digest.update(name + b"\0")
+            with path.open("rb") as f:
+                digest.update(hashlib.file_digest(f, "sha256").digest())
+    return digest.hexdigest()
+
+
+def recovery_notice(job, key, text):
+    try:
+        outbox.enqueue(f"{job.name}/{key}", "PT115 · " + text)
+    except Exception:
+        channel.record(job, dict(event="notice_failed"))
+
+
+def cooldown(job, state, attempts, reason):
+    limited = reason == "limited"
+    if state.get("reason") != reason:
+        attempts = 1
+    cycle_done = not limited and attempts > RETRIES
     cycles = state.get("overload_cycles", 0) + int(cycle_done)
-    retry = int(time.time()) + OVERLOAD_INTERVAL
-    update = dict(state, status="cooldown", reason="overload", retry=retry,
-                  attempts=0 if cycle_done else attempts,
+    interval = LIMIT_INTERVAL if limited else RETRY_INTERVAL
+    retry = int(time.time()) + interval
+    try:
+        signature = work_signature(job) if job.name.endswith("-g6auto") else None
+    except Exception:
+        return suspend(job, state, channel.Halt("checkpoint"))
+    update = dict(state, status="cooldown", reason=reason, retry=retry,
+                  attempts=0 if limited or cycle_done else attempts, recovery_tree=signature,
                   overload_cycles=cycles, overload_paused=cycle_done)
-    update.pop("hold", None)
+    if signature != state.get("recovery_tree"):
+        update.pop("verified_tests", None)
     save(job, **update)
-    channel.record(job, dict(event="overload_pause" if cycle_done else "cooldown",
-                             reason="overload", retry=retry,
-                             attempt=attempts, cycle=cycles))
-    if cycle_done:
-        outbox.enqueue(
-            f"{job.name}/overload-pause/{cycles}/{retry}",
-            f"PT115 · 上游持续过载，首次尝试后已完成 {OVERLOAD_RETRIES} 次安全重试。任务自动暂停，保留工作副本，"
-            f"{OVERLOAD_INTERVAL} 秒后继续尝试。第 {state.get('step', 0)} 步。")
+    channel.record(job, dict(event=reason + "_pause" if cycle_done else "cooldown",
+                             reason=reason, retry=retry, attempt=attempts, cycle=cycles))
+    if cycle_done or (reason != "overload" and state.get("reason") != reason):
+        detail = "，首次尝试后已完成 3 次安全重试" if cycle_done else ""
+        recovery_notice(job, f"{reason}-pause/{retry}",
+                        f"{TRANSIENT[reason]}{detail}。已保留第 {state.get('step', 0)} 步工作副本，"
+                        f"{interval} 秒后继续尝试。")
 
 
 def tick(job, state):
@@ -322,6 +368,8 @@ def tick(job, state):
             channel.pin(job, channel.approved())
             head = sp.check_output(["git", "rev-parse", "HEAD"], cwd=job / "work",
                                    text=True, timeout=15).strip()
+            if state.get("recovery_tree") and state["recovery_tree"] != work_signature(job):
+                raise channel.Halt("checkpoint")
             if head != state.get("checkpoint") or head != (job / "checkpoint").read_text().strip():
                 raise channel.Halt("checkpoint")
     except channel.Halt as exc:
@@ -334,10 +382,9 @@ def tick(job, state):
         state = dict(state, quota_paused=False, scope_paused=False)
         state.pop("reason", None)
     if state.get("overload_paused"):
-        cycles = state.get("overload_cycles", 1)
-        outbox.enqueue(f"{job.name}/overload-resume/{cycles}/{state.get('retry', 0)}",
-                       f"PT115 · 过载等待结束，正在恢复开发。继续检查点第 {state.get('step', 0)} 步。")
-        # execute 读取过载原因，提醒新会话核对现场，避免重复执行工具。
+        reason = state.get("reason", "overload")
+        recovery_notice(job, f"{reason}-resume/{state.get('retry', 0)}",
+                        f"{TRANSIENT[reason]}等待结束，正在尝试从第 {state.get('step', 0)} 步续接。")
         state = dict(state, overload_paused=False)
     state = dict(state, checks=0)
     attempts += 1
@@ -346,22 +393,15 @@ def tick(job, state):
         if attempts > 5:
             raise RuntimeError("repeated interruptions")
         outcome = execute(job)
-    except gateway.Retryable as exc:
-        if exc.reason == "overload":
-            return cooldown_overload(job, state, attempts, exc)
-        if attempts >= 3:
-            return suspend(job, dict(state, attempts=attempts), exc)
-        retry = int(time.time()) + max(60, exc.delay) + 3
-        save(job, **dict(state, status="cooldown", reason=exc.reason, retry=retry, attempts=attempts))
-        channel.record(job, dict(event="cooldown", reason=exc.reason, retry=retry))
-        return
     except channel.Halt as exc:
-        if exc.reason == "overload":
-            # 本轮可能已有本地工具执行。保留工作树，新会话先检查结果，不重放原请求。
-            return cooldown_overload(job, state, attempts, exc)
+        if exc.reason == "overload" or (exc.reason in TRANSIENT and job.name.endswith("-g6auto")):
+            return cooldown(job, state, attempts, exc.reason)
         return suspend(job, dict(state, attempts=attempts), exc)
     except Exception as exc:
         return suspend(job, dict(state, attempts=attempts), exc)
+    if state.get("reason") in ("limited", "stream") and outcome in (-2, 0):
+        recovery_notice(job, f"recovered/{state.get('retry', 0)}",
+                        f"{TRANSIENT[state['reason']]}后已收到完整开发结果，检查点 {(job/'checkpoint').read_text()[:8]}。")
     if outcome == -2:
         try:
             advance(job, state)
@@ -373,7 +413,8 @@ def tick(job, state):
         if job.name.endswith("-g6auto"):
             head=(job/"checkpoint").read_text().strip()
             finished=dict(state,status="pending_acceptance",checkpoint=head,step=state.get("step",0)+1)
-            finished.pop("retry",None)
+            for key in ("retry", "recovery_tree", "verified_tests", "overload_cycles", "overload_paused"):
+                finished.pop(key, None)
             finished.pop("reason",None)
             finished.pop("fix",None)
             finished.pop("attempts",None)

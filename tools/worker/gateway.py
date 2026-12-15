@@ -100,6 +100,10 @@ def outcome(start, log, errors, result, code, audit):
                     not any(json.loads(line).get("type") in ("item.started", "turn.completed")
                             for line in log) and (not result.exists() or not result.stat().st_size)):
                 raise Retryable(issue.reason, max(issue.delay, exc.delay) or 360) from None
+        if (issue and audit.get("window_id") and issue.reason in ("auth", "limited")
+                and exc.reason in ("stream", "upstream", "overload")):
+            # 仅唯一请求时采用网关明确的鉴权或额度分类，仍禁止原地重放。
+            raise channel.Halt(issue.reason, issue.delay) from None
         if issue and issue.delay > exc.delay:
             # 工具已执行的轮次不自动重放，但必须在检查点保留最长可见退避。
             raise channel.Halt(exc.reason, issue.delay) from None

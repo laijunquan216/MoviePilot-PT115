@@ -33,6 +33,7 @@ class WorkerTests(unittest.TestCase):
         (self.job / "base").write_text("base")
         self.enterContext(patch.object(worker.channel, "pin"))
         self.enterContext(patch.object(worker.channel, "approved"))
+        self.signature = self.enterContext(patch.object(worker, "work_signature", return_value="tree"))
         self.git = self.enterContext(patch.object(worker.sp, "check_output", return_value="abc"))
 
     def test_round_and_stalled_tree(self):
@@ -161,6 +162,70 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state["reason"], "api_pending")
         self.run_task.assert_not_called()
 
+    def test_signature_includes_staged_unstaged_and_new_files(self):
+        work = self.job / "work"
+        worker.sp.run(["git", "init", "-q", str(work)], check=True)
+        snapshots = [worker.work_signature(self.job)]
+        file = work / "test.py"
+        file.write_text("one")
+        snapshots.append(worker.work_signature(self.job))
+        file.write_text("two")
+        snapshots.append(worker.work_signature(self.job))
+        worker.sp.run(["git", "add", "test.py"], cwd=work, check=True)
+        snapshots.append(worker.work_signature(self.job))
+        file.write_text("three")
+        snapshots.append(worker.work_signature(self.job))
+        self.assertEqual(len(set(snapshots)), 5)
+
+    def test_quota_persistent_half_hour_until_success(self):
+        self.auto_job()
+        limited = worker.channel.Halt("limited")
+        self.run_task.side_effect = [limited, worker.gateway.Retryable("limited", 60)] * 4 + [0]
+        state = dict(status="queued", checkpoint="abc", step=263)
+        for i in range(8):
+            now = 10 + i * 1800
+            with patch.object(worker.time, "time", return_value=now):
+                state = self.tick(state)
+            self.assertEqual((state["reason"], state["retry"], state["attempts"]), ("limited", now + 1800, 0))
+            self.assertNotIn("hold", state)
+            with patch.object(worker.time, "time", return_value=now + 1799):
+                state = self.tick(state)
+            self.assertEqual(self.run_task.call_count, i + 1)
+        with patch.object(worker.time, "time", return_value=state["retry"]):
+            state = self.tick(state)
+        self.assertEqual(state["status"], "pending_acceptance")
+        self.assertNotIn("recovery_tree", state)
+        self.assertNotIn("reason", state)
+
+    def test_stream_cycles_and_work_change_hold(self):
+        self.auto_job()
+        self.run_task.side_effect = worker.channel.Halt("stream")
+        state = dict(status="queued", checkpoint="abc", step=263)
+        for n in range(1, 10):
+            with patch.object(worker.time, "time", return_value=state.get("retry", 10)) as now:
+                state = self.tick(state)
+                self.assertEqual(state["retry"], now.return_value + 180)
+            self.assertEqual(state["attempts"], n % 4)
+            self.assertEqual(state["overload_paused"], n % 4 == 0)
+            self.assertEqual(state["checkpoint"], "abc")
+        self.signature.return_value = "external edit"
+        with patch.object(worker.time, "time", return_value=state["retry"]):
+            state = self.tick(state)
+        self.assertEqual((state["reason"], state["hold"]), ("checkpoint", "manual-approval"))
+        self.assertEqual(self.run_task.call_count, 9)
+
+    def test_transition_and_auth_stop(self):
+        self.auto_job()
+        state = dict(status="queued", checkpoint="abc")
+        self.run_task.side_effect = [worker.channel.Halt(r) for r in ("stream","limited","overload","auth")]
+        for reason, seconds in (("stream",180),("limited",1800),("overload",180)):
+            now = state.get("retry",10)
+            with patch.object(worker.time, "time", return_value=now):
+                state = self.tick(state)
+            self.assertEqual((state["reason"],state["retry"]),(reason,now+seconds))
+        with patch.object(worker.time, "time", return_value=state["retry"]):
+            self.assertEqual(self.tick(state)["hold"], "manual-approval")
+
     def test_overload_resume_keeps_context_until_success(self):
         self.auto_job()
         def resume(job):
@@ -231,6 +296,17 @@ class ChannelTests(unittest.TestCase):
             with self.assertRaisesRegex(worker.channel.Halt, "api_pending"):
                 worker.channel.approved()
             probe.assert_not_called()
+
+    def test_transient_classification(self):
+        for text, reason in (("stream disconnected before completion: idle timeout waiting for SSE","stream"),
+                             ("HTTP 429 Retry-After: 401","limited"), ("usage_limit_reached","limited"),
+                             ("HTTP 403 quota exceeded","auth"), ("connection reset by peer","stream"),
+                             ("upstream model error","upstream"), ("502 retry-after: 429","overload")):
+            self.assertEqual(worker.channel.failure(text).reason, reason)
+        events = ['{"type":"error","message":"stream disconnected"}',
+                  '{"type":"turn.failed","error":"usage_limit_reached"}']
+        with self.assertRaisesRegex(worker.channel.Halt, "limited"):
+            worker.channel.outcome(events, "", self.result, 1, {})
 
     def test_missing_end_or_failure_after_success(self):
         for events, reason in [([], "stream"), (['{"type":"response.failed"}'], "stream"),
@@ -338,6 +414,15 @@ class GatewayTests(unittest.TestCase):
             self.gateway.outcome(self.pos,io.BytesIO(b'{"type":"item.started"}\n'+line),'',self.path,1,{})
         self.assertNotIsInstance(halted.exception,self.gateway.Retryable)
         self.assertEqual(halted.exception.delay,327)
+
+    def test_stream_with_single_gateway_429_after_tool(self):
+        import io
+        self.log.write_text('[2026-12-13 03:39:51] [061df4e5] [warn ] 429 | upstream execution failed: rate_limit\n'
+                            '[2026-12-13 03:39:51] [061df4e5] [info ] 200 | POST "/v1/responses"\n')
+        line=b'{"type":"item.started"}\n{"type":"turn.failed","error":"idle timeout"}\n'
+        with self.assertRaisesRegex(worker.channel.Halt, "limited") as halted:
+            self.gateway.outcome(self.pos,io.BytesIO(line),'',self.path,1,{})
+        self.assertNotIsInstance(halted.exception,self.gateway.Retryable)
 
     def test_gateway_usage(self):
         import io
