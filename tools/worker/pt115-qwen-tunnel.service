@@ -1,0 +1,16 @@
+[Unit]
+Description=PT115 Qwen loopback SSH tunnel
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/mp-dev/pt115-workspace/MoviePilot-PT115/runtime/qwen-ssh
+EnvironmentFile=%h/mp-dev/pt115-workspace/MoviePilot-PT115/runtime/qwen-ssh/target
+ExecStart=/usr/bin/ssh -F /dev/null -NT -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i ./id_ed25519 -o UserKnownHostsFile=./known_hosts -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -L 127.0.0.1:18080:127.0.0.1:8080 ${QWEN_SSH_TARGET}
+Restart=always
+RestartSec=30
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
