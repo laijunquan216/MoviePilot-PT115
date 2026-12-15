@@ -47,7 +47,7 @@ class Acceptance(unittest.TestCase):
 
     def test_wait_is_not_dispatchable(self):
         for status in ("pending_acceptance","waiting_authorization","blocked_environment","failed"):
-            with patch.object(worker,"quota") as q:
+            with patch.object(worker,"execute") as q:
                 worker.tick(self.job,{"status":status})
                 q.assert_not_called()
 

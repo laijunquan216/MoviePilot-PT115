@@ -20,7 +20,6 @@ class WorkerTests(unittest.TestCase):
         self.enterContext(patch.object(worker.outbox, "ROOT", self.job / "test-outbox"))
         self.alert = self.enterContext(patch.object(worker, "alert"))
         self.run_task = self.enterContext(patch.object(worker, "execute", return_value=0))
-        self.quota = self.enterContext(patch.object(worker, "quota", return_value=0))
         self.enterContext(patch.object(worker.time, "time", return_value=10))
 
     def tick(self, state):
@@ -34,7 +33,6 @@ class WorkerTests(unittest.TestCase):
         (self.job / "base").write_text("base")
         self.enterContext(patch.object(worker.channel, "pin"))
         self.enterContext(patch.object(worker.channel, "approved"))
-        self.monitor = self.enterContext(patch.object(worker, "check_monitor"))
         self.git = self.enterContext(patch.object(worker.sp, "check_output", return_value="abc"))
 
     def test_round_and_stalled_tree(self):
@@ -51,11 +49,10 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state["reason"], "no_progress")
         self.assertTrue(state["hold"])
 
-    def test_previous_scope_pause_resumes_after_quota_and_route_checks(self):
+    def test_previous_scope_pause_resumes_after_route_checks(self):
         self.auto_job()
         state = self.tick(dict(step=16, status="paused", checkpoint="abc",
                                scope_paused=True, reason="scope_mismatch"))
-        self.quota.assert_called_once()
         worker.channel.pin.assert_called_once()
         self.run_task.assert_called_once()
         self.assertEqual(state["step"], 17)
@@ -77,39 +74,29 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 limits.verify(dict(account, email="D"), data)
 
-    def test_quota_recovery_checks_monitor_identity(self):
-        self.auto_job()
-        self.quota.return_value = pause_until([(0, 60), (98, 70)], 10)
-        state = self.tick(dict(step=16, status="paused", checkpoint="abc", scope_paused=True))
-        self.assertTrue(state["quota_paused"])
-        self.run_task.assert_not_called()
-        with patch.object(worker.time, "time", return_value=81):
-            self.quota.return_value = 0
-            self.monitor.side_effect = worker.channel.Halt("subject")
-            self.assertEqual(self.tick(state)["reason"], "subject")
-            self.run_task.assert_not_called()
-
     def test_manual_hold_survives_reset(self):
         worker.tick(self.job, {"status": "queued", "hold": "manual-approval", "retry": 0})
-        self.quota.assert_not_called()
         self.run_task.assert_not_called()
         self.alert.assert_not_called()
 
-    def test_suspend_recheck_and_resume(self):
-        self.quota.return_value = pause_until([(98, 21), (99, 50)], 10)
-        state = self.tick({"status": "queued"})
-        self.assertEqual(state["retry"], 60)
-        self.tick(state)
-        self.run_task.assert_not_called()
-        self.quota.return_value = 0
-        with patch.object(worker.time, "time", return_value=61):
-            self.assertEqual(self.tick(state)["status"], "done")
-        self.assertEqual(self.alert.call_args_list, [call("pause", self.job), call("resume", self.job), call("done", self.job)])
+    def test_no_monitor(self):
+        self.auto_job()
+        with patch.object(limits, "windows", side_effect=AssertionError):
+            state = self.tick(dict(status="queued", checkpoint="abc"))
+        self.run_task.assert_called_once()
+        self.assertEqual(state["status"], "pending_acceptance")
 
-    def test_unknown_then_failure(self):
-        self.quota.side_effect = [TimeoutError(), 0]
-        self.assertEqual(self.tick({"status": "queued"})["status"], "unknown")
-        self.run_task.assert_not_called()
+    def test_qwen_optional(self):
+        q = worker.qwen
+        with patch.object(q, "WORK", self.job/"work"), patch.object(q, "git", return_value="tests/test_package_plan.py"), patch.object(q,"prepare",return_value=("abc",b"")):
+            with patch.object(worker.sp, "check_output", side_effect=TimeoutError):
+                self.assertEqual(worker.assistant_report(self.job,{}),"")
+            report=dict(commit="abc",review=[],tests=["example"],cached=True,usage={})
+            with patch.object(worker.sp,"check_output",return_value=json.dumps(report)):
+                self.assertIn("example",worker.assistant_report(self.job,dict(checkpoint="abc")))
+                self.assertEqual(worker.assistant_report(self.job,dict(checkpoint="other")),"")
+
+    def test_execution_failure(self):
         self.run_task.side_effect = RuntimeError()
         state = self.tick({"status": "queued"})
         self.assertEqual(state["status"], "blocked")
@@ -117,19 +104,11 @@ class WorkerTests(unittest.TestCase):
         self.run_task.assert_called_once()
         self.alert.assert_called_with("alert", self.job)
 
-    def test_inflight_pause(self):
-        self.run_task.return_value = 123
-        self.assertEqual(self.tick({"status": "queued"})["retry"], 133)
-        self.alert.assert_called_once_with("pause", self.job)
-        with self.assertRaises(ValueError):
-            pause_until([(1, 0), (3, 10)], 5)
-
     def test_interrupted_never_replay(self):
         state = self.tick({"status": "running", "step": 3})
         self.assertEqual((state["reason"], state["step"]), ("interrupted", 3))
         self.tick(state)
         self.run_task.assert_not_called()
-        self.quota.assert_not_called()
 
     def test_pause_backoff(self):
         for msg, reason in [('401 Unauthorized', 'auth'), ('model_not_found', 'model'),
@@ -143,8 +122,9 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.run_task.call_count, 4)
 
     def test_route_required(self):
-        self.quota.side_effect = worker.channel.Halt("api_pending")
-        state = self.tick({"status": "queued"})
+        self.auto_job()
+        worker.channel.approved.side_effect = worker.channel.Halt("api_pending")
+        state = self.tick({"status":"queued"})
         self.assertEqual(state["reason"], "api_pending")
         self.run_task.assert_not_called()
 
@@ -158,12 +138,12 @@ class ChannelTests(unittest.TestCase):
     def test_unapproved_or_api_no_official_probe(self):
         with patch.object(worker.channel, "BASE", self.path), patch.object(worker.sp, "check_output") as probe:
             with self.assertRaisesRegex(worker.channel.Halt, "unapproved"):
-                worker.quota()
+                worker.channel.approved()
             config = self.path / "approved.json"
             config.write_text('{"provider":"pt115_api","model":"test","subject":"fixture"}')
             config.chmod(0o600)
             with self.assertRaisesRegex(worker.channel.Halt, "api_pending"):
-                worker.quota()
+                worker.channel.approved()
             probe.assert_not_called()
 
     def test_missing_end_or_failure_after_success(self):
@@ -247,11 +227,6 @@ class GatewayTests(unittest.TestCase):
             config = self.job/'approved.json'
             config.write_text(json.dumps(vars(self.route)))
             config.chmod(0o600)
-            probe.return_value = b"[[20, 4102444800], [98, 4102444900]]"
-            with patch.object(worker, "QUEUE", self.job):
-                self.assertEqual(worker.quota(), 4102444900)
-            self.assertIn("--verified", probe.call_args.args[0])
-            probe.reset_mock()
             args, env = self.gateway.setup(self.job, self.route, self.path)
             self.assertIn('model_provider="cpa"', args)
             self.assertIn('model_providers.cpa.base_url="http://127.0.0.1:8317/v1"', args)
@@ -262,12 +237,12 @@ class GatewayTests(unittest.TestCase):
             self.assertFalse((Path(env['CODEX_HOME'])/'auth.json').exists())
             self.key.write_text('another-fixture-key-for-tests')
             with self.assertRaisesRegex(worker.channel.Halt,'route'):
-                worker.quota()
+                worker.channel.approved()
             probe.assert_not_called()
 
     def test_cooldown_bound_and_resume(self):
         state = dict(status='queued', step=5)
-        with patch.object(worker, 'quota', return_value=0), patch.object(worker, 'execute') as run:
+        with patch.object(worker, 'execute') as run:
             run.side_effect = self.gateway.Retryable('overload', 327)
             for i in range(3):
                 now = 1000+i*330
