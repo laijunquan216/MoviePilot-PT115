@@ -110,16 +110,13 @@ class WorkerTests(unittest.TestCase):
         self.tick(state)
         self.run_task.assert_not_called()
 
-    def test_pause_backoff(self):
-        for msg, reason in [('401 Unauthorized', 'auth'), ('model_not_found', 'model'),
-                            ('429 rate limit', 'limited'), ('server_is_overloaded', 'overload')]:
-            self.run_task.side_effect = worker.channel.failure(msg + ' retry-after: 364')
-            state = self.tick({"status": "queued", "step": 3})
-            self.assertEqual((state["reason"], state["step"], state["retry"]), (reason, 3, 375))
-            self.assertEqual(state["hold"], "manual-approval")
-            self.tick(state)
-            self.alert.assert_called_with("alert", self.job)
-        self.assertEqual(self.run_task.call_count, 4)
+    def test_other_failures_still_require_manual_review(self):
+        for reason in ("auth", "model", "limited"):
+            self.run_task.side_effect = worker.channel.Halt(reason)
+            worker.tick(self.job, {"status": "queued", "step": 3})
+            saved = json.loads((self.job/"state.json").read_text())
+            self.assertEqual((saved["reason"], saved["hold"]), (reason, "manual-approval"))
+        self.assertEqual(self.run_task.call_count, 3)
 
     def test_route_required(self):
         self.auto_job()
@@ -127,6 +124,42 @@ class WorkerTests(unittest.TestCase):
         state = self.tick({"status":"queued"})
         self.assertEqual(state["reason"], "api_pending")
         self.run_task.assert_not_called()
+
+    def test_overload_three_attempts_pause_180_then_retries(self):
+        self.auto_job()
+        run = self.run_task
+        run.side_effect = [worker.gateway.Retryable("overload", 360),
+                           worker.gateway.Retryable("overload", 360),
+                           worker.channel.Halt("overload"),
+                           worker.gateway.Retryable("overload", 360)]
+        state = dict(step=241, status="queued", checkpoint="abc")
+        for number, now in enumerate((10, 190, 370), 1):
+            with patch.object(worker.time, "time", return_value=now):
+                worker.tick(self.job, state)
+                state = json.loads((self.job/"state.json").read_text())
+                self.assertEqual(state["status"], "cooldown")
+                self.assertEqual(state["reason"], "overload")
+                self.assertEqual(state["retry"], now + 180)
+                self.assertNotIn("hold", state)
+                self.assertEqual(state["attempts"], 0 if number == 3 else number)
+                worker.tick(self.job, state)
+                self.assertEqual(run.call_count, number)
+        self.assertTrue(state["overload_paused"])
+        self.assertEqual(state["overload_cycles"], 1)
+        notices = list((self.job.parent/"test-outbox").glob("*.json"))
+        self.assertEqual(len(notices), 1)
+        self.assertIn("180 秒后继续", json.loads(notices[0].read_text())["text"])
+        with patch.object(worker.time, "time", return_value=549):
+            worker.tick(self.job, state)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(json.loads((self.job/"state.json").read_text())["status"], "cooldown")
+        with patch.object(worker.time, "time", return_value=550):
+            worker.tick(self.job, state)
+        self.assertEqual(run.call_count, 4)
+        state = json.loads((self.job/"state.json").read_text())
+        self.assertEqual((state["status"], state["retry"], state["attempts"]), ("cooldown", 730, 1))
+        self.assertEqual(state["overload_cycles"], 1)
+
 
 
 class ChannelTests(unittest.TestCase):
@@ -239,21 +272,6 @@ class GatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(worker.channel.Halt,'route'):
                 worker.channel.approved()
             probe.assert_not_called()
-
-    def test_cooldown_bound_and_resume(self):
-        state = dict(status='queued', step=5)
-        with patch.object(worker, 'execute') as run:
-            run.side_effect = self.gateway.Retryable('overload', 327)
-            for i in range(3):
-                now = 1000+i*330
-                with patch.object(worker.time,'time',return_value=now):
-                    worker.tick(self.job,state)
-                    state = json.loads((self.job/'state.json').read_text())
-                    self.assertEqual(state['step'],5)
-                    worker.tick(self.job,state)
-                    self.assertEqual(run.call_count,i+1)
-            self.assertEqual(state['hold'],'manual-approval')
-            self.alert.assert_called_once()
 
     def test_200_with_upstream_error_never_replay_tool(self):
         import io
