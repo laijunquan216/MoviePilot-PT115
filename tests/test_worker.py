@@ -125,15 +125,30 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state["reason"], "api_pending")
         self.run_task.assert_not_called()
 
-    def test_overload_three_attempts_pause_180_then_retries(self):
+    def test_overload_resume_keeps_context_until_success(self):
+        self.auto_job()
+        def resume(job):
+            running = json.loads((job / "state.json").read_text())
+            self.assertEqual(running["reason"], "overload")
+            self.assertFalse(running["overload_paused"])
+            return 0
+        self.run_task.side_effect = resume
+        state = self.tick(dict(status="cooldown", checkpoint="abc", retry=10,
+                               reason="overload", overload_paused=True, attempts=0))
+        self.assertEqual(state["status"], "pending_acceptance")
+        self.assertNotIn("reason", state)
+        self.assertNotIn("retry", state)
+
+    def test_overload_three_retries_pause_180_then_retries(self):
         self.auto_job()
         run = self.run_task
         run.side_effect = [worker.gateway.Retryable("overload", 360),
                            worker.gateway.Retryable("overload", 360),
+                           worker.gateway.Retryable("overload", 360),
                            worker.channel.Halt("overload"),
                            worker.gateway.Retryable("overload", 360)]
         state = dict(step=241, status="queued", checkpoint="abc")
-        for number, now in enumerate((10, 190, 370), 1):
+        for number, now in enumerate((10, 190, 370, 550), 1):
             with patch.object(worker.time, "time", return_value=now):
                 worker.tick(self.job, state)
                 state = json.loads((self.job/"state.json").read_text())
@@ -141,23 +156,25 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(state["reason"], "overload")
                 self.assertEqual(state["retry"], now + 180)
                 self.assertNotIn("hold", state)
-                self.assertEqual(state["attempts"], 0 if number == 3 else number)
+                self.assertEqual(state["attempts"], 0 if number == 4 else number)
                 worker.tick(self.job, state)
                 self.assertEqual(run.call_count, number)
         self.assertTrue(state["overload_paused"])
         self.assertEqual(state["overload_cycles"], 1)
         notices = list((self.job.parent/"test-outbox").glob("*.json"))
         self.assertEqual(len(notices), 1)
-        self.assertIn("180 秒后继续", json.loads(notices[0].read_text())["text"])
-        with patch.object(worker.time, "time", return_value=549):
-            worker.tick(self.job, state)
-        self.assertEqual(run.call_count, 3)
-        self.assertEqual(json.loads((self.job/"state.json").read_text())["status"], "cooldown")
-        with patch.object(worker.time, "time", return_value=550):
+        notice = json.loads(notices[0].read_text())["text"]
+        self.assertIn("3 次安全重试", notice)
+        self.assertIn("180 秒后继续", notice)
+        with patch.object(worker.time, "time", return_value=729):
             worker.tick(self.job, state)
         self.assertEqual(run.call_count, 4)
+        self.assertEqual(json.loads((self.job/"state.json").read_text())["status"], "cooldown")
+        with patch.object(worker.time, "time", return_value=730):
+            worker.tick(self.job, state)
+        self.assertEqual(run.call_count, 5)
         state = json.loads((self.job/"state.json").read_text())
-        self.assertEqual((state["status"], state["retry"], state["attempts"]), ("cooldown", 730, 1))
+        self.assertEqual((state["status"], state["retry"], state["attempts"]), ("cooldown", 910, 1))
         self.assertEqual(state["overload_cycles"], 1)
 
 

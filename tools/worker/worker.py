@@ -241,12 +241,13 @@ def advance(job, state):
         alert("passed", job)
 
 
-OVERLOAD_LIMIT = 3
+OVERLOAD_RETRIES = 3
 OVERLOAD_INTERVAL = 180
 
 
 def cooldown_overload(job, state, attempts, exc):
-    cycle_done = attempts >= OVERLOAD_LIMIT
+    # attempts 包含首次请求，第三次重试仍过载才结束本轮。
+    cycle_done = attempts > OVERLOAD_RETRIES
     cycles = state.get("overload_cycles", 0) + int(cycle_done)
     retry = int(time.time()) + OVERLOAD_INTERVAL
     update = dict(state, status="cooldown", reason="overload", retry=retry,
@@ -260,8 +261,8 @@ def cooldown_overload(job, state, attempts, exc):
     if cycle_done:
         outbox.enqueue(
             f"{job.name}/overload-pause/{cycles}/{retry}",
-            f"PT115 · 上游持续过载，已完成 {OVERLOAD_LIMIT} 次安全重试。任务自动暂停，保留工作副本，"
-            f"180 秒后继续尝试。第 {state.get('step', 0)} 步。")
+            f"PT115 · 上游持续过载，首次尝试后已完成 {OVERLOAD_RETRIES} 次安全重试。任务自动暂停，保留工作副本，"
+            f"{OVERLOAD_INTERVAL} 秒后继续尝试。第 {state.get('step', 0)} 步。")
 
 
 def tick(job, state):
@@ -295,8 +296,8 @@ def tick(job, state):
         cycles = state.get("overload_cycles", 1)
         outbox.enqueue(f"{job.name}/overload-resume/{cycles}/{state.get('retry', 0)}",
                        f"PT115 · 过载等待结束，正在恢复开发。继续检查点第 {state.get('step', 0)} 步。")
+        # execute 读取过载原因，提醒新会话核对现场，避免重复执行工具。
         state = dict(state, overload_paused=False)
-        state.pop("reason", None)
     state = dict(state, checks=0)
     attempts += 1
     save(job, **dict(state, status="running", attempts=attempts))
@@ -332,6 +333,7 @@ def tick(job, state):
             head=(job/"checkpoint").read_text().strip()
             finished=dict(state,status="pending_acceptance",checkpoint=head,step=state.get("step",0)+1)
             finished.pop("retry",None)
+            finished.pop("reason",None)
             finished.pop("fix",None)
             finished.pop("attempts",None)
             if finished["step"]%16==0:
