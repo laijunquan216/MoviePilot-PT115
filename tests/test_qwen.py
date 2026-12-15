@@ -94,3 +94,40 @@ class QwenTests(unittest.TestCase):
         for data in (b"x"*65537, b"Cookie: abc", b"ERROR: test_secret"):
             with self.assertRaises(ValueError):
                 qwen.prepare_log(data)
+
+    def test_assist_compact_and_validate_all(self):
+        with patch.object(qwen, "git", side_effect=["rev", "+x = 1"]):
+            _, body = qwen.prepare(["tests/test_package_plan.py"], assist=True)
+        request = json.loads(body)
+        self.assertIn("draft", request["messages"][0]["content"])
+        self.assertEqual(request["max_tokens"], 768)
+        data = response()
+        values = dict(review=[], tests=["输入零", "输入一"], draft=["self.assertEqual(x, 0)"],
+                      refactor=[], note=["限制输入范围"])
+        def parse():
+            data["choices"][0]["message"]["content"] = json.dumps(values)
+            return qwen.parse(data, assist=True)
+        self.assertEqual(parse()["tests"], ["输入零"])
+        values["draft"] = "self.assertEqual(x, 0)"
+        self.assertEqual(parse()["draft"], [values["draft"]])
+        values["draft"] = "Cookie: private"
+        with self.assertRaises(ValueError):
+            parse()
+        values["draft"] = ["self.assertEqual(x, 0) # 输入一"]
+        self.assertEqual(parse()["draft"], [])
+        values["tests"].append("Cookie: private")
+        with self.assertRaises(ValueError):
+            parse()
+        values["tests"] = ["输入零"]
+        values["command"] = []
+        with self.assertRaises(ValueError):
+            parse()
+
+    def test_summary_roundtrip(self):
+        raw = (b'ERROR: test_example (module.name)\n'
+               b'  File "/home/private/package_plan.py", line 7, in check\n'
+               b'ValueError: Cookie: private')
+        cleaned = qwen.log_excerpt(raw).encode()
+        self.assertNotIn(b"private", cleaned)
+        self.assertEqual(qwen.log_excerpt(raw, compact=True),
+                         qwen.log_excerpt(cleaned, compact=True))

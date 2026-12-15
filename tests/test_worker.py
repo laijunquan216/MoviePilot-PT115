@@ -96,6 +96,42 @@ class WorkerTests(unittest.TestCase):
                 self.assertIn("example",worker.assistant_report(self.job,dict(checkpoint="abc")))
                 self.assertEqual(worker.assistant_report(self.job,dict(checkpoint="other")),"")
 
+    def test_qwen_triage_only_last_unresolved_unittest(self):
+        log = self.job / "result-123.jsonl"
+        def turn(code):
+            item = dict(type="command_execution", command="python3 -m unittest test_package_plan",
+                        exit_code=code, aggregated_output="FAIL: test_x (example)\nAssertionError: private\nFAILED (failures=1)")
+            return json.dumps(dict(type="item.completed", item=item)) + "\n"
+        log.write_text(turn(1))
+        report = dict(commit="abc", review=[], tests=["复核输入"], cached=False, usage={}, seconds=3)
+        with patch.object(worker.qwen, "WORK", self.job/"work"), patch.object(
+                worker.sp, "check_output", return_value=json.dumps(report)) as send:
+            result = worker.assistant_report(self.job, dict(checkpoint="abc"))
+            self.assertIn("复核输入", result)
+            self.assertIn("--log", send.call_args.args[0])
+            self.assertEqual(send.call_args.kwargs["input"], b"FAIL: test_x\nAssertionError:")
+            send.assert_called_once()
+        log.write_text(turn(1) + turn(0))
+        self.assertEqual(worker.failed_tests(self.job, {}), b"")
+        self.assertEqual(worker.failed_tests(self.job, {"fix":"g7 ['test_custom'] private"}), b"FAIL: test_custom")
+
+    def test_qwen_assist_single_call_and_audit(self):
+        report = dict(commit="abc", review=[], tests=["零值"], draft=["self.assertFalse(value)"],
+                      note=["校验零值"], refactor=[], cached=True, usage={}, seconds=12)
+        with patch.object(worker.qwen, "WORK", self.job/"work"), patch.object(
+                worker.qwen, "git", return_value="tests/test_package_plan.py"), patch.object(
+                worker.qwen, "prepare", return_value=("abc", b"")), patch.object(
+                worker.sp, "check_output", return_value=json.dumps(report)) as send:
+            result = worker.assistant_report(self.job, dict(checkpoint="abc"))
+            send.assert_called_once()
+            self.assertIn("--assist", send.call_args.args[0])
+            self.assertIn("非可信", result)
+            self.assertIn("self.assertFalse", result)
+            audit = json.loads((self.job / "channel.jsonl").read_text())
+            self.assertEqual(audit["fields"], ["tests", "draft", "note"])
+            self.assertEqual(audit["seconds"], 0)
+            self.assertNotIn("self.assertFalse", json.dumps(audit))
+
     def test_execution_failure(self):
         self.run_task.side_effect = RuntimeError()
         state = self.tick({"status": "queued"})
