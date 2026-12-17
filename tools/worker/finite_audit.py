@@ -73,6 +73,17 @@ def replay(job, entry, report, note, wait=time.sleep):
     require(all(any(p[23:31]==w[23:31] for p in rows[i+1:] if p in posts)
                 for i,w in enumerate(rows) if 'upstream execution failed' in w))
     issue = gateway.window_issue(rows,report)
+    # 限离线编码回合。每条已知上游警告已在上方按原位置配对唯一终态 200。
+    if issue and issue.reason=='auth' and entry.get('tree') and not entry.get('timed_out'):
+        rejected=[x for x in warnings if '] 401 |' in x]
+        other=[x for x in warnings if x not in rejected]
+        require(rejected and all('invalidated' in x and
+                'provider=codex model='+gateway.MODEL+' ' in x for x in rejected))
+        require(len({x[23:31] for x in warnings})==len(warnings))
+        require(not other or recovery.transport([x for x in rows if x not in rejected])==len(other))
+        report.update(upstream_401_then_200=len(rejected),transport_pairs=len(other),
+                      upstream_warning=issue.reason)
+        issue=None
     report.update(window_digest=hashlib.sha256(raw).hexdigest(), verified_end=end)
     with log.open('rb') as stream:
         answer = gateway.checked_outcome(issue,stream,'',result,0,report)
@@ -98,5 +109,5 @@ def exit_record(d, state):
     require([x['event'] for x in items]==['exec','client_exit'])
     start, end = items
     require(start['stage']==end['stage']==state['stage'] and start['at']<=end['at']
-            and end['window_start']==state['window_start'])
+            and list(end['window_start'])==list(state['window_start']))
     return end

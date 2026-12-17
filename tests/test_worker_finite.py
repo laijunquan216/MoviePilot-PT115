@@ -62,6 +62,21 @@ class Finite(unittest.TestCase):
         self.rows(WARN+POST+other)
         self.assertEqual(self.check(),0)
 
+    def test_intermediate_401_only_with_complete_response(self):
+        warning=PREFIX+'[warn ] 401 | upstream execution failed: provider=codex model='+gateway.MODEL+' invalidated\n'
+        def prepare(text):
+            self.rows(text)
+            self.e.update(tree='a'*64,timed_out=False)
+        prepare(warning+POST+(WARN+POST).replace('abcd1234','bbbbbbbb'))
+        self.assertEqual(self.check(),0)
+        for text in [POST+warning,warning+POST.replace('200 |','401 |'),
+                     warning.replace('invalidated','unknown')+POST,warning+POST.replace('abcd1234','eeeeeeee')]:
+            prepare(text)
+            with self.assertRaises(channel.Halt):
+                self.check()
+        self.state['window_start']=tuple(self.start)
+        self.assertEqual(audit.exit_record(self.d,self.state)['window_start'],list(self.start))
+
     def test_delayed_log(self):
         self.rows(WARN)
         self.assertEqual(self.check(lambda _:self.log.write_text(WARN+POST)),0)
