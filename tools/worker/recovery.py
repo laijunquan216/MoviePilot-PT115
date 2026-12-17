@@ -41,7 +41,7 @@ def transport(rows):
             return 0
         if warn:
             if (key in warnings or re.search(r'\] \d{3} \|', row) or
-                    not re.search(r'stream error: stream ID \d+; PROTOCOL_ERROR; received from peer\s*$',row)):
+                    not re.search(r'(?:stream error: stream ID \d+; PROTOCOL_ERROR; received from peer|utls: TLS handshake: EOF)\s*$',row)):
                 return 0
             warnings[key] = idx
         elif key in posts or not re.search(r'\] 200 \|', row):

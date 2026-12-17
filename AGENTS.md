@@ -310,3 +310,7 @@ PT115 是 MoviePilot 的 115 资源管理与智能整理插件。优先调用公
 ## 21. 有限任务进展判定
 
 PT115_NEXT 和 PT115_DONE 只是模型的阶段声明，均须按实际工作树和可用入口触发独立验证。禁止因等待外层真实验收的续作标记直接累加无进展。项目监督采用 tools/worker/progress.py 判定，记录独立差分、实际调用链、通过一致性检查的业务指标及验收关口。重复测试、文档、模型自述、提交数量和同一证据不得计分。保留原始轮次、原判定及重评依据，连续三轮无实质进展仍停止。
+
+## 22. 有限专项公共启动与审计
+
+新授权专项仅提供 runtime 下独立目录、task.json（unit、version、title、limit、branch、baseline、previous）、policy.txt、stages.txt、accept_stage.py、evidence.py、工作树及原始账本。从该目录调用 bash ../../tools/worker/finite-start.sh，禁止复制历史 run.py 或绕开公共入口。guardian.py 在独立用户服务内先运行公共故障注入和回归，再启动 finite.py。每轮记录原始退出窗口、事件及结果摘要。延迟记录必须可按原请求关联，旧告警与恢复复核分开留存。不能证实退出、范围、在途操作或审计完整性时暂停。hold、pause、STOP 文件和人工暂停优先，禁止自动重开。不得通过重新生成任务或删除日志清除轮次、故障记录或验收失败。
