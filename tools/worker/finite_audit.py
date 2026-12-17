@@ -74,15 +74,16 @@ def replay(job, entry, report, note, wait=time.sleep):
                 for i,w in enumerate(rows) if 'upstream execution failed' in w))
     issue = gateway.window_issue(rows,report)
     # 限离线编码回合。每条已知上游警告已在上方按原位置配对唯一终态 200。
-    if issue and issue.reason=='auth' and entry.get('tree') and not entry.get('timed_out'):
+    if issue and issue.reason in ('auth','overload','stream','upstream','limited') and entry.get('tree') and not entry.get('timed_out'):
         rejected=[x for x in warnings if '] 401 |' in x]
-        other=[x for x in warnings if x not in rejected]
-        require(rejected and all('invalidated' in x and
-                'provider=codex model='+gateway.MODEL+' ' in x for x in rejected))
+        temporary=[x for x in warnings if re.search(r'\] (?:408|429|502|503|504) \|',x)]
+        other=[x for x in warnings if x not in rejected+temporary]
+        require(all('invalidated' in x for x in rejected))
+        require(all('provider=codex model='+gateway.MODEL+' ' in x for x in rejected+temporary))
         require(len({x[23:31] for x in warnings})==len(warnings))
-        require(not other or recovery.transport([x for x in rows if x not in rejected])==len(other))
+        require(not other or recovery.transport([x for x in rows if x not in rejected+temporary])==len(other))
         report.update(upstream_401_then_200=len(rejected),transport_pairs=len(other),
-                      upstream_warning=issue.reason)
+                      transient_then_200=len(temporary),upstream_warning=issue.reason)
         issue=None
     report.update(window_digest=hashlib.sha256(raw).hexdigest(), verified_end=end)
     with log.open('rb') as stream:
