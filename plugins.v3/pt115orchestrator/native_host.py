@@ -222,6 +222,24 @@ def client_preflight(host, storage):
         if not evidence["binding_matches"]:
             return evidence, "configuration_scope_mismatch"
         evidence.update(inspect_authorization(host, storage, client))
+        # Structural state alone cannot establish that the credential works.
+        # Use one bounded, read-only identity request through MoviePilot's
+        # existing adapter. The response is discarded and never exposed.
+        if evidence.get("authorization") == "idle":
+            try:
+                result = client._request_api(
+                    "GET", USER, result_key="data", params=None, retry_limit=0,
+                    no_error_log=True, allow_redirects=False, timeout=(2, 4),
+                )
+                if isinstance(result, dict) and result:
+                    evidence["credential_validity"] = "verified_readonly_identity"
+                    evidence["account_identity"] = "confirmed"
+                else:
+                    evidence["credential_validity"] = "invalid_identity_response"
+            except host.no_auth:
+                evidence["credential_validity"] = "authorization_required"
+            except Exception:
+                evidence["credential_validity"] = "identity_request_failed"
         if not evidence["request_method_compatible"]:
             return evidence, "host_request_signature_mismatch"
         return evidence, stop_reason(evidence)
