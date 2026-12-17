@@ -101,6 +101,9 @@ class Finite(unittest.TestCase):
     def test_supervisor_exit(self):
         code=sp.call([sys.executable,'-c','import os;os._exit(75)'])
         self.assertEqual(guardian.diagnose(self.d,self.state,code),'reconcile')
+        guardian.checkpoint(self.d,event='another_diagnosis')
+        with (self.d/'channel.jsonl').open('a') as log:
+            print(json.dumps(dict(event='dispatch',used=1)),file=log)
         self.assertEqual(guardian.diagnose(self.d,self.state,code),'exhausted')
         (self.d/'channel.jsonl').write_text('')
         with self.assertRaises(channel.Halt):
@@ -129,5 +132,19 @@ class Finite(unittest.TestCase):
             target.mkdir()
             (target/'rounds').mkdir()
             audit.ledger(target,dict(limit=12,used=0),12)
+            (target/'task.json').write_text('{"limit":12}')
+            (target/'state.json').write_text('{"limit":12,"used":0}')
+            for f in ('policy.txt','stages.txt','evidence.py'):
+                (target/f).touch()
+            adapter=target/'accept_stage.py'
+            adapter.write_text('def readiness():return True\ndef check_stage():return hashlib.sha256()')
+            with self.assertRaises(channel.Halt):
+                guardian.selftest(target)
+            adapter.write_text('import hashlib\n'+adapter.read_text())
+            with patch.object(guardian.sp,'run',return_value=sp.CompletedProcess([],0)) as run:
+                guardian.selftest(target)
+                self.assertIn('test_worker*.py',run.call_args.args[0])
+            self.assertEqual(json.loads((target/'guardian.jsonl').read_text())['framework']['recovery.py'],
+                             audit.digest(guardian.HERE/'recovery.py'))
             self.rows(WARN+POST)
             self.assertEqual(self.check(),0)

@@ -1,4 +1,7 @@
 """公共有限任务监护。与模型及内部监督进程分离，绝不重新调用扫描器。"""
+import builtins
+import dis
+import types
 import fcntl
 import json
 import os
@@ -53,13 +56,17 @@ def diagnose(d, state, code):
             if 'attempt' in row:
                 history.setdefault(row['cause'],[]).append(row['attempt'])
     facts = {'status':state['status'], 'used':state['used'], 'stage':state['stage'],
-             'ledger':audit.digest(d/'channel.jsonl')}
+             'adapter':audit.digest(d/'accept_stage.py') if (d/'accept_stage.py').exists() else None,
+             'commit':state.get('commit')}
     if decision=='reconcile':
         e=audit.exit_record(d,state)
         job=d/'rounds'/f"{state['used']:02}"
         report={}
         audit.replay(job,e,report,lambda event,**kw:checkpoint(d,event=event,**kw))
         facts['window']=report['window_digest']
+    if len(history.get(cause,[]))>=1 and (d/'accept_stage.py').exists():
+        check_adapter(d)
+        audit.ledger(d,state,json.loads((d/'task.json').read_text())['limit'])
     direction=recovery.plan(history,cause,json.dumps(facts,sort_keys=True).encode())
     if not direction:
         return 'exhausted'
@@ -68,16 +75,34 @@ def diagnose(d, state, code):
     return decision
 
 
+def check_adapter(d):
+    # 静态检查专项适配器，不在自检过程中运行任何业务入口。
+    source=d/'accept_stage.py'
+    module=compile(source.read_bytes(),str(source),'exec')
+    declared={op.argval for op in dis.get_instructions(module)
+              if op.opname in ('STORE_NAME','STORE_GLOBAL')}
+    audit.require({'check_stage','readiness'}<=declared)
+    def validate(code):
+        for op in dis.get_instructions(code):
+            if op.opname=='LOAD_GLOBAL':
+                audit.require(op.argval in declared or hasattr(builtins,op.argval))
+        for value in code.co_consts:
+            if isinstance(value,types.CodeType):
+                validate(value)
+    validate(module)
+
+
 def selftest(d):
     config=json.loads((d/'task.json').read_text())
     audit.ledger(d,load(d),config['limit'])
     for name in ('policy.txt','stages.txt','accept_stage.py','evidence.py','task.json'):
         audit.require((d/name).is_file() and not (d/name).is_symlink())
+    check_adapter(d)
     with (d/'framework-tests.log').open('ab') as log:
         proc=sp.run([sys.executable,'-IB','-m','unittest','discover','-s','tests',
                      '-p','test_worker*.py'],cwd=HERE.parents[1],stdout=log,stderr=log,timeout=120)
     audit.require(proc.returncode==0 and (HERE.parents[1]/'tests/test_worker_finite.py').is_file())
-    checkpoint(d,event='selftest',framework={f:audit.digest(HERE/f) for f in
+    checkpoint(d,event='selftest',adapter=audit.digest(d/'accept_stage.py'),framework={f:audit.digest(HERE/f) for f in
                ['finite.py','guardian.py','finite_audit.py','recovery.py','progress.py','gateway.py']})
 
 
