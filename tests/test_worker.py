@@ -9,6 +9,7 @@ from unittest.mock import patch, call
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools/worker"), *sys.path]):
     import limits
     import worker
+    import progress
     from limits import pause_until
 
 
@@ -502,3 +503,26 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.gateway.outcome(self.pos,io.BytesIO(b'{"type":"turn.completed","usage":{"input_tokens":8}}\n'),
                                               '',self.path,0,audit),0)
         self.assertEqual(audit['window_id'],'5f35bb52')
+
+class FiniteProgressTests(unittest.TestCase):
+    def test_next_dispatches_real_checks(self):
+        for marker in ('PT115_NEXT', 'PT115_DONE'):
+            self.assertEqual(progress.action(3, marker, True, True), 'verify')
+            self.assertEqual(progress.action(4, marker, True, False), 'partial')
+            self.assertEqual(progress.action(4, marker, False, True), 'idle')
+        with self.assertRaises(ValueError):
+            progress.action(3, 'unknown', True, True)
+
+    def test_unique_evidence_and_no_progress_cutoff(self):
+        high, idle = {}, 0
+        for fixed in range(1,4):
+            high, gained, idle = progress.assess(high, {'baseline_fixed': fixed}, idle)
+            self.assertEqual(gained, ['baseline_fixed'])
+            self.assertEqual(idle, 0)
+        for _ in range(3):
+            high, gained, idle = progress.assess(high, {'baseline_fixed':3, 'commits':8, 'tests':101}, idle)
+            self.assertFalse(gained)
+        self.assertEqual(idle, 3)
+        high, gained, idle = progress.assess(high, {'native':1,'objects':51,'included':36}, idle)
+        self.assertEqual(idle, 0)
+        self.assertEqual(set(gained), {'native','objects','included'})
