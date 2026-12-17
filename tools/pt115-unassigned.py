@@ -42,7 +42,8 @@ def mappings(path, deadline):
 
 
 def analyze(db, maps, deadline=float("inf")):
-    if db.execute("PRAGMA user_version").fetchone()[0] != 7:
+    schema = db.execute("PRAGMA user_version").fetchone()[0]
+    if schema < 7:
         raise ValueError("schema")
 
     def mapped(value):
@@ -149,7 +150,7 @@ def analyze(db, maps, deadline=float("inf")):
         attempts[driver(row["backend"]) if row["n"] == 1 else "未知"] += 1
         names[("无", "单条", "多条")[min(2, markers[row["source"], src.name])]] += 1
     total = sum(primary.values())
-    return {"schema": 7, "未归属视频终态": total, "符合270基线": total == 270,
+    return {"schema": schema, "未归属视频终态": total, "符合270基线": total == 270,
             "当前映射条数": None if maps is None else len(maps), "历史映射": "未验证",
             "首要分类": primary, "多选线索含落选路径": details, "开始记录": starts,
             "终态对应尝试驱动": attempts, "全部类型秒传标记": sum(drivers.values()),
