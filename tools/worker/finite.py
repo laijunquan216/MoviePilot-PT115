@@ -10,6 +10,10 @@ import channel,gateway,recovery,progress
 sys.path.insert(0,str(D))
 import evidence, accept_stage, finite_audit as auditlib
 LIMIT=cfg['limit']
+IDLE_LIMIT=cfg.get('idle_limit',3)
+if type(IDLE_LIMIT) is not int or not 1<=IDLE_LIMIT<=3:raise ValueError('idle_limit')
+PREVIOUS_RECORD=cfg.get('previous_record','state.json')
+if PREVIOUS_RECORD not in ('state.json','completion.json'):raise ValueError('previous_record')
 lock=open(D/'lock','a')
 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 s=json.loads((D/'state.json').read_text())
@@ -46,7 +50,7 @@ def git(*a):
 def reserve():
     marks=sorted(int(p.name) for p in (D/'rounds').iterdir())
     if marks!=list(range(1,len(marks)+1)) or s['used']!=len(marks):stop('轮次账本异常')
-    if s['idle']>=3:stop('连续三轮没有实质进展')
+    if s['idle']>=IDLE_LIMIT:stop(f'连续{IDLE_LIMIT}轮没有实质进展')
     if len(marks)>=LIMIT:stop('已达轮次上限')
     path=D/'rounds'/f'{len(marks)+1:02}'
     path.mkdir()
@@ -64,7 +68,7 @@ def preflight():
     old=json.loads(next((R/'runtime/worker').glob('*g6auto/state.json')).read_text())
     if old['status']!='blocked' or old['hold']!='manual-approval' or json.loads((D.parent/'p1/state.json').read_text())['status']!='finished':stop('旧任务锁变化')
     if git('branch','--show-current')!=cfg['branch']:stop('分支异常')
-    if json.loads((D.parent/cfg['previous']/'state.json').read_text())['status']!='finished':stop('上一阶段状态变化')
+    if json.loads((D.parent/cfg['previous']/PREVIOUS_RECORD).read_text())['status']!='finished':stop('上一阶段状态变化')
     if not git('merge-base','HEAD',cfg['baseline'])==cfg['baseline']:stop('基线异常')
     auditlib.ledger(D,s,LIMIT)
     if auditlib.halted(D,json.loads((D/'state.json').read_text())):raise SystemExit
@@ -220,7 +224,7 @@ def main():
     while True:
         preflight()
         if s['used']>=LIMIT:stop('已达原任务轮次上限')
-        if s['idle']>=3:stop('连续三轮独立审核未发现新增可验证业务进展')
+        if s['idle']>=IDLE_LIMIT:stop(f'连续{IDLE_LIMIT}轮独立审核未发现新增可验证业务进展')
         if s.get('due',0)>now():time.sleep(s['due']-now())
         try:execute()
         except channel.Halt as e:
