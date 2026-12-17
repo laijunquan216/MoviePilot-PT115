@@ -460,6 +460,40 @@ class GatewayTests(unittest.TestCase):
                 self.gateway.outcome(self.pos, io.BytesIO(events), "", self.path, code, audit)
             self.assertNotIn("quota_continued", audit)
 
+    def test_strict_protocol_replay(self):
+        import io, json
+        prefix = '[2026-12-16 04:22:42] [db71943d] '
+        warning = prefix + '[warn ] upstream execution failed: stream error: stream ID 1; PROTOCOL_ERROR; received from peer\n'
+        success = prefix + '[info ] 200 | POST "/v1/responses"\n'
+        events = [{'type':'thread.started'}, {'type':'turn.started'},
+                  {'type':'item.completed','item':{'type':'agent_message','text':'PT115_DONE'}},
+                  {'type':'turn.completed','usage':{'output_tokens':7}}]
+        self.path.write_text("PT115_DONE")
+        def replay(rows, data=events):
+            self.log.write_text(rows)
+            raw = b''.join(json.dumps(e).encode()+b'\n' for e in data)
+            return self.gateway.outcome(self.pos,io.BytesIO(raw),'',self.path,0,{})
+        self.assertEqual(replay(warning+success),0)
+        for bad in [warning,success+warning,warning*2+success,warning+success*2,
+                    warning+success.replace("200","401"), warning.replace("db71943d","bad")+success,
+                    warning.replace("PROTOCOL_ERROR","unknown")+success]:
+            with self.assertRaises(worker.channel.Halt):
+                replay(bad)
+        for bad in [events[:-1],events[1:],events[:2]+events[3:]]:
+            with self.assertRaises(worker.channel.Halt):
+                replay(warning+success,bad)
+        self.path.write_text('PT115_NEXT')
+        with self.assertRaises(worker.channel.Halt):
+            replay(warning+success)
+
+    def test_repair_budget(self):
+        history={}
+        for i in range(3):
+            self.assertTrue(worker.recovery.plan(history,'build',bytes([i])))
+            self.assertIsNone(worker.recovery.plan(history,'build',bytes([i])))
+        self.assertIsNone(worker.recovery.plan(history,'build',b'four'))
+        self.assertTrue(worker.recovery.plan(history,'database',b'four'))
+
     def test_gateway_usage(self):
         import io
         self.log.write_text('[2026-12-13 03:50:43] [5f35bb52] [info ] 200 | POST "/v1/responses"\n')

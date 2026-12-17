@@ -14,6 +14,7 @@ from uuid import uuid4
 import qwen
 import channel
 import gateway
+import recovery
 import outbox
 import acceptance
 
@@ -165,7 +166,7 @@ def execute(job):
         sp.run(["git", "checkout", "--quiet", "--detach", (job / "base").read_text()], cwd=temp, check=True)
         temp.rename(work)
     result = job / f"result-{time.time_ns()}.txt"
-    prompt = POLICY + (job / "task").read_text()
+    prompt = POLICY + recovery.RULES + (job / "task").read_text()
     prompt += assistant_report(job, state)
     if state.get("reason") in TRANSIENT:
         prompt += ("\n上一轮因" + TRANSIENT[state["reason"]] + "中断。先核对 HEAD、git status、"

@@ -6,6 +6,7 @@ import re
 import time
 
 import channel
+import recovery
 from fixture_exec import restrict
 
 CPA = Path.home() / "pt115-cpa"
@@ -78,8 +79,11 @@ def window_issue(rows, audit):
     if len(posts) == len(ids) == 1:
         audit["window_id"] = next(iter(ids))
     errors = [x for x in rows if "upstream execution failed" in x and x[23:31] in ids]
+    if any("upstream execution failed" in x and x[23:31] not in ids for x in rows):
+        return channel.Halt("audit_gap")
     if not errors:
         return None
+    audit["transport_pairs"] = recovery.transport(rows)
     joined = "\n".join(errors)
     delays = [int(n) for n in re.findall(r'(?i)retry-after"\s*:\s*"?(\d{1,10})', joined)]
     delays.extend((int(n)+999)//1000 for n in re.findall(r'(?i)retry-after-ms"\s*:\s*"?(\d{1,13})', joined))
@@ -125,6 +129,10 @@ def checked_outcome(issue, log, errors, result, code, audit):
         raise channel.Halt("audit_gap")
     if issue:
         # 只有完整回合、退出码 0 和合法结果标记通过 channel.outcome 后才接纳。
+        if (issue.reason == "upstream" and audit.get("transport_pairs")
+                and not code and recovery.intact(log, result)):
+            audit["transport_continued"] = True
+            return answer
         if issue.reason != "limited" or not audit.get("quota_http_recovered"):
             raise channel.Halt("audit_gap")
         audit["quota_continued"] = True
