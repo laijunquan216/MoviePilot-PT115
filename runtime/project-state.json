@@ -44,7 +44,7 @@
     "formal_nas": false,
     "actual_eligible": 1
   },
-  "evidence": "runtime/v040-readonly-diagnosis-20261218.zip",
+  "evidence": "runtime/deliveries/PT115-V0.4-unified-candidate.zip",
   "updated_utc": "2026-12-18T00:00:00Z",
   "validation": {
     "project_tests": "169 passed, 3 skipped",
@@ -75,7 +75,9 @@
     "screenshots": "22 fresh screenshots",
     "schema_version": "30",
     "git_commit": "8326245",
-    "plugin_version": "0.4.0.0"
+    "plugin_version": "0.4.0.0",
+    "candidate_sha256": "3c00edb0d0453cdc626df3efc2a5088a69194c5a6486c3da29ced29ca7a8afae",
+    "browser_core_tests": "29 passed"
   },
   "last_check": "2026-12-18: container network none; upstream DNS failure reproduced in MoviePilot logs",
   "cpa_environment": {
