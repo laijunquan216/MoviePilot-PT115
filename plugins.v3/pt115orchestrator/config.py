@@ -51,7 +51,8 @@ class Settings:
         return self.upload_logs if self.enabled and self.upload_enabled else ()
 
     @classmethod
-    def load(cls, raw: dict[str, Any] | None, default_timezone: str = "Asia/Shanghai") -> "Settings":
+    def load(cls, raw: dict[str, Any] | None, default_timezone: str = "Asia/Shanghai",
+             *, sealed_only: bool = False) -> "Settings":
         raw = {} if raw is None else raw
         if not isinstance(raw, dict):
             raise ValueError("插件配置必须是结构化对象")
@@ -87,7 +88,7 @@ class Settings:
             ZoneInfo(timezone)
         except (ValueError, ZoneInfoNotFoundError):
             raise ValueError("日志时区无效") from None
-        if enabled and not (((history_enabled or qb_enabled) and downloaders) or (upload_enabled and logs)):
+        if enabled and not sealed_only and not (((history_enabled or qb_enabled) and downloaders) or (upload_enabled and logs)):
             raise ValueError("启用观察前至少指定一个下载器或日志文件")
         return cls(
             enabled, downloaders,

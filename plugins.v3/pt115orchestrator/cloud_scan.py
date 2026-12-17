@@ -139,6 +139,8 @@ def enqueue(db: sqlite3.Connection, root_id: int, target_id: str | None, mode: s
         SELECT id FROM cloud_scans WHERE root_id=? AND target_id=? AND state IN ('queued','running')
     """, (root_id, provider_id)).fetchone()
     if pending:
+        if db.execute("SELECT 1 FROM pkg_snapshot WHERE scan_id=?", (pending[0],)).fetchone():
+            raise ValueError("目标已由资源包任务占用")
         return pending[0]
     if db.execute("SELECT count(*) FROM cloud_scans WHERE state IN ('queued','running')").fetchone()[0] >= MAX_ACTIVE:
         raise ValueError("扫描队列已满")
@@ -153,7 +155,7 @@ def enqueue(db: sqlite3.Connection, root_id: int, target_id: str | None, mode: s
     return scan
 
 
-def _finish(db: sqlite3.Connection, scan_id: int, now: int) -> None:
+def _finish(db: sqlite3.Connection, scan_id: int, now: int, *, package_digest: str | None = None) -> None:
     if db.execute("SELECT 1 FROM cloud_scan_dirs WHERE scan_id=? AND state='queued' LIMIT 1", (scan_id,)).fetchone():
         return
     incomplete = db.execute("""
@@ -170,11 +172,17 @@ def _finish(db: sqlite3.Connection, scan_id: int, now: int) -> None:
     """, (scan_id,)).fetchone()
     if scan["native"] is not None and not incomplete and not scan["invalidated"]:
         previous = db.execute("""
-            SELECT id FROM cloud_scans WHERE root_id=? AND target_id=? AND target_path=?
-              AND id<? AND coverage_level>=2 AND state='complete' ORDER BY id DESC LIMIT 1
-        """, (scan["root_id"], scan["target_id"], scan["target_path"], scan_id)).fetchone()
+            SELECT c.id,old.digest FROM cloud_scans c
+            LEFT JOIN pkg_snapshot old ON old.scan_id=c.id
+            LEFT JOIN pkg_snapshot cur ON cur.scan_id=?
+            WHERE c.root_id=? AND c.target_id=? AND c.target_path=?
+              AND c.id<? AND c.coverage_level>=2 AND c.state='complete'
+              AND old.grant_id IS cur.grant_id AND old.position_id IS cur.position_id
+              AND old.digest_version IS cur.digest_version
+            ORDER BY c.id DESC LIMIT 1
+        """, (scan_id, scan["root_id"], scan["target_id"], scan["target_path"], scan_id)).fetchone()
         level = 2
-        if previous:
+        if previous and previous["digest"] == package_digest:
             directories = """
                 SELECT directory_id,page_offset,page_limit,total,entry_count,terminal,content_hash
                 FROM cloud_native_pages WHERE scan_id=?
@@ -189,6 +197,17 @@ def _finish(db: sqlite3.Connection, scan_id: int, now: int) -> None:
 
 
 def _accept(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int) -> None:
+    record_page(db, job, page, now)
+    _finish(db, job["scan_id"], now)
+
+
+def page_hash(page: Page) -> str:
+    return hashlib.sha256(json.dumps([vars(item) for item in page.items], sort_keys=True).encode()).hexdigest()
+
+
+def record_page(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int, *,
+                member: Callable[[Item, int, int], None] | None = None) -> None:
+    """提交一页索引证据。包扫描由调用方冻结成员并在核对完整性后单独结束。"""
     scan_id, directory = job["scan_id"], job["provider_id"]
     cursor = page.next_cursor
     if len(page.items) > PAGE_SIZE or cursor is not None and (not cursor or len(cursor) > 256):
@@ -263,10 +282,13 @@ def _accept(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int) -> N
                 raise CoverageError("conflicting_page_entry")
             continue
         try:
-            _, revision = observe(db, job, item, now)
-            link_upload(db, job, revision, item, now)
+            object_id, revision = observe(db, job, item, now)
+            if member is None:
+                link_upload(db, job, revision, item, now)
         except ValueError as exc:
             raise CoverageError("conflicting_object_identity") from exc
+        if member is not None:
+            member(item, object_id, revision)
         db.execute("INSERT INTO cloud_scan_entries VALUES (?,?,?)", (scan_id, directory, item.provider_id))
         seen += 1
         if item.kind == "file" and files is not None:
@@ -302,14 +324,13 @@ def _accept(db: sqlite3.Connection, job: sqlite3.Row, page: Page, now: int) -> N
     """, (cursor, snapshot_key, page.expected, seen, state, problem, files,
           str(bytes_known) if files is not None else None, unknown_sizes, scan_id, directory))
     if native is not None:
-        manifest = hashlib.sha256(json.dumps([vars(item) for item in page.items], sort_keys=True).encode()).hexdigest()
+        manifest = page_hash(page)
         db.execute("INSERT INTO cloud_native_pages VALUES (?,?,?,?,?,?,?,?,?)",
                    (scan_id, directory, native.offset, native.limit, native.total, len(page.items),
                     native.terminal, manifest, now))
         db.execute("UPDATE cloud_scans SET coverage_level=1,native_requests=native_requests+?,problem=NULL WHERE id=?",
                    (page.native_calls, scan_id))
     db.execute("UPDATE cloud_scans SET updated_at=? WHERE id=?", (now, scan_id))
-    _finish(db, scan_id, now)
 
 
 def _count_discarded(db: sqlite3.Connection, job: sqlite3.Row, calls: int) -> None:
@@ -354,6 +375,7 @@ def scan_once(store: Store, reader: Callable[[sqlite3.Row], Page], now: int,
             LEFT JOIN cloud_native_scopes n ON n.scope_id=r.scope_id
             LEFT JOIN cloud_scope_accounts a ON a.scope_id=r.scope_id
             WHERE d.state='queued' AND s.state IN ('queued','running') AND r.active=1
+              AND NOT EXISTS (SELECT 1 FROM pkg_snapshot WHERE scan_id=s.id)
               AND s.paused=0 AND d.retry_at<=? AND (? IS NULL OR COALESCE(n.storage,c.storage)=?)
             ORDER BY s.updated_at,s.id,d.provider_id LIMIT 1
         """, (now, storage, storage)).fetchone()

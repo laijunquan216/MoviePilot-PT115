@@ -222,9 +222,8 @@ def client_preflight(host, storage):
         if not evidence["binding_matches"]:
             return evidence, "configuration_scope_mismatch"
         evidence.update(inspect_authorization(host, storage, client))
-        # Structural state alone cannot establish that the credential works.
-        # Use one bounded, read-only identity request through MoviePilot's
-        # existing adapter. The response is discarded and never exposed.
+        # Verify credential usability through MoviePilot's bounded, read-only
+        # identity endpoint. Discard the response and retain only its shape.
         if evidence.get("authorization") == "idle":
             try:
                 result = client._request_api(

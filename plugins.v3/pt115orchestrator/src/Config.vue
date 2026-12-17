@@ -11,6 +11,7 @@ const emit = defineEmits(['save', 'close', 'switch'])
 const defaults = {
   enabled: false, history_enabled: true, qb_enabled: true, upload_enabled: true,
   downloaders: '', log_timezone: 'Asia/Shanghai', history_days: 7, poll_seconds: 60, path_maps: '', upload_logs: '',
+  package_tmdb_enabled: false, package_tmdb_titles: '',
   cloud_enabled: false, cloud_native: false, cloud_native_rpm: 12, cloud_roots_json: '', cloud_strm_origin: '',
   cloud_strm_probe: false, cloud_strm_redirects: '',
 }
@@ -56,39 +57,76 @@ async function discoverStorages() {
   error.value = ''
   try {
     const result = await api.get(cloudUrl('storages'), { feedback: 'silent' })
+    if (!Array.isArray(result.items)) throw new Error('invalid_storages')
+    if (storage.value && !result.items.some(item => item?.id === storage.value)) {
+      storage.value = '' // 同步清空目录并使在途翻页失效，保留已编辑的配置草稿。
+    }
     storages.value = result.items
     notice.value = '存储列表已刷新'
   } catch (cause) { error.value = failure(cause, '读取宿主存储配置失败') }
   finally { discovering.value = false }
 }
-async function loadFolder(path = '/', offset = 0) {
+let storageGeneration = 0
+async function loadFolder(path = '/', offset = 0, expectedId = '0') {
   if (!storage.value || browsing.value) return
+  const generation = storageGeneration
   const instance = storage.value
   browsing.value = true
   notice.value = ''
   error.value = ''
   try {
     const result = await api.get(cloudUrl('browse'), { params: { storage: instance, path, offset }, feedback: 'silent' })
-    if (instance !== storage.value) return
+    if (generation !== storageGeneration) return
     if (result.directory?.path !== path || !Array.isArray(result.items)) throw new Error('invalid_directory')
-    directory.value = result.directory
-    folders.value = offset ? [...folders.value, ...result.items] : result.items
-    nextFolderOffset.value = result.next_offset
+    const id = result.directory.id
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id) ||
+        id !== expectedId || (id === '0') !== (path === '/')) throw new Error('invalid_directory')
+    const previous = offset ? folders.value : []
+    const next = result.next_offset
+    // 与 browse 的固定分页和单目录容量上限保持一致。
+    const count = previous.length + result.items.length
+    if (offset !== previous.length || result.items.length > 200 || count > 100000 ||
+        (offset && !result.items.length) ||
+        (next !== null && (result.items.length !== 200 || next !== count || count >= 100000))) {
+      throw new Error('invalid_folder_page')
+    }
+    const ids = new Set(previous.map(item => item.id))
+    const paths = new Set(previous.map(item => item.path))
+    const prefix = path === '/' ? '/' : path + '/'
+    const children = result.items.map(({ id: childId, path: childPath }) => {
+      const name = typeof childPath === 'string' && childPath.startsWith(prefix) && childPath.slice(prefix.length)
+      if (typeof childId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(childId) ||
+          childId === '0' || childId === id || ids.has(childId) || paths.has(childPath) ||
+          !name || name === '.' || name === '..' || name.includes('/')) throw new Error('invalid_child')
+      ids.add(childId)
+      paths.add(childPath)
+      return { id: childId, path: childPath }
+    })
+    directory.value = { id, path }
+    folders.value = [...previous, ...children]
+    nextFolderOffset.value = next
     notice.value = `目录已读取，共 ${folders.value.length} 个子目录`
   } catch (cause) {
-    if (instance === storage.value) {
+    if (generation === storageGeneration) {
       directory.value = null
       folders.value = []
       nextFolderOffset.value = null
       error.value = failure(cause, '目录读取失败')
     }
   }
-  finally { browsing.value = false }
+  finally { if (generation === storageGeneration) browsing.value = false }
 }
-watch(storage, () => { directory.value = null; folders.value = []; nextFolderOffset.value = null })
+watch(storage, () => {
+  // 即使切回原实例，旧目录请求也已失效。
+  storageGeneration++
+  browsing.value = false
+  directory.value = null
+  folders.value = []
+  nextFolderOffset.value = null
+}, { flush: 'sync' })
 function addRoot() {
-  if (!visualRoots.value || !directory.value || directory.value.path === '/') return
-  const current = { storage: storage.value, ...directory.value, role: rootRole.value }
+  if (browsing.value || !visualRoots.value || !directory.value || directory.value.path === '/') return
+  const current = { storage: storage.value, id: directory.value.id, path: directory.value.path, role: rootRole.value }
   if (strmRoot.value.trim()) current.strm_root = strmRoot.value.trim()
   error.value = ''
   notice.value = '已加入配置草稿，请验证并保存'
@@ -234,6 +272,8 @@ function addSuggestions() {
       <v-card variant="outlined">
         <v-card-title>115 资源索引</v-card-title>
         <v-card-text>
+          <v-switch v-model="form.package_tmdb_enabled" label="允许手动查询 TMDB（联网）" />
+          <v-textarea v-model="form.package_tmdb_titles" label="仅填已核实的公开片名，每行一项，禁止路径和隐私" />
           <v-switch v-model="form.cloud_enabled" label="启用云端索引扫描" color="primary" />
           <v-switch v-model="form.cloud_native" :disabled="!form.cloud_enabled" label="启用宿主增强索引" color="primary" />
           <v-text-field v-if="form.cloud_native" v-model.number="form.cloud_native_rpm"
@@ -249,13 +289,13 @@ function addSuggestions() {
               <strong class="folder-path">{{ directory.path }}</strong>
               <v-list v-if="folders.length" density="compact" class="folder-list">
                 <v-list-item v-for="folder in folders" :key="folder.id" :title="folder.path"
-                             :disabled="browsing" prepend-icon="mdi-folder-outline" @click="loadFolder(folder.path)" />
+                             :disabled="browsing" prepend-icon="mdi-folder-outline" @click="loadFolder(folder.path, 0, folder.id)" />
               </v-list>
               <v-btn v-if="nextFolderOffset !== null" variant="text" :loading="browsing"
-                     @click="loadFolder(directory.path, nextFolderOffset)">更多子目录</v-btn>
+                     @click="loadFolder(directory.path, nextFolderOffset, directory.id)">更多子目录</v-btn>
               <v-select v-model="rootRole" label="索引目录用途" :items="storageRoles" hide-details />
               <v-text-field v-model="strmRoot" label="对应 NAS 本地 STRM 根路径" maxlength="1024" hide-details />
-              <v-btn variant="tonal" :disabled="directory.path === '/' || !visualRoots" @click="addRoot">加入当前目录</v-btn>
+              <v-btn variant="tonal" :disabled="browsing || directory.path === '/' || !visualRoots" @click="addRoot">加入当前目录</v-btn>
             </template>
             <v-list v-if="visualRoots?.length" density="compact">
               <v-list-item v-for="(item, index) in visualRoots" :key="index">

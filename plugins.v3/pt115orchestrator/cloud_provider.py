@@ -118,12 +118,18 @@ def browse(storage: str, parent: str, offset: int) -> dict:
     if not isinstance(rows, list) or len(rows) > 100_000:
         raise BrowseUnavailable("目录响应不可用或超出客户端容量")
     items = []
+    seen_ids: set[str] = set()
+    seen_paths: set[str] = set()
     for row in rows:
         if row.type != "dir":
             continue
         entry = MoviePilotReader.project(row, storage).normalized(parent_id, path)
         if entry.provider_id in ("0", parent_id) or row.parent_fileid is None:
             raise ValueError("子目录身份不匹配")
+        if entry.provider_id in seen_ids or entry.path in seen_paths:
+            raise ValueError("子目录标识或路径重复")
+        seen_ids.add(entry.provider_id)
+        seen_paths.add(entry.path)
         items.append(entry)
     items.sort(key=lambda row: row.path)
     return {"directory": {"id": parent_id, "path": path}, "items": [

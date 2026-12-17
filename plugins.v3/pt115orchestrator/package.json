@@ -1,10 +1,11 @@
 {
   "name": "moviepilot-pt115-plugin",
-  "version": "0.2.5.2",
+  "version": "0.3.2.2",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "vite build"
+    "test": "node ../../tests/check_feedback.mjs && node ../../tests/check_package_preview.mjs",
+    "build": "npm test && vite build"
   },
   "dependencies": {
     "vue": "3.5.44"

@@ -34,6 +34,55 @@ const target = ref('')
 const loading = ref(false)
 const submitting = ref(false)
 const api = apiFor(props)
+const report = ref(null)
+const view = ref('all')
+const focusRow = ref(null)
+const advice = computed(() => focusRow.value?.version_advice)
+const versionLabels = { skip: '跳过', add: '新增', coexist: '共存', review: '待审', upgrade: '升级', keep: '保留' }
+const versionSummary = computed(() => {
+  const rows = report.value?.items
+  if (!rows?.length || rows.length !== report.value.total) return null
+  const counts = Object.fromEntries(Object.keys(versionLabels).map(key => [key, 0]))
+  let unverified = 0
+  for (const row of rows) {
+    const item = row.version_advice
+    if (!item?.grade || !Object.hasOwn(counts, item.action)) return null
+    counts[item.action]++
+    if (['质量未知', '待核验'].includes(item.grade)) unverified++
+  }
+  return { counts, unverified }
+})
+const dimensions = {
+  height: '分辨率高度', source: '片源', bit_depth: '位深', dynamic_range: '动态范围',
+  codec: '视频编码', video_bps: '视频码率', audio_tracks: '音轨数', audio_codec: '音频编码',
+  channels: '声道', audio: '音轨', subtitles: '字幕', external_subtitles: '外挂字幕',
+  edition: '剪辑版本', size_bytes: '字节数', preferences: '偏好评分'
+}
+function evidenceText(value) {
+  if (Array.isArray(value)) return value.join('、')
+  if (value && typeof value === 'object') return JSON.stringify(value)
+  return value
+}
+const views = {all:'全部作品', included:'已计入', excluded:'未计入', manual_review:'人工审核', version_review:'版本待审', difference:'识别差异'}
+const visibleWorks = computed(() => (report.value?.items || []).filter(row =>
+  view.value === 'all' || (view.value === 'excluded' ? !row.included : row[view.value])))
+function selectView(key) {
+  view.value = key
+  focusRow.value = visibleWorks.value[0] || null
+}
+watch(() => props.pluginId, async (id, _, invalidate) => {
+  report.value = null
+  selectView('all')
+  const controller = new AbortController()
+  invalidate(() => controller.abort())
+  try {
+    const data = await api.get(`plugin/${id}/packages/sealed/report`,
+      { signal: controller.signal, feedback: 'silent' })
+    if (!controller.signal.aborted && data.available) report.value = data
+  } catch {
+    // 封存实验未开放时保留常规索引页面。
+  }
+}, { immediate: true })
 const error = ref('')
 const notice = ref('')
 const selected = ref(null)
@@ -329,6 +378,121 @@ onBeforeUnmount(() => {
   <section :class="['cloud-index', { 'pt115-workspace': !embedded }]" :aria-busy="loading">
     <Feedback :warning="warning" :error="error" :notice="notice" :pending="!!(loading || submitting || checking || controlling || refreshing || nativeBusy)" />
     <header v-if="!embedded" class="workspace-header"><h1>115 云端资源索引</h1></header>
+    <section v-if="report" data-testid="sealed-report" class="sealed-report">
+      <h2>封存副本 · 媒体识别与模拟整理</h2>
+      <p>仅查看本次完成的结果 · 不重新查询 · 确认率不代表准确率</p>
+      <div class="sealed-grid">
+        <article>
+          <h3>身份识别</h3>
+          <strong>{{ report.confirmed }} / {{ report.total }} 自动确认</strong>
+          <p>有候选 {{ report.candidates }} · 身份待核 {{ report.identity_review }}</p>
+          <p>电影视频 {{ report.movies }} · 逐集核验 {{ report.episodes }}</p>
+        </article>
+        <article>
+          <h3>整理审核保护</h3>
+          <strong>{{ report.protected }} 项受保护</strong>
+          <p>多版本涉及 {{ report.variants }} 项</p>
+          <p>包内精确重复涉及 {{ report.exact }} 项</p>
+        </article>
+        <article>
+          <h3>模拟入库</h3>
+          <strong>模拟纳入 {{ report.included }} 项</strong>
+          <p v-if="report.library?.complete">双库快照已比对 · 共 {{ report.library.files }} 个文件</p>
+          <p v-else>正式库覆盖未知</p>
+          <p>未移动或删除文件</p>
+        </article>
+      </div>
+      <div data-testid="decision-summary">
+        <p>MP 匹配 {{ report.mp_matched }} · 作品缓存 {{ report.mp_cache_hits }}（跨页 {{ report.mp_page_hits }}）
+          · 已完成分类 {{ report.classified }} · 模拟目标路径 {{ report.targets }}</p>
+        <p v-if="report.library?.complete">模拟主要动作（每个视频一项） · 模拟建议新增 {{ report.items.filter(r => r.action === 'add').length }}
+          · 精确重复跳过 {{ report.items.filter(r => r.action === 'skip' && r.exact_keys?.length).length }}
+          · 主要待审 {{ report.items.filter(r => r.action === 'review').length }}
+          · 其他动作 {{ report.items.filter(r => !['add','review'].includes(r.action) && !(r.action === 'skip' && r.exact_keys?.length)).length }}</p>
+        <p>可重叠标签 · 人工审核 {{ report.manual_review }} · 版本待审核 {{ report.version_review }}
+          · 跨库证据不足 {{ report.uncovered }} · 实际执行资格 {{ report.eligible }}</p>
+        <p v-if="report.library?.complete">人工审核中，跳过仍需复核 {{ report.items.filter(r => r.action === 'skip' && r.manual_review).length }} 项。模拟不执行网盘操作。</p>
+      </div>
+      <section data-testid="preflight-plan" class="pa-4 my-3 rounded border">
+        <h3>执行前只读预检</h3>
+        <p>仅展示预检计划，不允许执行网盘操作 · 写入次数 {{ report.preflight_write_count ?? 0 }}</p>
+        <div v-if="report.preflight && Object.keys(report.preflight).length">
+          <p>对象 {{ Object.keys(report.preflight).length }} 项 · 全部等待实时对象、父链和目标范围核验</p>
+          <ul><li v-for="(item, id) in report.preflight" :key="id">{{ id }} · {{ item.action }} · {{ item.allowed ? '允许执行' : '禁止执行' }} · {{ item.reason }}</li></ul>
+        </div><p v-else>预检数据不可用</p>
+      </section>
+      <section data-testid="version-summary" class="pa-4 my-3 rounded border">
+        <h3>版本建议（独立于模拟动作）</h3>
+        <template v-if="versionSummary">
+          <div class="d-flex flex-wrap ga-4 my-2">
+            <span v-for="(label, key) in versionLabels" :key="key">
+              {{ label }} <b :data-testid="'version-count-' + key">{{ versionSummary.counts[key] }}</b>
+            </span>
+          </div>
+          <p>人工审核标签（可重叠） <b data-testid="manual-count">{{ report.manual_review ?? '未知' }}</b>
+            · 质量未知或待核验 <b data-testid="quality-unverified">{{ versionSummary.unverified }}</b></p>
+        </template>
+        <p v-else>版本建议数据不完整，统计未知</p>
+        <p>实际执行资格 <b data-testid="eligible">{{ report.eligible ?? '未知' }}</b>
+          · {{ report.dry_run === true ? '只读模拟，无网盘写入' : '模拟写入状态未知' }}</p>
+      </section>
+      <div class="d-flex flex-wrap ga-2 my-3">
+        <v-btn v-for="(label, key) in views" :key="key" :data-testid="'view-' + key"
+          :variant="view === key ? 'flat' : 'outlined'" @click="selectView(key)">{{ label }}</v-btn>
+      </div>
+      <div class="sealed-grid">
+        <div style="max-height:360px;overflow:auto" data-testid="works">
+          <button v-for="row in visibleWorks" :key="row.object_id ?? row.original" :data-object="row.object_id" type="button" class="work-row"
+            :aria-pressed="focusRow === row" @click="focusRow = row">
+            {{ row.standard_title || '身份待核' }} {{ row.year }}
+            <span v-if="row.episode">第 {{ row.season }} 季 第 {{ row.episode }} 集</span>
+            · {{ row.decision || (row.included ? '已计入' : row.suggestion) }}
+          </button>
+          <p v-if="!visibleWorks.length">此筛选暂无作品</p>
+        </div>
+        <div v-if="focusRow" data-testid="mapping" style="grid-column:span 2;overflow-wrap:anywhere">
+          <h3>标准作品 {{ focusRow.standard_title || '待确认' }} {{ focusRow.year }}</h3>
+          <p>MP 识别 {{ focusRow.mp_status }} {{ focusRow.mp_type }} {{ focusRow.mp_tmdb_id }} {{ focusRow.mp_year }}
+            → 最终 {{ focusRow.media_type }} {{ focusRow.tmdb_id || '待核' }} {{ focusRow.difference }}</p>
+          <p>原位置 {{ focusRow.original }}（已脱敏）</p>
+          <p>分类依据 {{ focusRow.category_source }} {{ focusRow.basis.join(' · ') }}</p>
+          <p>命名来源 {{ focusRow.naming_source || '未生成' }} {{ focusRow.naming_error }}</p>
+          <div v-if="focusRow.target" data-testid="tree">
+            <strong>模拟目录树</strong>
+            <div v-for="(part,i) in focusRow.target.split('/').slice(1)" :key="i" :style="{paddingLeft:i+'em'}">└ {{ part }}</div>
+          </div>
+          <p v-else data-testid="no-target">未生成目标</p>
+          <p>重复 {{ focusRow.duplicates.join('、') || '包内暂无命中' }} · {{ focusRow.version_review ? '版本待审' : '无版本待审' }}
+            · {{ focusRow.protected ? '受保护' : '无特殊保护' }} {{ focusRow.quality_conflict ? '质量冲突' : '' }}</p>
+          <p v-if="focusRow.action">模拟主要动作 <span data-testid="simulation-action">{{ focusRow.action }}</span> · {{ focusRow.decision }} · {{ focusRow.reason }} · {{ focusRow.manual_review ? '需人工审核' : '无需人工审核' }}</p>
+          <p>{{ focusRow.cross_library }} · 禁止实际执行</p>
+          <strong>{{ focusRow.included ? '已模拟计入' : '未计入原因' }}</strong>
+          <p>{{ focusRow.excluded.join(' · ') }} {{ focusRow.reasons.join(' · ') }}</p>
+          <section v-if="advice" data-testid="version-advice">
+            <h4>只读版本建议 · <span data-testid="version-action">{{ advice.action }}</span> · {{ advice.relation }} · {{ advice.grade }}</h4>
+            <p>依据 {{ advice.reason }}</p>
+            <p>风险 {{ advice.risk }}</p>
+            <p>人工复核 {{ advice.review_reason }}</p>
+            <p>关联编号 {{ advice.peers.join('、') || '无' }}</p>
+            <table>
+              <thead><tr><th>维度</th><th>证据</th><th>来源</th></tr></thead>
+              <tbody>
+                <tr v-for="(item, key) in advice.evidence" :key="key" :data-dimension="key">
+                  <th>{{ dimensions[key] || key }}</th>
+                  <td>{{ evidenceText(item.value) }}</td>
+                  <td><span data-testid="version-source">{{ item.source }}</span>
+                    <div v-if="item.source === '冲突'">
+                      <div v-for="(values, origin) in item.details" :key="origin">{{ origin }} {{ evidenceText(values) }}</div>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+        </div>
+        <p v-else>选择作品查看识别差异、模拟目录和审核依据。</p>
+      </div>
+    </section>
     <v-alert v-if="error" type="error" variant="tonal" role="alert">{{ error }}</v-alert>
     <v-alert v-if="!enabled && !loading && !error" type="info" variant="tonal">
       扫描未启用。启用插件设置中的云端索引后可提交扫描。
@@ -357,7 +521,7 @@ onBeforeUnmount(() => {
       </v-card-text>
       <v-list v-if="roots.length" density="compact">
         <v-list-item v-for="item in roots" :key="item.id">
-          <strong>{{ item.path }}</strong>
+          <strong>{{ item.path }}</strong> <small v-if="item.adapter === 'native'">本地根编号 {{ item.id }}</small>
           <small>{{ roles[item.role] }} · {{ item.adapter === 'native' ? '增强 · C' + item.coverage_level : '公开' }} · {{ item.account_identity === 'confirmed' ? '账号已确认' : '账号待确认' }} · {{ formatDate(item.updated_at) }}</small>
           <small v-if="item.adapter === 'public' && item.coverage === 'partial'">{{ problems[item.problem] || problems.provider_coverage_unverified }}</small>
           <template #append><v-chip size="small" variant="tonal">{{ item.paused && ['queued','running'].includes(item.coverage) ? '已暂停' : states[item.coverage] || '未扫描' }}</v-chip></template>
@@ -516,4 +680,15 @@ code { display:block; white-space:nowrap; user-select:all; overflow-x:auto; max-
 small { display: block; opacity: .8; }
 .file-link { max-width:100%; height:auto; }
 .file-link :deep(.v-btn__content),.detail-body { white-space:normal; overflow-wrap:anywhere; }
+</style>
+
+<style scoped>
+.work-row { display:block; width:100%; text-align:left; padding:10px; border-bottom:1px solid #8884; }
+.work-row[aria-pressed=true] { background:rgba(var(--v-theme-primary),.14); }
+[data-testid="version-advice"] table { width: 100%; text-align: left; overflow-wrap: anywhere; }
+[data-testid="version-advice"] th { text-align: left; padding-right: 10px; }
+.sealed-report { padding: 24px; background: rgb(var(--v-theme-surface)); border-radius: 12px; }
+.sealed-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px; }
+.sealed-grid article { padding: 18px; border-radius: 10px; background: rgba(var(--v-theme-primary), .07); }
+.sealed-grid strong { font-size: 1.4rem; display: block; margin: 12px 0; color: rgb(var(--v-theme-primary)); }
 </style>

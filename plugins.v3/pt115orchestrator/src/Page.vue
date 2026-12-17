@@ -4,6 +4,7 @@ import { apiFor, failure } from './feedback.js'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import ByteValue from './ByteValue.vue'
 import CloudIndex from './CloudIndex.vue'
+import PackagePreview from './PackagePreview.vue'
 import Dashboard from './Dashboard.vue'
 import LogEvidence from './LogEvidence.vue'
 import { asDate, downloads, modes, progress, roles, uploadDisplay, uploads } from './presentation.js'
@@ -176,8 +177,10 @@ onBeforeUnmount(() => {
       <v-tab value="downloads" prepend-icon="mdi-download-outline">下载管理</v-tab>
       <v-tab value="logs" prepend-icon="mdi-text-box-search-outline">日志诊断</v-tab>
       <v-tab value="cloud" prepend-icon="mdi-cloud-outline">115 资源索引</v-tab>
+      <v-tab value="packages" prepend-icon="mdi-package-variant">资源包预览</v-tab>
     </v-tabs>
     <CloudIndex v-if="tab === 'cloud'" :api="props.api" :plugin-id="pluginId" embedded />
+    <PackagePreview v-else-if="tab === 'packages'" :api="props.api" :plugin-id="pluginId" :timezone="timezone" />
     <LogEvidence v-else-if="tab === 'logs'" :api="props.api" :plugin-id="pluginId" :timezone="timezone" />
     <template v-else>
       <v-alert v-if="status?.configuration_error || status?.collector === 'source_unavailable' || status?.collector === 'storage_unavailable'"

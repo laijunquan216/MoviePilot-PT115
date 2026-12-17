@@ -1,6 +1,6 @@
 """PT115 实例数据库、事务和采集所有权。"""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 import fcntl
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 from .cloud_schema import SCHEMA_V5, SCHEMA_V6, SCHEMA_V7
+from .package_schema import SCHEMA_V8, SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16, SCHEMA_V17, SCHEMA_V18, SCHEMA_V19, SCHEMA_V20, SCHEMA_V21, SCHEMA_V22, SCHEMA_V23, SCHEMA_V24, SCHEMA_V25, SCHEMA_V26, SCHEMA_V27, SCHEMA_V28, SCHEMA_V29, SCHEMA_V30
 
 
 SCHEMA_V1 = (
@@ -176,7 +177,7 @@ SCHEMA_V4 = (
     "CREATE INDEX upload_attempt_scope ON upload_attempts(source, scope, src)",
     "CREATE INDEX upload_attempt_file ON upload_attempts(task_id, file_key, revision, id)",
 )
-MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7)
+MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16, SCHEMA_V17, SCHEMA_V18, SCHEMA_V19, SCHEMA_V20, SCHEMA_V21, SCHEMA_V22, SCHEMA_V23, SCHEMA_V24, SCHEMA_V25, SCHEMA_V26, SCHEMA_V27, SCHEMA_V28, SCHEMA_V29, SCHEMA_V30)
 
 
 class StoreError(RuntimeError):
@@ -187,6 +188,7 @@ class Store:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock_fd: int | None = None
+        self._session: object | None = None
 
     def start(self) -> None:
         if self._lock_fd is not None:
@@ -211,11 +213,27 @@ class Store:
             os.close(fd)
             raise
         self._lock_fd = fd
+        self._session = object()
 
     def stop(self) -> None:
         if self._lock_fd is not None:
+            self._session = None
             os.close(self._lock_fd)
             self._lock_fd = None
+
+    @contextmanager
+    def guard_session(self) -> Iterator[Callable[[], None]]:
+        """只允许同一次启动内完成查询，文件描述符可能在重启后复用。"""
+        session = self._session
+        if session is None:
+            raise PermissionError("存储已停止或重启")
+
+        def check_session() -> None:
+            if self._session is not session:
+                raise PermissionError("存储已停止或重启")
+
+        yield check_session
+        check_session()
 
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         uri = f"{self.path.absolute().as_uri()}?mode={'ro' if read_only else 'rw'}"
@@ -265,6 +283,12 @@ class Store:
             raise StoreError("插件数据库写入器未启用")
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @contextmanager
+    def watch_changes(self) -> Iterator[sqlite3.Connection]:
+        """跨业务读连接关闭观察 data_version，不持有读事务。"""
+        with closing(self._connect(read_only=True)) as db:
             yield db
 
     @contextmanager

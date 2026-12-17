@@ -102,6 +102,10 @@ class Item:
                     self.sha1_source if digest and self.kind == "file" else None)
 
 
+def revision_fingerprint(size: int | None, modified: int | None, digest: str | None) -> str:
+    return hashlib.sha256(json.dumps((size, modified, digest)).encode()).hexdigest()
+
+
 def observe(db: sqlite3.Connection, root: sqlite3.Row, item: Item, now: int) -> tuple[int, int]:
     """按账号与对象 ID 合并，路径变化只产生位置历史。"""
     found = db.execute(
@@ -126,7 +130,7 @@ def observe(db: sqlite3.Connection, root: sqlite3.Row, item: Item, now: int) -> 
         db.execute("UPDATE cloud_objects SET last_seen=? WHERE id=?", (now, object_id))
     # 当前来源没有摘要时保留未知，不能用相同大小和时间冒充内容证明。
     digest = item.sha1
-    key = hashlib.sha256(json.dumps((item.size, item.modified, digest)).encode()).hexdigest()
+    key = revision_fingerprint(item.size, item.modified, digest)
     revision = db.execute(
         """
         INSERT INTO cloud_revisions(object_id,fingerprint,size,modified,sha1,pickcode,observed_at,

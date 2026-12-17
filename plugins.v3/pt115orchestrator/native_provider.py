@@ -63,38 +63,7 @@ class NativeReader:
             cid = number(job["provider_id"])
             offset = number(job["cursor"] or "0")
             session = self.session(storage, warm_path=job["root_path"])
-            account = session.account()
-            fingerprint = sha256(f"u115:account:{account}".encode()).hexdigest()
-            require(not job["account_fingerprint"] or job["account_fingerprint"] == fingerprint,
-                    "provider_account_changed")
-            if offset == 0:
-                session.check_directory(cid, job["path"])
-            limit = PAGE_SIZE
-            body = session.get(LIST, params={"cid": cid, "offset": offset, "limit": limit,
-                                             "cur": 1, "show_dir": 1, "record_open_time": 0,
-                                             "o": "file_name", "asc": 1})
-            require(number(body.get("cid")) == cid, "directory_identity_changed")
-            require(number(body.get("offset")) == offset and number(body.get("limit")) == limit,
-                    "native_page_parameters")
-            total = number(body.get("count"))
-            rows = body.get("data")
-            require(offset <= total < 2**63 and isinstance(rows, list)
-                    and len(rows) == min(limit, total - offset), "native_page_length")
-            end = offset + len(rows)
-            terminal = end == total
-            if terminal and rows:
-                tail = session.get(LIST, params={"cid": cid, "offset": end, "limit": limit, "cur": 1,
-                                                 "show_dir": 1, "record_open_time": 0,
-                                                 "o": "file_name", "asc": 1})
-                require(number(tail.get("cid")) == cid and number(tail.get("offset")) == end
-                        and number(tail.get("limit")) == limit and number(tail.get("count")) == total
-                        and tail.get("data") == [], "native_terminal_unconfirmed")
-            if terminal and offset:
-                session.check_directory(cid, job["path"])
-            require(session.account() == account, "provider_account_changed")
-            items = tuple(project(row, cid, job["path"]) for row in rows)
-            return Page(items, None if terminal else str(end), None, total, False, str(account),
-                        NativeReceipt(offset, limit, total, terminal), session.calls)
+            return self.read_page(session, job, cid, offset)
         except (ProbeStop, KeyError, TypeError) as error:
             reason = str(error) if isinstance(error, ProbeStop) else "native_response_invalid"
             raise CoverageError(reason, native_calls=self.calls - started, retry=reason in {
@@ -103,6 +72,42 @@ class NativeReader:
                 "host_request_rejected_or_unavailable", "host_request_exception",
                 "authorization_revision_changed", "client_changed", "native_budget_backoff",
             }) from None
+
+    @staticmethod
+    def read_page(session, job, cid, offset):
+        before = session.calls
+        account = session.account()
+        fingerprint = sha256(f"u115:account:{account}".encode()).hexdigest()
+        require(not job["account_fingerprint"] or job["account_fingerprint"] == fingerprint,
+                "provider_account_changed")
+        if offset == 0 or getattr(session, "verify_each_page", False):
+            session.check_directory(cid, job["path"])
+        limit = PAGE_SIZE
+        body = session.get(LIST, params={"cid": cid, "offset": offset, "limit": limit,
+                                         "cur": 1, "show_dir": 1, "record_open_time": 0,
+                                         "o": "file_name", "asc": 1})
+        require(number(body.get("cid")) == cid, "directory_identity_changed")
+        require(number(body.get("offset")) == offset and number(body.get("limit")) == limit,
+                "native_page_parameters")
+        total = number(body.get("count"))
+        rows = body.get("data")
+        require(offset <= total < 2**63 and isinstance(rows, list)
+                and len(rows) == min(limit, total - offset), "native_page_length")
+        end = offset + len(rows)
+        terminal = end == total
+        if terminal and rows:
+            tail = session.get(LIST, params={"cid": cid, "offset": end, "limit": limit, "cur": 1,
+                                             "show_dir": 1, "record_open_time": 0,
+                                             "o": "file_name", "asc": 1})
+            require(number(tail.get("cid")) == cid and number(tail.get("offset")) == end
+                    and number(tail.get("limit")) == limit and number(tail.get("count")) == total
+                    and tail.get("data") == [], "native_terminal_unconfirmed")
+        if terminal and offset:
+            session.check_directory(cid, job["path"])
+        require(session.account() == account, "provider_account_changed")
+        items = tuple(project(row, cid, job["path"]) for row in rows)
+        return Page(items, None if terminal else str(end), None, total, False, str(account),
+                    NativeReceipt(offset, limit, total, terminal), session.calls - before)
 
     def detail(self, row, expected_fingerprint):
         session = self.session(row["storage"])
@@ -158,6 +163,7 @@ class NativeSession:
         if self.reader.stopping.wait(max(0, self.reader.next_request - monotonic())):
             raise ProbeStop("scan_interrupted")
         self.check()
+        self.before_request()
         self.reader.next_request = monotonic() + self.reader.interval
         self.reader.calls += 1
         self.calls += 1
@@ -181,6 +187,9 @@ class NativeSession:
         require(isinstance(body, dict) and type(body.get("code")) is int and body["code"] == 0
                 and body.get("state") is True, "open_response_invalid")
         return body
+
+    def before_request(self):
+        pass
 
     def check_directory(self, cid, path):
         target = self.get(DETAIL, data={"path": path}).get("data")

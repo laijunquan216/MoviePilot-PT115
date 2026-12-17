@@ -1,10 +1,15 @@
 """MoviePilot V3 插件入口。"""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date
+from functools import partial
 from pathlib import Path, PurePosixPath
+import json
 import sqlite3
 from threading import Lock, RLock
-from time import monotonic
+from time import monotonic, time
 from typing import Annotated, Any
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -16,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import cloud_index
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -48,19 +53,25 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.5.2"
+    plugin_version = "0.4.0.0"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
 
     def __init__(self) -> None:
         super().__init__()
+        self._public_settings = (False, "")
+        self._sealed_routes = package_sealed.configured_routes(None)
         self._settings = Settings()
+        self._package_source = package_root_source.PackageRootSource()
         self._cloud = CloudSettings()
         self._status = "disabled"
         self._config_error: str | None = None
         self._collector: Collector | None = None
         self._lifecycle = RLock()
+        self._sealed_lock = Lock()
+        self._public_native = None
+        self._sealed_report = self._sealed_copy = self._sealed_native = None
         self._probe_lock = Lock()
         self._browse_lock = Lock()
         self._last_request = {"browse": 0.0, "probe": 0.0}
@@ -75,15 +86,30 @@ class PT115Orchestrator(_PluginBase):
 
     def _configure(self, config: dict[str, Any] | None) -> None:
         try:
-            self._settings = Settings.load(config, host_settings.TZ)
             self._cloud = CloudSettings.load(config)
+            self._public_settings = package_recognition.public_settings(config)
+            self._sealed_routes = package_sealed.configured_routes(config)
+            sealed_only = False
+            if (config and config.get("enabled") is True and self._public_settings[0]
+                    and not self._cloud.enabled and not self._cloud.strm_probe):
+                try:
+                    package_sealed.mounted_claim(self._public_settings)
+                except (OSError, KeyError, TypeError, ValueError, OverflowError):
+                    pass  # 普通实例仍按原有观察范围校验。
+                else:
+                    sealed_only = True
+            self._settings = Settings.load(config, host_settings.TZ, sealed_only=sealed_only)
         except ValueError as exc:
+            self._public_settings = (False, "")
             self._settings = Settings()
             self._cloud = CloudSettings()
             self._config_error = str(exc)
             self._status = "invalid_config"
             return
         self._config_error = None
+        if sealed_only:
+            self._status = "configured"
+            return
         if not self._settings.enabled and not self._cloud.enabled:
             return
         try:
@@ -103,6 +129,8 @@ class PT115Orchestrator(_PluginBase):
                 with store.write() as db:
                     cloud_index.register_roots(db, self._cloud.roots, self._cloud.native)
                 collector.cloud = CloudWorker(store, self._cloud, collector.stopping, MoviePilotReader())
+                if self._cloud.native:
+                    collector.cloud.packages = package_host.PackageHost(self, collector.cloud)
             collector.start()
         except (RuntimeError, sqlite3.Error):
             store.stop()
@@ -115,9 +143,170 @@ class PT115Orchestrator(_PluginBase):
     def get_state(self) -> bool:
         return self._status == "configured"
 
+    def _collect_package_roots(
+        self, permit: package_root_source.CollectionPermit,
+        read_id: Callable[[str], package_root_source.DirectoryMetadata], *, enabled: bool = False,
+    ) -> None:
+        """由管理员核验入口装配。停止、重载或新一轮核验均使旧轮次失效。"""
+        with self._lifecycle:
+            pending = package_root_source.PackageRootSource()
+            self._package_source = pending
+            if (enabled is not True or not self.get_state()
+                    or not self._cloud.enabled or not self._cloud.native):
+                raise PermissionError("增强根核验未启用")
+            store = self._collector.store if self._collector else self._read_store()
+            if store is None:
+                raise PermissionError("增强根索引不可用")
+
+        def check_current() -> None:
+            if not self.get_state() or self._package_source is not pending:
+                raise PermissionError("增强根核验已失效")
+
+        def before_read() -> None:
+            with self._lifecycle:
+                check_current()
+                package_discovery.check_configured_roots(self._cloud.roots, permit.roots)
+                check_current()
+
+        # 连接关闭后只核对轮次和状态，避免在末次版本检查后再次等待生命周期锁。
+        collector = package_root_source.RootCollector(
+            permit, read_id, before_read=before_read, check_active=check_current)
+        snapshot = collector.collect(store, enabled=True)
+        with self._lifecycle:
+            check_current()
+            start = self._check_package_snapshot(store, snapshot, permit.root_id)
+            check_current()
+            self._package_source = replace(snapshot, available_at=start)
+
+    @staticmethod
+    @contextmanager
+    def _guard_package_index(store: Store) -> Iterator[None]:
+        # data_version 只能在同一连接比较。独立只读连接不持有快照，
+        # 覆盖授权读取、读连接关闭及退出期限检查期间的并发提交。
+        with store.guard_session(), store.read() as monitor:
+            monitor.rollback()
+            stamp = package_manifest.summary_scan_stamp(monitor, None, (), enabled=True, admin=True)
+            yield
+            package_manifest.check_final_scan_version(monitor, stamp)
+
+    def _check_package_snapshot(self, store: Store, snapshot: package_root_source.PackageRootSource,
+                                root_id: int) -> int:
+        window = package_root_source.ProofWindow()
+        with self._guard_package_index(store):
+            with store.read() as db:
+                package_discovery._configured_scope(
+                    db, snapshot, root_id, self._cloud.roots, True, True, window=window)
+            window.check()
+        # 版本复核和观察连接关闭也可能跨越截止时间。
+        window.check()
+        return window.start
+
+    def _register_package_root_batch(
+        self, permits: tuple[package_root_source.CollectionPermit, ...], *,
+        start: package_root_source.AuditCounters,
+    ) -> str:
+        """仅供隔离宿主在首次采集前调用，不安装快照或授予权限。"""
+        with self._lifecycle:
+            store = self._read_store()
+            if store is None:
+                raise PermissionError("增强根索引不可用")
+            return package_root_source.register_root_batch(store, permits, start)
+
+    def _diagnose_package_root_batch(
+        self, permits: tuple[package_root_source.CollectionPermit, ...], *,
+        start: package_root_source.AuditCounters,
+        t1_digest: str | None = None,
+    ) -> package_root_source.RootRegistrationReport:
+        """隔离宿主冻结采集后只读诊断，不补写登记。"""
+        with self._lifecycle:
+            store = self._read_store()
+            if store is None:
+                raise PermissionError("增强根索引不可用")
+            return package_root_source.diagnose_root_registration(
+                store, permits, start, t1_digest=t1_digest,
+            )
+
+    def _reconcile_package_root_interruption(
+        self, permits: tuple[package_root_source.CollectionPermit, ...], *,
+        checkpoints: tuple[package_root_source.AuditCounters, ...], t1_digest: str,
+        unverified: str | None = None,
+        unverified_end: package_root_source.AuditCounters | None = None,
+        missing_end: tuple[str, package_root_source.AuditCounters] | None = None,
+    ) -> package_root_source.RootBatchInterruption:
+        """隔离宿主只读恢复，不安装根证明。"""
+        with self._lifecycle:
+            store = self._read_store()
+            if store is None:
+                raise PermissionError("增强根索引不可用")
+            snapshot = self._package_source
+            with self._guard_package_index(store):
+                result = package_root_source.reconcile_root_interruption(
+                    store, permits, checkpoints, t1_digest=t1_digest, unverified=unverified,
+                    unverified_end=unverified_end, missing_end=missing_end,
+                )
+            if self._package_source is not snapshot:
+                raise PermissionError("对账期间增强根来源已变更")
+            return result
+
+    def _review_package_root_batch(
+        self, permits: tuple[package_root_source.CollectionPermit, ...], *,
+        checkpoints: tuple[package_root_source.AuditCounters, ...], t1_digest: str,
+    ) -> package_root_source.RootBatchReview:
+        """仅由隔离宿主提供完整白名单和独立累计读数，不枚举目录。"""
+        with self._lifecycle:
+            store = self._read_store()
+            if store is None:
+                raise PermissionError("增强根索引不可用")
+            snapshot = self._package_source
+            package_root_source.require_root_batch_binding(permits, checkpoints, t1_digest)
+            window = package_root_source.ProofWindow()
+            with self._guard_package_index(store):
+                with package_root_source.guard_root_batch(store, t1_digest, permits):
+                    result = package_root_source.review_root_batch(
+                        permits, checkpoints, partial(self._review_package_roots, batch_window=window),
+                        t1_digest=t1_digest,
+                    )
+                # 目录项复核结束后，仍标记有效的证明必须覆盖整个对账过程。
+                window.check()
+            # 生命周期锁允许同线程重入，停止或重载会替换来源，即使配置相同。
+            if self._package_source is not snapshot:
+                raise PermissionError("对账期间增强根来源已变更")
+            window.check()
+            return result
+
+    def _review_package_roots(
+        self, permit: package_root_source.CollectionPermit, *,
+        before: package_root_source.AuditCounters, after: package_root_source.AuditCounters,
+        batch_window: package_root_source.ProofWindow | None = None,
+    ) -> package_root_source.RootReview:
+        """隔离宿主冻结后只读对账，禁止据此恢复或安装快照。"""
+        with self._lifecycle:
+            store = self._read_store()
+            if store is None:
+                raise PermissionError("增强根索引不可用")
+            audit = package_root_source.reconcile_root_audit(store, permit, before=before, after=after)
+            snapshot = self._package_source
+            active = False
+            if (audit.collected and snapshot.receipt_digest == audit.digest
+                    and self.get_state() and self._cloud.enabled and self._cloud.native):
+                try:
+                    checked_at = self._check_package_snapshot(store, snapshot, permit.root_id)
+                except PermissionError:
+                    pass
+                else:
+                    active = self._package_source is snapshot and self.get_state()
+                    if active and batch_window is not None:
+                        # 实例仅有一个已安装快照，批次内收据唯一。
+                        batch_window.start = checked_at
+                        batch_window.end = permit.expires_at
+            return package_root_source.RootReview(audit, active)
+
     def stop_service(self) -> None:
         with self._lifecycle:
             self._status = "disabled"
+            self._public_native = None
+            self._sealed_report = self._sealed_copy = self._sealed_native = None
+            self._package_source = package_root_source.PackageRootSource()
             if self._collector is not None:
                 if self._collector.stop():
                     self._collector = None
@@ -135,6 +324,9 @@ class PT115Orchestrator(_PluginBase):
             for component, key, label, props in FORM_FIELDS
         ]
         for key, label, component in (
+            ("package_routes", "封存模拟分类设置（JSON 对象，留空使用默认值）", "VTextarea"),
+            ("package_tmdb_enabled", "允许手动查询 TMDB", "VSwitch"),
+            ("package_tmdb_titles", "公开片名白名单（每行一项）", "VTextarea"),
             ("cloud_native", "启用增强 115 只读索引", "VSwitch"),
             ("cloud_native_rpm", "每分钟增强查询上限", "VTextField"),
             ("cloud_enabled", "启用云端索引扫描", "VSwitch"),
@@ -151,6 +343,8 @@ class PT115Orchestrator(_PluginBase):
         return [{"component": "VForm", "content": [
             {"component": "VRow", "content": fields}
         ]}], {**self._settings.model(), "cloud_enabled": self._cloud.enabled,
+               "package_routes": json.dumps(self._sealed_routes, ensure_ascii=False),
+               "package_tmdb_enabled": self._public_settings[0], "package_tmdb_titles": self._public_settings[1],
                "cloud_native": self._cloud.native, "cloud_native_rpm": self._cloud.native_rpm,
                "cloud_roots_json": self._cloud.roots_json, "cloud_strm_origin": self._cloud.strm_origin,
                "cloud_strm_probe": self._cloud.strm_probe,
@@ -176,7 +370,9 @@ class PT115Orchestrator(_PluginBase):
 
     def get_sidebar_nav(self) -> list[dict[str, Any]]:
         return [{"nav_key": "cloud-index", "title": "PT115 云端索引",
-                 "section": "organize", "permission": "admin", "icon": "mdi-cloud-search"}]
+                 "section": "organize", "permission": "admin", "icon": "mdi-cloud-search"},
+                {"nav_key": "packages", "title": "PT115 资源包",
+                 "section": "organize", "permission": "admin", "icon": "mdi-package-variant-closed"}]
 
     def get_api(self) -> list[dict[str, Any]]:
         return [{
@@ -190,6 +386,11 @@ class PT115Orchestrator(_PluginBase):
             ("/status", self.read_status, "PT115 观察状态"),
             ("/overview", self.read_overview, "PT115 统计"),
             ("/tasks/{task_id}/files", self.read_files, "PT115 任务文件"),
+            ("/packages/sealed/report", self.sealed_report, "封存识别脱敏统计"),
+            ("/packages/scope", self.package_options, "资源包已配置范围"),
+            ("/packages/task", self.package_status, "单包扫描进度及成员"),
+            ("/packages", self.read_package_roots, "PT115 已授权资源包根覆盖"),
+            ("/packages/preview", self.read_package_preview, "PT115 资源包索引预览"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
@@ -205,6 +406,9 @@ class PT115Orchestrator(_PluginBase):
             "dependencies": [Depends(require_bearer), Depends(get_current_active_superuser_async)],
             "summary": summary,
         } for path, endpoint, summary in (
+            ("/packages/sealed", self.package_sealed_case, "隔离封存识别与模拟"),
+            ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
+            ("/packages/task", self.package_action, "管理员只读核验和单包扫描"),
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
             ("/cloud/scans/{scan_id}/control", self.control_scan, "暂停或恢复索引扫描"),
             ("/cloud/native/items/{object_id}/detail", self.check_native_detail, "按文件 ID 校验原生详情"),
@@ -236,6 +440,8 @@ class PT115Orchestrator(_PluginBase):
         try:
             Settings.load(config, host_settings.TZ)
             CloudSettings.load(config)
+            package_recognition.public_settings(config)
+            package_sealed.configured_routes(config)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {"valid": True}
@@ -260,9 +466,352 @@ class PT115Orchestrator(_PluginBase):
                 with store.read() as db:
                     if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
                         return query(db)
-            except sqlite3.Error as exc:
-                raise HTTPException(503, "PT115 云端索引暂不可读") from exc
+            except sqlite3.Error:
+                raise HTTPException(503, "PT115 云端索引暂不可读") from None
         return unavailable
+
+    def _package_host(self) -> package_host.PackageHost:
+        worker = getattr(self._collector, "cloud", None)
+        host = getattr(worker, "packages", None)
+        if not host or not self.get_state() or worker.stopping.is_set():
+            raise HTTPException(409, "请先配置并启用宿主增强索引和资源包根")
+        return host
+
+    def package_options(self) -> dict:
+        host = self._package_host()
+        with host.store.read() as db:
+            rows = package_host.configured(db)
+        return dict(items=rows, approval=package_host.scope_stamp(rows))
+
+    def package_status(self, root_id: int, task: int = 0, page: Page = 1) -> dict:
+        host = self._package_host()
+        if root_id != host.root_id:
+            raise HTTPException(403, "请先核验范围")
+        try:
+            host.session.check()
+            host.session.check_expiry()
+            return host.status(task, page)
+        except Exception:
+            raise HTTPException(409, "范围或任务不可用，请重新核验") from None
+
+    def sealed_report(self) -> dict:
+        with self._sealed_lock:
+            try:
+                return package_sealed.read_report(self)
+            except Exception:
+                # 尚在分批识别时没有报告，查询不能清掉旧协议的在途游标。
+                if self._sealed_report is not None:
+                    self._sealed_copy = self._sealed_report = self._sealed_native = None
+                return {"available": False}
+
+    def package_sealed_case(self, body: dict[str, Any]) -> dict:
+        try:
+            with self._sealed_lock:
+                return package_sealed.run(self, body)
+        except Exception:
+            raise HTTPException(403, "隔离封存不可用") from None
+
+    def package_recognize(self, root_id: int, task: int, body: dict[str, Any], page: Page = 1) -> dict:
+        host = self._package_host()
+        lock = host.worker.native_lock
+        if not lock.acquire(blocking=False):
+            raise HTTPException(409, "增强索引正在读取，请稍后重试")
+        try:
+            if host.root_id != root_id or host.source is None:
+                raise PermissionError
+            host.session.check()
+            host.session.check_expiry()
+            if body == {"action": "duplicates"}:
+                return package_duplicates.run(host, task, page)
+            if body.get("action") == "simulate" and not body.keys() - {"action", "policy", "routes", "filters", "batch", "attachments"}:
+                rules = package_duplicates.screen.policy(body.get("policy", {}))
+                routes = package_duplicates.sim.routes(body.get("routes", {}))
+                return package_duplicates.simulate(host, task, page, rules, routes,
+                                                   body.get("filters"), body.get("batch"), body.get("attachments"))
+            if body.keys() == {"action", "policy"} and body["action"] == "screen":
+                rules = package_duplicates.screen.policy(body["policy"])
+                return package_duplicates.run(host, task, page, rules)
+            if body == {"action": "public_lookup"} or (
+                    body.keys() == {"action", "object_ids"} and body["action"] == "public_sync"
+                    and isinstance(body["object_ids"], list)):
+                settings = self._public_settings
+                if not settings[0] or not settings[1].strip():
+                    raise PermissionError
+
+                def check() -> None:
+                    host.session.check()
+                    host.session.check_expiry()
+                    host.guard()
+                    if self._public_settings != settings:
+                        raise PermissionError
+
+                lookup = package_recognition.PublicLookup(settings[1], check)
+                batch = body.get("object_ids")
+                lookup.native_cache = {}
+                lookup.previous_page = self._public_native if page > 1 and batch is None else None
+                report = package_recognition.run(host, task, page, {"refresh": batch is not None},
+                                                 lookup=lookup, batch=batch)
+                self._public_native = (task, page, lookup.scope, time(), lookup.native_cache,
+                                       lookup.seasons) if batch is None else None
+                return report
+            if body.keys() & {"correction", "selection", "refresh"}:
+                self._public_native = None
+            return package_recognition.run(host, task, page, body)
+        except Exception:
+            if body.get("action") in ("public_lookup", "public_sync"):
+                raise HTTPException(409, "请检查手动查询开关、公开片名白名单和封存授权") from None
+            if body == {"action": "duplicates"}:
+                raise HTTPException(409, "查重未完成，请检查范围、封存有效性和比较规模") from None
+            if body.get("action") == "simulate":
+                raise HTTPException(409, "模拟或审核未完成，请重新生成并核对版本、分类、偏好和封存状态") from None
+            if body.get("action") == "screen":
+                raise HTTPException(409, "筛选未完成，请检查规则组、偏好、范围和封存状态") from None
+            if "selection" in body:
+                raise HTTPException(409, "无法选择，请核验授权并重新获取当前候选和版本") from None
+            raise HTTPException(409, "识别未保存，请核验范围、已完成任务及纠错内容") from None
+        finally:
+            lock.release()
+
+    def package_action(self, action: Search, root_id: int, approval: Search = "",
+                       position: int = 0, task: int = 0, offset: int = 0) -> dict:
+        host = self._package_host()
+        if action != "authorize" and (root_id != host.root_id or host.source is None):
+            raise HTTPException(403, "请先核验范围")
+        lock = host.worker.native_lock
+        serial = action != "pause"
+        if serial and not lock.acquire(blocking=False):
+            raise HTTPException(409, "增强索引正在读取，请稍后重试")
+        try:
+            if action == "authorize":
+                return host.authorize(root_id, approval)
+            if host.root_id != root_id:
+                raise PermissionError
+            host.session.check()
+            host.session.check_expiry()
+            if action == "directories":
+                return host.directories(offset)
+            if action == "advance":
+                host.advance(task)
+            else:
+                task = host.control(action, position, task)
+            return dict(id=task, calls=host.session.calls)
+        except Exception:
+            if action in ("authorize", "directories", "advance"):
+                host.invalidate()
+            calls = host.session.calls if host.session else 0
+            raise HTTPException(409, f"核验或扫描已停止，本次宿主调用 {calls} 次，请检查授权、范围及任务状态") from None
+        finally:
+            if serial:
+                lock.release()
+
+    def read_package_roots(self) -> dict[str, Any]:
+        return self._package_query(None, "", 0)
+
+    def read_package_preview(
+        self, root_id: Annotated[int, Query(ge=1, le=2**63-1)],
+        cursor: Annotated[str, Query(max_length=184, pattern=r"^(?:[1-9][0-9]{0,18}\.[1-9][0-9]{0,18}\..+)?$")] = "",
+        limit: PageSize = 20,
+        position_id: Annotated[int | None, Query(ge=1, le=2**63-1)] = None,
+        manifest: bool = False, group_status: Annotated[str, Query(max_length=9)] = "",
+        changes: bool = False, disposition: Annotated[str, Query(max_length=8)] = "",
+    ) -> dict[str, Any]:
+        """管理员只读索引。游标仅标记位置，不能用作授权。"""
+        # 普通预览仅含三个 SQLite 整数，选中目录后增加一个位置 ID。
+        if not manifest and len(cursor) > (79 if position_id is not None else 59):
+            raise HTTPException(422, "资源包预览游标过长")
+        return self._package_query(root_id, cursor, limit, position_id, manifest, group_status, changes, disposition)
+
+    def _package_query(self, root_id: int | None, cursor: str, limit: int,
+                       position_id: int | None = None, manifest: bool = False,
+                       group_status: str = "", changes: bool = False, disposition: str = "") -> dict[str, Any]:
+        with self._lifecycle:
+            if not (self.get_state() and self._cloud.enabled and self._cloud.native):
+                raise HTTPException(403, "资源包预览不可用")
+
+            source = self._package_source
+            host = getattr(getattr(self._collector, "cloud", None), "packages", None)
+            if host and host.source is source:
+                try:
+                    host.session.check()
+                    host.session.check_expiry()
+                except Exception:
+                    host.invalidate()
+                    raise HTTPException(403, "宿主授权已变化") from None
+            exit_checks = []
+
+            def checked_page(db: sqlite3.Connection) -> dict[str, Any]:
+                # 同版本续期不能延长已读页面的证据期限。
+                window = package_root_source.ProofWindow()
+
+                def visible_page() -> tuple[dict[str, Any], dict[int, int]]:
+                    if root_id is None:
+                        return package_discovery.root_overview(
+                            db, source, roots=self._cloud.roots, enabled=True, admin=True, window=window)
+                    if group_status or changes or disposition:
+                        raise ValueError("筛选和差异仅适用于封存清单")
+                    result, revision = package_discovery.preview_page(
+                        db, source, root_id, cursor, limit, position_id=position_id, roots=self._cloud.roots,
+                        enabled=True, admin=True, window=window)
+                    return result, {root_id: revision}
+
+                if root_id is None or not manifest:
+                    with package_manifest.review_snapshot(db):
+                        page, versions = visible_page()
+                else:
+                    with package_manifest.review_snapshot(db):
+                        page, version = package_manifest.manifest_page(
+                            db, source, root_id, cursor, limit, position_id=position_id,
+                            group_status=group_status, changes=changes, disposition=disposition,
+                            window=window, roots=self._cloud.roots, enabled=True, admin=True)
+                        if "summary" in page:
+                            evidence_stamp = package_manifest.summary_evidence_stamp(db, page["summary"])
+                    versions = {root_id: version}
+
+                def recheck_visible_roots() -> None:
+                    # 最后一轮目录或扫描查询期间，先读取的根也可能到期或被撤权。
+                    db.rollback()
+                    db.execute("BEGIN")
+                    # 所有可见根的末次授权复核必须共享同一读快照。
+                    with package_manifest.review_snapshot(db):
+                        for target, version in versions.items():
+                            if self._package_source is not source:
+                                raise PermissionError("资源包授权已变化")
+                            proofs, current = source.resolve(db, target, enabled=True, admin=True, window=window)
+                            package_discovery.check_configured_roots(self._cloud.roots, proofs)
+                            if current != version or self._package_source is not source:
+                                raise PermissionError("资源包授权已变化")
+                    db.rollback()
+                    window.check()
+                    # 期限检查期间任一可见根被撤权，整页都应失效。
+                    package_manifest.check_final_scan_version(db, visible_stamp)
+                    exit_checks.append(window.check)
+
+                # 此连接仅供本次只读查询。释放 WAL 旧快照，复核读页期间已提交的撤权。
+                db.rollback()
+                db.execute("BEGIN")
+                if root_id is None or not manifest:
+                    # 两轮之间主动换读，第二轮的版本标记和页面必须来自同一事务。
+                    with package_manifest.review_snapshot(db):
+                        visible_stamp = package_manifest.summary_scan_stamp(
+                            db, None, (), enabled=True, admin=True)
+                        if self._package_source is not source:
+                            raise PermissionError("资源包授权已变化")
+                        refreshed, revisions = visible_page()
+                        if self._package_source is not source or revisions != versions or refreshed != page:
+                            raise PermissionError("资源包预览已变化")
+                    recheck_visible_roots()
+                    return refreshed
+                for target, version in versions.items():
+                    # 首次换读后，授权、封存轮次和计划证据必须来自同一快照。
+                    with package_manifest.review_snapshot(db):
+                        if self._package_source is not source:
+                            raise PermissionError("资源包授权已变化")
+                        proofs, current = source.resolve(db, target, enabled=True, admin=True, window=window)
+                        package_discovery.check_configured_roots(self._cloud.roots, proofs)
+                        if current != version or self._package_source is not source:
+                            raise PermissionError("资源包授权已变化")
+                        if position_id is not None:
+                            latest = package_manifest.latest_snapshot(
+                                db, target, proofs, current, position_id, enabled=True, admin=True)
+                            if page["snapshot"] != (str(latest) if latest is not None else None):
+                                raise PermissionError("封存轮次已变化")
+                            if "summary" in page:
+                                # 新事务重新核对本包最新计划、占用释放及全部依赖根。
+                                current_summary = package_manifest.snapshot_summary(
+                                    db, int(page["snapshot"]), proofs, enabled=True, admin=True,
+                                    observe_ms=window.observe_plan_ms)
+                                if (current_summary != page["summary"]
+                                        or package_manifest.summary_evidence_stamp(db, current_summary) != evidence_stamp):
+                                    raise PermissionError("模拟报告已变化")
+                    if position_id is not None:
+                        # 摘要统计期间可能撤权或撤回证据，换新读快照复核授权和封存轮次。
+                        db.rollback()
+                        db.execute("BEGIN")
+                        with package_manifest.review_snapshot(db):
+                            if self._package_source is not source:
+                                raise PermissionError("资源包授权已变化")
+                            final = source.resolve(db, target, enabled=True, admin=True, window=window)
+                            package_discovery.check_configured_roots(self._cloud.roots, final[0])
+                            if self._package_source is not source or final != (proofs, current):
+                                raise PermissionError("资源包授权已变化")
+                            if package_manifest.latest_snapshot(
+                                    db, target, proofs, current, position_id, enabled=True, admin=True) != latest:
+                                raise PermissionError("封存轮次已变化")
+                            if "summary" not in page:
+                                # 授权与版本标记必须同读，避免换读后把撤权提交当作初始版本。
+                                stamp = package_manifest.summary_scan_stamp(
+                                    db, None, proofs, enabled=True, admin=True)
+                            else:
+                                if package_manifest.summary_evidence_stamp(db, page["summary"]) != evidence_stamp:
+                                    raise PermissionError("模拟计划证据已变化")
+                                snapshot_id = int(page["snapshot"])
+                                plan_stamp = package_manifest.summary_plan_stamp(db, snapshot_id)
+                        exit_checks.append(window.check)
+                        if "summary" in page:
+                            stamps = []
+                            scan_stamp = ()
+                            for attempt in range(2):
+                                with package_manifest.review_snapshot(db):
+                                    check_time = package_manifest.check_summary_state(
+                                        db, snapshot_id, page["summary"], proofs, enabled=True, admin=True,
+                                        observe_scan=None if attempt else stamps.append,
+                                        observe_ms=window.observe_plan_ms)
+                                    if not attempt:
+                                        scan_stamp, = stamps
+                                # 明细核验可能耗时，释放旧快照后再确认本地授权和实例内根证明。
+                                db.rollback()
+                                db.execute("BEGIN")
+                                with package_manifest.review_snapshot(db):
+                                    if self._package_source is not source or source.resolve(
+                                            db, target, enabled=True, admin=True, window=window) != final:
+                                        raise PermissionError("资源包授权已变化")
+                                    package_discovery.check_configured_roots(self._cloud.roots, final[0])
+                                    if package_manifest.latest_snapshot(
+                                            db, target, proofs, current, position_id, enabled=True, admin=True) != snapshot_id:
+                                        raise PermissionError("封存轮次已变化")
+                                    # resolve 仅检查当前包的授权，正式库与推荐来源可独立撤权。
+                                    new_stamp = package_manifest.summary_scan_stamp(
+                                        db, page["summary"], proofs, enabled=True, admin=True)
+                                    if new_stamp[1:] != scan_stamp[1:]:
+                                        raise PermissionError("正式库扫描记录已变化")
+                                    if package_manifest.summary_plan_stamp(db, snapshot_id) != plan_stamp:
+                                        raise PermissionError("模拟报告状态已变化")
+                                    if package_manifest.summary_evidence_stamp(db, page["summary"]) != evidence_stamp:
+                                        raise PermissionError("模拟计划证据已变化")
+                                    if new_stamp != scan_stamp:
+                                        # 无关提交仅允许重验一次，期限检查也必须保留本轮快照。
+                                        if attempt or not new_stamp or not scan_stamp:
+                                            raise PermissionError("正式库索引无法稳定核验")
+                                        window.check()
+                                if check_time is not None:
+                                    exit_checks.append(check_time)
+                                if new_stamp == scan_stamp:
+                                    # 末次快照可能遮住撤权、首次建计划或单个对象更新。
+                                    stamp = new_stamp
+                                    break
+                                scan_stamp = new_stamp
+                        db.rollback()
+                        window.check()
+                        # 期限检查期间也可能撤权，最后在原连接上核对提交版本。
+                        package_manifest.check_final_scan_version(db, stamp)
+                return page
+
+            try:
+                result = self._query_cloud(checked_page, None)
+                for check in exit_checks:
+                    check()
+                # 生命周期锁允许同线程重入，退出读事务时也可能已重载。
+                if self._package_source is not source:
+                    raise PermissionError("资源包授权已变化")
+            except PermissionError:
+                raise HTTPException(403, "资源包范围不可用，请重新核验") from None
+            except ValueError:
+                raise HTTPException(422, "资源包分页参数或索引无效") from None
+            except (OSError, sqlite3.Error):
+                raise HTTPException(503, "资源包索引暂不可读") from None
+            if result is None:
+                raise HTTPException(503, "资源包索引暂不可读")
+            return result
 
     def read_cloud(self, page: Page = 1, page_size: PageSize = 20, role: Search = "",
                    name: Search = "", file_id: Search = "", tmdb_id: Search = "") -> dict[str, Any]:
@@ -414,6 +963,7 @@ class PT115Orchestrator(_PluginBase):
         with collector.store.write() as db:
             if not db.execute("""
                 UPDATE cloud_scans SET paused=?,updated_at=? WHERE id=? AND state IN ('queued','running')
+                  AND NOT EXISTS (SELECT 1 FROM pkg_snapshot WHERE scan_id=cloud_scans.id)
             """, (paused, now_ms(), scan_id)).rowcount:
                 raise HTTPException(409, "扫描已结束或不存在")
         return {"paused": paused}
