@@ -31,8 +31,8 @@
     "统一版本字段为0.4.0.0",
     "sealed-report及V0.4路由纳入主工作树"
   ],
-  "current_blocker": "前端生产构建需Node 22工具链（当前root环境无node/npx）；双宿主新鲜回放尚未在统一树重新执行",
-  "next_step": "在Node 22和MP 3.3.0/3.3.2隔离环境执行统一树新鲜浏览器验收，再生成正式V0.4候选包",
+  "current_blocker": "隔离任务1797627800956203590-c85dae已因3次FileNotFoundError自动跳过；pt115-worker.service用户级服务实际active，但没有新的业务源代码提交可确认。统一树双宿主新鲜验收仍待完成。",
+  "next_step": "运行前端构建脚本回归并检查统一树双宿主新鲜验收夹具；仅在生成新的业务证据后进入候选包流程。",
   "authorization": {
     "allowed_paths": [
       "/PT115测试/待处理/首包01",
@@ -45,7 +45,7 @@
     "actual_eligible": 1
   },
   "evidence": "runtime/deliveries/PT115-V0.4-unified-candidate.zip",
-  "updated_utc": "2026-12-18T18:52:00Z",
+  "updated_utc": "2026-12-18T23:15:00Z",
   "validation": {
     "project_tests": "169 passed, 3 skipped",
     "regression_cloud_tests": "16 passed",
@@ -135,5 +135,15 @@
     "audit_gap_auto_retry_commit": "8638415",
     "request_event_file": "request-events.jsonl",
     "atomic_result_events": true
+  },
+  "last_code_progress": {
+    "commit": "ff162689976be5c2e385f3f988a88904899372c4",
+    "files": [
+      "tests/build_frontend_host.sh"
+    ],
+    "summary": "从隔离任务副本合并前端构建脚本的可执行工具和参考源码路径校验",
+    "tests": "python3 -m unittest tests.test_worker -q: 38 passed",
+    "source_workspace": "runtime/worker/1797627800956203590-c85dae/work",
+    "merged_to": "develop/pt115-v040-unified"
   }
 }
