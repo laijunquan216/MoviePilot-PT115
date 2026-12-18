@@ -30,10 +30,11 @@
     "主项目兼容测试169通过（3个旧schema-7迁移测试在V0.4树跳过，历史tag矩阵保留）",
     "统一版本字段为0.4.0.0",
     "sealed-report及V0.4路由纳入主工作树",
-    "版本比较对无序音轨、字幕和编码证据采用集合语义，避免因返回顺序差异误判版本共存"
+    "版本比较对无序音轨、字幕和编码证据采用集合语义，避免因返回顺序差异误判版本共存",
+    "整理预检输出现在按具体冲突类型生成可审计原因，覆盖目标范围、批内冲突、现有库命中和授权缺口"
   ],
   "current_blocker": "统一树双宿主新鲜验收仍待完成；旧Worker任务已记录并跳过，不再消耗模型调用。",
-  "next_step": "继续检查145项索引到整理计划的业务转换，优先补充可审计的去重与版本策略测试。",
+  "next_step": "继续补充145项只读索引到整理计划的业务转换验收，重点核对预检动作、版本建议和冲突原因在完整报告中的一致性。",
   "authorization": {
     "allowed_paths": [
       "/PT115测试/待处理/首包01",
@@ -46,7 +47,7 @@
     "actual_eligible": 1
   },
   "evidence": "runtime/deliveries/PT115-V0.4-unified-candidate.zip",
-  "updated_utc": "2026-12-18T23:30:00Z",
+  "updated_utc": "2026-12-18T23:45:00Z",
   "validation": {
     "project_tests": "169 passed, 3 skipped",
     "regression_cloud_tests": "16 passed",
@@ -138,14 +139,14 @@
     "atomic_result_events": true
   },
   "last_code_progress": {
-    "commit": "da3e759",
+    "commit": "60bc076",
     "files": [
-      "plugins.v3/pt115orchestrator/package_cross.py",
-      "tests/test_package_cross.py"
+      "plugins.v3/pt115orchestrator/package_preflight.py",
+      "tests/test_package_preflight.py"
     ],
     "tests": [
-      "PYTHONPATH=tests python3 -m unittest tests.test_package_cross tests.test_worker -q (40 passed)",
-      "python3 -m unittest discover -s tests -q (174 passed, 3 skipped)"
+      "python3 -m unittest tests.test_package_preflight tests.test_package_cross tests.test_package_sealed_summary -q (5 passed)",
+      "python3 -m unittest discover -s tests -q (177 passed, 3 skipped)"
     ],
     "worker_task": "1797627800956203590-c85dae recorded-skipped"
   }
