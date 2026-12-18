@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 import signal
 import shutil
+import tempfile
 import subprocess as sp
 import sys
 import time
@@ -68,6 +69,24 @@ def record_blocked(job, state, reason, attempts):
     with BLOCKED.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
     channel.record(job, dict(event="auto_skipped", reason=reason, attempts=attempts))
+
+
+def atomic_event(job, event):
+    """Append a durable, correlation-scoped event before state transitions."""
+    path = job / "request-events.jsonl"
+    payload = (json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    fd, name = tempfile.mkstemp(prefix=".event-", dir=job)
+    try:
+        with open(fd, "wb", closefd=True) as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        with path.open("ab") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def rebind_route(job):
@@ -281,13 +300,29 @@ def execute(job):
     if state.get("step") and route.provider == "cpa":
         prompt += "\n先检查副本及已有检查点，禁止重复已通过步骤。"
     attempt = result.stem
-    audit = dict(attempt=attempt, provider=route.provider, model=route.model, route=route.stamp())
+    correlation_id = uuid4().hex
+    audit = dict(attempt=attempt, correlation_id=correlation_id,
+                 task_id=job.name, worker_id=str(os.getpid()),
+                 workspace_id=str(work), provider=route.provider, model=route.model,
+                 route=route.stamp(), started_at=time.time())
+    atomic_event(job, dict(event="request_started", **audit))
     channel.record(job, dict(audit, event="start"))
     try:
+        prompt += f"\n本轮内部关联ID：{correlation_id}。不要将其写入外部报告。\n"
         answer = run_turn(job, work, prompt, route, result, audit)
         if job.name.endswith("-g6auto"):
             checkpoint(job, work)
+        if not result.is_file() or result.stat().st_size == 0:
+            raise channel.Halt("missing_result")
+        atomic_event(job, dict(event="request_finished", correlation_id=correlation_id,
+                               status="success" if answer == 0 else "cancelled",
+                               result=str(result), finished_at=time.time()))
     except Exception as exc:
+        reason = getattr(exc, "reason", type(exc).__name__)
+        status = {"overload": "upstream_502", "stream": "timeout",
+                  "missing_result": "missing_result", "permissions": "write_failed"}.get(reason, reason)
+        atomic_event(job, dict(event="request_finished", correlation_id=correlation_id,
+                               status=status, result=str(result), finished_at=time.time()))
         channel.record(job, dict(audit, event="stop", reason=getattr(exc, "reason", type(exc).__name__)))
         raise
     channel.record(job, dict(audit, event="done" if answer == 0 else "next"))
