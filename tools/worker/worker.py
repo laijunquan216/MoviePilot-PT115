@@ -20,6 +20,31 @@ import acceptance
 
 ROOT = Path(__file__).resolve().parents[2]
 QUEUE = ROOT / "runtime/worker"
+BLOCKED = QUEUE / "blocked.jsonl"
+
+
+def cleanup_stale_locks(root=QUEUE, age=1800):
+    """Remove only inactive per-job locks older than the recovery window."""
+    now = time.time()
+    removed = []
+    for path in root.glob("*/lock"):
+        try:
+            if now - path.stat().st_mtime <= age:
+                continue
+            with path.open("a+") as stream:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                path.unlink(missing_ok=True)
+                removed.append(str(path))
+        except OSError:
+            continue
+    if removed:
+        with (root / "recovery.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"event": "stale_locks_removed", "paths": removed,
+                                     "time": int(now)}, ensure_ascii=False) + "\n")
+    return removed
 POLICY = """仅在当前隔离副本处理以下授权任务，先检查已有进度。遵守 AGENTS.md 安全边界。
 用户已取消本地额度检查与2%暂停规则，调度器负责通知，不执行实验室、通知及调度脚本，仅可另行只读查阅 ../references，禁止访问凭据、其他无关目录、网络或 Docker。
 仅按明确授权阶段推进，禁止发布、推送、远程验证、修改基线或服务。只执行本任务，保留可复核的本地修改。
@@ -31,6 +56,39 @@ def save(job, **state):
     tmp = job / "state.tmp"
     tmp.write_text(json.dumps(dict(state, updated=int(time.time()))))
     tmp.replace(job / "state.json")
+
+
+def record_blocked(job, state, reason, attempts):
+    """Persist an auto-skipped technical failure without losing its evidence."""
+    BLOCKED.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"job": job.name, "reason": reason, "attempts": attempts,
+             "step": state.get("step", 0), "checkpoint": state.get("checkpoint"),
+             "time": int(time.time())}
+    with BLOCKED.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    channel.record(job, dict(event="auto_skipped", reason=reason, attempts=attempts))
+
+
+SAFETY_HOLDS = {"route", "permissions", "checkpoint", "audit_gap", "manual_audit",
+                "unapproved", "api_pending", "auth", "subject"}
+
+
+def auto_recover_or_skip(job, state, reason, attempts):
+    """Retry ordinary faults, then isolate them so the queue can continue."""
+    if reason in SAFETY_HOLDS:
+        return suspend(job, dict(state, attempts=attempts), channel.Halt(reason))
+    if attempts < RETRIES:
+        delay = RETRY_INTERVAL
+        save(job, **dict(state, status="cooldown", reason=reason, attempts=attempts,
+                         retry=int(time.time()) + delay, auto_recovery=True))
+        channel.record(job, dict(event="auto_retry", reason=reason, attempts=attempts,
+                                 retry=int(time.time()) + delay))
+        return
+    record_blocked(job, state, reason, attempts)
+    save(job, **dict(state, status="blocked", reason=reason, attempts=attempts,
+                     hold="auto-skipped", auto_recovery=True))
+    recovery_notice(job, f"skip/{reason}/{int(time.time())}",
+                    f"普通故障已自动重试 {attempts} 次，已隔离跳过并继续队列。")
 
 
 def alert(event, job=None):
@@ -363,6 +421,12 @@ def tick(job, state):
     if state["status"] in ("done", "blocked") or state.get("retry", 0) > time.time():
         return
     if state["status"] == "running":
+        # A live model turn is bounded by run_turn's 30-minute deadline.
+        # Older records are therefore recoverable stale state, not a reason
+        # to wait for manual intervention.
+        if time.time() - state.get("updated", 0) > 2100:
+            attempts = state.get("attempts", 0) + 1
+            return auto_recover_or_skip(job, state, "stale_running", attempts)
         return suspend(job, state, channel.Halt("interrupted"))
     try:
         if job.name.endswith("-g6auto"):
@@ -397,9 +461,9 @@ def tick(job, state):
     except channel.Halt as exc:
         if exc.reason == "overload" or (exc.reason in TRANSIENT and job.name.endswith("-g6auto")):
             return cooldown(job, state, attempts, exc.reason)
-        return suspend(job, dict(state, attempts=attempts), exc)
+        return auto_recover_or_skip(job, state, exc.reason, attempts)
     except Exception as exc:
-        return suspend(job, dict(state, attempts=attempts), exc)
+        return auto_recover_or_skip(job, state, type(exc).__name__, attempts)
     if state.get("reason") in ("limited", "stream") and outcome in (-2, 0):
         recovery_notice(job, f"recovered/{state.get('retry', 0)}",
                         f"{TRANSIENT[state['reason']]}后已收到完整开发结果，检查点 {(job/'checkpoint').read_text()[:8]}。")
@@ -440,6 +504,7 @@ def main():
     if mode not in ("serve", "status"):
         sys.exit("serve | status | enqueue")
     if mode == "serve":
+        cleanup_stale_locks()
         lock = (QUEUE / "lock").open("w")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     while True:

@@ -98,5 +98,22 @@
     "sha256": "d2f4348e6c52cf16f1a83253701163497b515353a9306a2d506a4dfd8d9b74a4",
     "type": "evidence-only-current-branch-candidate",
     "formal_release": false
+  },
+  "worker_recovery": {
+    "implemented": "tools/worker/worker.py",
+    "tests": "35 passed",
+    "pending_activation": "worker service restart blocked by root-owned git metadata",
+    "blocked": [
+      "git checkpoint cannot append reflog as codexdev",
+      "current worker process must restart to load recovery code"
+    ],
+    "safety_holds_preserved": [
+      "route",
+      "permissions",
+      "checkpoint",
+      "audit_gap",
+      "manual_audit",
+      "auth"
+    ]
   }
 }

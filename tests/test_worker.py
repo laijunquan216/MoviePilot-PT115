@@ -137,10 +137,9 @@ class WorkerTests(unittest.TestCase):
     def test_execution_failure(self):
         self.run_task.side_effect = RuntimeError()
         state = self.tick({"status": "queued"})
-        self.assertEqual(state["status"], "blocked")
+        self.assertEqual(state["status"], "cooldown")
         self.tick(state)
         self.run_task.assert_called_once()
-        self.alert.assert_called_with("alert", self.job)
 
     def test_interrupted_never_replay(self):
         state = self.tick({"status": "running", "step": 3})
@@ -148,12 +147,17 @@ class WorkerTests(unittest.TestCase):
         self.tick(state)
         self.run_task.assert_not_called()
 
-    def test_other_failures_still_require_manual_review(self):
-        for reason in ("auth", "model", "limited"):
+    def test_safety_and_transient_failures_are_distinguished(self):
+        for reason in ("auth",):
             self.run_task.side_effect = worker.channel.Halt(reason)
             worker.tick(self.job, {"status": "queued", "step": 3})
             saved = json.loads((self.job/"state.json").read_text())
             self.assertEqual((saved["reason"], saved["hold"]), (reason, "manual-approval"))
+        for reason in ("model", "limited"):
+            self.run_task.side_effect = worker.channel.Halt(reason)
+            worker.tick(self.job, {"status": "queued", "step": 3})
+            saved = json.loads((self.job/"state.json").read_text())
+            self.assertEqual(saved["status"], "cooldown")
         self.assertEqual(self.run_task.call_count, 3)
 
     def test_route_required(self):
