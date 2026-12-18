@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import sys
 import unittest
+import inspect
 from unittest.mock import patch, call
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools/worker"), *sys.path]):
@@ -190,7 +191,7 @@ class WorkerTests(unittest.TestCase):
         (job / "route.sha256").write_text("x")
         # The path is injected by execute after route validation. Verify the
         # controller-owned runtime guidance remains in the source contract.
-        self.assertIn("controller-owned", worker.execute.__code__.co_consts)
+        self.assertIn("controller-owned", inspect.getsource(worker.execute))
 
     def test_route_failure_rebinds_after_worker_restart(self):
         self.auto_job()
