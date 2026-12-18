@@ -537,7 +537,12 @@ def summary(rows: list[dict]) -> dict:
 
 def simulation_summary(rows: list[dict]) -> dict:
     counts = summary(rows)
+    version_actions = {action: sum((r.get("version_advice") or {}).get("action") == action
+                                   for r in rows)
+                      for action in ("add", "episode", "skip", "review", "upgrade", "keep", "coexist")}
     counts.update(mp_matched=sum(r.get("mp_status") == "matched" for r in rows),
+                  version_actions=version_actions,
+                  version_advice_count=sum(bool(r.get("version_advice")) for r in rows),
                   mp_cache_hits=sum(r.get("mp_cache_hit", 0) for r in rows),
                   mp_page_hits=sum(r.get("mp_page_hit", 0) for r in rows),
                   version_review=sum(r.get("version_review", 0) for r in rows),
