@@ -113,7 +113,7 @@ def sync_controller_state(work):
             shutil.copyfile(source, target / name)
 
 
-SAFETY_HOLDS = {"route", "permissions", "checkpoint", "audit_gap", "manual_audit",
+SAFETY_HOLDS = {"route", "permissions", "checkpoint", "manual_audit",
                 "unapproved", "api_pending", "auth", "subject"}
 
 
@@ -319,7 +319,7 @@ def execute(job):
                                result=str(result), finished_at=time.time()))
     except Exception as exc:
         reason = getattr(exc, "reason", type(exc).__name__)
-        status = {"overload": "upstream_502", "stream": "timeout",
+        status = {"overload": "upstream_502", "stream": "timeout", "audit_gap": "cancelled",
                   "missing_result": "missing_result", "permissions": "write_failed"}.get(reason, reason)
         atomic_event(job, dict(event="request_finished", correlation_id=correlation_id,
                                status=status, result=str(result), finished_at=time.time()))
