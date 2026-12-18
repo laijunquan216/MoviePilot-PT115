@@ -329,9 +329,12 @@ def suspend(job, state, exc):
 def advance(job, state):
     step = state.get("step", 0) + 1
     if not job.name.endswith("-g6auto"):
-        if step >= 16:
-            return suspend(job, dict(state, step=step), channel.Halt("step_limit"))
-        save(job, status="queued", step=step)
+        # Stage boundaries are checkpoints, not global stop conditions.
+        # The next stage is selected from the persistent project state by the
+        # task prompt and runs in the same isolated job.
+        stage = state.get("stage", 0) + int(step % 16 == 0)
+        save(job, status="queued", step=step, stage=stage,
+             stage_transition=bool(step % 16 == 0))
         return alert("passed", job)
 
     work = job / "work"

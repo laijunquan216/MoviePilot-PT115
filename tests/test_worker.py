@@ -51,6 +51,14 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state["reason"], "no_progress")
         self.assertTrue(state["hold"])
 
+    def test_stage_boundary_queues_next_stage_instead_of_halt(self):
+        self.job = self.job / "stage-job"
+        self.job.mkdir()
+        worker.advance(self.job, {"status": "queued", "step": 15, "stage": 0})
+        state = json.loads((self.job / "state.json").read_text())
+        self.assertEqual(state["status"], "queued")
+        self.assertEqual((state["step"], state["stage"], state["stage_transition"]), (16, 1, True))
+
     def test_previous_scope_pause_resumes_after_route_checks(self):
         self.auto_job()
         state = self.tick(dict(step=16, status="paused", checkpoint="abc",
