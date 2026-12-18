@@ -45,7 +45,7 @@
     "actual_eligible": 1
   },
   "evidence": "runtime/deliveries/PT115-V0.4-unified-candidate.zip",
-  "updated_utc": "2026-12-18T03:12:00Z",
+  "updated_utc": "2026-12-18T17:25:00Z",
   "validation": {
     "project_tests": "169 passed, 3 skipped",
     "regression_cloud_tests": "16 passed",
@@ -77,7 +77,9 @@
     "git_commit": "8326245",
     "plugin_version": "0.4.0.0",
     "candidate_sha256": "3c00edb0d0453cdc626df3efc2a5088a69194c5a6486c3da29ced29ca7a8afae",
-    "browser_core_tests": "29 passed"
+    "browser_core_tests": "29 passed",
+    "worker_recovery_rerun": "38 passed",
+    "project_tests_latest": "172 passed, 3 skipped"
   },
   "last_check": "2026-12-18: container network none; upstream DNS failure reproduced in MoviePilot logs",
   "cpa_environment": {
@@ -122,6 +124,11 @@
     "service_status": "active",
     "service_pid": 3185182,
     "loaded_code": "tools/worker/worker.py",
-    "restart_recovery": "stale_running resumes after 15s technical retry"
+    "restart_recovery": "stale_running resumes after 15s technical retry",
+    "latest_task": "1797614642337301990-1db1ba",
+    "latest_task_status": "cooldown",
+    "latest_worker_pid": 4055275,
+    "runtime_path_fix_commit": "3cfa98d",
+    "new_task_created": true
   }
 }
