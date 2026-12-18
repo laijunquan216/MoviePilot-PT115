@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 import signal
+import shutil
 import subprocess as sp
 import sys
 import time
@@ -81,6 +82,16 @@ def rebind_route(job):
     pin.chmod(0o600)
     channel.record(job, dict(event="route_rebound", route=route.stamp()))
     return route
+
+
+def sync_controller_state(work):
+    """Expose sanitized controller state inside clones without Git-tracking it."""
+    target = work / "runtime"
+    target.mkdir(exist_ok=True)
+    for name in ("project-state.json", "blocked.jsonl"):
+        source = ROOT / "runtime" / name
+        if source.is_file():
+            shutil.copyfile(source, target / name)
 
 
 SAFETY_HOLDS = {"route", "permissions", "checkpoint", "audit_gap", "manual_audit",
@@ -248,6 +259,7 @@ def execute(job):
         sp.run(["git", "remote", "remove", "origin"], cwd=temp, check=True)
         sp.run(["git", "checkout", "--quiet", "--detach", (job / "base").read_text()], cwd=temp, check=True)
         temp.rename(work)
+    sync_controller_state(work)
     result = job / f"result-{time.time_ns()}.txt"
     prompt = POLICY + recovery.RULES + (job / "task").read_text()
     # runtime/ is controller-owned and intentionally ignored by Git clones.
