@@ -267,7 +267,7 @@ def execute(job):
     # runtime directory in the isolated worktree is not misclassified as a
     # product failure.
     prompt += ("\n控制器提示：本副本不包含被.gitignore忽略的runtime/目录。项目状态和阻塞记录的只读来源是 "
-               f"{ROOT / 'runtime/project-state.json'} 和 {ROOT / 'runtime/blocked.jsonl'}。"
+               f"{ROOT / 'runtime/project-state.json'} 和 {ROOT / 'runtime/worker/blocked.jsonl'}。"
                "若副本内runtime不存在，不得因FileNotFoundError停止，应继续检查源码和测试。\n")
     prompt += assistant_report(job, state)
     if state.get("reason") in TRANSIENT:
