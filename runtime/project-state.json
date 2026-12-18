@@ -29,10 +29,11 @@
     "V0.4资源包回归1202通过（1 skipped）",
     "主项目兼容测试169通过（3个旧schema-7迁移测试在V0.4树跳过，历史tag矩阵保留）",
     "统一版本字段为0.4.0.0",
-    "sealed-report及V0.4路由纳入主工作树"
+    "sealed-report及V0.4路由纳入主工作树",
+    "版本比较对无序音轨、字幕和编码证据采用集合语义，避免因返回顺序差异误判版本共存"
   ],
-  "current_blocker": "隔离任务1797627800956203590-c85dae已因3次FileNotFoundError自动跳过；pt115-worker.service用户级服务实际active，但没有新的业务源代码提交可确认。统一树双宿主新鲜验收仍待完成。",
-  "next_step": "运行前端构建脚本回归并检查统一树双宿主新鲜验收夹具；仅在生成新的业务证据后进入候选包流程。",
+  "current_blocker": "统一树双宿主新鲜验收仍待完成；旧Worker任务已记录并跳过，不再消耗模型调用。",
+  "next_step": "继续检查145项索引到整理计划的业务转换，优先补充可审计的去重与版本策略测试。",
   "authorization": {
     "allowed_paths": [
       "/PT115测试/待处理/首包01",
@@ -45,7 +46,7 @@
     "actual_eligible": 1
   },
   "evidence": "runtime/deliveries/PT115-V0.4-unified-candidate.zip",
-  "updated_utc": "2026-12-18T23:15:00Z",
+  "updated_utc": "2026-12-18T23:30:00Z",
   "validation": {
     "project_tests": "169 passed, 3 skipped",
     "regression_cloud_tests": "16 passed",
@@ -137,13 +138,15 @@
     "atomic_result_events": true
   },
   "last_code_progress": {
-    "commit": "ff162689976be5c2e385f3f988a88904899372c4",
+    "commit": "da3e759",
     "files": [
-      "tests/build_frontend_host.sh"
+      "plugins.v3/pt115orchestrator/package_cross.py",
+      "tests/test_package_cross.py"
     ],
-    "summary": "从隔离任务副本合并前端构建脚本的可执行工具和参考源码路径校验",
-    "tests": "python3 -m unittest tests.test_worker -q: 38 passed",
-    "source_workspace": "runtime/worker/1797627800956203590-c85dae/work",
-    "merged_to": "develop/pt115-v040-unified"
+    "tests": [
+      "PYTHONPATH=tests python3 -m unittest tests.test_package_cross tests.test_worker -q (40 passed)",
+      "python3 -m unittest discover -s tests -q (174 passed, 3 skipped)"
+    ],
+    "worker_task": "1797627800956203590-c85dae recorded-skipped"
   }
 }
