@@ -69,12 +69,34 @@ def record_blocked(job, state, reason, attempts):
     channel.record(job, dict(event="auto_skipped", reason=reason, attempts=attempts))
 
 
+def rebind_route(job):
+    """Refresh a stale route pin after a Worker restart or model reconnect.
+
+    The route is still validated by channel.approved(), so this cannot change
+    credentials or switch to an unapproved provider.
+    """
+    route = channel.approved()
+    pin = job / "route.sha256"
+    pin.write_text(route.stamp())
+    pin.chmod(0o600)
+    channel.record(job, dict(event="route_rebound", route=route.stamp()))
+    return route
+
+
 SAFETY_HOLDS = {"route", "permissions", "checkpoint", "audit_gap", "manual_audit",
                 "unapproved", "api_pending", "auth", "subject"}
 
 
 def auto_recover_or_skip(job, state, reason, attempts):
     """Retry ordinary faults, then isolate them so the queue can continue."""
+    if reason == "route":
+        try:
+            rebind_route(job)
+            save(job, **dict(state, status="queued", attempts=attempts,
+                             auto_recovery=True, route_rebound=True))
+            return
+        except channel.Halt as exc:
+            reason = exc.reason
     if reason in SAFETY_HOLDS:
         return suspend(job, dict(state, attempts=attempts), channel.Halt(reason))
     if attempts < RETRIES:

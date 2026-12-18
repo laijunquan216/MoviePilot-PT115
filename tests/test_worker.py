@@ -167,6 +167,15 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state["reason"], "api_pending")
         self.run_task.assert_not_called()
 
+    def test_route_failure_rebinds_after_worker_restart(self):
+        self.auto_job()
+        route = worker.channel.Route("cpa", "model", "subject")
+        self.enterContext(patch.object(worker.channel, "approved", return_value=route))
+        worker.auto_recover_or_skip(self.job, {"status": "queued", "step": 1}, "route", 1)
+        state = json.loads((self.job / "state.json").read_text())
+        self.assertEqual(state["status"], "queued")
+        self.assertTrue((self.job / "route.sha256").read_text())
+
     def test_signature_includes_staged_unstaged_and_new_files(self):
         work = self.job / "work"
         worker.sp.run(["git", "init", "-q", str(work)], check=True)
