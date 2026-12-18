@@ -175,6 +175,12 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state["reason"], "api_pending")
         self.run_task.assert_not_called()
 
+    def test_noninteractive_command_disables_approval_prompt(self):
+        route = worker.channel.Route("cpa", "gpt-test", "subject")
+        args = worker.channel.command(route, self.job / "result.txt")
+        self.assertIn('approval_policy="never"', args)
+        self.assertIn('approvals_reviewer="auto_review"', args)
+
     def test_route_failure_rebinds_after_worker_restart(self):
         self.auto_job()
         route = worker.channel.Route("cpa", "model", "subject")

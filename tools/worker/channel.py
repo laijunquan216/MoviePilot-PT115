@@ -105,6 +105,7 @@ def environment(home):
 
 def command(route, result):
     return [CODEX, "-c", f'model_provider="{route.provider}"', "-c", f'model="{route.model}"',
+            "-c", 'approval_policy="never"', "-c", 'approvals_reviewer="auto_review"',
             "exec", "--ignore-user-config", "--strict-config", "--sandbox", "workspace-write",
             "--ephemeral", "--json", "-o", str(result), "-"]
 
