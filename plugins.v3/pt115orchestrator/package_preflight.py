@@ -36,13 +36,17 @@ def build(items: list[dict]) -> dict[str, dict]:
             conflicts.append("write_unauthorized")
         # 真实源和目标均未授权，故永远禁止执行。
         conflicts = sorted(set(str(c) for c in conflicts))
-        reasons = []
-        if "realtime_source_unverified" in conflicts:
-            reasons.append("缺失实时源核验")
-        if "target_unauthorized" in conflicts:
-            reasons.append("目标未授权")
-        if "write_unauthorized" in conflicts:
-            reasons.append("无写授权")
+        reason_labels = {
+            "empty_target": "目标路径为空",
+            "target_out_of_scope": "目标路径超出授权范围",
+            "same_batch_target_conflict": "本批次目标路径冲突",
+            "existing_library_or_version_protection": "已有库或版本保护",
+            "existing_library_hit": "命中现有媒体库",
+            "realtime_source_unverified": "缺失实时源核验",
+            "target_unauthorized": "目标未授权",
+            "write_unauthorized": "无写授权",
+        }
+        reasons = [reason_labels[c] for c in conflicts if c in reason_labels]
         if not reasons:
             reasons.append("存在预检冲突")
         # 预检动作必须来自独立的版本建议，不能混入模拟整理动作。
