@@ -100,7 +100,10 @@ def auto_recover_or_skip(job, state, reason, attempts):
     if reason in SAFETY_HOLDS:
         return suspend(job, dict(state, attempts=attempts), channel.Halt(reason))
     if attempts < RETRIES:
-        delay = RETRY_INTERVAL
+        # A stale running record after a Worker restart is recoverable state,
+        # not an upstream outage. Resume quickly while preserving the prior
+        # result files and attempt counter.
+        delay = 15 if reason == "stale_running" else RETRY_INTERVAL
         save(job, **dict(state, status="cooldown", reason=reason, attempts=attempts,
                          retry=int(time.time()) + delay, auto_recovery=True))
         channel.record(job, dict(event="auto_retry", reason=reason, attempts=attempts,
