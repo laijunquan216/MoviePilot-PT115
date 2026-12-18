@@ -34,6 +34,8 @@ def build(items: list[dict]) -> dict[str, dict]:
             conflicts.append("target_unauthorized")
         if not row.get("write_authorized", False):
             conflicts.append("write_unauthorized")
+        if not row.get("actual_eligible", False):
+            conflicts.append("actual_eligible_zero")
         # 真实源和目标均未授权，故永远禁止执行。
         conflicts = sorted(set(str(c) for c in conflicts))
         reason_labels = {
@@ -45,6 +47,7 @@ def build(items: list[dict]) -> dict[str, dict]:
             "realtime_source_unverified": "缺失实时源核验",
             "target_unauthorized": "目标未授权",
             "write_unauthorized": "无写授权",
+            "actual_eligible_zero": "执行资格为0",
         }
         reasons = [reason_labels[c] for c in conflicts if c in reason_labels]
         if not reasons:
@@ -52,10 +55,18 @@ def build(items: list[dict]) -> dict[str, dict]:
         # 预检动作必须来自独立的版本建议，不能混入模拟整理动作。
         # 两者可能同名，也可能分别是 add/skip 与 keep/upgrade。
         advice = row.get("version_advice") or {}
+        actual_eligible = bool(row.get("actual_eligible")) and not conflicts
+        # 本函数只生成只读计划，即使实时核验通过也不会放行执行。
+        execution_status = ("forbidden_actual_eligible_zero" if not actual_eligible
+                            else "forbidden_readonly_preflight")
+        conflict_reason = "、".join(reasons)
         result[oid] = {
             "action": advice.get("action") or "unknown", "target": target,
-            "manual_review": bool(row.get("manual_review")), "allowed": False,
-            "passed": False, "reason": "P0只读预检禁止执行：" + "、".join(reasons),
+            "manual_review": bool(row.get("manual_review")) or bool(conflicts),
+            "actual_eligible": int(actual_eligible), "allowed": False,
+            "passed": False, "execution_status": execution_status,
+            "conflict_reason": conflict_reason,
+            "reason": "P0只读预检禁止执行：" + conflict_reason,
             "recovery": "保持源对象不变，修复冲突后重新预检并由授权流程复核",
             "conflicts": conflicts,
             "relation": advice.get("relation", "unknown"),
