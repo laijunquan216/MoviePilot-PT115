@@ -45,7 +45,7 @@
     "actual_eligible": 1
   },
   "evidence": "runtime/deliveries/PT115-V0.4-unified-candidate.zip",
-  "updated_utc": "2026-12-18T00:00:00Z",
+  "updated_utc": "2026-12-18T03:12:00Z",
   "validation": {
     "project_tests": "169 passed, 3 skipped",
     "regression_cloud_tests": "16 passed",
@@ -116,8 +116,12 @@
       "auth"
     ],
     "route_rebinding": "approved route is re-pinned automatically after restart/model reconnect",
-    "stage_limit": "removed; stage boundary queues next stage",
+    "stage_limit": "no global halt",
     "service_restart": "existing single Worker remains active; control bus unavailable in this shell",
-    "next_stage_policy": "persistent project-state selects next incomplete stage"
+    "next_stage_policy": "persistent project-state selects next incomplete stage",
+    "service_status": "active",
+    "service_pid": 3185182,
+    "loaded_code": "tools/worker/worker.py",
+    "restart_recovery": "stale_running resumes after 15s technical retry"
   }
 }
