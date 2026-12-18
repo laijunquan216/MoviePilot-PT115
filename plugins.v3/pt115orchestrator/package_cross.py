@@ -33,6 +33,21 @@ def episodes(row: dict) -> set:
     return {(row["season"], n) for n in numbers}
 
 
+def _quality_value_equal(left, right) -> bool:
+    """比较版本特征时忽略同一组无序证据的排列差异。
+
+    115索引和媒体探测可能以不同顺序返回音轨、字幕或编码标签。
+    顺序本身不是版本差异，只有集合内容变化才应触发共存或人工复核。
+    """
+    if isinstance(left, (list, tuple, set, frozenset)) or isinstance(right, (list, tuple, set, frozenset)):
+        def normalize(value):
+            if isinstance(value, (list, tuple, set, frozenset)):
+                return tuple(sorted((repr(item) for item in value)))
+            return (repr(value),)
+        return normalize(left) == normalize(right)
+    return left == right
+
+
 def compare_versions(row: dict, peers: list) -> tuple[str, str]:
     traits = row["traits"]
     fields = ("audio", "audio_codec", "audio_tracks", "channels", "dynamic_range",
@@ -43,7 +58,8 @@ def compare_versions(row: dict, peers: list) -> tuple[str, str]:
         return "review", "库内特殊版本复核"
     if any(p["quality"]["external_subtitles"] for p in [row, *peers]):
         return "review", "外挂字幕需单独核对"
-    if any(traits.get(k) != p["traits"].get(k) for k in fields for p in peers):
+    if any(not _quality_value_equal(traits.get(k), p["traits"].get(k))
+           for k in fields for p in peers):
         return "coexist", "编码、音轨、字幕或画面特征不同，建议共存待核"
     # 只有分辨率并列的候选才能继续比较码率。
     for field in ("height", "video_bps"):
