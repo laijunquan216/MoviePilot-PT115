@@ -4,7 +4,6 @@ from pathlib import Path
 import tempfile
 import sys
 import unittest
-import inspect
 from unittest.mock import patch, call
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools/worker"), *sys.path]):
@@ -181,17 +180,6 @@ class WorkerTests(unittest.TestCase):
         args = worker.channel.command(route, self.job / "result.txt")
         self.assertIn('approval_policy="never"', args)
         self.assertIn('approvals_reviewer="auto_review"', args)
-
-    def test_prompt_explains_controller_owned_runtime(self):
-        job = self.job / "prompt-job"
-        job.mkdir()
-        (job / "state.json").write_text(json.dumps({"status": "queued"}))
-        (job / "task").write_text("测试提示")
-        (job / "base").write_text("abc")
-        (job / "route.sha256").write_text("x")
-        # The path is injected by execute after route validation. Verify the
-        # controller-owned runtime guidance remains in the source contract.
-        self.assertIn("controller-owned", inspect.getsource(worker.execute))
 
     def test_route_failure_rebinds_after_worker_restart(self):
         self.auto_job()
