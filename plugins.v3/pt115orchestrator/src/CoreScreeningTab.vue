@@ -17,6 +17,7 @@ const emit = defineEmits(['executed'])
 const loading = ref(false)
 const executing = ref(false)
 const probingId = ref('')
+const recomputingKey = ref('')
 const batchProbing = ref(false)
 const realWriteEnabled = ref(false)
 const confirmLiveDialog = ref(false)
@@ -461,6 +462,66 @@ async function stopBatchProbe() {
   }
 }
 
+async function recomputeAll() {
+  if (recomputingKey.value || loading.value) return
+  recomputingKey.value = '__all__'
+  loading.value = true
+  feedback.value = null
+  try {
+    const data = await request(props.api.post(`${base.value}/core/screen/recompute`, { all: true }))
+    if (data?.status === 'running' && data?.job_id) {
+      activeJob.value = data
+      pollTimer = setTimeout(() => pollJob(data.job_id), 2000)
+      return
+    }
+    loading.value = false
+    if (data?.result) {
+      result.value = data.result
+      selectedIds.value = (data.result.items || []).filter(isAutoActionable).map(row => row.object_id)
+      feedback.value = {
+        type: 'success',
+        text: `免扫 115 全局重算完成（共 ${data.recomputed || 0} 项），规则与目标路径已刷新。`,
+      }
+    }
+  } catch (error) {
+    loading.value = false
+    feedback.value = { type: 'error', text: failure(error, '免扫 115 全局重算') }
+  } finally {
+    recomputingKey.value = ''
+  }
+}
+
+async function recomputeItemOrGroup(item) {
+  if (!item || recomputingKey.value || loading.value) return
+  const cardKey = item.is_series_group ? item.group_key : item.object_id
+  const paths = item.is_series_group
+    ? (item.episodes || []).map(ep => ep.source_path).filter(Boolean)
+    : [item.source_path].filter(Boolean)
+  if (!paths.length) return
+  recomputingKey.value = cardKey
+  feedback.value = null
+  try {
+    const data = await request(props.api.post(`${base.value}/core/screen/recompute`, { source_paths: paths }))
+    if (data?.status === 'running' && data?.job_id) {
+      loading.value = true
+      activeJob.value = data
+      pollTimer = setTimeout(() => pollJob(data.job_id), 2000)
+      return
+    }
+    if (data?.result) {
+      result.value = data.result
+      feedback.value = {
+        type: 'success',
+        text: `「${item.title || item.name}」极速重算完成（${data.recomputed || paths.length} 项），规则与目标路径已实时刷新。`,
+      }
+    }
+  } catch (error) {
+    feedback.value = { type: 'error', text: failure(error, '重算本项') }
+  } finally {
+    recomputingKey.value = ''
+  }
+}
+
 function openLiveConfirm() {
   if (!realWriteEnabled.value || !selectedTasks.value.length) return
   confirmLiveDialog.value = true
@@ -494,8 +555,20 @@ onUnmounted(stopPolling)
         </div>
       </div>
       <div class="d-flex flex-wrap ga-2">
-        <v-btn class="pt115-action-btn" color="primary" variant="tonal" prepend-icon="mdi-radar" :loading="loading" @click="runScreen">
+        <v-btn class="pt115-action-btn" color="primary" variant="tonal" prepend-icon="mdi-radar" :loading="loading && recomputingKey !== '__all__'" @click="runScreen">
           开始扫描筛选
+        </v-btn>
+        <v-btn
+          class="pt115-action-btn"
+          color="info"
+          variant="tonal"
+          prepend-icon="mdi-calculator-variant-outline"
+          :disabled="!result || loading || executing || batchProbing"
+          :loading="recomputingKey === '__all__'"
+          title="无需重新扫描 115 目录，直接基于已缓存文件与探测结果重算规则与目标路径"
+          @click="recomputeAll"
+        >
+          仅重算规则/路径
         </v-btn>
         <v-btn
           class="pt115-action-btn"
@@ -703,6 +776,18 @@ onUnmounted(stopPolling)
                 <v-chip v-if="item.priority_label && item.priority_label !== '未命中'" size="small" color="secondary" variant="tonal">
                   {{ item.priority_label }}
                 </v-chip>
+                <v-btn
+                  size="small"
+                  variant="text"
+                  color="primary"
+                  prepend-icon="mdi-refresh"
+                  class="ml-auto"
+                  :loading="recomputingKey === item.group_key"
+                  :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== item.group_key))"
+                  @click.stop="recomputeItemOrGroup(item)"
+                >
+                  重算本项
+                </v-btn>
               </div>
               <div class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
                 {{ item.executed ? `共 ${item.episode_count} 集已真实迁移入库（已锁定防重复执行）` : item.reason }}
@@ -802,10 +887,22 @@ onUnmounted(stopPolling)
                 prepend-icon="mdi-waveform"
                 class="ml-auto"
                 :loading="probingId === item.object_id"
-                :disabled="Boolean(probingId && probingId !== item.object_id)"
+                :disabled="Boolean((probingId && probingId !== item.object_id) || batchProbing)"
                 @click="probeItem(item)"
               >
                 探测媒体信息
+              </v-btn>
+              <v-btn
+                size="small"
+                variant="text"
+                color="primary"
+                prepend-icon="mdi-refresh"
+                :class="{ 'ml-auto': !canManualProbe(item) }"
+                :loading="recomputingKey === item.object_id"
+                :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== item.object_id))"
+                @click="recomputeItemOrGroup(item)"
+              >
+                重算本项
               </v-btn>
             </div>
             <div class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">

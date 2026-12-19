@@ -21,6 +21,7 @@ from .core_ledger import (
     extract_resolution,
     normalize_keep_reason_code,
     resolution_label,
+    screen_package_files,
 )
 from .core_mp_adapter import MPNativeAdapter
 
@@ -824,5 +825,174 @@ def run_safe_batch_probe(
         "circuit_reason": circuit_reason,
         "stopped": stopped_by_user,
         "summary": final_summary,
+        "real_115_writes": 0,
+    }
+
+
+def _reapply_intra_package_dedup(items: list[dict]) -> None:
+    """对重算/应用探测缓存后的 ADD/UPGRADE 条目再执行一次包内按 work_key 去重。"""
+    groups: dict[str, list[dict]] = {}
+    for row in items:
+        wk = row.get("work_key")
+        if wk and not row.get("executed") and row.get("decision") in ("ADD", "UPGRADE"):
+            groups.setdefault(wk, []).append(row)
+    for members in groups.values():
+        if len(members) <= 1:
+            continue
+        winner = max(
+            members,
+            key=lambda it: (
+                int(it.get("resolution") or 0),
+                int((it.get("priority") or {}).get("pri_order") or 0),
+                int(it.get("size") or 0),
+            ),
+        )
+        w_res = resolution_label(int(winner.get("resolution") or 0))
+        w_pri = str((winner.get("priority") or {}).get("label") or "未命中")
+        for member in members:
+            if member is winner:
+                continue
+            member["manual_target"] = member.get("target") or member.get("manual_target")
+            member["decision"] = "KEEP_IN_PACKAGE"
+            member["decision_label"] = "留在原大包"
+            member["keep_reason_code"] = "duplicate_in_package"
+            member["manual_eligible"] = True
+            member["target"] = None
+            member["staging_path"] = ""
+            member["upgrade_compare"] = None
+            member["replaced_by"] = winner.get("name", "")
+            member["replaced_by_object_id"] = winner.get("object_id", "")
+            member["reason"] = (
+                f"大包内同作品存在更优版本，已被「{winner.get('name', '')}」（{w_res} / {w_pri}）替代，留在原大包"
+            )
+
+
+def _cached_row_to_raw_file(row: dict) -> dict:
+    path = str(row.get("source_path") or row.get("path") or "")
+    return {
+        "id": str(row.get("object_id") or path),
+        "object_id": str(row.get("object_id") or path),
+        "provider_id": str(row.get("provider_id") or row.get("object_id") or ""),
+        "pickcode": str(row.get("pickcode") or ""),
+        "sha1": str(row.get("sha1") or "").lower(),
+        "size": int(row.get("size") or 0),
+        "name": str(row.get("name") or PurePosixPath(path).name),
+        "path": path,
+        "kind": "file",
+        "vdi": row.get("vdi"),
+    }
+
+
+def recompute_cached_screening(
+    store,
+    config: CoreLoopConfig,
+    adapter: MPNativeAdapter,
+    *,
+    source_paths: list[str] | None = None,
+    recompute_all: bool = False,
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
+) -> dict:
+    """免扫 115 重算：基于已缓存的大包文件清单与媒体探测缓存，重新执行识别、规则组求值、包内去重与 MP 目标路径计算。"""
+    latest_job = get_latest_done_job(store, kind="package_screen")
+    if not latest_job or not isinstance(latest_job.get("result"), dict):
+        raise ValueError("暂无已缓存的大包筛选结果，请先点击「开始扫描筛选」")
+
+    base_res = dict(latest_job["result"])
+    existing_items = [dict(r) for r in (base_res.get("items") or [])]
+    if not existing_items:
+        raise ValueError("已缓存的大包筛选结果为空，请先点击「开始扫描筛选」")
+
+    old_by_oid = {str(r.get("object_id") or ""): r for r in existing_items}
+    old_by_path = {str(r.get("source_path") or ""): r for r in existing_items}
+    ledger_by_work, _ = _load_ledger_maps(store)
+    rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
+
+    def _apply_cached_probes(items: list[dict]) -> None:
+        for i, row in enumerate(items):
+            if not row.get("work_key"):
+                continue
+            old_row = old_by_oid.get(str(row.get("object_id") or "")) or old_by_path.get(str(row.get("source_path") or "")) or {}
+            cached_probe = get_cached_probe(
+                store,
+                sha1=str(row.get("sha1") or ""),
+                pickcode=str(row.get("pickcode") or ""),
+                source_path=str(row.get("source_path") or ""),
+            )
+            probe_data = cached_probe or (old_row.get("probe_info") if isinstance(old_row.get("probe_info"), dict) else None)
+            if probe_data:
+                items[i] = _apply_probe_to_item(
+                    store,
+                    row,
+                    probe_data,
+                    config,
+                    adapter,
+                    ledger_by_work=ledger_by_work,
+                    rule_exclusions=rule_exclusions,
+                )
+
+    if recompute_all:
+        raw_files = [_cached_row_to_raw_file(r) for r in existing_items if r.get("source_path")]
+        screened = screen_package_files(
+            store, raw_files, config, adapter, on_progress=on_progress, cancel_event=cancel_event,
+        )
+        new_items = list(screened.get("items") or [])
+        _apply_cached_probes(new_items)
+        _reapply_intra_package_dedup(new_items)
+        screened["items"] = new_items
+        if base_res.get("scan"):
+            screened["scan"] = base_res["scan"]
+        enriched = enrich_screening_with_executions(store, screened) or screened
+        update_job_result(store, latest_job["job_id"], enriched)
+        return {
+            "mode": "all",
+            "recomputed": len(new_items),
+            "result": enriched,
+            "real_115_writes": 0,
+        }
+
+    target_paths = {str(p).strip() for p in (source_paths or []) if str(p).strip()}
+    if not target_paths:
+        raise ValueError("请提供非空的 source_paths 列表或指定 all=true")
+
+    # 收集目标条目及同 work_key 兄弟条目以保持包内去重一致
+    target_work_keys = {
+        str(r.get("work_key") or "")
+        for r in existing_items
+        if str(r.get("source_path") or "") in target_paths and r.get("work_key")
+    }
+    subset_indices = [
+        idx for idx, r in enumerate(existing_items)
+        if str(r.get("source_path") or "") in target_paths
+        or (r.get("work_key") and str(r.get("work_key")) in target_work_keys)
+    ]
+    if not subset_indices:
+        raise ValueError("在已缓存的大包筛选结果中未找到指定文件")
+
+    raw_subset = [_cached_row_to_raw_file(existing_items[idx]) for idx in subset_indices]
+    screened_sub = screen_package_files(
+        store, raw_subset, config, adapter, on_progress=on_progress, cancel_event=cancel_event,
+    )
+    sub_items = list(screened_sub.get("items") or [])
+    _apply_cached_probes(sub_items)
+    _reapply_intra_package_dedup(sub_items)
+
+    by_oid_sub = {str(r.get("object_id") or ""): r for r in sub_items}
+    by_path_sub = {str(r.get("source_path") or ""): r for r in sub_items}
+    merged_items = list(existing_items)
+    for idx in subset_indices:
+        old_r = merged_items[idx]
+        repl = by_oid_sub.get(str(old_r.get("object_id") or "")) or by_path_sub.get(str(old_r.get("source_path") or ""))
+        if repl is not None:
+            merged_items[idx] = repl
+
+    base_res["items"] = merged_items
+    base_res["rule_group"] = config.priority_rule_group
+    enriched = enrich_screening_with_executions(store, base_res) or base_res
+    update_job_result(store, latest_job["job_id"], enriched)
+    return {
+        "mode": "partial",
+        "recomputed": len(subset_indices),
+        "result": enriched,
         "real_115_writes": 0,
     }

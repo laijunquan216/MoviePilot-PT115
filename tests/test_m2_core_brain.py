@@ -1786,3 +1786,78 @@ class M2CoreBrainTests(unittest.TestCase):
             core_mp_adapter.resolve_media_subpath("tv", "儿童", "/影视资源", mp_dirs=[], existing_paths=existing),
             "儿童",
         )
+
+    def test_v0810_recompute_single_work_and_all_without_115_scan(self):
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(
+                    dict(VPS_EQUIVALENT_CORE_CONFIG, u115_library_roots=["/影视资源"])
+                )
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=fake_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                )
+
+                # 先写入一条含旧路径的筛选缓存（模拟规则/路径修复前的历史缓存）
+                job = plugin.core_jobs.create_job(store, "package_screen", now=10)
+                cached_items = [
+                    {
+                        "object_id": "rc-1", "provider_id": "rc-1", "pickcode": "pkrc1", "sha1": "1" * 40,
+                        "size": 10_000, "name": "Alpha.2024.2160p.REMUX.CHS.mkv",
+                        "source_path": "/测试待处理/Alpha.2024.2160p.REMUX.CHS.mkv",
+                        "work_key": "movie:1001", "media_type": "movie", "tmdb_id": "1001",
+                        "title": "Alpha", "year": 2024, "decision": "ADD",
+                        "target": {"target_path": "/旧错误路径/Alpha.mkv"}, "existing": None,
+                    },
+                    {
+                        "object_id": "rc-2", "provider_id": "rc-2", "pickcode": "pkrc2", "sha1": "2" * 40,
+                        "size": 8_000, "name": "Beta.2023.WEB-DL.mkv",
+                        "source_path": "/测试待处理/Beta.2023.WEB-DL.mkv",
+                        "work_key": "movie:1002", "media_type": "movie", "tmdb_id": "1002",
+                        "title": "Beta", "year": 2023, "decision": "KEEP_IN_PACKAGE",
+                        "keep_reason_code": "missing_unmatched", "target": None, "existing": None,
+                    },
+                ]
+                plugin.core_jobs.finish_job(
+                    store, job["job_id"], status="done", phase="done", progress={},
+                    result={"schema": "core-screening:v1", "scan": {"scanned_dirs": 5, "video_files": 2}, "summary": {"total": 2, "add": 1, "keep_in_package": 1}, "items": cached_items},
+                    now=20,
+                )
+                # 为 rc-2 预置永久探测缓存（2160p + HEVC + 内封中字）
+                plugin.core_probe.save_cached_probe(
+                    store, sha1="2" * 40, pickcode="pkrc2",
+                    source_path="/测试待处理/Beta.2023.WEB-DL.mkv",
+                    probe={
+                        "width": 3840, "height": 2160, "resolution": 2160, "resolution_label": "4K/2160p",
+                        "codec": "hevc", "codec_tag": "x265", "dolby_vision": False, "hdr": True,
+                        "has_chinese_sub": True, "subtitle_langs": ["chi"],
+                        "synthesized_tags": "2160p x265 HDR 中字 CHS",
+                    },
+                )
+
+                # 1. 单作品极速重算 rc-2：仅重算 rc-2（自动应用永久探测缓存升为 ADD），rc-1 保持原样未动
+                part = plugin.core_probe.recompute_cached_screening(
+                    store, cfg, adapter, source_paths=["/测试待处理/Beta.2023.WEB-DL.mkv"], recompute_all=False,
+                )
+                self.assertEqual(part["mode"], "partial")
+                self.assertEqual(part["recomputed"], 1)
+                part_map = {r["object_id"]: r for r in part["result"]["items"]}
+                self.assertEqual(part_map["rc-2"]["decision"], "ADD")
+                self.assertEqual(part_map["rc-1"]["target"]["target_path"], "/旧错误路径/Alpha.mkv")
+
+                # 2. 免扫 115 全局重算 all=True：rc-1 与 rc-2 均刷新为最新目标路径，且保留 scan 统计与探测缓存
+                full = plugin.core_probe.recompute_cached_screening(
+                    store, cfg, adapter, recompute_all=True,
+                )
+                self.assertEqual(full["mode"], "all")
+                self.assertEqual(full["recomputed"], 2)
+                full_map = {r["object_id"]: r for r in full["result"]["items"]}
+                self.assertIn("/影视资源/电影/", full_map["rc-1"]["target"]["target_path"])
+                self.assertEqual(full_map["rc-2"]["decision"], "ADD")
+                self.assertEqual(full["result"]["scan"]["scanned_dirs"], 5)
+            finally:
+                store.stop()

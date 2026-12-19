@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.8.9"
+    plugin_version = "0.8.10"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -428,6 +428,7 @@ class PT115Orchestrator(_PluginBase):
             ("/core/config", self.write_core_config, "保存 V0.6 通用核心配置"),
             ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
             ("/core/screen", self.run_core_screen, "实时递归扫描 115 大包目录并运行三态筛选"),
+            ("/core/screen/recompute", self.recompute_core_screen, "免扫 115 基于缓存极速重算单个作品或全部大包规则与目标路径"),
             ("/core/screen/probe", self.probe_core_screen_item, "按需手动对单个未命中大包条目执行限速 115 直链与 ffprobe 媒体探测"),
             ("/core/screen/probe-batch", self.start_core_batch_probe, "启动后台串行安全批量媒体探测（3.5s/个限速+缓存+熔断）"),
             ("/core/screen/probe-batch/stop", self.stop_core_batch_probe, "立即停止后台批量媒体探测"),
@@ -1015,6 +1016,61 @@ class PT115Orchestrator(_PluginBase):
 
     def stop_core_batch_probe(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._core_jobs.cancel_kind("batch_probe")
+
+    def recompute_core_screen(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        req = body if isinstance(body, dict) else {}
+        recompute_all = bool(req.get("all"))
+        raw_paths = req.get("source_paths")
+        source_paths = [str(p).strip() for p in raw_paths if str(p).strip()] if isinstance(raw_paths, list) else []
+        if not recompute_all and not source_paths:
+            raise HTTPException(422, "请提供 source_paths 列表或指定 all=true")
+        try:
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+
+            # 单作品/小批量（<= 20 条）同步秒级返回；全局或超大剧集走后台异步任务避免 60s 反代超时
+            if not recompute_all and len(source_paths) <= 20:
+                adapter = core_mp_adapter.MPNativeAdapter()
+                with self._writable_store() as store:
+                    res = core_probe.recompute_cached_screening(
+                        store, cfg, adapter, source_paths=source_paths, recompute_all=False,
+                    )
+                return {"status": "done", **res}
+
+            def _runner(report, cancel):
+                mode_text = "全部大包缓存" if recompute_all else f"{len(source_paths)} 个文件"
+                report("screening", {"message": f"免扫 115 正在重算{mode_text}（识别 / 规则组 / 目标路径）…"})
+                adapter = core_mp_adapter.MPNativeAdapter()
+                with self._writable_store() as store:
+                    res = core_probe.recompute_cached_screening(
+                        store,
+                        cfg,
+                        adapter,
+                        source_paths=source_paths,
+                        recompute_all=recompute_all,
+                        on_progress=lambda p: report("screening", p),
+                        cancel_event=cancel,
+                    )
+                enriched = res["result"]
+                s = enriched.get("summary") or {}
+                final_progress = {
+                    "processed_files": res["recomputed"],
+                    "total_files": res["recomputed"],
+                    "recognized": sum(1 for r in (enriched.get("items") or []) if r.get("work_key")),
+                    "message": (
+                        f"免扫 115 重算完成（{res['recomputed']} 项）："
+                        f"新增 {s.get('add', 0)}、洗版 {s.get('upgrade', 0)}、留在原大包 {s.get('keep_in_package', 0)}"
+                    ),
+                }
+                return enriched, final_progress
+
+            return self._core_jobs.submit("package_screen", _runner)
+        except HTTPException:
+            raise
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"PT115 免扫重算失败：{exc}") from exc
 
     def read_core_executions(self, limit: PageSize = 20) -> dict[str, Any]:
         store = self._read_store()
