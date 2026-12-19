@@ -21,18 +21,24 @@ assert.deepEqual(
   [{ value: 'st-1', title: '主力115 (st-1)' }],
 )
 const merged = mergeImportedP115Helper(
-  { u115_storage: 'st-1', u115_staging_root: '/PT115洗版暂存' },
   {
-    u115_library_roots: ['/媒体库/电影'],
-    local_strm_root: '/vol1/strm',
+    u115_storage: 'st-1',
+    u115_staging_root: '/PT115洗版暂存',
+    priority_rule_group: '用户已选优先级规则组',
+  },
+  {
+    u115_library_roots: ['/影视资源'],
+    local_strm_root: '/网盘/STRM',
     strm_helper_origin: 'http://192.168.1.5:3000',
     strm_url_format: 'pickname',
+    priority_rule_group: '',
   },
 )
-assert.equal(merged.u115_library_roots_text, '/媒体库/电影')
-assert.equal(merged.local_strm_root, '/vol1/strm')
+assert.equal(merged.u115_library_roots_text, '/影视资源')
+assert.equal(merged.local_strm_root, '/网盘/STRM')
 assert.equal(merged.strm_url_format, 'pickname')
 assert.equal(merged.u115_staging_root, '/PT115洗版暂存')
+assert.equal(merged.priority_rule_group, '用户已选优先级规则组')
 assert.equal(formatUpgradeDelta({ upgrade_compare: { old_label: 'P7', new_label: 'P1' } }), 'P7 → P1')
 assert.equal(formatUpgradeDelta({ priority: { label: 'P3' } }), 'P3')
 

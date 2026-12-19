@@ -107,7 +107,7 @@ function parentDirOf(path) {
   return idx <= 0 ? '/' : clean.slice(0, idx)
 }
 
-async function loadPickerDir(targetPath = '/') {
+async function loadPickerDir(targetPath = '/', fallbackToRoot = false) {
   picker.value.loading = true
   picker.value.error = ''
   try {
@@ -134,6 +134,9 @@ async function loadPickerDir(targetPath = '/') {
       }))
     }
   } catch (error) {
+    if (fallbackToRoot && targetPath !== '/') {
+      return loadPickerDir('/', false)
+    }
     picker.value.error = failure(error, picker.value.mode === 'local' ? '读取本地目录' : '读取 115 云端目录')
     picker.value.items = []
   } finally {
@@ -155,7 +158,8 @@ function openPicker(mode, field, title, multi = false) {
     error: '',
   }
   const seed = !multi ? String(form.value[field] || '').trim() : ''
-  loadPickerDir(seed.startsWith('/') ? seed : '/')
+  const startPath = seed.startsWith('/') ? seed : '/'
+  loadPickerDir(startPath, startPath !== '/')
 }
 
 function confirmPickerPath() {
@@ -174,7 +178,10 @@ async function saveConfig() {
   feedback.value = null
   try {
     const payload = buildCoreConfigPayload(form.value)
-    await request(props.api.post(`${base.value}/core/config`, payload))
+    const data = await request(props.api.post(`${base.value}/core/config`, payload))
+    if (data?.config?.u115_staging_root) {
+      form.value.u115_staging_root = data.config.u115_staging_root
+    }
     feedback.value = {
       type: 'success',
       text: payload.real_115_write_enabled
@@ -331,7 +338,7 @@ onMounted(loadConfig)
 
       <v-text-field
         v-model="form.strm_helper_origin"
-        label="115网盘STRM助手地址（默认自动探测当前 MP 地址）"
+        label="MoviePilot 访问地址（用于生成 .strm 302 播放链接，默认自动探测）"
         density="compact"
         variant="outlined"
         hide-details

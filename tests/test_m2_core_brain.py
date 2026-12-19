@@ -192,3 +192,94 @@ class M2CoreBrainTests(unittest.TestCase):
             self.assertEqual([item["name"] for item in listing["items"]], ["movies", "tv"])
             with self.assertRaises(FileNotFoundError):
                 core_config.browse_local_directories(str(root / "nonexistent"))
+
+            root_listing = core_config.browse_local_directories("/", pinned_dirs=[str(root / "movies")])
+            self.assertEqual(root_listing["directory"], {"path": "/", "parent": "/"})
+            names = [item["name"] for item in root_listing["items"]]
+            self.assertTrue(root_listing["items"][0].get("pinned"))
+            self.assertEqual(root_listing["items"][0]["path"], str(root / "movies"))
+            for excluded in ("proc", "sys", "dev"):
+                self.assertNotIn(excluded, names)
+
+    def test_write_core_config_without_collector_defaults_staging_and_returns_422(self):
+        with TemporaryDirectory() as directory:
+            instance = plugin.PT115Orchestrator()
+            instance.test_data_path = Path(directory)
+            # 未启用旧观察采集器、数据库尚未创建时，POST /core/config 仍应安全落盘而不报 500
+            res = instance.write_core_config({
+                "u115_storage": "storage-20a6e693-f657-4fdd-a104-fff363206076",
+                "u115_library_roots": ["/影视资源"],
+                "u115_package_roots": ["/待整理大包"],
+                "local_strm_root": "/网盘/STRM",
+                "u115_staging_root": "",
+                "priority_rule_group": "通用影视洗版规则组",
+                "strm_helper_origin": "http://127.0.0.1:3000",
+                "strm_url_format": "pickcode",
+                "real_115_write_enabled": False,
+            })
+            self.assertEqual(res["config"]["u115_staging_root"], "/PT115洗版暂存")
+            self.assertEqual(res["config"]["u115_library_roots"], ["/影视资源"])
+            self.assertEqual(res["real_115_writes"], 0)
+            # 重新读取确认持久化
+            reloaded = instance.read_core_config()
+            self.assertEqual(reloaded["config"]["u115_staging_root"], "/PT115洗版暂存")
+            self.assertEqual(reloaded["config"]["priority_rule_group"], "通用影视洗版规则组")
+
+            # 非法字段类型/相对路径/重叠路径必须返回明确中文 422
+            for bad_body in (
+                {"local_strm_root": "relative/path"},
+                {"u115_library_roots": ["/影视资源"], "u115_package_roots": ["/影视资源/子目录"]},
+                {"strm_helper_origin": "ftp://invalid-host"},
+                {"real_115_write_enabled": "yes"},
+                {"u115_storage": 12345},
+            ):
+                with self.subTest(bad_body=bad_body):
+                    with self.assertRaises(plugin.HTTPException) as ctx:
+                        instance.write_core_config(bad_body)
+                    self.assertEqual(ctx.exception.status_code, 422)
+                    self.assertTrue(str(ctx.exception))
+
+    def test_p115_helper_v3_plugin_instance_case_insensitive_and_cloud_browse_uuid(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        fake_row = SimpleNamespace(
+            instance_id="p115strmhelper",
+            source_plugin_id="P115StrmHelper",
+            is_enabled=True,
+            config_data={
+                "cookies": "UID=secret_v3",
+                "monitor_life_paths": "/网盘/STRM#/影视资源",
+                "moviepilot_address": "http://192.168.1.9:3000",
+                "strm_url_format": "pickcode",
+            },
+        )
+        fake_oper = SimpleNamespace(list_all=lambda: [fake_row], get_config_data=lambda _id: None)
+        with patch.dict(sys.modules, {
+            "app.db.oper.plugininstance": SimpleNamespace(PluginInstanceOper=lambda: fake_oper),
+        }):
+            found = core_config.read_p115_helper_config()
+        self.assertTrue(found["found"])
+        self.assertEqual(found["imported"]["u115_library_roots"], ["/影视资源"])
+        self.assertEqual(found["imported"]["local_strm_root"], "/网盘/STRM")
+        self.assertNotIn("priority_rule_group", found["imported"])
+        self.assertNotIn("secret_v3", str(found))
+
+        # 验证 storage-... UUID + 根路径 / 且 U115Pan 返回 storage="u115" 时不触发 422
+        uuid_storage = "storage-20a6e693-f657-4fdd-a104-fff363206076"
+        chain = Mock()
+        chain.list_files.return_value = [
+            SimpleNamespace(type="dir", storage="u115", path="/影视资源/", fileid="101",
+                            parent_fileid="0", size=None, modify_time=None, pickcode=None),
+        ]
+        with (
+            patch.dict(sys.modules, {
+                "app.chain.storage": SimpleNamespace(StorageChain=lambda: chain),
+                "app.schemas.file": SimpleNamespace(FileItem=SimpleNamespace),
+            }),
+            patch.dict(plugin.browse.__globals__, configured_storages=lambda: [{"id": uuid_storage, "name": "PT115-Test"}]),
+        ):
+            res = plugin.browse(uuid_storage, "/", 0)
+            self.assertEqual(res["directory"], {"id": "0", "path": "/"})
+            self.assertEqual(res["items"], [{"id": "101", "path": "/影视资源"}])

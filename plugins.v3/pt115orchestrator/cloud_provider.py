@@ -64,7 +64,7 @@ class MoviePilotReader:
 
     @classmethod
     def project(cls, row, storage: str) -> Item:
-        if row.storage != storage:
+        if row.storage not in (storage, "u115"):
             raise ValueError("返回的对象不属于请求的存储实例")
         sha1 = getattr(row, "sha1", None) if "sha1" in getattr(type(row), "model_fields", {}) else None
         return Item(identifier(row.fileid), row.parent_fileid, row.type, row.path,
@@ -94,18 +94,23 @@ def browse(storage: str, parent: str, offset: int) -> dict:
     from app.chain.storage import StorageChain
     from app.schemas.file import FileItem
 
-    if storage not in {entry["id"] for entry in configured_storages()}:
+    configured = configured_storages()
+    by_id = {entry["id"]: entry["id"] for entry in configured if entry.get("id")}
+    by_name = {entry.get("name"): entry["id"] for entry in configured if entry.get("id") and entry.get("name")}
+    resolved_storage = by_id.get(storage) or by_name.get(storage)
+    if not resolved_storage:
         raise ValueError("存储实例未匹配")
     path = "/" if parent in ("/", "//") else str(absolute_path(parent))
     chain = StorageChain()
     if path == "/":
-        directory = FileItem(storage=storage, path="/", type="dir", fileid="0")
+        directory = FileItem(storage=resolved_storage, path="/", type="dir", fileid="0")
     else:
         try:
-            directory = chain.get_file_item_strict(storage, Path(path))
+            directory = chain.get_file_item_strict(resolved_storage, Path(path))
         except Exception as exc:
             raise BrowseUnavailable("宿主目录详情读取失败") from exc
-    if (directory is None or directory.type != "dir" or directory.storage != storage
+    if (directory is None or directory.type != "dir"
+            or directory.storage not in (resolved_storage, "u115")
             or not directory.path or str(Path(directory.path)) != path):
         raise ValueError("目录身份不匹配")
     parent_id = identifier(directory.fileid)
@@ -123,7 +128,7 @@ def browse(storage: str, parent: str, offset: int) -> dict:
     for row in rows:
         if row.type != "dir":
             continue
-        entry = MoviePilotReader.project(row, storage).normalized(parent_id, path)
+        entry = MoviePilotReader.project(row, resolved_storage).normalized(parent_id, path)
         if entry.provider_id in ("0", parent_id) or row.parent_fileid is None:
             raise ValueError("子目录身份不匹配")
         if entry.provider_id in seen_ids or entry.path in seen_paths:

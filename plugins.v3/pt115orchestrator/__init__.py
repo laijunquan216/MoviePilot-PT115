@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.2"
+    plugin_version = "0.6.3"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -630,11 +630,26 @@ class PT115Orchestrator(_PluginBase):
             "real_115_writes": 0,
         }
 
-    def browse_core_local(self, path: SourcePath = "/") -> dict[str, Any]:
+    @contextmanager
+    def _writable_store(self) -> Iterator[Store]:
+        with self._lifecycle:
+            if self._collector is not None:
+                yield self._collector.store
+                return
+            data_dir = Path(self.get_data_path())
+            data_dir.mkdir(parents=True, exist_ok=True)
+            store = Store(data_dir / "pt115.sqlite3")
+            store.start()
+            try:
+                yield store
+            finally:
+                store.stop()
+
+    def browse_core_local(self, path: Annotated[str, Query(max_length=1024)] = "/") -> dict[str, Any]:
         try:
             return core_config.browse_local_directories(path)
         except ValueError as exc:
-            raise HTTPException(422, "本地目录路径无效") from exc
+            raise HTTPException(422, f"本地目录路径无效：{exc}") from exc
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
         except PermissionError as exc:
@@ -646,16 +661,18 @@ class PT115Orchestrator(_PluginBase):
         return result
 
     def write_core_config(self, body: dict[str, Any]) -> dict[str, Any]:
-        store = self._read_store()
-        if not store:
-            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
         try:
-            saved = core_config.save_core_config(store, body)
-            return {"config": saved.to_dict(), "real_115_writes": 0}
-        except ValueError as exc:
+            validated = core_config.CoreLoopConfig.load(body)
+        except (ValueError, TypeError) as exc:
             raise HTTPException(422, str(exc)) from exc
-        except sqlite3.Error:
-            raise HTTPException(503, "PT115 核心配置暂不可写") from None
+        try:
+            with self._writable_store() as store:
+                saved = core_config.save_core_config(store, validated.to_dict())
+            return {"config": saved.to_dict(), "real_115_writes": 0}
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"PT115 核心配置暂不可写：{exc}") from exc
 
     def read_core_library(
         self,
@@ -703,31 +720,27 @@ class PT115Orchestrator(_PluginBase):
     def run_core_execute(self, body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(body, dict) or not isinstance(body.get("tasks"), list):
             raise HTTPException(422, "执行请求须包含 tasks 列表")
-        store = self._read_store()
-        if not store:
-            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
         try:
-            cfg = core_config.load_core_config(store)
-            adapter = core_mp_adapter.MPNativeAdapter()
-            dry_run = not (bool(body.get("live", False)) and cfg.real_115_write_enabled)
-            return core_executor.execute_core_tasks(store, body["tasks"], cfg, adapter, dry_run=dry_run)
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+                adapter = core_mp_adapter.MPNativeAdapter()
+                dry_run = not (bool(body.get("live", False)) and cfg.real_115_write_enabled)
+                return core_executor.execute_core_tasks(store, body["tasks"], cfg, adapter, dry_run=dry_run)
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        except sqlite3.Error:
+        except (StoreError, sqlite3.Error, OSError):
             raise HTTPException(503, "PT115 执行记录暂不可写") from None
 
     def rollback_core_execution(self, run_id: str) -> dict[str, Any]:
-        store = self._read_store()
-        if not store:
-            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
         try:
-            cfg = core_config.load_core_config(store)
-            return core_executor.rollback_execution_run(store, run_id, config=cfg)
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+                return core_executor.rollback_execution_run(store, run_id, config=cfg)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
-        except sqlite3.Error:
+        except (StoreError, sqlite3.Error, OSError):
             raise HTTPException(503, "PT115 回滚记录暂不可写") from None
 
     def package_recognize(self, root_id: int, task: int, body: dict[str, Any], page: Page = 1) -> dict:
