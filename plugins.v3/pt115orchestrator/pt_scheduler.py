@@ -1,0 +1,469 @@
+"""PT 自动化 Phase P4：豆瓣/高分片单池、去重与磁盘/并发/队列/PT预算背压调度器。"""
+from __future__ import annotations
+
+import shutil
+from time import time
+from typing import Any, Callable
+
+from . import core_config, pt_pipeline
+
+
+def _normalize_media_type(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("tv", "series", "电视剧", "剧集", "动漫", "综艺"):
+        return "tv"
+    return "movie"
+
+
+def _ledger_has_work(db, media_type: str, tmdb_id: str) -> bool:
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+    ).fetchone()
+    if not exists:
+        return False
+    row = db.execute(
+        "SELECT 1 FROM core_library_ledger WHERE media_type=? AND tmdb_id=? LIMIT 1",
+        (media_type, str(tmdb_id)),
+    ).fetchone()
+    return row is not None
+
+
+def _default_subscribe_checker(media_type: str, tmdb_id: str) -> bool:
+    try:
+        from app.db.oper.subscribe import SubscribeOper  # type: ignore
+        oper = SubscribeOper()
+        mtype = "电视剧" if media_type == "tv" else "电影"
+        if hasattr(oper, "list_by_media_identity"):
+            found = oper.list_by_media_identity(tmdbid=int(tmdb_id), mtype=mtype)
+            return bool(found)
+        if hasattr(oper, "exists"):
+            return bool(oper.exists(tmdbid=int(tmdb_id), mtype=mtype))
+    except Exception:
+        pass
+    return False
+
+
+def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
+    try:
+        from app.chain.subscribe import SubscribeChain  # type: ignore
+        from app.schemas.types import MediaType  # type: ignore
+
+        mtype = MediaType.TV if item.get("media_type") == "tv" else MediaType.MOVIE
+        sub_id, msg = SubscribeChain().add(
+            title=str(item.get("title") or ""),
+            year=str(item.get("year") or ""),
+            mtype=mtype,
+            tmdbid=int(item["tmdb_id"]) if str(item.get("tmdb_id") or "").isdigit() else None,
+            doubanid=str(item.get("douban_id") or "") or None,
+            exist_ok=True,
+        )
+        return (int(sub_id) if sub_id else None), str(msg or "")
+    except Exception as exc:
+        return None, f"调用 MoviePilot SubscribeChain 失败: {exc}"
+
+
+def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list[dict[str, Any]]:
+    """复用 MoviePilot 原生 RecommendChain / DoubanChain 拉取豆瓣 Top250 或高分片单。"""
+    raw_items: list[Any] = []
+    try:
+        from app.chain.recommend import RecommendChain  # type: ignore
+
+        rc = RecommendChain()
+        if source == "douban_top250" and hasattr(rc, "douban_movie_top250"):
+            raw_items = rc.douban_movie_top250(page=page, count=count) or []
+        elif source == "douban_tv_hot" and hasattr(rc, "douban_tv_weekly_chinese"):
+            raw_items = rc.douban_tv_weekly_chinese(page=page, count=count) or []
+        elif hasattr(rc, "douban_movie_hot"):
+            raw_items = rc.douban_movie_hot(page=page, count=count) or []
+    except Exception:
+        raw_items = []
+
+    out: list[dict[str, Any]] = []
+    for entry in raw_items:
+        if isinstance(entry, dict):
+            tmdb = str(entry.get("tmdb_id") or entry.get("tmdbid") or "").strip()
+            douban = str(entry.get("douban_id") or entry.get("doubanid") or entry.get("id") or "").strip()
+            title = str(entry.get("title") or entry.get("name") or "").strip()
+            year = entry.get("year")
+            rating = entry.get("vote_average") or entry.get("rating")
+            mtype = _normalize_media_type(str(entry.get("type") or entry.get("media_type") or ("tv" if "tv" in source else "movie")))
+        else:
+            tmdb = str(getattr(entry, "tmdb_id", "") or "").strip()
+            douban = str(getattr(entry, "douban_id", "") or "").strip()
+            title = str(getattr(entry, "title", "") or "").strip()
+            year = getattr(entry, "year", None)
+            rating = getattr(entry, "vote_average", None)
+            mtype = _normalize_media_type(str(getattr(entry, "type", "") or ("tv" if "tv" in source else "movie")))
+        ident = tmdb or (f"douban:{douban}" if douban else "")
+        if not ident or not title:
+            continue
+        out.append({
+            "source": source,
+            "media_type": mtype,
+            "tmdb_id": ident,
+            "douban_id": douban,
+            "title": title,
+            "year": int(year) if str(year or "").isdigit() else None,
+            "rating": float(rating) if rating is not None else None,
+        })
+    return out
+
+
+def _default_disk_free_gb(store) -> float:
+    try:
+        cfg = core_config.load_core_config(store)
+        probe_path = str(cfg.local_strm_root or "").strip() or "/"
+        if not probe_path or not shutil.os.path.exists(probe_path):  # type: ignore[attr-defined]
+            probe_path = "/"
+    except Exception:
+        probe_path = "/"
+    try:
+        usage = shutil.disk_usage(probe_path)
+        return round(usage.free / (1024 ** 3), 2)
+    except OSError:
+        return 0.0
+
+
+def import_batch_items(
+    store,
+    *,
+    source: str = "manual",
+    items: list[dict[str, Any]] | None = None,
+    page: int = 1,
+    count: int = 25,
+    douban_fetcher: Callable[[str, int, int], list[dict[str, Any]]] | None = None,
+    subscribe_checker: Callable[[str, str], bool] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """导入豆瓣片单或手动 TMDB 列表，并自动对照 core_library_ledger 与 MoviePilot 订阅去重。"""
+    stamp = int(time() * 1000) if now is None else int(now)
+    src = str(source or "manual").strip()
+    if items is not None:
+        raw_list = list(items)
+    else:
+        fetcher = douban_fetcher or _default_douban_fetcher
+        raw_list = fetcher(src, page, count)
+
+    checker = subscribe_checker or _default_subscribe_checker
+    imported = 0
+    skipped_lib = 0
+    skipped_sub = 0
+    duplicates = 0
+
+    with store.write() as db:
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                continue
+            mtype = _normalize_media_type(str(item.get("media_type") or item.get("type") or "movie"))
+            tmdb_id = str(item.get("tmdb_id") or item.get("tmdbid") or "").strip()
+            douban_id = str(item.get("douban_id") or "").strip()
+            title = str(item.get("title") or "").strip() or f"TMDB-{tmdb_id}"
+            if not tmdb_id:
+                continue
+            year_raw = item.get("year")
+            year = int(year_raw) if str(year_raw or "").isdigit() else None
+            rating_raw = item.get("rating")
+            rating = float(rating_raw) if rating_raw is not None and str(rating_raw).strip() != "" else None
+            priority = int(item.get("priority") or (100 + idx))
+
+            existing = db.execute(
+                "SELECT id FROM pt_batch_queue WHERE media_type=? AND tmdb_id=?",
+                (mtype, tmdb_id),
+            ).fetchone()
+            if existing is not None:
+                duplicates += 1
+                continue
+
+            status = "QUEUED"
+            skip_reason = ""
+            if _ledger_has_work(db, mtype, tmdb_id):
+                status = "SKIPPED"
+                skip_reason = "已在 115 资源库账本中"
+                skipped_lib += 1
+            elif checker(mtype, tmdb_id):
+                status = "SKIPPED"
+                skip_reason = "已在 MoviePilot 订阅列表中"
+                skipped_sub += 1
+            else:
+                imported += 1
+
+            db.execute(
+                """
+                INSERT INTO pt_batch_queue(
+                    source, media_type, tmdb_id, douban_id, title, year, rating,
+                    priority, status, skip_reason, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    str(item.get("source") or src), mtype, tmdb_id, douban_id,
+                    title, year, rating, priority, status, skip_reason, stamp, stamp,
+                ),
+            )
+
+    return {
+        "source": src,
+        "total_received": len(raw_list),
+        "imported": imported,
+        "skipped_in_library": skipped_lib,
+        "skipped_subscribed": skipped_sub,
+        "duplicates": duplicates,
+        "real_115_writes": 0,
+    }
+
+
+def get_backpressure_status(
+    store,
+    config: pt_pipeline.PtAutomationConfig | None = None,
+    *,
+    disk_free_fn: Callable[[], float] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """计算磁盘剩余保护、并发下载、在途任务与月度 PT 预算四项背压水位。"""
+    cfg = config or pt_pipeline.load_pt_config(store)
+    stamp = int(time() * 1000) if now is None else int(now)
+    month_cutoff = stamp - 30 * 86400 * 1000
+
+    free_gb = float(disk_free_fn()) if disk_free_fn is not None else _default_disk_free_gb(store)
+    with store.read() as db:
+        active_dl = int(
+            db.execute(
+                "SELECT COUNT(*) FROM pt_pipeline_tasks WHERE state='DOWNLOADING'"
+            ).fetchone()[0]
+        )
+        inflight = int(
+            db.execute(
+                """
+                SELECT COUNT(*) FROM pt_pipeline_tasks
+                WHERE state IN ('DOWNLOADING', 'DOWNLOADED', 'TRANSFERRED', 'UPLOADING', 'UPLOADED')
+                """
+            ).fetchone()[0]
+        )
+        monthly_bytes = int(
+            db.execute(
+                """
+                SELECT COALESCE(SUM(estimated_pt_bytes), 0)
+                FROM pt_pipeline_tasks WHERE updated_at >= ?
+                """,
+                (month_cutoff,),
+            ).fetchone()[0]
+        )
+        queued_cnt = int(
+            db.execute("SELECT COUNT(*) FROM pt_batch_queue WHERE status='QUEUED'").fetchone()[0]
+        )
+
+    monthly_gb = round(monthly_bytes / (1024 ** 3), 2)
+    disk_ok = free_gb >= float(cfg.min_free_disk_gb)
+    concurrency_ok = active_dl < int(cfg.max_concurrent_downloads)
+    inflight_ok = inflight < int(cfg.max_inflight_tasks)
+    budget_limit = float(cfg.pt_monthly_budget_gb)
+    budget_ok = (budget_limit <= 0) or (monthly_gb < budget_limit)
+
+    block_reasons: list[str] = []
+    if not disk_ok:
+        block_reasons.append(f"磁盘剩余 {free_gb:.1f}GB 低于保护阈值 {cfg.min_free_disk_gb:.1f}GB")
+    if not concurrency_ok:
+        block_reasons.append(f"并发下载 {active_dl} 已达上限 {cfg.max_concurrent_downloads}")
+    if not inflight_ok:
+        block_reasons.append(f"在途任务 {inflight} 已达上限 {cfg.max_inflight_tasks}")
+    if not budget_ok:
+        block_reasons.append(f"近30天 PT 消耗 {monthly_gb:.1f}GB 已达月度预算 {budget_limit:.1f}GB")
+
+    return {
+        "schedule_enabled": cfg.schedule_enabled,
+        "schedule_paused": cfg.schedule_paused,
+        "disk_free_gb": free_gb,
+        "min_free_disk_gb": float(cfg.min_free_disk_gb),
+        "disk_ok": disk_ok,
+        "active_downloads": active_dl,
+        "max_concurrent_downloads": int(cfg.max_concurrent_downloads),
+        "concurrency_ok": concurrency_ok,
+        "inflight_tasks": inflight,
+        "max_inflight_tasks": int(cfg.max_inflight_tasks),
+        "inflight_ok": inflight_ok,
+        "monthly_pt_usage_gb": monthly_gb,
+        "pt_monthly_budget_gb": budget_limit,
+        "budget_ok": budget_ok,
+        "queued_count": queued_cnt,
+        "can_submit": len(block_reasons) == 0,
+        "block_reasons": block_reasons,
+    }
+
+
+def run_scheduler_tick(
+    store,
+    *,
+    disk_free_fn: Callable[[], float] | None = None,
+    subscribe_checker: Callable[[str, str], bool] | None = None,
+    subscribe_adder: Callable[[dict[str, Any]], tuple[int | None, str]] | None = None,
+    alert_fn: Callable[[str, str], None] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """执行一轮背压感知的分批订阅调度（默认关闭/暂停，开启后按水位安全提交）。"""
+    cfg = pt_pipeline.load_pt_config(store)
+    stamp = int(time() * 1000) if now is None else int(now)
+    bp = get_backpressure_status(store, cfg, disk_free_fn=disk_free_fn, now=stamp)
+
+    if not cfg.schedule_enabled or cfg.schedule_paused:
+        return {
+            "submitted": 0,
+            "skipped": 0,
+            "failed": 0,
+            "blocked": True,
+            "reasons": ["自动调度未开启或已暂停"],
+            "backpressure": bp,
+            "items": [],
+            "real_115_writes": 0,
+        }
+
+    if not bp["can_submit"]:
+        if alert_fn is not None and (not bp["disk_ok"] or not bp["budget_ok"]):
+            alert_fn("PT115 自动调度触发背压保护", "；".join(bp["block_reasons"]))
+        return {
+            "submitted": 0,
+            "skipped": 0,
+            "failed": 0,
+            "blocked": True,
+            "reasons": bp["block_reasons"],
+            "backpressure": bp,
+            "items": [],
+            "real_115_writes": 0,
+        }
+
+    slots = min(
+        int(cfg.batch_submit_size),
+        max(0, int(cfg.max_concurrent_downloads) - int(bp["active_downloads"])),
+        max(0, int(cfg.max_inflight_tasks) - int(bp["inflight_tasks"])),
+    )
+    if slots <= 0:
+        return {
+            "submitted": 0, "skipped": 0, "failed": 0, "blocked": True,
+            "reasons": ["无可用调度配额"], "backpressure": bp, "items": [], "real_115_writes": 0,
+        }
+
+    with store.read() as db:
+        candidates = [
+            dict(r)
+            for r in db.execute(
+                """
+                SELECT * FROM pt_batch_queue
+                WHERE status='QUEUED'
+                ORDER BY priority ASC, id ASC
+                LIMIT ?
+                """,
+                (slots * 2,),
+            ).fetchall()
+        ]
+
+    checker = subscribe_checker or _default_subscribe_checker
+    adder = subscribe_adder or _default_subscribe_adder
+    submitted = 0
+    skipped = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+
+    for item in candidates:
+        if submitted >= slots:
+            break
+        with store.read() as db:
+            in_lib = _ledger_has_work(db, item["media_type"], item["tmdb_id"])
+        if in_lib or checker(item["media_type"], item["tmdb_id"]):
+            reason = "已在 115 资源库账本中" if in_lib else "已在 MoviePilot 订阅列表中"
+            with store.write() as db:
+                db.execute(
+                    "UPDATE pt_batch_queue SET status='SKIPPED', skip_reason=?, updated_at=? WHERE id=?",
+                    (reason, stamp, item["id"]),
+                )
+            skipped += 1
+            results.append({"id": item["id"], "title": item["title"], "status": "SKIPPED", "reason": reason})
+            continue
+
+        sub_id, msg = adder(item)
+        if sub_id is not None:
+            with store.write() as db:
+                db.execute(
+                    """
+                    UPDATE pt_batch_queue
+                    SET status='SUBMITTED', subscribe_id=?, submitted_at=?, skip_reason='', updated_at=?
+                    WHERE id=?
+                    """,
+                    (sub_id, stamp, stamp, item["id"]),
+                )
+            submitted += 1
+            results.append({"id": item["id"], "title": item["title"], "status": "SUBMITTED", "subscribe_id": sub_id})
+        else:
+            with store.write() as db:
+                db.execute(
+                    "UPDATE pt_batch_queue SET status='FAILED', skip_reason=?, updated_at=? WHERE id=?",
+                    (msg[:300] or "提交订阅失败", stamp, item["id"]),
+                )
+            failed += 1
+            results.append({"id": item["id"], "title": item["title"], "status": "FAILED", "reason": msg})
+            if alert_fn is not None:
+                alert_fn("PT115 片单提交订阅失败", f"{item['title']}: {msg}")
+
+    return {
+        "submitted": submitted,
+        "skipped": skipped,
+        "failed": failed,
+        "blocked": False,
+        "reasons": [],
+        "backpressure": get_backpressure_status(store, cfg, disk_free_fn=disk_free_fn, now=stamp),
+        "items": results,
+        "real_115_writes": 0,
+    }
+
+
+def toggle_scheduler(store, *, enabled: bool | None = None, paused: bool | None = None) -> dict[str, Any]:
+    patch: dict[str, Any] = {}
+    if enabled is not None:
+        patch["schedule_enabled"] = bool(enabled)
+    if paused is not None:
+        patch["schedule_paused"] = bool(paused)
+    saved = pt_pipeline.save_pt_config(store, patch)
+    return {
+        "schedule_enabled": saved.schedule_enabled,
+        "schedule_paused": saved.schedule_paused,
+        "real_115_writes": 0,
+    }
+
+
+def list_batch_queue(
+    store,
+    *,
+    status: str = "",
+    page: int = 1,
+    page_size: int = 30,
+) -> dict[str, Any]:
+    with store.read() as db:
+        rows = [
+            dict(r)
+            for r in db.execute(
+                "SELECT * FROM pt_batch_queue ORDER BY priority ASC, id DESC"
+            ).fetchall()
+        ]
+    counts: dict[str, int] = {}
+    for r in rows:
+        st = str(r.get("status") or "QUEUED")
+        counts[st] = counts.get(st, 0) + 1
+    st_filter = str(status or "").strip().upper()
+    filtered = [r for r in rows if not st_filter or str(r.get("status") or "").upper() == st_filter]
+    total = len(filtered)
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+    start = (page - 1) * page_size
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "status_counts": counts,
+        "items": filtered[start:start + page_size],
+        "backpressure": get_backpressure_status(store),
+        "real_115_writes": 0,
+    }
+
+
+def remove_batch_item(store, item_id: int) -> dict[str, Any]:
+    with store.write() as db:
+        cur = db.execute("DELETE FROM pt_batch_queue WHERE id=?", (int(item_id),))
+        removed = cur.rowcount
+    return {"removed": removed > 0, "id": int(item_id), "real_115_writes": 0}

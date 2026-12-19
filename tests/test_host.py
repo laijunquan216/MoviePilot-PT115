@@ -49,6 +49,9 @@ class HostContractTests(unittest.TestCase):
             ("/pt/tasks/failed", "GET"), ("/pt/tasks/{pipeline_id}/retry", "POST"),
             ("/pt/tasks/{pipeline_id}/verify", "POST"), ("/pt/tasks/verify-pending", "POST"),
             ("/pt/cleanup/preview", "GET"), ("/pt/cleanup/run", "POST"), ("/pt/cleanup/runs", "GET"),
+            ("/pt/schedule/queue", "GET"), ("/pt/schedule/import", "POST"),
+            ("/pt/schedule/tick", "POST"), ("/pt/schedule/toggle", "POST"),
+            ("/pt/schedule/queue/{item_id}/remove", "POST"),
         })
         for route in routes.values():
             self.assertEqual(route["auth"], "bear")

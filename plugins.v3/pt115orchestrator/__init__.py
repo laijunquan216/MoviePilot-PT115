@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe, pt_pipeline, pt_verifier, pt_cleanup
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe, pt_pipeline, pt_verifier, pt_cleanup, pt_scheduler
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.8.10"
+    plugin_version = "0.9.0"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -413,6 +413,7 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/tasks/failed", self.read_pt_failed_tasks, "PT115 失败任务聚合列表"),
             ("/pt/cleanup/preview", self.preview_pt_cleanup, "PT115 13项安全门禁清理预检"),
             ("/pt/cleanup/runs", self.read_pt_cleanup_runs, "PT115 清理演练与执行审计记录"),
+            ("/pt/schedule/queue", self.read_pt_schedule_queue, "PT115 片单调度队列与背压水位"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
@@ -446,6 +447,10 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/tasks/{pipeline_id}/verify", self.verify_pt_task, "对单条 PT 流水线任务执行 SHA1/115/STRM/ffprobe 校验"),
             ("/pt/tasks/verify-pending", self.verify_pending_pt_tasks, "批量校验待核验的 PT 流水线任务并回写账本"),
             ("/pt/cleanup/run", self.run_pt_cleanup, "执行两阶段安全清理（默认 Dry-Run，真删需显式开启开关）"),
+            ("/pt/schedule/import", self.import_pt_schedule_items, "导入豆瓣片单或批量 TMDB 并自动去重"),
+            ("/pt/schedule/tick", self.run_pt_schedule_tick, "触发一轮背压感知分批自动订阅调度"),
+            ("/pt/schedule/toggle", self.toggle_pt_scheduler, "开启/暂停/恢复自动片单调度"),
+            ("/pt/schedule/queue/{item_id}/remove", self.remove_pt_schedule_item, "从片单调度队列移除指定条目"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
             ("/packages/task", self.package_action, "管理员只读核验和单包扫描"),
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
@@ -1961,3 +1966,50 @@ class PT115Orchestrator(_PluginBase):
             return pt_cleanup.list_cleanup_runs(store, limit=limit)
         except (OSError, sqlite3.Error) as exc:
             raise HTTPException(503, f"读取清理审计记录失败：{exc}") from exc
+
+    def read_pt_schedule_queue(self, status: str = "", page: Page = 1, page_size: PageSize = 30) -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {"total": 0, "page": page, "page_size": page_size, "total_pages": 0, "status_counts": {}, "items": [], "backpressure": {}}
+        try:
+            return pt_scheduler.list_batch_queue(store, status=status, page=page, page_size=page_size)
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"读取片单调度队列失败：{exc}") from exc
+
+    def import_pt_schedule_items(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = body if isinstance(body, dict) else {}
+        source = str(opts.get("source") or "manual")
+        items = opts.get("items") if isinstance(opts.get("items"), list) else None
+        page = max(1, int(opts.get("page", 1) or 1))
+        count = max(1, min(100, int(opts.get("count", 25) or 25)))
+        try:
+            with self._writable_store() as store:
+                return pt_scheduler.import_batch_items(
+                    store, source=source, items=items, page=page, count=count, now=now_ms(),
+                )
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"导入片单失败：{exc}") from exc
+
+    def run_pt_schedule_tick(self) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                return pt_scheduler.run_scheduler_tick(store, now=now_ms())
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"执行片单调度失败：{exc}") from exc
+
+    def toggle_pt_scheduler(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = body if isinstance(body, dict) else {}
+        enabled = opts.get("schedule_enabled") if "schedule_enabled" in opts else None
+        paused = opts.get("schedule_paused") if "schedule_paused" in opts else None
+        try:
+            with self._writable_store() as store:
+                return pt_scheduler.toggle_scheduler(store, enabled=enabled, paused=paused)
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"切换调度状态失败：{exc}") from exc
+
+    def remove_pt_schedule_item(self, item_id: int) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                return pt_scheduler.remove_batch_item(store, item_id)
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"移除片单条目失败：{exc}") from exc

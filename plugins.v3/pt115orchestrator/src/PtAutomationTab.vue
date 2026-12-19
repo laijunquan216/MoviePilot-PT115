@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import PtSitesTab from './PtSitesTab.vue'
 import PtTasksTab from './PtTasksTab.vue'
 import PtCleanupTab from './PtCleanupTab.vue'
+import PtScheduleTab from './PtScheduleTab.vue'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const subTab = ref('sites')
@@ -20,12 +21,6 @@ const subTab = ref('sites')
     <PtSitesTab v-if="subTab === 'sites'" :api="props.api" :plugin-id="pluginId" />
     <PtTasksTab v-else-if="subTab === 'tasks'" :api="props.api" :plugin-id="pluginId" />
     <PtCleanupTab v-else-if="subTab === 'cleanup'" :api="props.api" :plugin-id="pluginId" />
-    <v-card v-else variant="outlined" rounded="lg" class="pa-6 text-center">
-      <v-icon icon="mdi-calendar-clock" size="42" color="info" class="mb-2" />
-      <div class="text-h6 font-weight-bold">片单调度（Phase P4 即将上线）</div>
-      <div class="pt115-meta-text text-medium-emphasis mt-1">
-        复用 MoviePilot 豆瓣 Top / 高分片单与订阅能力，结合磁盘保护、并发上限与 PT 预算背压自动分批提交。
-      </div>
-    </v-card>
+    <PtScheduleTab v-else :api="props.api" :plugin-id="pluginId" />
   </div>
 </template>
