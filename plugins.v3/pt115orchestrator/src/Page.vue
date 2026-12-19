@@ -4,14 +4,23 @@ import { apiFor, failure } from './feedback.js'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import ByteValue from './ByteValue.vue'
 import CloudIndex from './CloudIndex.vue'
-import PackagePreview from './PackagePreview.vue'
+import CoreLibraryTab from './CoreLibraryTab.vue'
+import CoreScreeningTab from './CoreScreeningTab.vue'
+import CoreExecutionsTab from './CoreExecutionsTab.vue'
+import CoreConfigTab from './CoreConfigTab.vue'
 import Dashboard from './Dashboard.vue'
 import LogEvidence from './LogEvidence.vue'
 import { asDate, downloads, modes, progress, roles, uploadDisplay, uploads } from './presentation.js'
 import './workspace.css'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
-const tab = ref('dashboard')
+const tab = ref('library')
+const observeTab = ref('dashboard')
+const executionsRef = ref(null)
+function onCoreExecuted() {
+  tab.value = 'executions'
+  executionsRef.value?.loadRuns?.()
+}
 const url = path => `plugin/${props.pluginId}${path}`
 const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
 const timezone = computed(() => status.value?.log_timezone || browserTimezone)
@@ -151,7 +160,7 @@ const taskPages = computed(() => Math.max(1, Math.ceil((overview.value?.total ||
 const detailPages = computed(() => Math.max(1, Math.ceil((detail.value?.total || 0) / pageSize)))
 watch([() => props.pluginId, page, filters], load, { immediate: true })
 watch([selected, detailPage], loadDetail)
-watch(() => props.pluginId, () => { select(null); tab.value = 'dashboard' })
+watch(() => props.pluginId, () => { select(null); tab.value = 'library'; observeTab.value = 'dashboard' })
 onBeforeUnmount(() => {
   request?.abort()
   detailRequest?.abort()
@@ -165,24 +174,34 @@ onBeforeUnmount(() => {
     <header class="workspace-header">
       <div>
         <h1>PT115 自动化管理中心</h1>
-        <p>下载、115 上传及云端索引的观察数据</p>
+        <p>115 资源库账本、大包智能筛选洗版、兼容 STRM 生成、MP 原生刮削与事务回滚</p>
       </div>
       <v-chip :color="status?.status === 'configured' ? 'success' : 'secondary'" variant="tonal"
               :prepend-icon="status?.status === 'configured' ? 'mdi-check-circle-outline' : 'mdi-information-outline'">
         {{ collectionStates[status?.status] || '读取状态中' }}
       </v-chip>
     </header>
-    <v-tabs v-model="tab" color="primary" aria-label="PT115 功能">
-      <v-tab value="dashboard" prepend-icon="mdi-view-dashboard-outline">总览</v-tab>
-      <v-tab value="downloads" prepend-icon="mdi-download-outline">下载管理</v-tab>
-      <v-tab value="logs" prepend-icon="mdi-text-box-search-outline">日志诊断</v-tab>
-      <v-tab value="cloud" prepend-icon="mdi-cloud-outline">115 资源索引</v-tab>
-      <v-tab value="packages" prepend-icon="mdi-package-variant">资源包预览</v-tab>
+    <v-tabs v-model="tab" color="primary" aria-label="PT115 核心功能">
+      <v-tab value="library" prepend-icon="mdi-filmstrip-box-multiple">资源库清单</v-tab>
+      <v-tab value="screening" prepend-icon="mdi-package-variant-closed-check">大包扫描与筛选</v-tab>
+      <v-tab value="executions" prepend-icon="mdi-history">执行记录与回滚</v-tab>
+      <v-tab value="config" prepend-icon="mdi-cog-outline">通用配置</v-tab>
+      <v-tab value="observe" prepend-icon="mdi-eye-outline">辅助/观察</v-tab>
     </v-tabs>
-    <CloudIndex v-if="tab === 'cloud'" :api="props.api" :plugin-id="pluginId" embedded />
-    <PackagePreview v-else-if="tab === 'packages'" :api="props.api" :plugin-id="pluginId" :timezone="timezone" />
-    <LogEvidence v-else-if="tab === 'logs'" :api="props.api" :plugin-id="pluginId" :timezone="timezone" />
+    <CoreLibraryTab v-if="tab === 'library'" :key="`lib-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
+    <CoreScreeningTab v-else-if="tab === 'screening'" :key="`scr-${pluginId}`" :api="props.api" :plugin-id="pluginId" @executed="onCoreExecuted" />
+    <CoreExecutionsTab v-else-if="tab === 'executions'" ref="executionsRef" :key="`exe-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
+    <CoreConfigTab v-else-if="tab === 'config'" :key="`cfg-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
     <template v-else>
+      <v-tabs v-model="observeTab" density="compact" color="secondary" aria-label="辅助观察子页签" class="mb-2">
+        <v-tab value="dashboard" prepend-icon="mdi-view-dashboard-outline">总览</v-tab>
+        <v-tab value="downloads" prepend-icon="mdi-download-outline">下载管理</v-tab>
+        <v-tab value="logs" prepend-icon="mdi-text-box-search-outline">日志诊断</v-tab>
+        <v-tab value="cloud" prepend-icon="mdi-cloud-outline">115 资源索引</v-tab>
+      </v-tabs>
+      <CloudIndex v-if="observeTab === 'cloud'" :api="props.api" :plugin-id="pluginId" embedded />
+      <LogEvidence v-else-if="observeTab === 'logs'" :api="props.api" :plugin-id="pluginId" :timezone="timezone" />
+      <template v-else>
       <v-alert v-if="status?.configuration_error || status?.collector === 'source_unavailable' || status?.collector === 'storage_unavailable'"
                type="warning" variant="tonal" density="comfortable">
         {{ status.configuration_error || (status.collector === 'storage_unavailable' ? '插件数据库暂不可写' : '部分数据源暂不可用') }}
@@ -193,8 +212,8 @@ onBeforeUnmount(() => {
       <v-progress-linear v-if="loading && !overview" indeterminate color="primary" aria-label="加载观察数据" />
       <v-empty-state v-else-if="!error && !overview?.available" icon="mdi-database-outline"
                      headline="尚无观察数据" text="在插件配置中启用观察并选择所需数据源。" />
-      <Dashboard v-if="tab === 'dashboard' && summary" :summary="summary" :coverage="overview.coverage" :global-upload="overview.global_upload" />
-      <template v-if="tab === 'downloads'">
+      <Dashboard v-if="observeTab === 'dashboard' && summary" :summary="summary" :coverage="overview.coverage" :global-upload="overview.global_upload" />
+      <template v-if="observeTab === 'downloads'">
         <v-card variant="outlined">
           <v-card-text>
             <v-form class="filters" @submit.prevent="apply">
@@ -316,6 +335,7 @@ onBeforeUnmount(() => {
                           :total-visible="mobile ? 3 : 7" density="comfortable" aria-label="文件分页" />
           </template>
         </v-card>
+      </template>
       </template>
     </template>
   </section>

@@ -168,6 +168,29 @@ def run() -> None:
         if url.path == PREFIX + "/sources/replay":
             replays.append(parse_qs(url.query))
             return route.fulfill(status=200 if len(replays) == 1 else 409, json={"status": "queued"})
+        if url.path == PREFIX + "/core/library":
+            return route.fulfill(json={
+                "total": 1,
+                "items": [{
+                    "work_key": "movie:155", "tmdb_id": 155, "media_type": "movie", "title": "蝙蝠侠：黑暗骑士",
+                    "year": "2008", "priority_label": "P11", "priority_rank": 11,
+                    "cloud_path": "/媒体库/电影/黑暗骑士.mkv", "strm_status": "missing",
+                    "sha1": "a" * 40, "pickcode": "pkdarkknight00001", "size": 4500000000,
+                }],
+            })
+        if url.path == PREFIX + "/core/config":
+            return route.fulfill(json={
+                "config": {
+                    "u115_storage": "mock-115", "u115_library_roots": ["/媒体库"],
+                    "u115_package_roots": ["/待处理"], "local_strm_root": "/strm",
+                    "u115_staging_root": "/暂存区", "priority_rule_group": "通用影视洗版规则组",
+                    "strm_helper_origin": "http://127.0.0.1:3000", "strm_url_format": "pickcode",
+                    "real_115_write_enabled": False,
+                },
+                "mp_rule_groups": [{"name": "通用影视洗版规则组", "rule_string": "!BLU & !DOLBY & 4K"}],
+            })
+        if url.path == PREFIX + "/core/executions":
+            return route.fulfill(json={"items": []})
         if url.path == PREFIX + "/status":
             return route.fulfill(json={"status": "configured", "collector": "observing",
                                        "sources": {"upload": True}})
@@ -219,6 +242,12 @@ def run() -> None:
         with playwright.chromium.launch(timeout=15000) as browser:
             page = create(browser, 1320, 840)
             page.goto("http://pt115.test/", timeout=15000)
+            expect(page.get_by_role("tab", name="资源库清单")).to_be_visible(timeout=10000)
+            expect(page.get_by_role("tab", name="大包扫描与筛选")).to_be_visible()
+            expect(page.get_by_role("tab", name="执行记录与回滚")).to_be_visible()
+            expect(page.get_by_role("tab", name="通用配置")).to_be_visible()
+            expect(page.get_by_text("蝙蝠侠：黑暗骑士", exact=False)).to_be_visible()
+            page.get_by_role("tab", name="辅助/观察").click()
             expect(page.get_by_text("预计 PT 消耗", exact=True)).to_be_visible(timeout=10000)
             expect(page.locator('[title="175,921,860,444,160 B"]').first).to_be_visible()
             expect(page.get_by_text("缺少站点倍率或区间归因证据")).to_be_visible()
@@ -339,6 +368,8 @@ def run() -> None:
 
             mobile = create(browser, 390, 844, "dark")
             mobile.goto("http://pt115.test/?dark", timeout=15000)
+            expect(mobile.get_by_role("tab", name="资源库清单")).to_be_visible()
+            mobile.get_by_role("tab", name="辅助/观察").click()
             expect(mobile.get_by_text("预计 PT 消耗", exact=True)).to_be_visible()
             assert mobile.locator(".v-application").evaluate(
                 "e => getComputedStyle(e).getPropertyValue('--v-theme-background').trim()"
@@ -370,7 +401,7 @@ def run() -> None:
             for viewport, appearance in ((390, "light"), (1320, "dark")):
                 extra = create(browser, viewport, 844, appearance)
                 extra.goto("http://pt115.test/?dark" if appearance == "dark" else "http://pt115.test/")
-                expect(extra.get_by_text("预计 PT 消耗", exact=True)).to_be_visible()
+                expect(extra.get_by_role("tab", name="资源库清单")).to_be_visible()
                 assert extra.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             assert not errors, errors
     assert (PREFIX + "/tasks/8/files") in {path for path, _ in requests}
