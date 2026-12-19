@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import PtSitesTab from './PtSitesTab.vue'
 import PtTasksTab from './PtTasksTab.vue'
+import PtCleanupTab from './PtCleanupTab.vue'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const subTab = ref('sites')
@@ -18,13 +19,7 @@ const subTab = ref('sites')
 
     <PtSitesTab v-if="subTab === 'sites'" :api="props.api" :plugin-id="pluginId" />
     <PtTasksTab v-else-if="subTab === 'tasks'" :api="props.api" :plugin-id="pluginId" />
-    <v-card v-else-if="subTab === 'cleanup'" variant="outlined" rounded="lg" class="pa-6 text-center">
-      <v-icon icon="mdi-broom" size="42" color="warning" class="mb-2" />
-      <div class="text-h6 font-weight-bold">安全清理（Phase P3 即将上线）</div>
-      <div class="pt115-meta-text text-medium-emphasis mt-1">
-        默认 Dry-Run 演练，内置 13 项安全硬门禁与硬链引用计数保护，分阶段清理非做种临时副本与达标保种任务。
-      </div>
-    </v-card>
+    <PtCleanupTab v-else-if="subTab === 'cleanup'" :api="props.api" :plugin-id="pluginId" />
     <v-card v-else variant="outlined" rounded="lg" class="pa-6 text-center">
       <v-icon icon="mdi-calendar-clock" size="42" color="info" class="mb-2" />
       <div class="text-h6 font-weight-bold">片单调度（Phase P4 即将上线）</div>

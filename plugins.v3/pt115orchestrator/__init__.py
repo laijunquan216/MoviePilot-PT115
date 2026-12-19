@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe, pt_pipeline, pt_verifier
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe, pt_pipeline, pt_verifier, pt_cleanup
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -411,6 +411,8 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/sites/stats", self.read_pt_site_stats, "PT115 PT站点贡献与流量统计"),
             ("/pt/tasks", self.read_pt_tasks, "PT115 统一流水线任务状态机列表"),
             ("/pt/tasks/failed", self.read_pt_failed_tasks, "PT115 失败任务聚合列表"),
+            ("/pt/cleanup/preview", self.preview_pt_cleanup, "PT115 13项安全门禁清理预检"),
+            ("/pt/cleanup/runs", self.read_pt_cleanup_runs, "PT115 清理演练与执行审计记录"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
@@ -443,6 +445,7 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/tasks/{pipeline_id}/retry", self.retry_pt_task, "重试失败的 PT 流水线任务"),
             ("/pt/tasks/{pipeline_id}/verify", self.verify_pt_task, "对单条 PT 流水线任务执行 SHA1/115/STRM/ffprobe 校验"),
             ("/pt/tasks/verify-pending", self.verify_pending_pt_tasks, "批量校验待核验的 PT 流水线任务并回写账本"),
+            ("/pt/cleanup/run", self.run_pt_cleanup, "执行两阶段安全清理（默认 Dry-Run，真删需显式开启开关）"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
             ("/packages/task", self.package_action, "管理员只读核验和单包扫描"),
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
@@ -1916,3 +1919,45 @@ class PT115Orchestrator(_PluginBase):
                 )
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"批量校验待核验任务失败：{exc}") from exc
+
+    def preview_pt_cleanup(self, phase: str = "local_temp") -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {
+                "phase": phase, "cleanup_enabled": False, "cleanup_dry_run": True,
+                "total_candidates": 0, "eligible_count": 0, "blocked_count": 0, "items": [],
+            }
+        try:
+            return pt_cleanup.preview_cleanup(store, phase=phase, now=now_ms())
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"读取清理预检失败：{exc}") from exc
+
+    def run_pt_cleanup(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = body if isinstance(body, dict) else {}
+        phase = str(opts.get("phase") or "local_temp")
+        dry_run = opts.get("dry_run", True) is not False
+        pids = opts.get("pipeline_ids") if isinstance(opts.get("pipeline_ids"), list) else None
+        try:
+            with self._writable_store() as store:
+                return pt_cleanup.execute_cleanup(
+                    store,
+                    phase=phase,
+                    dry_run=dry_run,
+                    pipeline_ids=pids,
+                    now=now_ms(),
+                )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"执行清理失败：{exc}") from exc
+
+    def read_pt_cleanup_runs(self, limit: PageSize = 30) -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {"total": 0, "items": []}
+        try:
+            return pt_cleanup.list_cleanup_runs(store, limit=limit)
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"读取清理审计记录失败：{exc}") from exc
