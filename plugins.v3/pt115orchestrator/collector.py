@@ -1,6 +1,7 @@
 """单写入器后台采集，宿主事件只传递白名单投影。"""
 
 from collections import deque
+import inspect
 from pathlib import PurePosixPath
 from queue import Empty, Full, Queue
 import sqlite3
@@ -10,6 +11,7 @@ from time import monotonic, time
 from .cloud_scan import CloudWorker
 from .config import Settings
 from .moviepilot import backfill, record, scoped
+from .pt_pipeline import load_pt_config, sync_pipeline_state
 from .qb import poll as poll_qb
 from .store import Store
 from .upload import replay_pending, request_replay, scan
@@ -166,14 +168,33 @@ class Collector:
                 self._gap(f"mp_{kind}_history", "read_failed", now)
             if self.stopping.is_set():
                 return
+        include_all = False
+        try:
+            include_all = load_pt_config(self.store).observe_all_qb_torrents
+        except (OSError, sqlite3.Error):
+            include_all = False
         for downloader in self.settings.downloaders if self.settings.qb_enabled else ():
             if self.stopping.is_set():
                 return
             try:
-                poll_qb(self.store, downloader, self.settings, now, self.stopping)
+                if include_all and "include_all_torrents" in inspect.signature(poll_qb).parameters:
+                    poll_qb(
+                        self.store,
+                        downloader,
+                        self.settings,
+                        now,
+                        self.stopping,
+                        include_all_torrents=True,
+                    )
+                else:
+                    poll_qb(self.store, downloader, self.settings, now, self.stopping)
             except Exception:
                 self.health = "source_unavailable"
                 self._gap(f"qb:{downloader}", "read_failed", now)
+        try:
+            sync_pipeline_state(self.store, now=now)
+        except (OSError, sqlite3.Error):
+            pass
         if self.dropped.is_set():
             self.dropped.clear()
             self._gap("mp_events", "event_queue_full", now)

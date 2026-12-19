@@ -78,7 +78,7 @@ def verify(directory, version):
     expected = json.loads((directory / "snapshot.json").read_text())
     store.start()
     with store.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 30
+        assert db.execute("PRAGMA user_version").fetchone()[0] == len(plugin.store.MIGRATIONS)
         assert rows(db, expected) == expected
         assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
@@ -117,7 +117,7 @@ def main():
         store = plugin.Store(root / "fresh.sqlite3")
         store.start()
         with store.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 30
+            assert db.execute("PRAGMA user_version").fetchone()[0] == len(plugin.store.MIGRATIONS)
             assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             assert db.execute("SELECT count(*) FROM cloud_objects").fetchone()[0] == 0
         store.stop()

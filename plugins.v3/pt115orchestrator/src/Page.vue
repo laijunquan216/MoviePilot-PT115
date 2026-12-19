@@ -8,6 +8,7 @@ import CoreLibraryTab from './CoreLibraryTab.vue'
 import CoreScreeningTab from './CoreScreeningTab.vue'
 import CoreExecutionsTab from './CoreExecutionsTab.vue'
 import CoreConfigTab from './CoreConfigTab.vue'
+import PtAutomationTab from './PtAutomationTab.vue'
 import Dashboard from './Dashboard.vue'
 import LogEvidence from './LogEvidence.vue'
 import { asDate, downloads, modes, progress, roles, uploadDisplay, uploads } from './presentation.js'
@@ -186,6 +187,7 @@ onBeforeUnmount(() => {
       <v-tab value="screening" prepend-icon="mdi-package-variant-closed-check">大包扫描与筛选</v-tab>
       <v-tab value="executions" prepend-icon="mdi-history">执行记录与回滚</v-tab>
       <v-tab value="config" prepend-icon="mdi-cog-outline">通用配置</v-tab>
+      <v-tab value="pt_auto" prepend-icon="mdi-rocket-launch-outline">PT 自动化</v-tab>
       <v-tab value="observe" prepend-icon="mdi-eye-outline">辅助/观察</v-tab>
     </v-tabs>
     <div class="pt115-tab-scroll">
@@ -193,6 +195,7 @@ onBeforeUnmount(() => {
     <CoreScreeningTab v-else-if="tab === 'screening'" :key="`scr-${pluginId}`" :api="props.api" :plugin-id="pluginId" @executed="onCoreExecuted" />
     <CoreExecutionsTab v-else-if="tab === 'executions'" ref="executionsRef" :key="`exe-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
     <CoreConfigTab v-else-if="tab === 'config'" :key="`cfg-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
+    <PtAutomationTab v-else-if="tab === 'pt_auto'" :key="`pt-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
     <template v-else>
       <v-tabs v-model="observeTab" density="compact" color="secondary" aria-label="辅助观察子页签" class="mb-2">
         <v-tab value="dashboard" prepend-icon="mdi-view-dashboard-outline">总览</v-tab>

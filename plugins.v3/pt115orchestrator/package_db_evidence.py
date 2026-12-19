@@ -60,7 +60,7 @@ def database_report(path: Path, *, stage: str, batch: str, receipt: str,
 def _database_snapshot(path: Path, *, stage: str, batch: str, receipt: str,
                        candidate: str) -> Iterator[tuple[sqlite3.Connection, dict]]:
     version = {"T0": 7, "T1": 30, "T2": 30, "rollback": 7, "restored": 7}.get(stage)
-    if not version or len(MIGRATIONS) != 30 or not all(
+    if not version or len(MIGRATIONS) < 30 or not all(
             isinstance(v, str) and re.fullmatch("[0-9a-f]{%d}" % n, v)
             for v, n in ((batch, 32), (receipt, 32), (candidate, 64))):
         raise ValueError("验收阶段或绑定无效")

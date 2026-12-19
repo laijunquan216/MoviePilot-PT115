@@ -121,6 +121,7 @@ def project_event(kind: str, event: Any, now: int,
         factor = field(torrent, "downloadvolumefactor")
         # Host parsers can default the ordinary multiplier to 1 without site evidence.
         multiplier = {0: 0, 0.5: 500000}.get(factor) if type(factor) in (float, int) else None
+        raw_factor = float(factor) if type(factor) in (float, int) and 0 <= float(factor) <= 10 else None
         body = {
             **media(field(context, "media_info")),
             "downloader": downloader, "info_hash": info_hash,
@@ -131,15 +132,19 @@ def project_event(kind: str, event: Any, now: int,
             "torrent_name": text(field(torrent, "title")),
             "search_size": size_bytes(field(torrent, "size")),
             "multiplier_ppm": multiplier,
+            "raw_volume_factor": raw_factor,
             "promotion_expires": milliseconds(field(torrent, "freedate")),
         }
     else:
+        tinfo = field(data, "transferinfo")
+        tmode = text(field(tinfo, "transfer_type") or field(data, "mode"), 32)
         body = {
             **media(field(data, "mediainfo")),
             "downloader": downloader, "info_hash": normalized_hash(field(data, "download_hash")),
             "history_id": number(field(data, "transfer_history_id"), minimum=1),
             "src": path(field(field(data, "fileitem"), "path")),
-            "dest": path(field(field(field(data, "transferinfo"), "target_item"), "path")),
+            "dest": path(field(field(tinfo, "target_item"), "path")),
+            "transfer_mode": tmode.lower() if tmode else None,
             "success": kind == "transfer_complete",
         }
         kind = "transfer"
@@ -161,10 +166,12 @@ def project_history(kind: str, row: Any, now: int, timezone: str | None = None) 
     if kind == "download":
         return {**body, "site_name": text(field(row, "torrent_site"), 256),
                 "torrent_name": text(field(row, "torrent_name")), "src": path(field(row, "path"))}
+    tmode = text(field(row, "mode"), 32)
     return {
         **body,
         "src": path(field(field(row, "src_fileitem"), "path")) or path(field(row, "src")),
         "dest": path(field(field(row, "dest_fileitem"), "path")) or path(field(row, "dest")),
+        "transfer_mode": tmode.lower() if tmode else None,
         "success": field(row, "status") is True,
     }
 
@@ -208,7 +215,8 @@ def record(db: sqlite3.Connection, event_key: str, row: dict, origin: str) -> No
         **{key: row.get(key) for key in (
             "history_id", "downloader", "info_hash", "occurred_at", "media_source", "media_id",
             "media_type", "title", "year", "action", "site_id", "site_name", "torrent_name",
-            "search_size", "multiplier_ppm", "promotion_expires", "src", "dest", "success",
+            "search_size", "multiplier_ppm", "raw_volume_factor", "promotion_expires",
+            "src", "dest", "transfer_mode", "success",
         )},
     }
     updates = []

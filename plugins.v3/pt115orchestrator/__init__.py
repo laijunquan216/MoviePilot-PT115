@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe, pt_pipeline
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -407,6 +407,10 @@ class PT115Orchestrator(_PluginBase):
             ("/core/jobs/latest", self.read_latest_core_job, "PT115 V0.6 查询最新后台扫描任务状态与结果"),
             ("/core/jobs/{job_id}", self.read_core_job, "PT115 V0.6 查询指定后台扫描任务进度与结果"),
             ("/core/executions", self.read_core_executions, "PT115 V0.6 执行记录与回滚列表"),
+            ("/pt/config", self.read_pt_config, "PT115 PT自动化配置"),
+            ("/pt/sites/stats", self.read_pt_site_stats, "PT115 PT站点贡献与流量统计"),
+            ("/pt/tasks", self.read_pt_tasks, "PT115 统一流水线任务状态机列表"),
+            ("/pt/tasks/failed", self.read_pt_failed_tasks, "PT115 失败任务聚合列表"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
@@ -434,6 +438,9 @@ class PT115Orchestrator(_PluginBase):
             ("/core/screen/probe-batch/stop", self.stop_core_batch_probe, "立即停止后台批量媒体探测"),
             ("/core/execute", self.run_core_execute, "运行 V0.6 沙箱 Dry-Run 执行闭环"),
             ("/core/executions/{run_id}/rollback", self.rollback_core_execution, "逆序回滚 V0.6 执行批次"),
+            ("/pt/config", self.write_pt_config, "保存 PT115 PT自动化配置"),
+            ("/pt/tasks/sync", self.sync_pt_tasks, "同步 PT 流水线统一任务状态机"),
+            ("/pt/tasks/{pipeline_id}/retry", self.retry_pt_task, "重试失败的 PT 流水线任务"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
             ("/packages/task", self.package_action, "管理员只读核验和单包扫描"),
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
@@ -1777,3 +1784,98 @@ class PT115Orchestrator(_PluginBase):
             projected = project_event(kind, event, now_ms(), collector.settings.downloaders)
             if projected is not None:
                 collector.offer(projected)
+
+    # ── PT 自动化流水线接口（Phase P1-P4） ─────────────────────────
+
+    def read_pt_config(self) -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {"config": pt_pipeline.PtAutomationConfig().to_dict(), "database_ready": False}
+        try:
+            cfg = pt_pipeline.load_pt_config(store)
+            return {"config": cfg.to_dict(), "database_ready": True}
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"读取 PT 自动化配置失败：{exc}") from exc
+
+    def write_pt_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise HTTPException(422, "配置内容必须为 JSON 对象")
+        try:
+            with self._writable_store() as store:
+                saved = pt_pipeline.save_pt_config(store, body)
+                return {"config": saved.to_dict(), "saved": True}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"保存 PT 自动化配置失败：{exc}") from exc
+
+    def read_pt_site_stats(self, days: int = 0) -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {
+                "summary": {
+                    "site_count": 0, "task_count": 0, "seeding_count": 0,
+                    "failed_count": 0, "total_size_bytes": 0, "downloaded_bytes": 0,
+                    "uploaded_bytes": 0, "estimated_pt_usage_bytes": 0,
+                    "free_download_bytes": 0, "discount_download_bytes": 0,
+                    "overall_ratio": 0.0, "logical_cleanup_bytes": 0,
+                    "actual_freed_bytes": 0, "cleanup_run_count": 0,
+                    "verified_count": 0, "local_cleaned_count": 0,
+                    "torrent_cleaned_count": 0,
+                },
+                "sites": [],
+                "days": max(0, int(days or 0)),
+            }
+        try:
+            return pt_pipeline.get_site_contribution_stats(store, days=max(0, int(days or 0)))
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"读取 PT 站点统计失败：{exc}") from exc
+
+    def read_pt_tasks(
+        self,
+        state: str = "",
+        site: str = "",
+        search: Search = "",
+        page: Page = 1,
+        page_size: PageSize = 20,
+    ) -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {"items": [], "total": 0, "page": page, "page_size": page_size, "state_counts": {}}
+        try:
+            return pt_pipeline.list_pipeline_tasks(
+                store,
+                state=state,
+                site=site,
+                search=search,
+                page=page,
+                page_size=page_size,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"读取 PT 任务状态机失败：{exc}") from exc
+
+    def sync_pt_tasks(self) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                result = pt_pipeline.sync_pipeline_state(store, now=now_ms())
+                return {"synced": True, **result}
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"同步 PT 任务状态机失败：{exc}") from exc
+
+    def read_pt_failed_tasks(self, limit: PageSize = 50) -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {"items": [], "total": 0}
+        try:
+            return pt_pipeline.list_failed_tasks(store, limit=limit)
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"读取失败任务列表失败：{exc}") from exc
+
+    def retry_pt_task(self, pipeline_id: str) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                return pt_pipeline.retry_pipeline_task(store, pipeline_id, now=now_ms())
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"重试任务失败：{exc}") from exc

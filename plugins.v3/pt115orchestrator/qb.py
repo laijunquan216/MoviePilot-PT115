@@ -71,8 +71,32 @@ class QbReader:
     def torrents(self, hashes: list[str]):
         return self.client.torrents_info(torrent_hashes=hashes)
 
+    def all_torrents(self, *, limit: int = 500):
+        return self.client.torrents_info(limit=limit)
+
     def files(self, info_hash: str):
         return self.client.torrents_files(torrent_hash=info_hash)
+
+
+def _float_metric(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value >= 0 and value == value:
+        return round(float(value), 4)
+    return None
+
+
+def _tracker_host(value: object) -> str | None:
+    """仅提取 tracker 主机名，严禁持久化 passkey 或完整 URL。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    try:
+        parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+        host = (parsed.hostname or "").strip().lower()
+        return host[:255] if host else None
+    except ValueError:
+        return None
 
 
 def timestamp(value: object) -> int | None:
@@ -188,6 +212,15 @@ def observe(db: sqlite3.Connection, downloader: str, info_hash: str, raw: Any,
     selected = number(field(raw, "size"))
     completed = number(field(raw, "completed"))
     downloaded = number(field(raw, "downloaded"))
+    uploaded = number(field(raw, "uploaded"))
+    ratio = _float_metric(field(raw, "ratio"))
+    seeding_time = number(field(raw, "seeding_time"))
+    time_active = number(field(raw, "time_active"))
+    tracker = _tracker_host(field(raw, "tracker"))
+    tags_raw = field(raw, "tags")
+    tags = text(tags_raw, 512) if isinstance(tags_raw, str) else None
+    category = text(field(raw, "category"), 256)
+    save_path = path(field(raw, "save_path"))
     if selected is not None and total is not None and selected > total:
         selected = None
     if completed is not None and (selected is None or completed > selected):
@@ -203,19 +236,30 @@ def observe(db: sqlite3.Connection, downloader: str, info_hash: str, raw: Any,
     task_id = db.execute(
         """
         INSERT INTO torrent_tasks(downloader, info_hash, generation, title, status, last_seen,
-                                  added_at, completed_at, first_active, first_complete)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  added_at, completed_at, first_active, first_complete,
+                                  tracker_host, tags, category, save_path,
+                                  uploaded_bytes, ratio, seeding_time_sec, time_active_sec)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(downloader, info_hash, generation) DO UPDATE SET
           title=COALESCE(excluded.title, torrent_tasks.title), status=excluded.status,
           last_seen=excluded.last_seen, missing_count=0,
           added_at=COALESCE(excluded.added_at, torrent_tasks.added_at),
           completed_at=excluded.completed_at,
           first_active=COALESCE(torrent_tasks.first_active, excluded.first_active),
-          first_complete=COALESCE(torrent_tasks.first_complete, excluded.first_complete)
+          first_complete=COALESCE(torrent_tasks.first_complete, excluded.first_complete),
+          tracker_host=COALESCE(excluded.tracker_host, torrent_tasks.tracker_host),
+          tags=COALESCE(excluded.tags, torrent_tasks.tags),
+          category=COALESCE(excluded.category, torrent_tasks.category),
+          save_path=COALESCE(excluded.save_path, torrent_tasks.save_path),
+          uploaded_bytes=COALESCE(excluded.uploaded_bytes, torrent_tasks.uploaded_bytes),
+          ratio=COALESCE(excluded.ratio, torrent_tasks.ratio),
+          seeding_time_sec=COALESCE(excluded.seeding_time_sec, torrent_tasks.seeding_time_sec),
+          time_active_sec=COALESCE(excluded.time_active_sec, torrent_tasks.time_active_sec)
         RETURNING id
         """,
         (downloader, info_hash, generation, text(field(raw, "name")), status, now,
-         added, finished, first_active, first_complete),
+         added, finished, first_active, first_complete,
+         tracker, tags, category, save_path, uploaded, ratio, seeding_time, time_active),
     ).fetchone()[0]
     prior = db.execute("SELECT * FROM download_samples WHERE task_id=? ORDER BY id DESC LIMIT 1",
                        (task_id,)).fetchone()
@@ -223,8 +267,9 @@ def observe(db: sqlite3.Connection, downloader: str, info_hash: str, raw: Any,
     unchanged = (
         prior is not None and previous["missing_count"] == 0
         and (prior["manifest"], prior["status"], prior["total_bytes"], prior["selected_bytes"],
-             prior["completed_bytes"], prior["downloaded_bytes"])
-        == (manifest, status, total, selected, completed, downloaded)
+             prior["completed_bytes"], prior["downloaded_bytes"],
+             prior["uploaded_bytes"], prior["seeding_time_sec"])
+        == (manifest, status, total, selected, completed, downloaded, uploaded, seeding_time)
     )
     if files:
         db.executemany(
@@ -240,9 +285,11 @@ def observe(db: sqlite3.Connection, downloader: str, info_hash: str, raw: Any,
     sample_id = db.execute(
         """
         INSERT INTO download_samples(task_id, observed_at, revision, manifest, status, total_bytes,
-                                     selected_bytes, completed_bytes, downloaded_bytes)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
-        """, (task_id, now, revision, manifest, status, total, selected, completed, downloaded),
+                                     selected_bytes, completed_bytes, downloaded_bytes,
+                                     uploaded_bytes, ratio, seeding_time_sec, time_active_sec)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+        """, (task_id, now, revision, manifest, status, total, selected, completed, downloaded,
+              uploaded, ratio, seeding_time, time_active),
     ).fetchone()[0]
     baseline = prior is None
     counted = completed if baseline else None
@@ -272,7 +319,7 @@ def observe(db: sqlite3.Connection, downloader: str, info_hash: str, raw: Any,
 
 
 def poll(store: Store, downloader: str, settings: Settings, now: int, stopping: Event,
-         reader_factory=QbReader) -> None:
+         reader_factory=QbReader, *, include_all_torrents: bool = False) -> None:
     source = f"qb:{downloader}"
     with store.read() as db:
         cursor = db.execute("SELECT cursor FROM source_streams WHERE name=?", (source,)).fetchone()
@@ -283,18 +330,30 @@ def poll(store: Store, downloader: str, settings: Settings, now: int, stopping: 
         hashes = [row[0] for row in db.execute(selection, (downloader, cursor[0] if cursor else "", MAX_TASKS))]
         if not hashes and cursor and cursor[0]:
             hashes = [row[0] for row in db.execute(selection, (downloader, "", MAX_TASKS))]
-    if not hashes:
+    if not hashes and not include_all_torrents:
         return
     if stopping.is_set():
         return
     reader = reader_factory(downloader)
-    response = reader.torrents(hashes)
-    if response is None:
-        raise ValueError("qBittorrent 任务查询无有效响应")
-    tasks = {normalized_hash(field(raw, "hash")): raw for raw in response}
-    if not tasks.keys() <= set(hashes) or len(tasks) != len(response):
-        raise ValueError("qBittorrent 任务查询返回重复或未请求的身份")
-    for info_hash in hashes:
+    tasks: dict[str, Any] = {}
+    if include_all_torrents and callable(getattr(type(reader), "all_torrents", None)):
+        all_resp = reader.all_torrents()
+        if all_resp is None:
+            raise ValueError("qBittorrent 全量任务查询无有效响应")
+        for raw in all_resp:
+            ih = normalized_hash(field(raw, "hash"))
+            if ih:
+                tasks[ih] = raw
+        target_hashes = sorted(set(hashes) | set(tasks.keys()))
+    else:
+        response = reader.torrents(hashes)
+        if response is None:
+            raise ValueError("qBittorrent 任务查询无有效响应")
+        tasks = {normalized_hash(field(raw, "hash")): raw for raw in response}
+        if not tasks.keys() <= set(hashes) or len(tasks) != len(response):
+            raise ValueError("qBittorrent 任务查询返回重复或未请求的身份")
+        target_hashes = hashes
+    for info_hash in target_hashes:
         if stopping.is_set():
             return
         raw = tasks.get(info_hash)
