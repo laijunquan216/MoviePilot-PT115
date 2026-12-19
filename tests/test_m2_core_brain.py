@@ -145,7 +145,11 @@ class M2CoreBrainTests(unittest.TestCase):
                 ]
                 screened = core_ledger.screen_package_files(store, package_files, cfg, adapter)
                 self.assertEqual(screened["real_115_writes"], 0)
-                self.assertEqual(screened["summary"], {"total": 6, "add": 1, "upgrade": 1, "keep_in_package": 4})
+                self.assertEqual(screened["summary"], {
+                    "total": 6, "add": 1, "upgrade": 1, "keep_in_package": 4,
+                    "keep_missing_no_rule": 1, "keep_intra_dup": 0,
+                    "keep_unrecognized_or_iso": 1, "keep_not_better": 2,
+                })
 
                 by_id = {row["object_id"]: row for row in screened["items"]}
                 self.assertEqual(by_id["pkg-1"]["decision"], "UPGRADE")
@@ -823,3 +827,88 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertEqual(healed["done_steps"], 1)
             finally:
                 instance.stop_service()
+
+    def test_v080_transfer_history_restore_two_level_categories_and_manual_force_execute(self):
+        with TemporaryDirectory() as directory:
+            strm_root = Path(directory) / "strm"
+            strm_root.mkdir()
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(
+                    dict(VPS_EQUIVALENT_CORE_CONFIG, local_strm_root=str(strm_root), real_115_write_enabled=True)
+                )
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=fake_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                    scrape_fn=lambda p, rec: {"scraped": True, "engine": "mock"},
+                )
+
+                # 1. 重命名后丢失编码/字幕标签的文件，通过 TransferHistory 索引还原原始名、二级分类与封面海报
+                renamed_path = "/测试媒体库/电影/外语电影/Alpha (2024)/Alpha (2024).mkv"
+                fake_transfer_index = {
+                    "by_dest": {
+                        renamed_path: {
+                            "original_name": "Alpha.2024.2160p.REMUX.CHS.HEVC.mkv",
+                            "category": "外语电影",
+                            "poster_url": "https://image.tmdb.org/t/p/w500/alpha.jpg",
+                        },
+                    },
+                    "by_work": {},
+                    "by_series": {},
+                }
+                core_ledger.sync_library_ledger(
+                    store,
+                    [{
+                        "id": "lib-1", "provider_id": "lib-1", "kind": "file",
+                        "path": renamed_path, "size": 15_000_000_000, "sha1": "a" * 40, "pickcode": "pkalpha1",
+                    }],
+                    cfg, adapter, now=100, transfer_index=fake_transfer_index,
+                )
+
+                # 2. 两级分类筛选 + 总体积 + 原名/海报持久化
+                lib_all = core_ledger.list_library_ledger(store, grouped=True)
+                self.assertEqual(lib_all["categories_by_type"]["movie"], ["外语电影"])
+                row = lib_all["items"][0]
+                self.assertEqual(row["priority_label"], "P1")
+                self.assertEqual(row["category"], "外语电影")
+                self.assertEqual(row["poster_url"], "https://image.tmdb.org/t/p/w500/alpha.jpg")
+                self.assertEqual(row["original_name"], "Alpha.2024.2160p.REMUX.CHS.HEVC.mkv")
+                self.assertEqual(row["total_size"], 15_000_000_000)
+
+                filtered_hit = core_ledger.list_library_ledger(store, media_type="movie", category="外语电影", grouped=True)
+                self.assertEqual(filtered_hit["total"], 1)
+                filtered_miss = core_ledger.list_library_ledger(store, media_type="movie", category="华语电影", grouped=True)
+                self.assertEqual(filtered_miss["total"], 0)
+
+                # 3. 细分留在原大包 4 个子原因码 + 已识别未命中规则项支持手动勾选强行迁移并永久保存原大包文件名
+                pkg_files = [
+                    # 库内缺失但未命中规则（缺少 4K/1080p/CHS 标签）-> MISSING_NO_RULE, manual_eligible=True
+                    {"id": "p-miss", "provider_id": "p-miss", "kind": "file", "path": "/测试待处理/Beta.2023.720p.mkv", "size": 2_000_000_000, "pickcode": "pkbeta720"},
+                    # 原盘排除 -> UNRECOGNIZED_OR_ISO, manual_eligible=False
+                    {"id": "p-iso", "provider_id": "p-iso", "kind": "file", "path": "/测试待处理/Disc.2024.iso", "size": 40_000_000_000},
+                ]
+                screened = core_ledger.screen_package_files(store, pkg_files, cfg, adapter)
+                by_id = {r["object_id"]: r for r in screened["items"]}
+                self.assertEqual(by_id["p-miss"]["keep_reason_code"], "MISSING_NO_RULE")
+                self.assertTrue(by_id["p-miss"]["manual_eligible"])
+                self.assertIsNotNone(by_id["p-miss"]["manual_target"])
+                self.assertEqual(by_id["p-iso"]["keep_reason_code"], "UNRECOGNIZED_OR_ISO")
+                self.assertFalse(by_id["p-iso"]["manual_eligible"])
+
+                # 手动勾选强行迁移 p-miss -> 真实执行后落盘并在账本中永久保存 original_name
+                class FakeLiveStorage(plugin.core_executor.SandboxCloudStorage):
+                    is_real_storage = True
+
+                live_storage = FakeLiveStorage({"/测试待处理/Beta.2023.720p.mkv": {"path": "/测试待处理/Beta.2023.720p.mkv", "pickcode": "pkbeta720"}})
+                force_task = {**by_id["p-miss"], "force_execute": True, "target": by_id["p-miss"]["manual_target"]}
+                exec_res = plugin.core_executor.execute_core_tasks(
+                    store, [force_task], cfg, adapter, storage=live_storage, dry_run=False, now=200,
+                )
+                self.assertEqual(exec_res["status"], "completed")
+                ledger_after = {r["work_key"]: r for r in core_ledger.list_library_ledger(store)["items"]}
+                self.assertEqual(ledger_after["movie:1002"]["original_name"], "Beta.2023.720p.mkv")
+            finally:
+                store.stop()

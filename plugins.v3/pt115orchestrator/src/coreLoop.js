@@ -1,9 +1,12 @@
 export const DECISION_FILTERS = [
   { value: '', label: '全部状态' },
-  { value: 'ADD', label: '待新增入库 (ADD)' },
-  { value: 'UPGRADE', label: '待洗版替换 (UPGRADE)' },
-  { value: 'EXECUTED', label: '已执行 (DONE)' },
-  { value: 'KEEP_IN_PACKAGE', label: '留在原大包 (KEEP)' },
+  { value: 'ADD', label: '待新增入库' },
+  { value: 'UPGRADE', label: '待洗版替换' },
+  { value: 'EXECUTED', label: '已执行' },
+  { value: 'KEEP_MISSING_NO_RULE', label: '库内缺失·未命中规则' },
+  { value: 'KEEP_INTRA_DUP', label: '大包内重复·已有更优' },
+  { value: 'KEEP_NOT_BETTER', label: '不优于现库' },
+  { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 原盘排除' },
 ]
 
 export const CORE_TABS = [
@@ -12,6 +15,19 @@ export const CORE_TABS = [
   { id: 'executions', label: '3. 执行记录与回滚' },
   { id: 'config', label: '4. 通用配置' },
 ]
+
+export function formatBytes(bytes) {
+  const n = Number(bytes || 0)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let idx = 0
+  let val = n
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx += 1
+  }
+  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[idx]}`
+}
 
 export function formatUpgradeDelta(item) {
   const cmp = item?.upgrade_compare
@@ -25,6 +41,18 @@ export function filterScreenedItems(items, decision = '') {
   if (decision === 'EXECUTED') return list.filter(row => Boolean(row.executed))
   if (decision === 'ADD' || decision === 'UPGRADE') {
     return list.filter(row => row.decision === decision && !row.executed)
+  }
+  if (decision === 'KEEP_MISSING_NO_RULE') {
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && row.keep_reason_code === 'MISSING_NO_RULE')
+  }
+  if (decision === 'KEEP_INTRA_DUP') {
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && row.keep_reason_code === 'INTRA_PACKAGE_DUP')
+  }
+  if (decision === 'KEEP_UNRECOGNIZED') {
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && row.keep_reason_code === 'UNRECOGNIZED_OR_ISO')
+  }
+  if (decision === 'KEEP_NOT_BETTER') {
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && (!row.keep_reason_code || row.keep_reason_code === 'NOT_BETTER_THAN_LIB'))
   }
   return list.filter(row => row.decision === decision && !row.executed)
 }

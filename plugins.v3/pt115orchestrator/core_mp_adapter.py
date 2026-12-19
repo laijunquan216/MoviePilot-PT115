@@ -103,6 +103,83 @@ def list_mp_rule_groups() -> list[dict]:
         return []
 
 
+def _normalize_poster_url(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("http://") or text.startswith("https://"):
+        return text
+    if text.startswith("/"):
+        return f"https://image.tmdb.org/t/p/w500{text}"
+    return text
+
+
+def load_mp_transfer_history_index(*, max_records: int = 5000) -> dict[str, dict]:
+    """读取 MP 原生 TransferHistory 整理历史，按目标路径与作品身份建立原名/分类/海报索引。"""
+    by_dest: dict[str, dict] = {}
+    by_work: dict[str, dict] = {}
+    by_series: dict[str, dict] = {}
+    rows: list[object] = []
+    try:
+        from app.db.oper.transferhistory import TransferHistoryOper
+
+        oper = TransferHistoryOper()
+        if hasattr(oper, "list_by_title"):
+            page = 1
+            page_size = 500
+            while len(rows) < max_records:
+                batch = oper.list_by_title("", page=page, count=page_size) or []
+                if not batch:
+                    break
+                rows.extend(batch)
+                if len(batch) < page_size:
+                    break
+                page += 1
+    except Exception:
+        rows = []
+
+    for row in rows:
+        if getattr(row, "status", True) is False:
+            continue
+        src = str(getattr(row, "src", "") or "").strip()
+        dest = str(getattr(row, "dest", "") or "").strip()
+        src_name = PurePosixPath(src).name if src else ""
+        category = str(getattr(row, "category", "") or "").strip("/")
+        image = _normalize_poster_url(getattr(row, "image", ""))
+        raw_type = str(getattr(row, "type", "") or "").strip()
+        mtype = "tv" if ("剧" in raw_type or raw_type.lower() == "tv") else ("movie" if raw_type else "")
+        mid = str(getattr(row, "media_id", None) or getattr(row, "tmdbid", None) or "").strip()
+        seasons_txt = str(getattr(row, "seasons", "") or "").strip()
+        episodes_txt = str(getattr(row, "episodes", "") or "").strip()
+
+        meta = {"original_name": src_name, "category": category, "poster_url": image}
+        if dest:
+            clean_dest = str(PurePosixPath(dest))
+            by_dest.setdefault(clean_dest, meta)
+            dest_name = PurePosixPath(clean_dest).name
+            if dest_name:
+                by_dest.setdefault(dest_name, meta)
+        if mtype and mid:
+            series_key = f"{mtype}:{mid}"
+            existing_series = by_series.get(series_key)
+            if existing_series is None:
+                by_series[series_key] = {"category": category, "poster_url": image}
+            else:
+                if not existing_series["category"] and category:
+                    existing_series["category"] = category
+                if not existing_series["poster_url"] and image:
+                    existing_series["poster_url"] = image
+            if mtype == "movie":
+                by_work.setdefault(series_key, meta)
+            else:
+                s_match = re.search(r"S?(\d+)", seasons_txt, re.IGNORECASE)
+                e_match = re.search(r"E?(\d+)", episodes_txt, re.IGNORECASE)
+                if s_match and e_match:
+                    wk = f"tv:{mid}:S{int(s_match.group(1)):02d}E{int(e_match.group(1)):02d}"
+                    by_work.setdefault(wk, meta)
+    return {"by_dest": by_dest, "by_work": by_work, "by_series": by_series}
+
+
 def _pack_recognition(meta, mediainfo) -> dict:
     raw_type = getattr(getattr(mediainfo, "type", None), "value", None) or str(getattr(mediainfo, "type", ""))
     media_type = "tv" if "剧" in raw_type or raw_type.lower() == "tv" else "movie"
@@ -111,6 +188,10 @@ def _pack_recognition(meta, mediainfo) -> dict:
         or (getattr(mediainfo, "tmdb_info", None) or {}).get("original_language", "")
         or ""
     ).strip().lower()
+    poster_url = _normalize_poster_url(
+        getattr(mediainfo, "poster_path", None)
+        or (getattr(mediainfo, "tmdb_info", None) or {}).get("poster_path", "")
+    )
     return {
         "media_type": media_type,
         "tmdb_id": str(mediainfo.tmdb_id),
@@ -120,6 +201,7 @@ def _pack_recognition(meta, mediainfo) -> dict:
         "episode": getattr(meta, "begin_episode", None) if media_type == "tv" else None,
         "category": str(getattr(mediainfo, "category", "") or ""),
         "original_language": orig_lang,
+        "poster_url": poster_url,
         "meta": meta,
         "mediainfo": mediainfo,
     }

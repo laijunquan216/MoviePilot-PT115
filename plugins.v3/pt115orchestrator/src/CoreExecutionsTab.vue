@@ -9,6 +9,7 @@ const rolling = ref('')
 const feedback = ref(null)
 const activeJob = ref(null)
 const runs = ref([])
+const expandedRuns = ref({})
 
 let pollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
@@ -16,6 +17,13 @@ const base = computed(() => `plugin/${props.pluginId}`)
 const liveRunsCount = computed(() => runs.value.filter(r => r.mode === 'live').length)
 const dryRunsCount = computed(() => runs.value.filter(r => r.mode !== 'live').length)
 const totalDoneSteps = computed(() => runs.value.reduce((acc, r) => acc + Number(r.done_steps || 0), 0))
+
+function toggleRun(runId) {
+  expandedRuns.value = {
+    ...expandedRuns.value,
+    [runId]: !expandedRuns.value[runId],
+  }
+}
 
 function stopPolling() {
   if (pollTimer !== null) {
@@ -123,34 +131,34 @@ onUnmounted(stopPolling)
 </script>
 
 <template>
-  <v-card rounded="lg" variant="outlined" class="pa-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
-      <div class="d-flex align-center ga-3">
-        <v-avatar color="info" variant="tonal" size="40" rounded="lg">
+  <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <div class="d-flex align-center ga-2">
+        <v-avatar color="info" variant="tonal" size="36" rounded="lg">
           <v-icon icon="mdi-history" />
         </v-avatar>
         <div>
-          <h2 class="text-h6 mb-0">执行记录与一键逆序回滚</h2>
-          <p class="text-body-2 text-medium-emphasis mb-0">区分「沙箱模拟（未动真实文件）」与「真实执行」，回滚彻底清理本地 .strm、刮削文件与空目录。</p>
+          <h2 class="text-subtitle-1 font-weight-bold mb-0">执行记录与一键逆序回滚</h2>
+          <p class="text-caption text-medium-emphasis mb-0">默认折叠为单行批次摘要，点击可展开逐条明细，回滚自动清理本地 .strm、刮削文件与空目录。</p>
         </div>
       </div>
       <v-btn size="small" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadRuns">刷新记录</v-btn>
     </div>
 
-    <div class="pt115-kpi-grid mb-4">
-      <v-card variant="tonal" rounded="lg" class="pa-3">
+    <div class="pt115-kpi-grid mb-3">
+      <v-card variant="tonal" rounded="lg" class="pa-2 px-3">
         <div class="text-caption text-medium-emphasis">总批次数</div>
         <div class="text-h6 font-weight-bold">{{ runs.length }}</div>
       </v-card>
-      <v-card variant="tonal" color="error" rounded="lg" class="pa-3">
+      <v-card variant="tonal" color="error" rounded="lg" class="pa-2 px-3">
         <div class="text-caption">真实执行批次</div>
         <div class="text-h6 font-weight-bold">{{ liveRunsCount }}</div>
       </v-card>
-      <v-card variant="tonal" color="secondary" rounded="lg" class="pa-3">
+      <v-card variant="tonal" color="secondary" rounded="lg" class="pa-2 px-3">
         <div class="text-caption">沙箱模拟批次</div>
         <div class="text-h6 font-weight-bold">{{ dryRunsCount }}</div>
       </v-card>
-      <v-card variant="tonal" color="success" rounded="lg" class="pa-3">
+      <v-card variant="tonal" color="success" rounded="lg" class="pa-2 px-3">
         <div class="text-caption">累计完成步骤</div>
         <div class="text-h6 font-weight-bold">{{ totalDoneSteps }}</div>
       </v-card>
@@ -163,28 +171,46 @@ onUnmounted(stopPolling)
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
-    <div v-if="runs.length" class="d-flex flex-column ga-3">
-      <v-card v-for="run in runs" :key="run.run_id" variant="outlined" rounded="lg" class="pa-3">
-        <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-          <div class="d-flex flex-wrap align-center ga-2">
+    <div v-if="runs.length" class="d-flex flex-column ga-2">
+      <v-card v-for="run in runs" :key="run.run_id" variant="outlined" rounded="lg" class="pa-2 pa-sm-3">
+        <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+          <div class="d-flex flex-wrap align-center ga-2 cursor-pointer" @click="toggleRun(run.run_id)">
+            <v-btn
+              size="x-small"
+              variant="text"
+              density="compact"
+              :icon="expandedRuns[run.run_id] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+              @click.stop="toggleRun(run.run_id)"
+            />
             <strong class="text-body-2">{{ run.run_id }}</strong>
             <v-chip size="x-small" :color="modeMeta(run.mode).color" variant="flat">{{ modeMeta(run.mode).label }}</v-chip>
             <v-chip size="x-small" :color="statusMeta(run.status).color" variant="tonal">{{ statusMeta(run.status).label }}</v-chip>
             <span class="text-caption text-medium-emphasis">完成 {{ run.done_steps }} · 失败 {{ run.failed_steps }} · 回滚 {{ run.rolled_back_steps }}</span>
           </div>
-          <v-btn
-            v-if="run.done_steps > 0"
-            size="x-small"
-            color="warning"
-            variant="tonal"
-            prepend-icon="mdi-undo-variant"
-            :loading="rolling === run.run_id"
-            @click="rollbackRun(run.run_id)"
-          >
-            逆序回滚本批次
-          </v-btn>
+          <div class="d-flex flex-wrap align-center ga-2">
+            <v-btn
+              v-if="run.steps?.length"
+              size="x-small"
+              variant="text"
+              @click="toggleRun(run.run_id)"
+            >
+              {{ expandedRuns[run.run_id] ? '收起明细' : `展开明细 (${run.steps.length})` }}
+            </v-btn>
+            <v-btn
+              v-if="run.done_steps > 0"
+              size="x-small"
+              color="warning"
+              variant="tonal"
+              prepend-icon="mdi-undo-variant"
+              :loading="rolling === run.run_id"
+              @click="rollbackRun(run.run_id)"
+            >
+              逆序回滚本批次
+            </v-btn>
+          </div>
         </div>
-        <div v-if="run.steps?.length" class="d-flex flex-column ga-2">
+
+        <div v-if="expandedRuns[run.run_id] && run.steps?.length" class="d-flex flex-column ga-2 mt-3 pt-2 border-t">
           <v-card v-for="step in run.steps" :key="`${run.run_id}-${step.step_order}`" variant="tonal" rounded="lg" class="pa-2">
             <div class="d-flex flex-wrap align-center ga-2 mb-1">
               <v-chip size="x-small" variant="outlined">#{{ step.step_order }}</v-chip>
@@ -213,7 +239,7 @@ onUnmounted(stopPolling)
 .pt115-kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
-  gap: 10px;
+  gap: 8px;
 }
 .pt115-wrap {
   overflow-wrap: anywhere;

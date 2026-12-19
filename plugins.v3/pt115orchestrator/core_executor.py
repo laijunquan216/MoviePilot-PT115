@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from .cloud_verify import REDIRECT_PATH, parse_origin
 from .core_config import CoreLoopConfig
-from .core_ledger import _LEDGER_DDL, compute_local_strm_path
+from .core_ledger import _LEDGER_DDL, compute_local_strm_path, ensure_ledger_schema
 from .core_mp_adapter import MPNativeAdapter
 
 _PICKCODE_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
@@ -424,12 +424,13 @@ class MPStorageAdapter:
 
 
 def _ensure_tables(db) -> None:
-    db.execute(_LEDGER_DDL)
+    ensure_ledger_schema(db)
     for ddl in _EXEC_DDL:
         db.execute(ddl)
 
 
 def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
+    ensure_ledger_schema(db)
     if old_ledger_json:
         old = json.loads(old_ledger_json)
         db.execute(
@@ -438,8 +439,8 @@ def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
                 work_key, media_type, tmdb_id, title, year, season, episode,
                 object_id, provider_id, pickcode, sha1, size, cloud_path,
                 rule_group, priority_rank, priority_label, pri_order,
-                strm_path, strm_status, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                strm_path, strm_status, category, poster_url, original_name, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(work_key) DO UPDATE SET
                 title=excluded.title, year=excluded.year,
                 object_id=excluded.object_id, provider_id=excluded.provider_id,
@@ -447,7 +448,9 @@ def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
                 cloud_path=excluded.cloud_path, rule_group=excluded.rule_group,
                 priority_rank=excluded.priority_rank, priority_label=excluded.priority_label,
                 pri_order=excluded.pri_order, strm_path=excluded.strm_path,
-                strm_status=excluded.strm_status, updated_at=excluded.updated_at
+                strm_status=excluded.strm_status, category=excluded.category,
+                poster_url=excluded.poster_url, original_name=excluded.original_name,
+                updated_at=excluded.updated_at
             """,
             (
                 old["work_key"], old["media_type"], old["tmdb_id"], old["title"],
@@ -456,7 +459,9 @@ def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
                 int(old.get("size", 0)), old["cloud_path"], old.get("rule_group", ""),
                 int(old.get("priority_rank", 999)), old.get("priority_label", "未命中"),
                 int(old.get("pri_order", 0)), old.get("strm_path", ""),
-                old.get("strm_status", "missing"), int(old.get("updated_at", 0)),
+                old.get("strm_status", "missing"), old.get("category", ""),
+                old.get("poster_url", ""), old.get("original_name", ""),
+                int(old.get("updated_at", 0)),
             ),
         )
     else:
@@ -511,17 +516,21 @@ def execute_core_tasks(
 
     try:
         for idx, task in enumerate(tasks, 1):
-            decision = str(task.get("decision") or "")
-            if decision not in ("ADD", "UPGRADE"):
-                raise ValueError(f"仅允许执行 ADD 或 UPGRADE 任务，收到: {decision}")
+            raw_decision = str(task.get("decision") or "")
+            force_execute = task.get("force_execute") is True
+            existing = task.get("existing") or {}
+            if raw_decision in ("ADD", "UPGRADE"):
+                decision = raw_decision
+            elif raw_decision == "KEEP_IN_PACKAGE" and force_execute:
+                decision = "UPGRADE" if existing.get("cloud_path") else "ADD"
+            else:
+                raise ValueError(f"仅允许执行 ADD 或 UPGRADE 任务（或显式勾选强行迁移），收到: {raw_decision}")
             work_key = str(task.get("work_key") or "")
             source_path = str(task.get("source_path") or "")
-            target_info = task.get("target") or {}
+            target_info = task.get("target") or task.get("manual_target") or {}
             target_path = str(target_info.get("target_path") or "")
             if not work_key or not source_path or not target_path:
                 raise ValueError("执行任务缺少 work_key、source_path 或 target_path")
-
-            existing = task.get("existing") or {}
             old_cloud_path = str(existing.get("cloud_path") or "") if decision == "UPGRADE" else ""
             staging_root = (config.u115_staging_root or "/PT115洗版暂存").rstrip("/")
             staging_path = (
@@ -618,6 +627,9 @@ def execute_core_tasks(
                         "pri_order": int(prio.get("pri_order") or 0),
                         "strm_path": strm_path,
                         "strm_status": "present" if wrote_strm else "missing",
+                        "category": str(task.get("category") or ""),
+                        "poster_url": str(task.get("poster_url") or ""),
+                        "original_name": PurePosixPath(source_path).name,
                         "updated_at": stamp,
                     }
                     with store.write() as db:

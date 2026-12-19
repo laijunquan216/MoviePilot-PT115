@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
-import { DECISION_FILTERS, filterScreenedItems, formatUpgradeDelta } from './coreLoop.js'
+import { DECISION_FILTERS, filterScreenedItems, formatBytes, formatUpgradeDelta } from './coreLoop.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const emit = defineEmits(['executed'])
@@ -31,24 +31,36 @@ const jobStatusLabel = computed(() => {
   return ''
 })
 
-function isActionable(row) {
+function isAutoActionable(row) {
   return Boolean(row && !row.executed && (row.decision === 'ADD' || row.decision === 'UPGRADE'))
+}
+
+function isSelectable(row) {
+  if (!row || row.executed) return false
+  if (row.decision === 'ADD' || row.decision === 'UPGRADE') return true
+  return Boolean(row.decision === 'KEEP_IN_PACKAGE' && row.manual_eligible && row.work_key && (row.manual_target?.target_path || row.target?.target_path))
 }
 
 function decisionMeta(item) {
   if (item?.executed) return { label: '已执行', color: 'success', icon: 'mdi-check-circle' }
   if (item?.decision === 'ADD') return { label: '新增入库', color: 'primary', icon: 'mdi-plus-circle-outline' }
   if (item?.decision === 'UPGRADE') return { label: '洗版替换', color: 'info', icon: 'mdi-arrow-up-bold-circle-outline' }
-  return { label: '留在原大包', color: 'default', icon: 'mdi-package-variant' }
+  if (item?.keep_reason_code === 'MISSING_NO_RULE') return { label: '缺失·未命中规则', color: 'warning', icon: 'mdi-alert-circle-outline' }
+  if (item?.keep_reason_code === 'INTRA_PACKAGE_DUP') return { label: '包内重复·已有更优', color: 'default', icon: 'mdi-content-duplicate' }
+  if (item?.keep_reason_code === 'UNRECOGNIZED_OR_ISO') return { label: '未识别 / 原盘排除', color: 'default', icon: 'mdi-disc-alert' }
+  return { label: '不优于现库', color: 'default', icon: 'mdi-package-variant' }
 }
 
 const visibleItems = computed(() => filterScreenedItems(result.value?.items || [], decisionFilter.value))
-const visibleActionableIds = computed(() => visibleItems.value.filter(isActionable).map(row => row.object_id))
-const selectedTasks = computed(() => (result.value?.items || []).filter(
-  row => selectedIds.value.includes(row.object_id) && isActionable(row),
-))
+const visibleSelectableIds = computed(() => visibleItems.value.filter(isSelectable).map(row => row.object_id))
+const selectedTasks = computed(() => (result.value?.items || [])
+  .filter(row => selectedIds.value.includes(row.object_id) && isSelectable(row))
+  .map(row => (row.decision === 'KEEP_IN_PACKAGE'
+    ? { ...row, force_execute: true, target: row.target || row.manual_target }
+    : row)))
 const selectedAddCount = computed(() => selectedTasks.value.filter(row => row.decision === 'ADD').length)
 const selectedUpgradeCount = computed(() => selectedTasks.value.filter(row => row.decision === 'UPGRADE').length)
+const selectedForceCount = computed(() => selectedTasks.value.filter(row => row.force_execute).length)
 
 const summaryStats = computed(() => {
   const items = result.value?.items || []
@@ -60,18 +72,23 @@ const summaryStats = computed(() => {
   return { total: items.length, add, upgrade, executed, keep }
 })
 
+function filterCount(val) {
+  const items = result.value?.items || []
+  return filterScreenedItems(items, val).length
+}
+
 const allVisibleSelected = computed(() => (
-  visibleActionableIds.value.length > 0
-  && visibleActionableIds.value.every(id => selectedIds.value.includes(id))
+  visibleSelectableIds.value.length > 0
+  && visibleSelectableIds.value.every(id => selectedIds.value.includes(id))
 ))
 const someVisibleSelected = computed(() => (
-  visibleActionableIds.value.some(id => selectedIds.value.includes(id))
+  visibleSelectableIds.value.some(id => selectedIds.value.includes(id))
   && !allVisibleSelected.value
 ))
 
 function selectAllVisible() {
   const next = new Set(selectedIds.value)
-  for (const id of visibleActionableIds.value) next.add(id)
+  for (const id of visibleSelectableIds.value) next.add(id)
   selectedIds.value = Array.from(next)
 }
 
@@ -81,7 +98,7 @@ function clearSelection() {
 
 function invertSelection() {
   const cur = new Set(selectedIds.value)
-  for (const id of visibleActionableIds.value) {
+  for (const id of visibleSelectableIds.value) {
     if (cur.has(id)) cur.delete(id)
     else cur.add(id)
   }
@@ -90,7 +107,7 @@ function invertSelection() {
 
 function toggleAllVisible() {
   if (allVisibleSelected.value) {
-    const visibleSet = new Set(visibleActionableIds.value)
+    const visibleSet = new Set(visibleSelectableIds.value)
     selectedIds.value = selectedIds.value.filter(id => !visibleSet.has(id))
   } else {
     selectAllVisible()
@@ -129,8 +146,9 @@ function applyFinishedJob(job, { silentSuccess = false } = {}) {
   }
   if (job.result) {
     result.value = job.result
+    // 默认仅自动勾选 ADD 与 UPGRADE（绝不自动勾选 KEEP_IN_PACKAGE）
     selectedIds.value = (job.result.items || [])
-      .filter(isActionable)
+      .filter(isAutoActionable)
       .map(row => row.object_id)
     const scan = job.result.scan || {}
     if (Number(job.result.summary?.total || 0) === 0) {
@@ -290,16 +308,16 @@ onUnmounted(stopPolling)
 </script>
 
 <template>
-  <v-card rounded="lg" variant="outlined" class="pa-4 pt115-core-card">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
-      <div class="d-flex align-center ga-3">
-        <v-avatar color="primary" variant="tonal" size="40" rounded="lg">
+  <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <div class="d-flex align-center ga-2">
+        <v-avatar color="primary" variant="tonal" size="36" rounded="lg">
           <v-icon icon="mdi-radar" />
         </v-avatar>
         <div>
-          <h2 class="text-h6 mb-0">大包扫描与三态筛选</h2>
-          <p class="text-body-2 text-medium-emphasis mb-0">
-            后台异步扫描 115 大包，自动防重复执行，支持「沙箱演练」与带二次确认的「真实执行」。
+          <h2 class="text-subtitle-1 font-weight-bold mb-0">大包扫描与三态筛选</h2>
+          <p class="text-caption text-medium-emphasis mb-0">
+            细分「留在原大包」4 类原因并支持对已识别条目手动勾选强行迁移，已执行条目自动锁定防重复。
           </p>
         </div>
       </div>
@@ -355,45 +373,45 @@ onUnmounted(stopPolling)
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
-    <div v-if="result" class="pt115-kpi-grid mb-4">
-      <v-card variant="tonal" rounded="lg" class="pa-3">
+    <div v-if="result" class="pt115-kpi-grid mb-3">
+      <v-card variant="tonal" rounded="lg" class="pa-2 px-3">
         <div class="text-caption text-medium-emphasis">总计视频</div>
         <div class="text-h6 font-weight-bold">{{ summaryStats.total }}</div>
         <div v-if="result.scan" class="text-caption text-medium-emphasis">已扫 {{ result.scan.scanned_dirs || 0 }} 目录</div>
       </v-card>
-      <v-card variant="tonal" color="primary" rounded="lg" class="pa-3">
+      <v-card variant="tonal" color="primary" rounded="lg" class="pa-2 px-3">
         <div class="text-caption">待新增入库</div>
         <div class="text-h6 font-weight-bold">{{ summaryStats.add }}</div>
       </v-card>
-      <v-card variant="tonal" color="info" rounded="lg" class="pa-3">
+      <v-card variant="tonal" color="info" rounded="lg" class="pa-2 px-3">
         <div class="text-caption">待洗版替换</div>
         <div class="text-h6 font-weight-bold">{{ summaryStats.upgrade }}</div>
       </v-card>
-      <v-card variant="tonal" color="success" rounded="lg" class="pa-3">
+      <v-card variant="tonal" color="success" rounded="lg" class="pa-2 px-3">
         <div class="text-caption">已执行完成</div>
         <div class="text-h6 font-weight-bold">{{ summaryStats.executed }}</div>
       </v-card>
-      <v-card variant="outlined" rounded="lg" class="pa-3">
+      <v-card variant="outlined" rounded="lg" class="pa-2 px-3">
         <div class="text-caption text-medium-emphasis">留在原大包</div>
         <div class="text-h6 font-weight-bold">{{ summaryStats.keep }}</div>
       </v-card>
     </div>
 
     <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <div class="d-flex flex-wrap ga-2">
+      <div class="d-flex flex-wrap ga-1">
         <v-btn
           v-for="opt in DECISION_FILTERS"
           :key="opt.value || 'all'"
           size="x-small"
           rounded="pill"
-          :color="opt.value === 'EXECUTED' ? 'success' : opt.value === 'UPGRADE' ? 'info' : opt.value === 'ADD' ? 'primary' : undefined"
+          :color="opt.value === 'EXECUTED' ? 'success' : opt.value === 'UPGRADE' ? 'info' : opt.value === 'ADD' ? 'primary' : opt.value === 'KEEP_MISSING_NO_RULE' ? 'warning' : undefined"
           :variant="decisionFilter === opt.value ? 'flat' : 'outlined'"
           @click="decisionFilter = opt.value"
         >
-          {{ opt.label }}
+          {{ opt.label }} ({{ filterCount(opt.value) }})
         </v-btn>
       </div>
-      <div v-if="visibleActionableIds.length" class="d-flex flex-wrap align-center ga-2">
+      <div v-if="visibleSelectableIds.length" class="d-flex flex-wrap align-center ga-2">
         <label class="d-inline-flex align-center ga-1 text-caption cursor-pointer">
           <input
             type="checkbox"
@@ -416,24 +434,24 @@ onUnmounted(stopPolling)
         :key="item.object_id"
         variant="outlined"
         rounded="lg"
-        class="pa-3 pt115-item-card"
+        class="pa-2 pa-sm-3"
         :class="{ 'pt115-item-executed': item.executed }"
       >
-        <div class="d-flex align-start ga-3">
+        <div class="d-flex align-start ga-2">
           <div class="pt-1">
             <input
-              v-if="item.decision === 'ADD' || item.decision === 'UPGRADE'"
+              v-if="isSelectable(item) || item.executed"
               v-model="selectedIds"
               type="checkbox"
               :value="item.object_id"
               :disabled="Boolean(item.executed)"
-              :title="item.executed ? '该条目已真实执行完成，已自动禁用防重复执行' : '勾选此项'"
+              :title="item.executed ? '该条目已真实执行完成，已自动禁用防重复执行' : item.decision === 'KEEP_IN_PACKAGE' ? '手动勾选以强制迁移入库' : '勾选此项'"
             />
             <v-icon v-else size="16" color="medium-emphasis" icon="mdi-minus-circle-outline" />
           </div>
           <div class="flex-grow-1" style="min-width: 0">
-            <div class="d-flex flex-wrap align-center ga-2 mb-1">
-              <span class="text-body-2 font-weight-medium pt115-wrap">{{ item.name }}</span>
+            <div class="d-flex flex-wrap align-center ga-1 mb-1">
+              <span class="text-body-2 font-weight-bold pt115-wrap">{{ item.name }}</span>
               <v-chip
                 size="x-small"
                 :color="decisionMeta(item).color"
@@ -442,6 +460,7 @@ onUnmounted(stopPolling)
               >
                 {{ decisionMeta(item).label }}
               </v-chip>
+              <v-chip v-if="item.size" size="x-small" variant="outlined">{{ formatBytes(item.size) }}</v-chip>
               <v-chip v-if="item.resolution_label && item.resolution_label !== '未知分辨率'" size="x-small" variant="outlined">
                 {{ item.resolution_label }}
               </v-chip>
@@ -449,11 +468,11 @@ onUnmounted(stopPolling)
                 {{ formatUpgradeDelta(item) }}
               </v-chip>
             </div>
-            <div class="text-body-2 text-medium-emphasis pt115-wrap mb-1">
+            <div class="text-caption text-medium-emphasis pt115-wrap mb-1">
               {{ item.executed ? `已于批次 ${item.executed_run_id || ''} 完成真实迁移入库与 STRM 生成（已锁定防重复执行）` : item.reason }}
             </div>
-            <div v-if="item.executed_target_path || item.target?.target_path" class="text-caption pt115-path-line pt115-wrap">
-              <strong>目标：</strong>{{ item.executed_target_path || item.target.target_path }}
+            <div v-if="item.executed_target_path || item.target?.target_path || item.manual_target?.target_path" class="text-caption pt115-path-line pt115-wrap">
+              <strong>{{ item.decision === 'KEEP_IN_PACKAGE' && !item.executed ? '强迁目标：' : '目标：' }}</strong>{{ item.executed_target_path || item.target?.target_path || item.manual_target?.target_path }}
             </div>
             <div v-if="item.staging_path && !item.executed" class="text-caption text-warning pt115-wrap">
               <strong>旧版暂存：</strong>{{ item.staging_path }}
@@ -464,7 +483,7 @@ onUnmounted(stopPolling)
     </div>
     <v-card v-else variant="tonal" rounded="lg" class="pa-6 text-center">
       <v-icon size="32" color="medium-emphasis" icon="mdi-folder-search-outline" class="mb-2" />
-      <p class="text-body-2 text-medium-emphasis mb-0">点击右上角「开始扫描筛选」查看大包内各文件的三态判定结果。</p>
+      <p class="text-body-2 text-medium-emphasis mb-0">当前筛选下暂无条目，可切换筛选标签或点击「开始扫描筛选」。</p>
     </v-card>
   </v-card>
 
@@ -473,7 +492,7 @@ onUnmounted(stopPolling)
       <v-card-title class="text-h6 text-error">确认开始真实 115 执行？</v-card-title>
       <v-card-text>
         <p class="text-body-2 mb-2">
-          本次共选中 <strong>{{ selectedTasks.length }}</strong> 项（新增入库 {{ selectedAddCount }} 项，洗版替换 {{ selectedUpgradeCount }} 项）。
+          本次共选中 <strong>{{ selectedTasks.length }}</strong> 项（新增 {{ selectedAddCount }} 项、洗版 {{ selectedUpgradeCount }} 项<span v-if="selectedForceCount">、手动强迁 {{ selectedForceCount }} 项</span>）。
         </p>
         <p class="text-body-2 text-medium-emphasis mb-3">
           将对 115 云端执行真实移动与重命名（洗版旧文件仅移入暂存区绝不硬删），在本地生成 .strm 文件并触发 MP 刮削；执行后可在「3. 执行记录与回滚」一键逆序回滚并清理本地残留。
@@ -502,8 +521,8 @@ onUnmounted(stopPolling)
 <style scoped>
 .pt115-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 8px;
 }
 .pt115-wrap {
   overflow-wrap: anywhere;

@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.7.0"
+    plugin_version = "0.8.0"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -699,6 +699,7 @@ class PT115Orchestrator(_PluginBase):
     def read_core_library(
         self,
         media_type: Search = "",
+        category: Search = "",
         query: Search = "",
         page: Page = 1,
         page_size: PageSize = 50,
@@ -709,11 +710,13 @@ class PT115Orchestrator(_PluginBase):
             return {
                 "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
                 "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped,
+                "categories_by_type": {"movie": [], "tv": []},
                 "items": [], "real_115_writes": 0,
             }
         try:
             data = core_ledger.list_library_ledger(
-                store, media_type=media_type, query=query, page=page, page_size=page_size, grouped=grouped,
+                store, media_type=media_type, category=category, query=query,
+                page=page, page_size=page_size, grouped=grouped,
             )
             data["real_115_writes"] = 0
             return data
@@ -794,12 +797,15 @@ class PT115Orchestrator(_PluginBase):
                     "message": f"目录扫描完成（{scan_stats['scanned_dirs']} 目录 / {len(lib_files)} 视频），正在识别入账本…",
                 })
                 adapter = core_mp_adapter.MPNativeAdapter()
+                read_store = self._read_store()
+                existing_by_work = core_ledger._load_ledger_maps(read_store)[0] if read_store else {}
                 best_by_work, unrecognized = core_ledger.collect_library_ledger_entries(
                     lib_files,
                     cfg,
                     adapter,
                     on_progress=lambda p: report("recognizing", p),
                     cancel_event=cancel,
+                    existing_ledger=existing_by_work,
                 )
                 with self._writable_store() as store:
                     sync_res = core_ledger.persist_library_ledger_entries(
