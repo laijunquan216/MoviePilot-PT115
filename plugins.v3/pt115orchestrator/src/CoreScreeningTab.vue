@@ -171,10 +171,15 @@ async function pollExecJob(jobId) {
 
 async function runDryExecute(live = false) {
   if (!selectedTasks.value.length) return
+  const isLive = live === true
   executing.value = true
   feedback.value = null
   try {
-    const job = await request(props.api.post(`${base.value}/core/execute`, { tasks: selectedTasks.value, live }))
+    const job = await request(props.api.post(`${base.value}/core/execute`, {
+      tasks: selectedTasks.value,
+      live: isLive,
+      dry_run: !isLive,
+    }))
     execJob.value = job
     if (job.status === 'running' && job.job_id) {
       execPollTimer = setTimeout(() => pollExecJob(job.job_id), 2000)
@@ -189,7 +194,7 @@ async function runDryExecute(live = false) {
     }
   } catch (error) {
     executing.value = false
-    feedback.value = { type: 'error', text: failure(error, live ? '启动真实执行' : '启动沙箱模拟执行') }
+    feedback.value = { type: 'error', text: failure(error, isLive ? '启动真实执行' : '启动沙箱模拟执行') }
   }
 }
 
@@ -208,7 +213,7 @@ onUnmounted(stopPolling)
       </div>
       <div class="d-flex ga-2">
         <v-btn size="small" variant="tonal" prepend-icon="mdi-radar" :loading="loading" @click="runScreen">开始扫描筛选</v-btn>
-        <v-btn size="small" color="primary" :disabled="!selectedTasks.length || loading" :loading="executing" @click="runDryExecute">
+        <v-btn size="small" color="primary" :disabled="!selectedTasks.length || loading" :loading="executing" @click="runDryExecute(false)">
           沙箱演练已选 ({{ selectedTasks.length }})
         </v-btn>
       </div>

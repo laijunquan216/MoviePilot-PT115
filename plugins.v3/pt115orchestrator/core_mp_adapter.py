@@ -228,62 +228,88 @@ def resolve_media_subpath(
     mp_dirs: list[dict] | None = None,
     existing_paths: list[str] | tuple[str, ...] | None = None,
 ) -> str:
-    """按 MP「存储&目录」配置与 115 现库结构解析一级媒体目录 + 二级分类目录，绝不遗漏或重复叠加。"""
+    """对齐 115 现库真实目录结构与 MP「存储&目录」配置，严格补齐一级媒体目录 + 二级分类目录且不重复叠加。"""
     root_path = PurePosixPath(library_root or "/")
     root_tail = root_path.name if root_path.name not in ("", "/") else ""
     clean_cat = str(category or "").strip("/")
     cat_parts = [p for p in PurePosixPath(clean_cat).parts if p and p != "/"] if clean_cat else []
     default_top = "电影" if media_type == "movie" else "电视剧"
+    top_folders = ("电影", "电视剧", "动漫", "综艺")
 
-    # 1. 优先从 MP DirectoryHelper「存储&目录」中匹配对应类别/类型的相对一级目录
-    dirs = mp_dirs if mp_dirs is not None else _detect_mp_library_dirs()
     best_prefix: list[str] = []
-    best_score = -1
-    for conf in dirs:
-        lib_path = str(conf.get("library_path") or "").strip()
-        if not lib_path:
-            continue
-        lp = PurePosixPath(lib_path)
-        if not lp.is_relative_to(root_path):
-            continue
-        rel_parts = [p for p in lp.relative_to(root_path).parts if p and p != "/"]
-        conf_cat = str(conf.get("media_category") or "").strip("/")
-        conf_type = str(conf.get("media_type") or "").strip()
-        score = -1
-        if conf_cat and clean_cat and (conf_cat == clean_cat or conf_cat in cat_parts):
-            score = 3
-        elif _matches_media_type(conf_type, media_type):
-            score = 2
-        elif (not conf_type or conf_type.lower() in ("all", "全部")) and conf.get("library_type_folder"):
-            score = 1
-            if not rel_parts:
-                rel_parts = [default_top]
-        if score > best_score:
-            best_score = score
-            best_prefix = rel_parts
 
-    # 2. 若 MP 目录未显式命中，参考 115 资源库现有目录结构（例如 /影视资源/电影/华语电影/...）
-    if not best_prefix and existing_paths:
+    # 1. 优先对齐 115 资源库根目录下已存在的真实目录结构（如 /影视资源/电影/华语电影 或 /影视资源/电影）
+    if existing_paths and root_tail not in top_folders:
+        rel_lists: list[list[str]] = []
         for raw_p in existing_paths:
             try:
                 ep = PurePosixPath(str(raw_p))
-                if not ep.is_relative_to(root_path):
-                    continue
-                rel = [p for p in ep.relative_to(root_path).parts if p and p != "/"]
-                if len(rel) >= 3 and cat_parts and rel[1] == cat_parts[-1]:
-                    best_prefix = [rel[0]]
-                    break
-                if len(rel) >= 2 and cat_parts and rel[0] == cat_parts[0] and rel[0] in ("电影", "电视剧", "动漫", "综艺"):
-                    best_prefix = [rel[0]]
-                    break
+                if ep.is_relative_to(root_path):
+                    rel = [p for p in ep.relative_to(root_path).parts if p and p != "/"]
+                    if rel:
+                        rel_lists.append(rel)
             except Exception:
                 continue
+        # 1a. 精确匹配二级分类父目录（例如 /影视资源/电影/华语电影/... -> 一级目录 = 电影）
+        if cat_parts:
+            target_leaf = cat_parts[-1]
+            for rel in rel_lists:
+                if len(rel) >= 2 and rel[1] == target_leaf and rel[0] in top_folders:
+                    best_prefix = [rel[0]]
+                    break
+        # 1b. 若一级目录与当前分类本身同名（例如 /影视资源/动漫/... 且 category=动漫 -> 一级目录 = 动漫）
+        if not best_prefix and cat_parts and cat_parts[0] in top_folders:
+            for rel in rel_lists:
+                if rel[0] == cat_parts[0]:
+                    best_prefix = [rel[0]]
+                    break
+        # 1c. 检测到默认一级目录存在（例如 /影视资源/电影/... 或 /影视资源/电视剧/...）
+        if not best_prefix:
+            for rel in rel_lists:
+                if rel[0] == default_top:
+                    best_prefix = [default_top]
+                    break
 
-    # 3. 仍无显式一级目录时，按媒体类型补齐一级目录（避免 library_root 已含 /电影 或 category 已含 电影/ 时重复）
+    # 2. 其次读取 MP DirectoryHelper「存储&目录」配置
     if not best_prefix:
-        if root_tail in ("电影", "电视剧", "动漫", "综艺"):
+        dirs = mp_dirs if mp_dirs is not None else _detect_mp_library_dirs()
+        best_score = -1
+        for conf in dirs:
+            lib_path = str(conf.get("library_path") or "").strip()
+            if not lib_path:
+                continue
+            lp = PurePosixPath(lib_path)
+            rel_parts: list[str] = []
+            if lp.is_relative_to(root_path):
+                rel_parts = [p for p in lp.relative_to(root_path).parts if p and p != "/"]
+            elif lp.name in top_folders:
+                # 兼容 MP 仅配置了本地目录（如 /网盘/STRM/电影 或 /media/电影）的情况
+                rel_parts = [lp.name]
+            else:
+                continue
+
+            conf_cat = str(conf.get("media_category") or "").strip("/")
+            conf_type = str(conf.get("media_type") or "").strip()
+            score = -1
+            if conf_cat and clean_cat and (conf_cat == clean_cat or conf_cat in cat_parts):
+                score = 3
+            elif _matches_media_type(conf_type, media_type):
+                score = 2
+            elif (not conf_type or conf_type.lower() in ("all", "全部")) and conf.get("library_type_folder"):
+                score = 1
+            if score < 0:
+                continue
+            if not rel_parts and conf.get("library_type_folder"):
+                rel_parts = [default_top]
+            if rel_parts and score > best_score:
+                best_score = score
+                best_prefix = rel_parts
+
+    # 3. 仍无显式一级目录时，默认电影映射至「电影/」、剧集映射至「电视剧/」（避免重复叠加）
+    if not best_prefix:
+        if root_tail in top_folders:
             best_prefix = []
-        elif cat_parts and cat_parts[0] in ("电影", "电视剧", "动漫", "综艺"):
+        elif cat_parts and cat_parts[0] in top_folders:
             best_prefix = [cat_parts[0]]
         else:
             best_prefix = [default_top]

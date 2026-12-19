@@ -713,13 +713,26 @@ class M2CoreBrainTests(unittest.TestCase):
         self.assertEqual(core_mp_adapter.resolve_media_subpath("tv", "综艺", "/影视资源", mp_dirs=mp_dirs), "综艺")
         # 根目录已含 /电影 时不重复叠加
         self.assertEqual(core_mp_adapter.resolve_media_subpath("movie", "电影/华语电影", "/影视资源/电影", mp_dirs=[]), "华语电影")
-        # 参考 115 现库结构兜底
+        # 参考 115 现库结构兜底（含仅存在 /影视资源/电影/外语电影 或 /影视资源/电影 时，华语电影仍必须拼为 电影/华语电影）
         self.assertEqual(
             core_mp_adapter.resolve_media_subpath(
-                "movie", "外语电影", "/影视资源", mp_dirs=[],
+                "movie", "华语电影", "/影视资源", mp_dirs=[],
                 existing_paths=["/影视资源/电影/外语电影/盗梦空间 (2010)/盗梦空间 (2010).mkv"],
             ),
-            "电影/外语电影",
+            "电影/华语电影",
+        )
+        # MP DirectoryHelper 返回 library_path=/影视资源（无子目录）且现库为空时，仍默认电影->电影/、剧集->电视剧/
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath(
+                "movie", "华语电影", "/影视资源",
+                mp_dirs=[{"library_path": "/影视资源", "media_type": "电影", "library_type_folder": False}],
+                existing_paths=[],
+            ),
+            "电影/华语电影",
+        )
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("tv", "国产剧", "/影视资源", mp_dirs=[], existing_paths=[]),
+            "电视剧/国产剧",
         )
 
     def test_v068_async_execute_rollback_and_running_status_reconciliation(self):
@@ -774,7 +787,8 @@ class M2CoreBrainTests(unittest.TestCase):
                 }]
                 with patch.object(core_mp_adapter, "MPNativeAdapter", return_value=fake_adapter):
                     t0 = _time.monotonic()
-                    exec_job = instance.run_core_execute({"tasks": tasks, "live": False})
+                    # 模拟前端误传非布尔对象（如 PointerEvent）或显式 dry_run=True 时，绝不触发 403 真实开关拦截
+                    exec_job = instance.run_core_execute({"tasks": tasks, "live": {"isTrusted": True}, "dry_run": True})
                     self.assertLess(_time.monotonic() - t0, 1.0)
                     done_exec = _wait_done(exec_job["job_id"])
                     self.assertEqual(done_exec["status"], "done")
