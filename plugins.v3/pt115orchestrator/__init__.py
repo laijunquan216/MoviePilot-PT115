@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.5"
+    plugin_version = "0.6.6"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -707,10 +707,11 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, "无效的任务类型筛选")
         store = self._read_store()
         if not store:
-            return {"job": None, "real_115_writes": 0}
+            return {"job": None, "latest_done_job": None, "real_115_writes": 0}
         try:
             job = core_jobs.get_latest_job(store, kind=clean_kind)
-            return {"job": job, "real_115_writes": 0}
+            latest_done = core_jobs.get_latest_done_job(store, kind=clean_kind)
+            return {"job": job, "latest_done_job": latest_done, "real_115_writes": 0}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except sqlite3.Error:

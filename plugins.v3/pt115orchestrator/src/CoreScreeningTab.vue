@@ -92,14 +92,20 @@ async function pollJob(jobId) {
 async function restoreLatestJob() {
   try {
     const data = await request(props.api.get(`${base.value}/core/jobs/latest`, { params: { kind: 'package_screen' } }))
-    const job = data?.job || null
-    if (!job) return
-    activeJob.value = job
-    if (job.status === 'running') {
+    const latestJob = data?.job || null
+    const doneJob = data?.latest_done_job || (latestJob?.status === 'done' ? latestJob : null)
+    if (doneJob?.result) {
+      applyFinishedJob(doneJob, { silentSuccess: true })
+    }
+    if (!latestJob) return
+    activeJob.value = latestJob
+    if (latestJob.status === 'running') {
       loading.value = true
-      pollTimer = setTimeout(() => pollJob(job.job_id), 2000)
-    } else {
-      applyFinishedJob(job, { silentSuccess: true })
+      pollTimer = setTimeout(() => pollJob(latestJob.job_id), 2000)
+    } else if (latestJob.status === 'failed') {
+      feedback.value = { type: 'error', text: `上次大包扫描筛选失败：${latestJob.error || '未知错误'}` }
+    } else if (latestJob.status === 'cancelled') {
+      feedback.value = { type: 'warning', text: latestJob.error || '上次大包扫描筛选任务已取消' }
     }
   } catch (error) {
     feedback.value = { type: 'error', text: failure(error, '恢复大包扫描任务状态') }

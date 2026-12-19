@@ -43,6 +43,11 @@ def _default_recognize(cloud_path: str) -> dict | None:
             return None
         raw_type = getattr(getattr(mediainfo, "type", None), "value", None) or str(getattr(mediainfo, "type", ""))
         media_type = "tv" if "剧" in raw_type or raw_type.lower() == "tv" else "movie"
+        orig_lang = str(
+            getattr(mediainfo, "original_language", None)
+            or (getattr(mediainfo, "tmdb_info", None) or {}).get("original_language", "")
+            or ""
+        ).strip().lower()
         return {
             "media_type": media_type,
             "tmdb_id": str(mediainfo.tmdb_id),
@@ -51,6 +56,7 @@ def _default_recognize(cloud_path: str) -> dict | None:
             "season": getattr(meta, "begin_season", None) if media_type == "tv" else None,
             "episode": getattr(meta, "begin_episode", None) if media_type == "tv" else None,
             "category": str(getattr(mediainfo, "category", "") or ""),
+            "original_language": orig_lang,
             "meta": meta,
             "mediainfo": mediainfo,
         }

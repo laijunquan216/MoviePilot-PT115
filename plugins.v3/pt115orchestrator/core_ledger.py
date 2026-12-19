@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path, PurePosixPath
+import re
 from time import sleep, time
 from typing import Callable
 
@@ -15,6 +16,104 @@ _VIDEO_EXTS = _VIDEOS | {"ts", "m2ts", "flv", "wmv", "rmvb", "iso"}
 DEFAULT_SCAN_THROTTLE_SECONDS = 0.35
 MAX_LIVE_SCAN_DIRS = 2000
 MAX_LIVE_SCAN_FILES = 20000
+
+_CHINESE_LANGS = frozenset({"zh", "cn", "zh-cn", "zh-tw", "zh-hk", "yue", "wuu", "cmn"})
+_CHINESE_CATEGORY_HINTS = ("华语", "国产", "大陆", "港台", "中国")
+_RES_PATTERNS = (
+    (4320, re.compile(r"(?<![0-9])(4320p|8k)(?![a-z0-9])", re.IGNORECASE)),
+    (2160, re.compile(r"(?<![0-9])(2160p|4k|uhd)(?![a-z0-9])", re.IGNORECASE)),
+    (1080, re.compile(r"(?<![0-9])(1080p|1080i|fhd)(?![a-z0-9])", re.IGNORECASE)),
+    (720, re.compile(r"(?<![0-9])(720p)(?![a-z0-9])", re.IGNORECASE)),
+    (576, re.compile(r"(?<![0-9])(576p|576i)(?![a-z0-9])", re.IGNORECASE)),
+    (480, re.compile(r"(?<![0-9])(480p|480i)(?![a-z0-9])", re.IGNORECASE)),
+)
+
+
+def extract_resolution(path_or_name: str) -> int:
+    """从文件名或完整路径中提取分辨率等级（4320/2160/1080/720/576/480，未知返回 0）。"""
+    text = str(path_or_name or "")
+    for level, pattern in _RES_PATTERNS:
+        if pattern.search(text):
+            return level
+    return 0
+
+
+def resolution_label(level: int) -> str:
+    return {
+        4320: "8K",
+        2160: "4K/2160p",
+        1080: "1080p",
+        720: "720p",
+        576: "576p",
+        480: "480p",
+    }.get(int(level or 0), "未知分辨率")
+
+
+def is_chinese_original(recognition: dict | None) -> bool:
+    """判断 TMDB 识别结果是否为华语原声影视（用于自动补充中文字幕匹配）。"""
+    if not isinstance(recognition, dict):
+        return False
+    lang = str(recognition.get("original_language") or "").strip().lower()
+    if not lang:
+        mi = recognition.get("mediainfo")
+        if mi is not None:
+            lang = str(
+                getattr(mi, "original_language", None)
+                or (getattr(mi, "tmdb_info", None) or {}).get("original_language", "")
+                or ""
+            ).strip().lower()
+    if lang in _CHINESE_LANGS or lang.startswith("zh-"):
+        return True
+    category = str(recognition.get("category") or "")
+    return any(hint in category for hint in _CHINESE_CATEGORY_HINTS)
+
+
+def _evaluate_priority_with_compat(
+    adapter: MPNativeAdapter,
+    name: str,
+    *,
+    rule_group: str,
+    size: int,
+    recognition: dict,
+    parent_name: str,
+) -> tuple[dict | None, bool]:
+    """调用 MP 原生优先级规则组求值；对华语原声影视自动补充中文字幕匹配能力。"""
+    prio = adapter.evaluate_priority(
+        name,
+        rule_group=rule_group,
+        size=size,
+        mediainfo=recognition.get("mediainfo"),
+        description=parent_name,
+    )
+    chinese_orig = is_chinese_original(recognition)
+    if not chinese_orig:
+        return prio, False
+
+    augmented_desc = f"{parent_name} 中字 CHS".strip()
+    augmented_name = f"{name} 中字 CHS"
+    prio_zh = adapter.evaluate_priority(
+        name,
+        rule_group=rule_group,
+        size=size,
+        mediainfo=recognition.get("mediainfo"),
+        description=augmented_desc,
+    )
+    if prio_zh is None or (prio is not None and int(prio_zh.get("pri_order") or 0) <= int(prio.get("pri_order") or 0)):
+        # 兼容自定义测试/离线求值函数仅检查 file_name 的场景
+        prio_zh_name = adapter.evaluate_priority(
+            augmented_name,
+            rule_group=rule_group,
+            size=size,
+            mediainfo=recognition.get("mediainfo"),
+            description=augmented_desc,
+        )
+        if prio_zh_name is not None and (
+            prio_zh is None or int(prio_zh_name.get("pri_order") or 0) > int(prio_zh.get("pri_order") or 0)
+        ):
+            prio_zh = prio_zh_name
+    if prio_zh is not None and (prio is None or int(prio_zh.get("pri_order") or 0) > int(prio.get("pri_order") or 0)):
+        return prio_zh, True
+    return prio, True
 
 _LEDGER_DDL = """
 CREATE TABLE IF NOT EXISTS core_library_ledger (
@@ -300,12 +399,13 @@ def collect_library_ledger_entries(
             continue
         size = int(raw.get("size") or 0)
         parent_name = PurePosixPath(cloud_path).parent.name
-        prio = adapter.evaluate_priority(
+        prio, _ = _evaluate_priority_with_compat(
+            adapter,
             name,
             rule_group=config.priority_rule_group,
             size=size,
-            mediainfo=rec.get("mediainfo"),
-            description=parent_name,
+            recognition=rec,
+            parent_name=parent_name,
         )
         pri_order = int(prio["pri_order"]) if prio else 0
         rank = int(prio["rank"]) if prio else 999
@@ -555,17 +655,24 @@ def screen_package_files(
             continue
         recognized += 1
 
-        # 3. MP 原生优先级规则组求值（同时传入父目录名作为描述线索，兼容目录承载质量标签的 115 资源包）
+        # 3. MP 原生优先级规则组求值（传入父目录名，并对华语原声自动补充中文字幕匹配）
         parent_name = PurePosixPath(cloud_path).parent.name
-        prio = adapter.evaluate_priority(
+        new_res = extract_resolution(cloud_path)
+        prio, chinese_compat = _evaluate_priority_with_compat(
+            adapter,
             name,
             rule_group=config.priority_rule_group,
             size=size,
-            mediainfo=rec.get("mediainfo"),
-            description=parent_name,
+            recognition=rec,
+            parent_name=parent_name,
         )
         if not prio:
             counts["KEEP_IN_PACKAGE"] += 1
+            compat_note = (
+                "（已为华语原声自动补充中文字幕匹配，仍未命中可能因分辨率/编码未达标或触发排除规则）"
+                if chinese_compat
+                else "（可能因缺少中文字幕标签、分辨率/编码未达标或触发排除规则）"
+            )
             results.append({
                 "object_id": oid,
                 "provider_id": provider_id,
@@ -581,9 +688,11 @@ def screen_package_files(
                 "year": rec.get("year"),
                 "season": rec.get("season"),
                 "episode": rec.get("episode"),
+                "resolution": new_res,
+                "resolution_label": resolution_label(new_res),
                 "decision": "KEEP_IN_PACKAGE",
                 "decision_label": "留在原大包",
-                "reason": f"未命中优先级规则组「{config.priority_rule_group}」或触发排除项，留在原大包",
+                "reason": f"未命中优先级规则组「{config.priority_rule_group}」{compat_note}，留在原大包",
                 "priority": None,
                 "existing": ledger_by_work.get(work_key),
                 "target": None,
@@ -599,31 +708,76 @@ def screen_package_files(
         if existing is None:
             decision = "ADD"
             decision_label = "新增入库"
-            reason = f"资源库缺失且命中 {prio['label']}，建议新增入库"
+            res_note = f"{resolution_label(new_res)} · " if new_res > 0 else ""
+            reason = f"资源库缺失且命中 {res_note}{prio['label']}，建议新增入库"
             staging_path = ""
             upgrade_compare = None
-        elif int(prio["pri_order"]) > int(existing["pri_order"]):
-            decision = "UPGRADE"
-            decision_label = "洗版替换"
-            reason = f"新版本 {prio['label']} 优于库内 {existing['priority_label']}，建议洗版替换（旧文件移入暂存区）"
-            staging_root = (config.u115_staging_root or "/暂存区").rstrip("/")
-            staging_path = f"{staging_root}/{PurePosixPath(existing['cloud_path']).name}"
-            upgrade_compare = {
-                "old_label": existing["priority_label"],
-                "old_rank": existing["priority_rank"],
-                "old_pri_order": existing["pri_order"],
-                "new_label": prio["label"],
-                "new_rank": prio["rank"],
-                "new_pri_order": prio["pri_order"],
-                "old_cloud_path": existing["cloud_path"],
-                "old_object_id": existing["object_id"],
-            }
         else:
-            decision = "KEEP_IN_PACKAGE"
-            decision_label = "留在原大包"
-            reason = f"新版本 {prio['label']} 不优于库内 {existing['priority_label']}，留在原大包"
-            staging_path = ""
-            upgrade_compare = None
+            old_res = extract_resolution(existing.get("cloud_path") or "")
+            new_pri = int(prio["pri_order"])
+            old_pri = int(existing["pri_order"])
+            allow_upgrade = False
+            upgrade_reason = ""
+            keep_reason = ""
+
+            if old_res > 0 and new_res > 0 and new_res < old_res:
+                # 洗版防降级硬底线：严格禁止低分辨率替换高分辨率
+                allow_upgrade = False
+                keep_reason = (
+                    f"禁止低分辨率洗版高分辨率（新文件 {resolution_label(new_res)} 低于现库 {resolution_label(old_res)}），留在原大包"
+                )
+            elif old_res > 0 and new_res == 0:
+                allow_upgrade = False
+                keep_reason = (
+                    f"新文件分辨率未知，无法确认不低于现库 {resolution_label(old_res)}，为防降级留在原大包"
+                )
+            elif old_res > 0 and new_res > old_res:
+                allow_upgrade = True
+                upgrade_reason = (
+                    f"新版本分辨率 {resolution_label(new_res)}（{prio['label']}）高于现库 {resolution_label(old_res)}（{existing['priority_label']}），建议洗版替换（旧文件移入暂存区）"
+                )
+            elif new_res == old_res and new_pri > old_pri:
+                allow_upgrade = True
+                upgrade_reason = (
+                    f"同分辨率（{resolution_label(new_res)}）下新版本 {prio['label']} 优于现库 {existing['priority_label']}，建议洗版替换（旧文件移入暂存区）"
+                )
+            elif old_res == 0 and new_res > 0 and new_pri > old_pri:
+                allow_upgrade = True
+                upgrade_reason = (
+                    f"新版本 {resolution_label(new_res)}（{prio['label']}）优于现库 {existing['priority_label']}，建议洗版替换（旧文件移入暂存区）"
+                )
+            else:
+                allow_upgrade = False
+                keep_reason = (
+                    f"新版本 {resolution_label(new_res)}（{prio['label']}）不优于现库 {resolution_label(old_res)}（{existing['priority_label']}），留在原大包"
+                )
+
+            if allow_upgrade:
+                decision = "UPGRADE"
+                decision_label = "洗版替换"
+                reason = upgrade_reason
+                staging_root = (config.u115_staging_root or "/PT115洗版暂存").rstrip("/")
+                staging_path = f"{staging_root}/{PurePosixPath(existing['cloud_path']).name}"
+                upgrade_compare = {
+                    "old_label": existing["priority_label"],
+                    "old_rank": existing["priority_rank"],
+                    "old_pri_order": old_pri,
+                    "old_resolution": old_res,
+                    "old_resolution_label": resolution_label(old_res),
+                    "new_label": prio["label"],
+                    "new_rank": prio["rank"],
+                    "new_pri_order": new_pri,
+                    "new_resolution": new_res,
+                    "new_resolution_label": resolution_label(new_res),
+                    "old_cloud_path": existing["cloud_path"],
+                    "old_object_id": existing["object_id"],
+                }
+            else:
+                decision = "KEEP_IN_PACKAGE"
+                decision_label = "留在原大包"
+                reason = keep_reason
+                staging_path = ""
+                upgrade_compare = None
 
         counts[decision] += 1
         results.append({
@@ -641,6 +795,8 @@ def screen_package_files(
             "year": rec.get("year"),
             "season": rec.get("season"),
             "episode": rec.get("episode"),
+            "resolution": new_res,
+            "resolution_label": resolution_label(new_res),
             "decision": decision,
             "decision_label": decision_label,
             "reason": reason,
@@ -660,6 +816,48 @@ def screen_package_files(
                 "current_path": cloud_path,
                 "message": f"正在识别筛选 ({processed}/{total_candidates})：{rec['title']}",
             })
+
+    # 4. 大包内部严格按 (media_type, tmdb_id, season, episode)（即 work_key）分组去重：
+    #    仅允许唯一 1 个最优版本（分辨率更高 > 优先级档位更优 > 文件体积更大）进入 ADD 或 UPGRADE，
+    #    同组其余重复版本一律降为 KEEP_IN_PACKAGE 并注明被哪一更优版本替代。
+    groups: dict[str, list[dict]] = {}
+    for row in results:
+        wk = row.get("work_key")
+        if wk and row.get("decision") in ("ADD", "UPGRADE"):
+            groups.setdefault(wk, []).append(row)
+
+    for wk, members in groups.items():
+        if len(members) <= 1:
+            continue
+
+        def _rank_key(item: dict) -> tuple[int, int, int]:
+            res_score = int(item.get("resolution") or 0)
+            pri_score = int((item.get("priority") or {}).get("pri_order") or 0)
+            size_score = int(item.get("size") or 0)
+            return (res_score, pri_score, size_score)
+
+        winner = max(members, key=_rank_key)
+        winner_res = resolution_label(int(winner.get("resolution") or 0))
+        winner_pri = str((winner.get("priority") or {}).get("label") or "未命中")
+        for member in members:
+            if member is winner:
+                continue
+            member["decision"] = "KEEP_IN_PACKAGE"
+            member["decision_label"] = "留在原大包"
+            member["target"] = None
+            member["staging_path"] = ""
+            member["upgrade_compare"] = None
+            member["replaced_by"] = winner["name"]
+            member["replaced_by_object_id"] = winner["object_id"]
+            member["reason"] = (
+                f"大包内同作品存在更优版本，已被「{winner['name']}」（{winner_res} / {winner_pri}）替代，留在原大包"
+            )
+
+    counts = {"ADD": 0, "UPGRADE": 0, "KEEP_IN_PACKAGE": 0}
+    for row in results:
+        dec = row.get("decision")
+        if dec in counts:
+            counts[dec] += 1
 
     return {
         "schema": "core-screening:v1",

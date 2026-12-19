@@ -425,15 +425,134 @@ class M2CoreBrainTests(unittest.TestCase):
                     self.assertEqual(latest_scr["job_id"], scr_job["job_id"])
                     self.assertEqual(latest_scr["result"]["summary"]["add"], 1)
 
-                # 异常任务应持久化 failed 状态与明确错误原因
+                # 异常任务应持久化 failed 状态与明确错误原因，且 latest_done_job 仍保留最近一次成功筛选结果
                 with patch.object(core_ledger, "scan_115_roots_live", side_effect=RuntimeError("115 授权已过期")):
                     fail_job = instance.run_core_screen({})
                     done_fail = _wait_done(fail_job["job_id"])
                     self.assertEqual(done_fail["status"], "failed")
                     self.assertIn("115 授权已过期", done_fail["error"])
 
+                latest_after_fail = instance.read_latest_core_job("package_screen")
+                self.assertEqual(latest_after_fail["job"]["status"], "failed")
+                self.assertIsNotNone(latest_after_fail["latest_done_job"])
+                self.assertEqual(latest_after_fail["latest_done_job"]["job_id"], scr_job["job_id"])
+                self.assertEqual(latest_after_fail["latest_done_job"]["result"]["summary"]["add"], 1)
+
                 with self.assertRaises(plugin.HTTPException) as ctx404:
                     instance.read_core_job("nonexistent-job-id")
                 self.assertEqual(ctx404.exception.status_code, 404)
             finally:
                 instance.stop_service()
+
+    def test_v066_intrapackage_dedup_antidowngrade_and_chinese_sub_compat(self):
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(VPS_EQUIVALENT_CORE_CONFIG)
+
+                def _rec(path: str) -> dict | None:
+                    name = Path(path).name
+                    if "阿凡达" in name:
+                        return {"media_type": "movie", "tmdb_id": "19995", "title": "阿凡达", "year": 2009, "category": "电影/外语电影", "original_language": "en"}
+                    if "李茶的姑妈" in name:
+                        return {"media_type": "movie", "tmdb_id": "547565", "title": "李茶的姑妈", "year": 2018, "category": "电影/华语电影", "original_language": "zh"}
+                    if "Foreign" in name:
+                        return {"media_type": "movie", "tmdb_id": "88888", "title": "Foreign", "year": 2024, "category": "电影/外语电影", "original_language": "en"}
+                    if "Multi" in name:
+                        return {"media_type": "movie", "tmdb_id": "77777", "title": "Multi", "year": 2024, "category": "电影/外语电影", "original_language": "en"}
+                    if "ShowS01E02" in name:
+                        return {"media_type": "tv", "tmdb_id": "66666", "title": "Show", "year": 2024, "season": 1, "episode": 2, "category": "电视剧/欧美剧", "original_language": "en"}
+                    if "ShowS01E03" in name:
+                        return {"media_type": "tv", "tmdb_id": "66666", "title": "Show", "year": 2024, "season": 1, "episode": 3, "category": "电视剧/欧美剧", "original_language": "en"}
+                    if "LowLib" in name:
+                        return {"media_type": "movie", "tmdb_id": "55555", "title": "LowLib", "year": 2022, "category": "电影/外语电影", "original_language": "en"}
+                    return None
+
+                def _prio(name: str, rule_group: str, size: int = 0, mediainfo=None, description: str = ""):
+                    text = f"{name} {description}".upper()
+                    has_zh = any(k in text for k in ("CHS", "CHT", "中字"))
+                    if "2160P" in text or "4K" in text:
+                        if "REMUX" in text and has_zh:
+                            return {"rule_group": rule_group, "pri_order": 100, "rank": 1, "label": "P1", "desc": "P1"}
+                        if ("HEVC" in text or "H265" in text or "WEB-DL" in text) and has_zh:
+                            return {"rule_group": rule_group, "pri_order": 98, "rank": 3, "label": "P3", "desc": "P3"}
+                    if "1080P" in text and has_zh:
+                        if "REMUX" in text:
+                            return {"rule_group": rule_group, "pri_order": 99, "rank": 2, "label": "P2", "desc": "P2"}
+                        return {"rule_group": rule_group, "pri_order": 94, "rank": 7, "label": "P7", "desc": "P7"}
+                    return None
+
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=_rec,
+                    priority_fn=_prio,
+                )
+
+                # 现库：1) 重命名后的 2160p 阿凡达（缺少编码/字幕标签导致 pri_order=0）；2) 1080p REMUX LowLib（P2）
+                core_ledger.sync_library_ledger(
+                    store,
+                    [
+                        {
+                            "id": "lib-avatar", "provider_id": "lib-avatar", "kind": "file",
+                            "path": "/测试媒体库/电影/阿凡达 (2009)/阿凡达 (2009) - 2160p.mkv",
+                            "size": 30000, "sha1": "a" * 40, "pickcode": "pklibavatar",
+                        },
+                        {
+                            "id": "lib-low", "provider_id": "lib-low", "kind": "file",
+                            "path": "/测试媒体库/电影/LowLib (2022)/LowLib.2022.1080p.REMUX.CHS.mkv",
+                            "size": 25000, "sha1": "b" * 40, "pickcode": "pkliblow",
+                        },
+                    ],
+                    cfg,
+                    adapter,
+                    now=100,
+                )
+
+                package_files = [
+                    # Bug 3 防降级：1080p REMUX (P2) 绝对禁止洗版现库 2160p (pri_order=0)
+                    {"id": "p-av-1080", "provider_id": "p-av-1080", "kind": "file", "path": "/测试待处理/阿凡达.2009.1080p.REMUX.CHS.mkv", "size": 20000},
+                    # Bug 3 允许：同 2160p 下更高优先级 P1 允许洗版现库 2160p (pri_order=0)
+                    {"id": "p-av-2160", "provider_id": "p-av-2160", "kind": "file", "path": "/测试待处理/阿凡达.2009.2160p.REMUX.CHS.mkv", "size": 40000},
+                    # Bug 3 允许：更高分辨率 4K WEB-DL (P3) 允许洗版现库 1080p REMUX (P2)
+                    {"id": "p-low-4k", "provider_id": "p-low-4k", "kind": "file", "path": "/测试待处理/LowLib.2022.2160p.WEB-DL.CHS.mkv", "size": 15000},
+                    # Bug 2 大包内同电影多版本去重：2160p(12GB) > 2160p(8GB) > 1080p REMUX(20GB)
+                    {"id": "p-m-1080", "provider_id": "p-m-1080", "kind": "file", "path": "/测试待处理/Multi.2024.1080p.REMUX.CHS.mkv", "size": 20000},
+                    {"id": "p-m-4k-small", "provider_id": "p-m-4k-small", "kind": "file", "path": "/测试待处理/Multi.2024.2160p.WEB-DL.CHS.small.mkv", "size": 8000},
+                    {"id": "p-m-4k-big", "provider_id": "p-m-4k-big", "kind": "file", "path": "/测试待处理/Multi.2024.2160p.WEB-DL.CHS.big.mkv", "size": 12000},
+                    # Bug 2 大包内同集去重 vs 不同集保留
+                    {"id": "p-tv-e2-a", "provider_id": "p-tv-e2-a", "kind": "file", "path": "/测试待处理/ShowS01E02.1080p.WEB-DL.CHS.mkv", "size": 2000},
+                    {"id": "p-tv-e2-b", "provider_id": "p-tv-e2-b", "kind": "file", "path": "/测试待处理/ShowS01E02.2160p.WEB-DL.CHS.mkv", "size": 5000},
+                    {"id": "p-tv-e3", "provider_id": "p-tv-e3", "kind": "file", "path": "/测试待处理/ShowS01E03.1080p.WEB-DL.CHS.mkv", "size": 2000},
+                    # Bug 4 华语片字幕兼容：未写中字但 TMDB 原语言 zh -> 自动匹配 4K+HEVC+CNSUB -> ADD
+                    {"id": "p-zh", "provider_id": "p-zh", "kind": "file", "path": "/测试待处理/李茶的姑妈 2018 4K.HEVC.mp4", "size": 9000},
+                    # Bug 4 对照：外语片未写中字 -> 不自动补中字 -> KEEP_IN_PACKAGE 且有清晰中文原因
+                    {"id": "p-en", "provider_id": "p-en", "kind": "file", "path": "/测试待处理/Foreign.2024.4K.HEVC.mp4", "size": 9000},
+                ]
+
+                screened = core_ledger.screen_package_files(store, package_files, cfg, adapter)
+                by_id = {row["object_id"]: row for row in screened["items"]}
+
+                # Bug 3 断言
+                self.assertEqual(by_id["p-av-1080"]["decision"], "KEEP_IN_PACKAGE")
+                self.assertIn("禁止低分辨率洗版高分辨率", by_id["p-av-1080"]["reason"])
+                self.assertEqual(by_id["p-av-2160"]["decision"], "UPGRADE")
+                self.assertEqual(by_id["p-low-4k"]["decision"], "UPGRADE")
+
+                # Bug 2 断言：Multi 只保留唯一 2160p 大体积版本，其余均 KEEP 并注明替代者
+                self.assertEqual(by_id["p-m-4k-big"]["decision"], "ADD")
+                for loser in ("p-m-1080", "p-m-4k-small"):
+                    self.assertEqual(by_id[loser]["decision"], "KEEP_IN_PACKAGE")
+                    self.assertIn("Multi.2024.2160p.WEB-DL.CHS.big.mkv", by_id[loser]["reason"])
+                self.assertEqual(by_id["p-tv-e2-b"]["decision"], "ADD")
+                self.assertEqual(by_id["p-tv-e2-a"]["decision"], "KEEP_IN_PACKAGE")
+                self.assertIn("ShowS01E02.2160p.WEB-DL.CHS.mkv", by_id["p-tv-e2-a"]["reason"])
+                self.assertEqual(by_id["p-tv-e3"]["decision"], "ADD")
+
+                # Bug 4 断言
+                self.assertEqual(by_id["p-zh"]["decision"], "ADD")
+                self.assertEqual(by_id["p-en"]["decision"], "KEEP_IN_PACKAGE")
+                self.assertIn("未命中优先级规则组", by_id["p-en"]["reason"])
+            finally:
+                store.stop()

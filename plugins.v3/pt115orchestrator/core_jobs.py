@@ -143,7 +143,7 @@ def finish_job(
     stamp = int(time() * 1000) if now is None else int(now)
     merged = default_progress()
     merged.update(progress or {})
-    result_json = json.dumps(result, ensure_ascii=False) if result is not None else ""
+    result_json = json.dumps(result, ensure_ascii=False, default=str) if result is not None else ""
     with store.write() as db:
         for ddl in _JOBS_DDL:
             db.execute(ddl)
@@ -185,6 +185,37 @@ def get_latest_job(store, kind: str = "") -> dict[str, Any] | None:
         else:
             row = db.execute(
                 "SELECT * FROM core_jobs ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            ).fetchone()
+    return _row_to_job(row) if row is not None else None
+
+
+def get_latest_done_job(store, kind: str = "") -> dict[str, Any] | None:
+    if kind and kind not in VALID_JOB_KINDS:
+        raise ValueError(f"不支持的任务类型: {kind}")
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_jobs'"
+        ).fetchone()
+        if not exists:
+            return None
+        if kind:
+            row = db.execute(
+                """
+                SELECT * FROM core_jobs
+                WHERE kind=? AND status='done' AND result_json<>''
+                ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, rowid DESC
+                LIMIT 1
+                """,
+                (kind,),
+            ).fetchone()
+        else:
+            row = db.execute(
+                """
+                SELECT * FROM core_jobs
+                WHERE status='done' AND result_json<>''
+                ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, rowid DESC
+                LIMIT 1
+                """,
             ).fetchone()
     return _row_to_job(row) if row is not None else None
 
