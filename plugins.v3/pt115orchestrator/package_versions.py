@@ -103,15 +103,26 @@ def advise(row: dict, package: list, library: list, prefs: dict, gap: bool) -> d
         coverage = ("，库覆盖未知" if coverage_unknown or suspects else
                     f"，库已覆盖 {describe(covered)}，缺集 {describe(numbers - covered)}")
 
-    def result(action: str, relation: str, reason: str) -> dict:
+    def result(action: str, relation: str, reason: str, *, manual_review: bool | None = None) -> dict:
         risk = "禁止覆盖或删除，附件及未测维度需人工核验"
+        if manual_review is None:
+            manual_review = (
+                action in ("review", "upgrade", "coexist")
+                or bool(row.get("target", {}).get("conflicts"))
+                or bool(dupes.get("issues"))
+                or invalid
+                or bool(suspects)
+                or gap
+            )
         return dict(action=action, relation=relation, grade=grade, reason=reason + coverage,
                     review_reason=reason + "，" + risk, risk=risk, evidence=data,
+                    manual_review=bool(manual_review),
                     peers=sorted(exact | suspects | matches.keys()))
 
     if exact:
         note = "，身份或范围冲突需复核" if invalid or suspects else ""
-        return result("skip", "完全重复", "SHA1 与大小一致，保留独立对象" + note)
+        return result("skip", "完全重复", "SHA1 与大小一致，保留独立对象" + note,
+                      manual_review=bool(invalid or suspects or dupes.get("issues")))
     if invalid or suspects or any(h["kind"] == "work_hint" for h in dupes["hits"]):
         return result("review", "疑似相同", "身份、年份或季集范围待核，不参与排序")
     if gap or not cross_result:
@@ -121,11 +132,13 @@ def advise(row: dict, package: list, library: list, prefs: dict, gap: bool) -> d
         return result("review", "证据冲突", "质量来源冲突，无法比较")
     if not matches:
         if row["target"]["included"] and cross_result["action"] in ("add", "episode"):
-            return result("add", "补集" if tv else "独立新增", "未命中相同版本，保留独立新增")
+            action = "episode" if tv and cross_result["action"] == "episode" else "add"
+            return result(action, "补集" if action == "episode" else "独立新增", "未命中相同版本，保留独立新增")
         return result("review", "独立候选", cross_result["reason"])
     relation = "同集异版" if tv else "同作品异版"
     differences = [k for k in DIMENSIONS[:-1]
-                   if any(row["traits"].get(k) != p["traits"].get(k) for p in matches.values())]
+                   if any(not cross._quality_value_equal(row["traits"].get(k), p["traits"].get(k))
+                          for p in matches.values())]
     if data["preferences"]["value"] != "未知":
         prefs = data["preferences"]["value"]
     if differences:

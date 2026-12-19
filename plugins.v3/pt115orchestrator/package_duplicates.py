@@ -30,10 +30,21 @@ def traits(report: dict) -> dict:
     return {field: sorted(options) for field, options in values.items() if options}
 
 
+def _value_equal(left, right) -> bool:
+    """比较特征值时忽略无序集合/列表的排列差异。"""
+    if isinstance(left, (list, tuple, set, frozenset)) or isinstance(right, (list, tuple, set, frozenset)):
+        def normalize(value):
+            if isinstance(value, (list, tuple, set, frozenset)):
+                return tuple(sorted(repr(item) for item in value))
+            return (repr(value),)
+        return normalize(left) == normalize(right)
+    return left == right
+
+
 def differences(left: dict, right: dict) -> dict:
     # 缺少标记不证明没有某种音轨或剪辑，仅提示单侧线索。
     return {field: [left.get(field), right.get(field)] for field in sorted(left.keys() | right.keys())
-            if left.get(field) != right.get(field)}
+            if not _value_equal(left.get(field), right.get(field))}
 
 
 def pending_key(row: dict) -> tuple | None:
