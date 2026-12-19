@@ -188,7 +188,7 @@ def resolve_client(host, storage):
     return client
 
 
-def client_preflight(host, storage):
+def client_preflight(host, storage, *, verify_identity: bool = False):
     evidence = {"exact_configured": None, "instance_present": None, "instance_type": "not_checked",
                 "binding_matches": None, "request_method_compatible": None,
                 "authorization": "not_checked", "authorization_basis": "client_dependency",
@@ -222,9 +222,8 @@ def client_preflight(host, storage):
         if not evidence["binding_matches"]:
             return evidence, "configuration_scope_mismatch"
         evidence.update(inspect_authorization(host, storage, client))
-        # Verify credential usability through MoviePilot's bounded, read-only
-        # identity endpoint. Discard the response and retain only its shape.
-        if evidence.get("authorization") == "idle":
+        # 仅在显式请求在线身份核验时才发起有界只读请求，避免页面诊断或离线合同触发外网访问。
+        if verify_identity and evidence.get("authorization") == "idle":
             try:
                 result = client._request_api(
                     "GET", USER, result_key="data", params=None, retry_limit=0,
