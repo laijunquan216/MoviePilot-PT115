@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from .cloud_verify import REDIRECT_PATH, parse_origin
 from .core_config import CoreLoopConfig
+from .core_jobs import get_latest_done_job, update_job_result
 from .core_ledger import (
     _LEDGER_DDL,
     _load_ledger_maps,
@@ -944,10 +945,20 @@ def rollback_execution_run(
             """,
             (len(reverted), stamp, run_id),
         )
+
+    # 回滚联动最新大包筛选缓存：自动解除本次被回滚条目的「已执行」锁定并恢复可勾选状态
+    unlocked_object_ids = [str(s.get("object_id") or "") for s in steps if s.get("object_id")]
+    latest_screen = get_latest_done_job(store, kind="package_screen")
+    if latest_screen and isinstance(latest_screen.get("result"), dict):
+        synced = enrich_screening_with_executions(store, latest_screen["result"])
+        if synced is not None:
+            update_job_result(store, latest_screen["job_id"], synced)
+
     return {
         "run_id": run_id,
         "status": "rolled_back",
         "reverted_work_keys": reverted,
+        "unlocked_object_ids": unlocked_object_ids,
         "cleaned_local_paths": cleaned_local,
         "real_115_writes": real_writes,
     }
@@ -1016,6 +1027,8 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
         current_lib = ledger_by_work.get(wk) if wk else None
         if current_lib is not None:
             item["existing"] = current_lib
+        elif item.get("decision") == "ADD":
+            item["existing"] = None
         if item.get("decision") == "KEEP_IN_PACKAGE":
             code = normalize_keep_reason_code(item)
             if current_lib is not None and code == "missing_unmatched":

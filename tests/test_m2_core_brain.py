@@ -1479,3 +1479,112 @@ class M2CoreBrainTests(unittest.TestCase):
                 )
             finally:
                 store.stop()
+
+    def test_v086_probed_rename_preserves_pix_encode_and_rollback_unlocks_screen_cache(self):
+        # 1. 无画质标签的「羞羞的铁拳 (2017).MKV」探测 (2160p, x264) 后经 _default_recommend_target 准确输出「羞羞的铁拳 (2017) - 2160p.H264.MKV」
+        target_xiuxiu = core_mp_adapter._default_recommend_target(
+            "/测试大包/羞羞的铁拳 (2017).MKV",
+            {"media_type": "movie", "tmdb_id": "471001", "title": "羞羞的铁拳", "year": 2017, "category": "华语电影"},
+            library_root="/影视资源",
+            probe_info={"resolution": 2160, "codec": "h264", "codec_tag": "x264"},
+        )
+        self.assertEqual(target_xiuxiu["resource_pix"], "2160p")
+        self.assertEqual(target_xiuxiu["video_encode"], "H264")
+        self.assertEqual(target_xiuxiu["filename"], "羞羞的铁拳 (2017) - 2160p.H264.MKV")
+        self.assertEqual(
+            target_xiuxiu["target_path"],
+            "/影视资源/电影/华语电影/羞羞的铁拳 (2017)/羞羞的铁拳 (2017) - 2160p.H264.MKV",
+        )
+
+        # 同理「龙虾刑警.mkv」探测 (1080p, x264) -> 1080p.H264
+        target_lobster = core_mp_adapter._default_recommend_target(
+            "/测试大包/龙虾刑警.mkv",
+            {"media_type": "movie", "tmdb_id": "520111", "title": "龙虾刑警", "year": 2018, "category": "华语电影"},
+            library_root="/影视资源",
+            probe_info={"resolution": 1080, "codec": "h264", "codec_tag": "x264"},
+        )
+        self.assertEqual(target_lobster["filename"], "龙虾刑警 (2018) - 1080p.H264.mkv")
+
+        # 2. 回滚联动筛选缓存：rollback_execution_run 成功后自动解除最新大包筛选缓存中的「已执行」锁定
+        with TemporaryDirectory() as directory:
+            strm_root = Path(directory) / "strm"
+            strm_root.mkdir()
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(
+                    dict(
+                        VPS_EQUIVALENT_CORE_CONFIG,
+                        u115_library_roots=["/影视资源"],
+                        local_strm_root=str(strm_root),
+                        real_115_write_enabled=True,
+                    )
+                )
+
+                class FakeLiveStorage(plugin.core_executor.SandboxCloudStorage):
+                    is_real_storage = True
+
+                src_path = "/测试大包/羞羞的铁拳 (2017).MKV"
+                dst_path = target_xiuxiu["target_path"]
+                live_storage = FakeLiveStorage({src_path: {"path": src_path, "pickcode": "pkxx2017"}})
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=fake_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                    scrape_fn=lambda p, rec: {"scraped": True, "engine": "mock"},
+                )
+
+                # 先写入一条最新已完成的 package_screen 缓存任务
+                screen_item = {
+                    "object_id": "xx-rb-1",
+                    "provider_id": "xx-rb-1",
+                    "pickcode": "pkxx2017",
+                    "work_key": "movie:471001",
+                    "media_type": "movie",
+                    "tmdb_id": "471001",
+                    "title": "羞羞的铁拳",
+                    "year": 2017,
+                    "name": "羞羞的铁拳 (2017).MKV",
+                    "source_path": src_path,
+                    "decision": "ADD",
+                    "target": target_xiuxiu,
+                    "existing": None,
+                    "executed": False,
+                }
+                created_job = plugin.core_jobs.create_job(store, "package_screen", now=10)
+                plugin.core_jobs.finish_job(
+                    store,
+                    created_job["job_id"],
+                    status="done",
+                    phase="done",
+                    progress={},
+                    result={
+                        "schema": "core-screening:v1",
+                        "summary": {"total": 1, "add": 1, "upgrade": 0, "keep_in_package": 0, "executed": 0},
+                        "items": [screen_item],
+                    },
+                    now=20,
+                )
+
+                # 真实执行后，刷新缓存应标记为 executed=True
+                exec_res = plugin.core_executor.execute_core_tasks(
+                    store, [screen_item], cfg, adapter, storage=live_storage, dry_run=False, now=100,
+                )
+                self.assertEqual(exec_res["status"], "completed")
+                done_job = plugin.core_jobs.get_latest_done_job(store, kind="package_screen")
+                synced_after_exec = plugin.core_executor.enrich_screening_with_executions(store, done_job["result"])
+                plugin.core_jobs.update_job_result(store, done_job["job_id"], synced_after_exec)
+                self.assertTrue(synced_after_exec["items"][0]["executed"])
+
+                # 执行回滚：无需重扫大包，最新筛选缓存自动解除 executed 锁定并恢复可勾选 ADD 状态
+                rb = plugin.core_executor.rollback_execution_run(
+                    store, exec_res["run_id"], storage=live_storage, config=cfg, now=200,
+                )
+                self.assertEqual(rb["unlocked_object_ids"], ["xx-rb-1"])
+                cached_after_rb = plugin.core_jobs.get_latest_done_job(store, kind="package_screen")
+                self.assertFalse(cached_after_rb["result"]["items"][0]["executed"])
+                self.assertEqual(cached_after_rb["result"]["summary"]["executed"], 0)
+                self.assertEqual(cached_after_rb["result"]["summary"]["add"], 1)
+            finally:
+                store.stop()

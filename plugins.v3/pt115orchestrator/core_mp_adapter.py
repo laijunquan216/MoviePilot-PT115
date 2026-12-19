@@ -538,14 +538,14 @@ def enrich_meta_media_fields(
 
 
 def _hydrate_mp_meta_and_mediainfo(cloud_path: str, recognition: dict) -> tuple[object | None, object | None]:
-    """当 recognition 来自 JSON 缓存（如探测后重算或手动强制迁移）缺少 meta/mediainfo 时，自动向 MP 补全以保证 classify_media 与 recommend_name 一致生效。"""
+    """当 recognition 来自 JSON 缓存（如探测后重算或手动强制迁移）缺少 meta/mediainfo 时，按 MP V3 实际签名自动补全。"""
     meta = recognition.get("meta")
     mediainfo = recognition.get("mediainfo")
     if meta is not None and mediainfo is not None:
         return meta, mediainfo
     try:
         from app.chain.media import MediaChain
-        from app.schemas.types import MediaType
+        from app.schemas.types import MediaSource, MediaType
         from app.sdk.media import MetaInfoPath
 
         if meta is None:
@@ -559,10 +559,24 @@ def _hydrate_mp_meta_and_mediainfo(cloud_path: str, recognition: dict) -> tuple[
             chain = MediaChain()
             tmdb_raw = str(recognition.get("tmdb_id") or "").strip()
             mtype = MediaType.TV if recognition.get("media_type") == "tv" else MediaType.MOVIE
-            if tmdb_raw.isdigit():
-                mediainfo = chain.recognize_media(meta=meta, tmdbid=int(tmdb_raw), mtype=mtype)
+            if tmdb_raw:
+                try:
+                    mediainfo = chain.recognize_media(
+                        meta=meta,
+                        mtype=mtype,
+                        media_source=MediaSource.TMDB,
+                        media_id=tmdb_raw,
+                    )
+                except TypeError:
+                    # 兼容极少数自定义或旧版替身签名
+                    mediainfo = None
+                except Exception:
+                    mediainfo = None
             if mediainfo is None:
-                mediainfo = chain.recognize_media(meta=meta)
+                try:
+                    mediainfo = chain.recognize_media(meta=meta)
+                except Exception:
+                    mediainfo = None
     except Exception:
         pass
     return meta, mediainfo
@@ -585,6 +599,7 @@ def _default_recommend_target(
     rel_name = ""
 
     meta, mediainfo = _hydrate_mp_meta_and_mediainfo(cloud_path, recognition)
+    # 在识别与补全之后、调用 recommend_name 之前回填真实分辨率与编码，确保绝不被内部重新解析覆盖
     pix, encode = enrich_meta_media_fields(meta, cloud_path, probe_info=probe_info, vdi=vdi)
 
     if meta is not None and mediainfo is not None:
@@ -595,6 +610,11 @@ def _default_recommend_target(
             classified = classify_media(mediainfo)
             if getattr(classified, "category", None):
                 category = str(classified.category).strip("/")
+            # 二次确保最终传入 recommend_name 的 meta 带有规范化的 resource_pix 与 video_encode
+            if pix:
+                setattr(meta, "resource_pix", pix)
+            if encode:
+                setattr(meta, "video_encode", encode)
             recommended = TransferChain().recommend_name(meta=meta, mediainfo=classified)
             if recommended:
                 rel_name = str(recommended).lstrip("/")
@@ -603,12 +623,14 @@ def _default_recommend_target(
 
     if not rel_name:
         base = f"{title} ({year})" if year else title
+        tech_tag = ".".join(part for part in (pix, encode) if part)
         if media_type == "tv" and recognition.get("season") is not None and recognition.get("episode") is not None:
             s = int(recognition["season"])
             e = int(recognition["episode"])
-            rel_name = f"{base}/Season {s}/{title} - S{s:02d}E{e:02d}{ext}"
+            ep_stem = f"{title} - S{s:02d}E{e:02d}"
+            rel_name = f"{base}/Season {s}/{ep_stem} - {tech_tag}{ext}" if tech_tag else f"{base}/Season {s}/{ep_stem}{ext}"
         else:
-            rel_name = f"{base}/{base}{ext}"
+            rel_name = f"{base}/{base} - {tech_tag}{ext}" if tech_tag else f"{base}/{base}{ext}"
 
     subpath = resolve_media_subpath(
         media_type,
