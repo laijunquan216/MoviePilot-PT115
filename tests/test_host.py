@@ -39,6 +39,7 @@ class HostContractTests(unittest.TestCase):
             ("/core/browse-local", "GET"), ("/core/import-p115-helper", "GET"),
             ("/core/library", "GET"), ("/core/library/scan", "POST"), ("/core/screen", "POST"),
             ("/core/screen/probe", "POST"),
+            ("/core/screen/probe-batch", "POST"), ("/core/screen/probe-batch/stop", "POST"),
             ("/core/jobs/latest", "GET"), ("/core/jobs/{job_id}", "GET"),
             ("/core/executions", "GET"), ("/core/execute", "POST"),
             ("/core/executions/{run_id}/rollback", "POST"),

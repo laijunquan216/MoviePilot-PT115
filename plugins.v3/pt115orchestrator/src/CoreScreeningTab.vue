@@ -2,7 +2,14 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
-import { DECISION_FILTERS, filterScreenedItems, formatBytes, formatUpgradeDelta, resolveKeepReasonCode } from './coreLoop.js'
+import {
+  DECISION_FILTERS,
+  filterScreenedItems,
+  formatBytes,
+  formatUpgradeDelta,
+  groupScreenedItems,
+  resolveKeepReasonCode,
+} from './coreLoop.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const emit = defineEmits(['executed'])
@@ -10,17 +17,22 @@ const emit = defineEmits(['executed'])
 const loading = ref(false)
 const executing = ref(false)
 const probingId = ref('')
+const batchProbing = ref(false)
 const realWriteEnabled = ref(false)
 const confirmLiveDialog = ref(false)
 const feedback = ref(null)
 const activeJob = ref(null)
 const execJob = ref(null)
+const batchProbeJob = ref(null)
 const decisionFilter = ref('')
+const grouped = ref(true)
+const expandedGroups = ref({})
 const result = ref(null)
 const selectedIds = ref([])
 
 let pollTimer = null
 let execPollTimer = null
+let batchProbePollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
 const jobProgress = computed(() => activeJob.value?.progress || {})
 const jobStatusLabel = computed(() => {
@@ -53,12 +65,47 @@ function decisionMeta(item) {
   const code = resolveKeepReasonCode(item)
   if (code === 'missing_unmatched') return { label: '缺失·未命中规则', color: 'warning', icon: 'mdi-alert-circle-outline' }
   if (code === 'duplicate_in_package') return { label: '包内重复·已有更优', color: 'default', icon: 'mdi-content-duplicate' }
-  if (code === 'unrecognized_or_excluded') return { label: '未识别 / 原盘排除', color: 'default', icon: 'mdi-disc-alert' }
+  if (code === 'unrecognized_or_excluded') return { label: '未识别 / 规则排除', color: 'default', icon: 'mdi-disc-alert' }
   return { label: '不优于现库', color: 'default', icon: 'mdi-package-variant' }
 }
 
 const visibleItems = computed(() => filterScreenedItems(result.value?.items || [], decisionFilter.value))
+const displayCards = computed(() => groupScreenedItems(visibleItems.value, { grouped: grouped.value }))
+const missingUnmatchedCount = computed(() => filterScreenedItems(result.value?.items || [], 'KEEP_MISSING_NO_RULE').length)
 const visibleSelectableIds = computed(() => visibleItems.value.filter(isSelectable).map(row => row.object_id))
+
+function toggleGroupExpand(groupKey) {
+  expandedGroups.value = {
+    ...expandedGroups.value,
+    [groupKey]: !expandedGroups.value[groupKey],
+  }
+}
+
+function groupSelectableIds(group) {
+  return (group?.episodes || []).filter(isSelectable).map(ep => ep.object_id)
+}
+
+function isGroupAllSelected(group) {
+  const ids = groupSelectableIds(group)
+  return ids.length > 0 && ids.every(id => selectedIds.value.includes(id))
+}
+
+function isGroupSomeSelected(group) {
+  const ids = groupSelectableIds(group)
+  return ids.some(id => selectedIds.value.includes(id)) && !isGroupAllSelected(group)
+}
+
+function toggleGroupSelection(group) {
+  const ids = groupSelectableIds(group)
+  if (!ids.length) return
+  const cur = new Set(selectedIds.value)
+  if (isGroupAllSelected(group)) {
+    for (const id of ids) cur.delete(id)
+  } else {
+    for (const id of ids) cur.add(id)
+  }
+  selectedIds.value = Array.from(cur)
+}
 const selectedTasks = computed(() => (result.value?.items || [])
   .filter(row => selectedIds.value.includes(row.object_id) && isSelectable(row))
   .map(row => (row.decision === 'KEEP_IN_PACKAGE'
@@ -128,6 +175,10 @@ function stopPolling() {
   if (execPollTimer !== null) {
     clearTimeout(execPollTimer)
     execPollTimer = null
+  }
+  if (batchProbePollTimer !== null) {
+    clearTimeout(batchProbePollTimer)
+    batchProbePollTimer = null
   }
 }
 
@@ -338,6 +389,78 @@ async function probeItem(item) {
   }
 }
 
+async function pollBatchProbeJob(jobId) {
+  if (batchProbePollTimer !== null) {
+    clearTimeout(batchProbePollTimer)
+    batchProbePollTimer = null
+  }
+  try {
+    const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
+    batchProbeJob.value = job
+    if (job.status === 'running') {
+      batchProbing.value = true
+      batchProbePollTimer = setTimeout(() => pollBatchProbeJob(jobId), 2000)
+      return
+    }
+    batchProbing.value = false
+    const res = job.result || {}
+    if (job.status === 'failed') {
+      feedback.value = { type: 'error', text: `批量安全探测失败：${job.error || '未知错误'}` }
+    } else if (res.circuit_broken) {
+      feedback.value = { type: 'warning', text: job.progress?.message || `检测到 115 限流/403，已自动熔断停止探测（${res.circuit_reason || ''}）` }
+    } else if (job.status === 'cancelled' || res.stopped) {
+      feedback.value = { type: 'info', text: job.progress?.message || '批量安全探测已停止。' }
+    } else {
+      feedback.value = { type: 'success', text: job.progress?.message || '批量安全探测已完成。' }
+    }
+    await restoreLatestJob()
+  } catch (error) {
+    batchProbing.value = false
+    feedback.value = { type: 'error', text: failure(error, '查询批量探测进度') }
+  }
+}
+
+async function restoreLatestBatchProbeJob() {
+  try {
+    const data = await request(props.api.get(`${base.value}/core/jobs/latest`, { params: { kind: 'batch_probe' } }))
+    const job = data?.job || null
+    if (!job) return
+    batchProbeJob.value = job
+    if (job.status === 'running') {
+      batchProbing.value = true
+      batchProbePollTimer = setTimeout(() => pollBatchProbeJob(job.job_id), 2000)
+    }
+  } catch (_) {}
+}
+
+async function startBatchProbe() {
+  if (batchProbing.value) return
+  batchProbing.value = true
+  feedback.value = null
+  try {
+    const job = await request(props.api.post(`${base.value}/core/screen/probe-batch`, {}))
+    batchProbeJob.value = job
+    if (job.status === 'running' && job.job_id) {
+      batchProbePollTimer = setTimeout(() => pollBatchProbeJob(job.job_id), 2000)
+    } else {
+      batchProbing.value = false
+      await restoreLatestJob()
+    }
+  } catch (error) {
+    batchProbing.value = false
+    feedback.value = { type: 'error', text: failure(error, '启动批量安全探测') }
+  }
+}
+
+async function stopBatchProbe() {
+  try {
+    await request(props.api.post(`${base.value}/core/screen/probe-batch/stop`, {}))
+    feedback.value = { type: 'info', text: '已发送停止探测信号，当前文件完成后将立即停止并保留已探测结果。' }
+  } catch (error) {
+    feedback.value = { type: 'error', text: failure(error, '停止批量探测') }
+  }
+}
+
 function openLiveConfirm() {
   if (!realWriteEnabled.value || !selectedTasks.value.length) return
   confirmLiveDialog.value = true
@@ -351,6 +474,7 @@ function confirmLiveExecute() {
 onMounted(async () => {
   await loadCoreConfigFlag()
   await restoreLatestJob()
+  await restoreLatestBatchProbeJob()
 })
 onUnmounted(stopPolling)
 </script>
@@ -419,6 +543,23 @@ onUnmounted(stopPolling)
       <p class="text-body-2 mb-0 pt115-wrap">{{ execJob.progress?.message || '后台正在执行选中任务（每 2 秒刷新进度）…' }}</p>
     </v-card>
 
+    <v-card v-if="batchProbing && batchProbeJob" variant="tonal" color="info" rounded="lg" class="pa-3 mb-3">
+      <v-progress-linear indeterminate color="info" rounded class="mb-2" />
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-1">
+        <div class="d-flex flex-wrap align-center ga-2">
+          <v-chip size="small" color="info" variant="flat">批量安全探测运行中</v-chip>
+          <v-chip size="small" variant="outlined">进度 {{ batchProbeJob.progress?.processed_files || 0 }} / {{ batchProbeJob.progress?.total_files || 0 }}</v-chip>
+          <v-chip v-if="batchProbeJob.progress?.cache_hits" size="small" variant="outlined">缓存命中 {{ batchProbeJob.progress.cache_hits }}</v-chip>
+          <v-chip v-if="batchProbeJob.progress?.recognized" size="small" color="success" variant="tonal">升入入库 {{ batchProbeJob.progress.recognized }}</v-chip>
+          <v-chip v-if="batchProbeJob.progress?.moved_excluded" size="small" variant="tonal">移入排除 {{ batchProbeJob.progress.moved_excluded }}</v-chip>
+        </div>
+        <v-btn size="small" color="error" variant="tonal" prepend-icon="mdi-stop-circle-outline" @click="stopBatchProbe">
+          停止探测
+        </v-btn>
+      </div>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ batchProbeJob.progress?.message || '后台正在串行安全探测（3.5s/个限速，遇 115 限流/403 自动熔断）…' }}</p>
+    </v-card>
+
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
     <div v-if="result" class="pt115-kpi-grid mb-4">
@@ -446,7 +587,7 @@ onUnmounted(stopPolling)
     </div>
 
     <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-4">
-      <div class="d-flex flex-wrap ga-2">
+      <div class="d-flex flex-wrap align-center ga-2">
         <v-btn
           v-for="opt in DECISION_FILTERS"
           :key="opt.value || 'all'"
@@ -458,35 +599,168 @@ onUnmounted(stopPolling)
         >
           {{ opt.label }} ({{ filterCount(opt.value) }})
         </v-btn>
+        <v-btn
+          class="pt115-pill-btn"
+          rounded="pill"
+          color="secondary"
+          :variant="grouped ? 'flat' : 'outlined'"
+          @click="grouped = !grouped"
+        >
+          {{ grouped ? '剧集按作品折叠' : '平铺全部单集' }}
+        </v-btn>
       </div>
-      <div v-if="visibleSelectableIds.length" class="d-flex flex-wrap align-center ga-2">
-        <label class="d-inline-flex align-center ga-2 text-body-2 cursor-pointer">
-          <input
-            type="checkbox"
-            class="pt115-checkbox"
-            :checked="allVisibleSelected"
-            :indeterminate.prop="someVisibleSelected"
-            aria-label="全选或取消全选"
-            @change="toggleAllVisible"
-          />
-          <span>本视图全选</span>
-        </label>
-        <v-btn class="pt115-pill-btn" variant="outlined" @click="selectAllVisible">全选</v-btn>
-        <v-btn class="pt115-pill-btn" variant="outlined" @click="clearSelection">取消全选</v-btn>
-        <v-btn class="pt115-pill-btn" variant="outlined" @click="invertSelection">反选</v-btn>
+      <div class="d-flex flex-wrap align-center ga-2">
+        <v-btn
+          v-if="decisionFilter === 'KEEP_MISSING_NO_RULE' && missingUnmatchedCount > 0 && !batchProbing"
+          class="pt115-pill-btn"
+          color="info"
+          variant="flat"
+          prepend-icon="mdi-waveform"
+          :disabled="loading || executing"
+          @click="startBatchProbe"
+        >
+          一键安全探测（串行限速 3.5s/个）
+        </v-btn>
+        <v-btn
+          v-else-if="batchProbing"
+          class="pt115-pill-btn"
+          color="error"
+          variant="tonal"
+          prepend-icon="mdi-stop-circle-outline"
+          @click="stopBatchProbe"
+        >
+          停止探测
+        </v-btn>
+        <template v-if="visibleSelectableIds.length">
+          <label class="d-inline-flex align-center ga-2 text-body-2 cursor-pointer">
+            <input
+              type="checkbox"
+              class="pt115-checkbox"
+              :checked="allVisibleSelected"
+              :indeterminate.prop="someVisibleSelected"
+              aria-label="全选或取消全选"
+              @change="toggleAllVisible"
+            />
+            <span>本视图全选</span>
+          </label>
+          <v-btn class="pt115-pill-btn" variant="outlined" @click="selectAllVisible">全选</v-btn>
+          <v-btn class="pt115-pill-btn" variant="outlined" @click="clearSelection">取消全选</v-btn>
+          <v-btn class="pt115-pill-btn" variant="outlined" @click="invertSelection">反选</v-btn>
+        </template>
       </div>
     </div>
 
-    <div v-if="visibleItems.length" class="d-flex flex-column ga-2">
+    <div v-if="displayCards.length" class="d-flex flex-column ga-2">
       <v-card
-        v-for="item in visibleItems"
-        :key="item.object_id"
+        v-for="item in displayCards"
+        :key="item.is_series_group ? item.group_key : item.object_id"
         variant="outlined"
         rounded="lg"
         class="pa-3"
         :class="{ 'pt115-item-executed': item.executed }"
       >
-        <div class="d-flex align-start ga-3">
+        <!-- 剧集按作品折叠汇总卡片 -->
+        <template v-if="item.is_series_group">
+          <div class="d-flex align-start ga-3">
+            <div class="pt-1">
+              <input
+                v-if="groupSelectableIds(item).length || item.executed"
+                type="checkbox"
+                class="pt115-checkbox"
+                :checked="isGroupAllSelected(item)"
+                :indeterminate.prop="isGroupSomeSelected(item)"
+                :disabled="Boolean(item.executed)"
+                :title="item.executed ? '该剧集本组全部子集均已真实执行完成' : '勾选或取消勾选整部剧全部子集'"
+                @change="toggleGroupSelection(item)"
+              />
+              <v-icon v-else size="18" color="medium-emphasis" icon="mdi-minus-circle-outline" />
+            </div>
+            <div class="flex-grow-1" style="min-width: 0">
+              <div class="d-flex flex-wrap align-center ga-2 mb-1 cursor-pointer" @click="toggleGroupExpand(item.group_key)">
+                <v-btn
+                  size="small"
+                  variant="tonal"
+                  density="compact"
+                  :icon="expandedGroups[item.group_key] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+                  @click.stop="toggleGroupExpand(item.group_key)"
+                />
+                <span class="text-subtitle-1 font-weight-bold pt115-wrap">
+                  {{ item.title }}<span v-if="item.year" class="text-body-2 font-weight-regular text-medium-emphasis ml-1">({{ item.year }})</span>
+                </span>
+                <v-chip size="small" color="primary" variant="tonal">共 {{ item.episode_count }} 集</v-chip>
+                <v-chip
+                  size="small"
+                  :color="decisionMeta(item).color"
+                  :prepend-icon="decisionMeta(item).icon"
+                  :variant="item.executed ? 'flat' : 'tonal'"
+                >
+                  {{ decisionMeta(item).label }}
+                </v-chip>
+                <v-chip v-if="item.total_size" size="small" variant="outlined">{{ formatBytes(item.total_size) }}</v-chip>
+                <v-chip v-if="item.resolution_label && item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
+                  {{ item.resolution_label }}
+                </v-chip>
+                <v-chip v-if="item.priority_label && item.priority_label !== '未命中'" size="small" color="secondary" variant="tonal">
+                  {{ item.priority_label }}
+                </v-chip>
+              </div>
+              <div class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
+                {{ item.executed ? `共 ${item.episode_count} 集已真实迁移入库（已锁定防重复执行）` : item.reason }}
+              </div>
+              <div v-if="item.common_target_dir" class="pt115-path-text pt115-path-line pt115-wrap">
+                <strong>目录：</strong>{{ item.common_target_dir }}
+              </div>
+
+              <div v-if="expandedGroups[item.group_key]" class="mt-3 pt-2 border-t d-flex flex-column ga-2">
+                <div
+                  v-for="ep in item.episodes"
+                  :key="ep.object_id"
+                  class="d-flex align-start ga-2 pa-2 rounded-lg"
+                  style="background: rgba(var(--v-theme-on-surface), 0.035)"
+                >
+                  <div class="pt-1">
+                    <input
+                      v-if="isSelectable(ep) || ep.executed"
+                      v-model="selectedIds"
+                      type="checkbox"
+                      class="pt115-checkbox"
+                      :value="ep.object_id"
+                      :disabled="Boolean(ep.executed)"
+                    />
+                    <v-icon v-else size="16" color="medium-emphasis" icon="mdi-minus-circle-outline" />
+                  </div>
+                  <div class="flex-grow-1" style="min-width: 0">
+                    <div class="d-flex flex-wrap align-center ga-2 mb-1">
+                      <v-chip size="small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
+                      <span class="text-body-2 font-weight-medium pt115-wrap">{{ ep.name }}</span>
+                      <v-chip v-if="ep.size" size="small" variant="outlined">{{ formatBytes(ep.size) }}</v-chip>
+                      <v-chip v-if="formatUpgradeDelta(ep) !== '—'" size="small" color="secondary" variant="tonal">{{ formatUpgradeDelta(ep) }}</v-chip>
+                      <v-btn
+                        v-if="canManualProbe(ep)"
+                        size="small"
+                        variant="tonal"
+                        color="info"
+                        prepend-icon="mdi-waveform"
+                        class="ml-auto"
+                        :loading="probingId === ep.object_id"
+                        :disabled="Boolean((probingId && probingId !== ep.object_id) || batchProbing)"
+                        @click="probeItem(ep)"
+                      >
+                        探测媒体信息
+                      </v-btn>
+                    </div>
+                    <div v-if="ep.executed_target_path || ep.target?.target_path || ep.manual_target?.target_path" class="pt115-path-text text-medium-emphasis pt115-wrap">
+                      {{ ep.executed_target_path || ep.target?.target_path || ep.manual_target?.target_path }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <!-- 电影或单集卡片 -->
+        <div v-else class="d-flex align-start ga-3">
           <div class="pt-1">
             <input
               v-if="isSelectable(item) || item.executed"

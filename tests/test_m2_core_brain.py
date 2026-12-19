@@ -147,8 +147,8 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertEqual(screened["real_115_writes"], 0)
                 self.assertEqual(screened["summary"], {
                     "total": 6, "add": 1, "upgrade": 1, "keep_in_package": 4,
-                    "keep_missing_no_rule": 1, "keep_intra_dup": 0,
-                    "keep_unrecognized_or_iso": 1, "keep_not_better": 2,
+                    "keep_missing_no_rule": 0, "keep_intra_dup": 0,
+                    "keep_unrecognized_or_iso": 2, "keep_not_better": 2,
                 })
 
                 by_id = {row["object_id"]: row for row in screened["items"]}
@@ -1310,6 +1310,7 @@ class M2CoreBrainTests(unittest.TestCase):
                     adapter,
                     ffprobe_fn=fake_ffprobe_302,
                     min_interval=0.0,
+                    use_cache=False,
                 )
                 self.assertEqual(res_302["item"]["decision"], "ADD")
                 self.assertIn("192.168.88.9:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pkprobe1", probed_urls[0])
@@ -1329,6 +1330,7 @@ class M2CoreBrainTests(unittest.TestCase):
                         adapter,
                         ffprobe_fn=lambda url, hdrs: fake_hdr_payload if "cdn115.example" in url else (_ for _ in ()).throw(RuntimeError("302_down")),
                         min_interval=0.0,
+                        use_cache=False,
                     )
                     self.assertEqual(res_fb["item"]["decision"], "ADD")
                     self.assertEqual(res_fb["probe"]["source"], "U115Pan 直链")
@@ -1624,3 +1626,116 @@ class M2CoreBrainTests(unittest.TestCase):
         self.assertEqual(verified.fileid, "987654")
         self.assertEqual(calls["strict"], 3)
         self.assertEqual(calls["sleeps"], [1.5, 1.5])
+
+    def test_v088_dv_blu_explicit_exclusion_and_safe_batch_probe_cache_and_circuit_breaker(self):
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(
+                    dict(VPS_EQUIVALENT_CORE_CONFIG, u115_library_roots=["/影视资源"])
+                )
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=fake_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                )
+
+                # 1. 杜比视界与蓝光原盘在 !DOLBY / !BLU 规则组下直接归入 unrecognized_or_excluded（不混入 missing_unmatched）
+                pkg_files = [
+                    {"id": "dv-1", "provider_id": "dv-1", "kind": "file", "path": "/测试待处理/Alpha.2024.2160p.WEB-DL.DV.CHS.mkv", "size": 12_000, "sha1": "d" * 40, "pickcode": "pkdv1"},
+                    {"id": "bd-1", "provider_id": "bd-1", "kind": "file", "path": "/测试待处理/Alpha.2024.BDMV.CHS.m2ts", "size": 40_000, "sha1": "b" * 40, "pickcode": "pkbd1"},
+                    {"id": "unm-1", "provider_id": "unm-1", "kind": "file", "path": "/测试待处理/Beta.2023.WEB-DL.mkv", "size": 8_000, "sha1": "e" * 40, "pickcode": "pkunm1"},
+                    {"id": "unm-2", "provider_id": "unm-2", "kind": "file", "path": "/测试待处理/Gamma.2024.WEB-DL.mkv", "size": 9_000, "sha1": "f" * 40, "pickcode": "pkunm2"},
+                ]
+                screened = core_ledger.screen_package_files(store, pkg_files, cfg, adapter)
+                by_id = {r["object_id"]: r for r in screened["items"]}
+                self.assertEqual(by_id["dv-1"]["keep_reason_code"], "unrecognized_or_excluded")
+                self.assertIn("!DOLBY", by_id["dv-1"]["reason"])
+                self.assertEqual(by_id["bd-1"]["keep_reason_code"], "unrecognized_or_excluded")
+                self.assertIn("!BLU", by_id["bd-1"]["reason"])
+                self.assertEqual(by_id["unm-1"]["keep_reason_code"], "missing_unmatched")
+                self.assertEqual(by_id["unm-2"]["keep_reason_code"], "missing_unmatched")
+
+                # 写入最新 package_screen 缓存供批量安全探测使用
+                job = plugin.core_jobs.create_job(store, "package_screen", now=10)
+                plugin.core_jobs.finish_job(
+                    store, job["job_id"], status="done", phase="done", progress={}, result=screened, now=20,
+                )
+
+                # 2. 批量安全探测：unm-1 探出 2160p+HEVC+CHS -> 升为 ADD；unm-2 探出 DV -> 自动移入 unrecognized_or_excluded
+                probe_calls = {"count": 0}
+
+                def fake_probe_runner(url, hdrs):
+                    probe_calls["count"] += 1
+                    if "pkunm1" in url:
+                        return {
+                            "streams": [
+                                {"codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160, "color_transfer": "smpte2084"},
+                                {"codec_type": "subtitle", "tags": {"language": "chi"}},
+                            ]
+                        }
+                    return {
+                        "streams": [
+                            {"codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160, "side_data_list": [{"side_data_type": "DOVI configuration record"}]},
+                        ]
+                    }
+
+                batch_res = plugin.core_probe.run_safe_batch_probe(
+                    store,
+                    cfg,
+                    adapter,
+                    interval_seconds=0.0,
+                    stream_url_fn=lambda sid, path, pc: (f"http://127.0.0.1/{pc}.mkv", {}),
+                    ffprobe_fn=fake_probe_runner,
+                )
+                self.assertEqual(batch_res["total_candidates"], 2)
+                self.assertEqual(batch_res["probed"], 2)
+                self.assertEqual(batch_res["promoted_add"], 1)
+                self.assertEqual(batch_res["moved_excluded"], 1)
+                self.assertFalse(batch_res["circuit_broken"])
+                self.assertEqual(probe_calls["count"], 2)
+
+                # 永久缓存命中验证：再次探测 unm-1 时 0 次 ffprobe 调用
+                cached_res = plugin.core_probe.probe_single_package_item(
+                    store,
+                    by_id["unm-1"],
+                    cfg,
+                    adapter,
+                    stream_url_fn=lambda sid, path, pc: (_ for _ in ()).throw(AssertionError("不应触发网络请求")),
+                    ffprobe_fn=lambda u, h: (_ for _ in ()).throw(AssertionError("不应触发 ffprobe")),
+                    min_interval=0.0,
+                )
+                self.assertTrue(cached_res["probe"]["cached"])
+                self.assertEqual(cached_res["item"]["decision"], "ADD")
+
+                # 3. 遇 115 限流 / 403 立即自动熔断停止，不再继续请求剩余条目
+                job2 = plugin.core_jobs.create_job(store, "package_screen", now=30)
+                fresh_items = [
+                    {**by_id["unm-1"], "object_id": "cb-1", "sha1": "1" * 40, "pickcode": "pkcb1"},
+                    {**by_id["unm-2"], "object_id": "cb-2", "sha1": "2" * 40, "pickcode": "pkcb2"},
+                ]
+                plugin.core_jobs.finish_job(
+                    store, job2["job_id"], status="done", phase="done", progress={},
+                    result={"schema": "core-screening:v1", "summary": {"total": 2, "keep_in_package": 2}, "items": fresh_items},
+                    now=40,
+                )
+                cb_calls = {"n": 0}
+
+                def rate_limit_probe(url, hdrs):
+                    cb_calls["n"] += 1
+                    raise RuntimeError("HTTP 403 Forbidden: 115 限流")
+
+                cb_res = plugin.core_probe.run_safe_batch_probe(
+                    store,
+                    cfg,
+                    adapter,
+                    interval_seconds=0.0,
+                    stream_url_fn=lambda sid, path, pc: (f"http://127.0.0.1/{pc}.mkv", {}),
+                    ffprobe_fn=rate_limit_probe,
+                )
+                self.assertTrue(cb_res["circuit_broken"])
+                self.assertEqual(cb_calls["n"], 1)
+            finally:
+                store.stop()

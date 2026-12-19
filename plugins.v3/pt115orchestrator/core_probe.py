@@ -1,4 +1,4 @@
-"""第三层按需手动媒体探测（严格防风控：仅单文件人工触发、内置限速、优先 P115StrmHelper 302 链接 + U115Pan 直链回退 + ffprobe）。"""
+"""第三层按需手动媒体探测与批量安全探测（SQLite 永久缓存 + 串行限速 3.5s/个 + 115 限流/403 自动熔断）。"""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import threading
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from typing import Callable
 
 from .core_config import CoreLoopConfig
@@ -17,12 +17,15 @@ from .core_ledger import (
     _load_ledger_maps,
     _pick_library_root,
     _resolve_u115_storage_id,
+    detect_rule_group_exclusions,
     extract_resolution,
+    normalize_keep_reason_code,
     resolution_label,
 )
 from .core_mp_adapter import MPNativeAdapter
 
 PROBE_MIN_INTERVAL_SECONDS = 2.0
+BATCH_PROBE_INTERVAL_SECONDS = 3.5
 PROBE_TIMEOUT_SECONDS = 25
 DEFAULT_PROBE_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -33,6 +36,81 @@ _PROBE_LOCK = threading.Lock()
 _LAST_PROBE_TS = 0.0
 
 _CHINESE_SUB_MARKERS = ("chi", "zho", "zh", "chs", "cht", "cmn", "中文", "简体", "繁体", "中字", "国语")
+_RATE_LIMIT_MARKERS = ("403", "429", "forbidden", "限流", "风控", "too many requests", "频繁", "access denied")
+
+_PROBE_CACHE_DDL = """
+CREATE TABLE IF NOT EXISTS core_probe_cache (
+    cache_key TEXT PRIMARY KEY,
+    sha1 TEXT NOT NULL DEFAULT '',
+    pickcode TEXT NOT NULL DEFAULT '',
+    probe_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+)
+"""
+
+
+def _build_probe_cache_keys(*, sha1: str = "", pickcode: str = "", source_path: str = "") -> list[str]:
+    keys: list[str] = []
+    clean_sha1 = str(sha1 or "").strip().lower()
+    clean_pc = str(pickcode or "").strip()
+    clean_path = str(source_path or "").strip()
+    if clean_sha1:
+        keys.append(f"sha1:{clean_sha1}")
+    if clean_pc:
+        keys.append(f"pc:{clean_pc}")
+    if not keys and clean_path:
+        keys.append(f"path:{clean_path}")
+    return keys
+
+
+def get_cached_probe(store, *, sha1: str = "", pickcode: str = "", source_path: str = "") -> dict | None:
+    keys = _build_probe_cache_keys(sha1=sha1, pickcode=pickcode, source_path=source_path)
+    if not keys:
+        return None
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_probe_cache'"
+        ).fetchone()
+        if not exists:
+            return None
+        for key in keys:
+            row = db.execute("SELECT probe_json FROM core_probe_cache WHERE cache_key=?", (key,)).fetchone()
+            if row and row["probe_json"]:
+                try:
+                    data = json.loads(row["probe_json"])
+                    if isinstance(data, dict):
+                        return data
+                except Exception:
+                    continue
+    return None
+
+
+def save_cached_probe(store, *, sha1: str = "", pickcode: str = "", source_path: str = "", probe: dict) -> None:
+    keys = _build_probe_cache_keys(sha1=sha1, pickcode=pickcode, source_path=source_path)
+    if not keys or not isinstance(probe, dict):
+        return
+    stamp = int(time() * 1000)
+    payload = json.dumps(probe, ensure_ascii=False)
+    clean_sha1 = str(sha1 or "").strip().lower()
+    clean_pc = str(pickcode or "").strip()
+    with store.write() as db:
+        db.execute(_PROBE_CACHE_DDL)
+        for key in keys:
+            db.execute(
+                """
+                INSERT INTO core_probe_cache(cache_key, sha1, pickcode, probe_json, updated_at)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    sha1=excluded.sha1, pickcode=excluded.pickcode,
+                    probe_json=excluded.probe_json, updated_at=excluded.updated_at
+                """,
+                (key, clean_sha1, clean_pc, payload, stamp),
+            )
+
+
+def is_rate_limit_or_forbidden_error(err_text: str) -> bool:
+    low = str(err_text or "").lower()
+    return any(marker in low for marker in _RATE_LIMIT_MARKERS)
 
 
 def check_ffprobe_available() -> str:
@@ -45,14 +123,25 @@ def check_ffprobe_available() -> str:
     return exe
 
 
-def _enforce_probe_throttle(*, min_interval: float = PROBE_MIN_INTERVAL_SECONDS, sleep_fn=sleep) -> None:
+def _enforce_probe_throttle(
+    *,
+    min_interval: float = PROBE_MIN_INTERVAL_SECONDS,
+    sleep_fn=sleep,
+    cancel_event=None,
+) -> bool:
+    """串行限速等待；返回 False 表示等待期间收到停止信号。"""
     global _LAST_PROBE_TS
     with _PROBE_LOCK:
         now = monotonic()
         wait = float(min_interval) - (now - _LAST_PROBE_TS)
         if _LAST_PROBE_TS > 0 and wait > 0:
-            sleep_fn(wait)
+            if cancel_event is not None:
+                if cancel_event.wait(wait):
+                    return False
+            else:
+                sleep_fn(wait)
         _LAST_PROBE_TS = monotonic()
+    return True
 
 
 def build_p115_probe_302_candidates(
@@ -166,7 +255,7 @@ def run_ffprobe_on_url(url: str, headers: dict[str, str] | None = None, *, timeo
     exe = check_ffprobe_available()
     cmd = [
         exe,
-        "-v", "quiet",
+        "-v", "error",
         "-analyzeduration", "5000000",
         "-probesize", "5000000",
         "-print_format", "json",
@@ -313,81 +402,30 @@ def parse_ffprobe_json(payload: dict) -> dict:
     }
 
 
-def probe_single_package_item(
+def _apply_probe_to_item(
     store,
     item: dict,
+    probe: dict,
     config: CoreLoopConfig,
     adapter: MPNativeAdapter,
     *,
-    stream_url_fn: Callable[[str, str, str], tuple[str, dict[str, str]]] | None = None,
-    ffprobe_fn: Callable[[str, dict[str, str]], dict] | None = None,
-    min_interval: float = PROBE_MIN_INTERVAL_SECONDS,
-    sleep_fn=sleep,
+    ledger_by_work: dict[str, dict] | None = None,
+    rule_exclusions: set[str] | None = None,
 ) -> dict:
-    """对单个未命中大包条目执行限速媒体探测（优先 P115StrmHelper 302 链接，失败回退 U115Pan 直链），并自动重算优先级与三态决策。"""
-    if not isinstance(item, dict):
-        raise ValueError("探测请求参数无效")
+    """将 ffprobe 探测结果应用到单个大包条目，重算优先级、规则排除与完整 MP 命名目标路径。"""
     source_path = str(item.get("source_path") or "").strip()
     name = str(item.get("name") or PurePosixPath(source_path).name).strip()
-    object_id = str(item.get("object_id") or "").strip()
-    pickcode = str(item.get("pickcode") or "").strip()
     work_key = str(item.get("work_key") or "").strip()
-    if not source_path or not object_id:
-        raise ValueError("探测请求缺少 object_id 或 source_path")
-    if not work_key:
-        raise ValueError("该条目尚未识别出影视身份，无法按优先级规则组重算")
+    if ledger_by_work is None:
+        ledger_by_work, _ = _load_ledger_maps(store)
+    if rule_exclusions is None:
+        rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
 
-    if ffprobe_fn is None:
-        check_ffprobe_available()
-    _enforce_probe_throttle(min_interval=min_interval, sleep_fn=sleep_fn)
-
-    probe_runner = ffprobe_fn or run_ffprobe_on_url
-    raw_probe: dict | None = None
-    probe_source = ""
-    errors: list[str] = []
-
-    if stream_url_fn is not None:
-        # 显式注入直链解析器（测试或定制链路）
-        stream_url, headers = stream_url_fn(config.u115_storage, source_path, pickcode)
-        raw_probe = probe_runner(stream_url, headers)
-        probe_source = "custom_stream_url"
-    else:
-        effective_pc = _ensure_pickcode(config.u115_storage, source_path, pickcode)
-        # 1. 优先使用 P115StrmHelper 302 链接（与 .strm 相同，含容器本机回环兜底），ffprobe 原生跟随 302 读取文件头
-        for url_302, hdrs_302, label_302 in build_p115_probe_302_candidates(config, effective_pc, name):
-            try:
-                candidate_res = probe_runner(url_302, hdrs_302)
-                if isinstance(candidate_res, dict) and candidate_res.get("streams"):
-                    raw_probe = candidate_res
-                    probe_source = label_302
-                    break
-            except Exception as exc:
-                errors.append(f"{label_302}: {exc}")
-
-        # 2. 备选回退：MP 3.3.2 原生 U115Pan.get_stream_url 直链
-        if raw_probe is None:
-            try:
-                stream_url, headers = resolve_115_stream_url(config.u115_storage, source_path, effective_pc)
-                candidate_res = probe_runner(stream_url, headers)
-                if isinstance(candidate_res, dict) and candidate_res.get("streams"):
-                    raw_probe = candidate_res
-                    probe_source = "U115Pan 直链"
-            except Exception as exc:
-                errors.append(f"U115Pan 直链: {exc}")
-
-    if raw_probe is None:
-        detail = "；".join(errors[:2]) if errors else "未读取到有效视频流"
-        raise RuntimeError(f"媒体探测失败（已尝试 P115StrmHelper 302 与 U115Pan 直链）：{detail}")
-
-    probe = parse_ffprobe_json(raw_probe)
-    probe["source"] = probe_source
-
-    ledger_by_work, _ = _load_ledger_maps(store)
     existing = ledger_by_work.get(work_key) or item.get("existing")
     size = int(item.get("size") or 0)
     parent_name = PurePosixPath(source_path).parent.name
-    probed_res = int(probe["resolution"] or 0) or extract_resolution(source_path)
-    probed_name = f"{name} {probe['synthesized_tags']}".strip() if probe["synthesized_tags"] else name
+    probed_res = int(probe.get("resolution") or 0) or extract_resolution(source_path)
+    probed_name = f"{name} {probe.get('synthesized_tags', '')}".strip()
 
     rec_stub = {
         "media_type": item.get("media_type") or ("tv" if work_key.startswith("tv:") else "movie"),
@@ -411,7 +449,6 @@ def probe_single_package_item(
 
     lib_root = _pick_library_root(rec_stub["media_type"], config.u115_library_roots)
     existing_cloud_paths = [str(r.get("cloud_path") or "") for r in ledger_by_work.values() if r.get("cloud_path")]
-    # 探测后统一重新计算目标路径：自动补全 MP classify_media 二级分类（如 /华语电影），并把真实分辨率/编码回填进 MetaInfo 渲染重命名模板
     target_info = adapter.recommend_target(
         source_path,
         rec_stub,
@@ -431,29 +468,36 @@ def probe_single_package_item(
         if cat_tail:
             updated["category"] = cat_tail
 
-    probe_desc_parts = [probe["resolution_label"]]
-    if probe["codec_tag"]:
-        probe_desc_parts.append(probe["codec_tag"])
-    if probe["dolby_vision"]:
+    probe_desc_parts = [probe.get("resolution_label") or ""]
+    if probe.get("codec_tag"):
+        probe_desc_parts.append(str(probe["codec_tag"]))
+    if probe.get("dolby_vision"):
         probe_desc_parts.append("杜比视界")
-    elif probe["hdr"]:
+    elif probe.get("hdr"):
         probe_desc_parts.append("HDR")
-    if probe["has_chinese_sub"]:
+    if probe.get("has_chinese_sub"):
         probe_desc_parts.append("内封中字")
     probe_summary = " / ".join(p for p in probe_desc_parts if p and p != "未知分辨率") or "已探测"
 
     if not prio:
         updated["decision"] = "KEEP_IN_PACKAGE"
         updated["decision_label"] = "留在原大包"
-        updated["keep_reason_code"] = "missing_unmatched" if existing is None else "not_better_than_library"
-        updated["manual_eligible"] = True
         updated["target"] = None
         updated["manual_target"] = target_info
         updated["staging_path"] = ""
         updated["upgrade_compare"] = None
-        updated["reason"] = (
-            f"媒体探测（{probe_summary}）后仍未命中优先级规则组「{config.priority_rule_group}」，留在原大包（可手动勾选强行迁移）"
-        )
+        if probe.get("dolby_vision") and "dolby" in rule_exclusions:
+            updated["keep_reason_code"] = "unrecognized_or_excluded"
+            updated["manual_eligible"] = False
+            updated["reason"] = (
+                f"媒体探测检出杜比视界（{probe_summary}），触发规则组「{config.priority_rule_group}」排除项（!DOLBY），已自动移入规则排除栏"
+            )
+        else:
+            updated["keep_reason_code"] = "missing_unmatched" if existing is None else "not_better_than_library"
+            updated["manual_eligible"] = True
+            updated["reason"] = (
+                f"媒体探测（{probe_summary}）后仍未命中优先级规则组「{config.priority_rule_group}」，留在原大包（可手动勾选强行迁移）"
+            )
     elif existing is None:
         updated["decision"] = "ADD"
         updated["decision_label"] = "新增入库"
@@ -513,8 +557,118 @@ def probe_single_package_item(
             updated["reason"] = (
                 f"媒体探测（{probe_summary}）后命中 {prio['label']}，但不优于现库 {resolution_label(old_res)}（{existing['priority_label']}），留在原大包"
             )
+    return updated
 
-    # 持久化回写至最新已完成的 package_screen 任务，确保刷新页面不丢失探测结果
+
+def _fetch_probe_for_item(
+    store,
+    item: dict,
+    config: CoreLoopConfig,
+    *,
+    stream_url_fn: Callable[[str, str, str], tuple[str, dict[str, str]]] | None = None,
+    ffprobe_fn: Callable[[str, dict[str, str]], dict] | None = None,
+    min_interval: float = PROBE_MIN_INTERVAL_SECONDS,
+    sleep_fn=sleep,
+    cancel_event=None,
+    use_cache: bool = True,
+) -> tuple[dict, bool]:
+    """获取单条目的 ffprobe 解析结果（优先命中永久缓存；未命中时限速探测并落盘缓存）。返回 (probe, from_cache)。"""
+    source_path = str(item.get("source_path") or "").strip()
+    name = str(item.get("name") or PurePosixPath(source_path).name).strip()
+    pickcode = str(item.get("pickcode") or "").strip()
+    sha1 = str(item.get("sha1") or "").strip().lower()
+
+    if use_cache:
+        cached = get_cached_probe(store, sha1=sha1, pickcode=pickcode, source_path=source_path)
+        if cached is not None:
+            return {**cached, "cached": True}, True
+
+    if ffprobe_fn is None:
+        check_ffprobe_available()
+    if not _enforce_probe_throttle(min_interval=min_interval, sleep_fn=sleep_fn, cancel_event=cancel_event):
+        raise InterruptedError("cancelled")
+
+    probe_runner = ffprobe_fn or run_ffprobe_on_url
+    raw_probe: dict | None = None
+    probe_source = ""
+    errors: list[str] = []
+
+    if stream_url_fn is not None:
+        stream_url, headers = stream_url_fn(config.u115_storage, source_path, pickcode)
+        raw_probe = probe_runner(stream_url, headers)
+        probe_source = "custom_stream_url"
+    else:
+        effective_pc = _ensure_pickcode(config.u115_storage, source_path, pickcode)
+        for url_302, hdrs_302, label_302 in build_p115_probe_302_candidates(config, effective_pc, name):
+            try:
+                candidate_res = probe_runner(url_302, hdrs_302)
+                if isinstance(candidate_res, dict) and candidate_res.get("streams"):
+                    raw_probe = candidate_res
+                    probe_source = label_302
+                    break
+            except Exception as exc:
+                errors.append(f"{label_302}: {exc}")
+                if is_rate_limit_or_forbidden_error(str(exc)):
+                    raise RuntimeError(f"115 限流或 403 拒绝访问：{exc}") from exc
+
+        if raw_probe is None:
+            try:
+                stream_url, headers = resolve_115_stream_url(config.u115_storage, source_path, effective_pc)
+                candidate_res = probe_runner(stream_url, headers)
+                if isinstance(candidate_res, dict) and candidate_res.get("streams"):
+                    raw_probe = candidate_res
+                    probe_source = "U115Pan 直链"
+            except Exception as exc:
+                errors.append(f"U115Pan 直链: {exc}")
+                if is_rate_limit_or_forbidden_error(str(exc)):
+                    raise RuntimeError(f"115 限流或 403 拒绝访问：{exc}") from exc
+
+    if raw_probe is None:
+        detail = "；".join(errors[:2]) if errors else "未读取到有效视频流"
+        raise RuntimeError(f"媒体探测失败（已尝试 P115StrmHelper 302 与 U115Pan 直链）：{detail}")
+
+    probe = parse_ffprobe_json(raw_probe)
+    probe["source"] = probe_source
+    probe["cached"] = False
+    save_cached_probe(store, sha1=sha1, pickcode=pickcode, source_path=source_path, probe=probe)
+    return probe, False
+
+
+def probe_single_package_item(
+    store,
+    item: dict,
+    config: CoreLoopConfig,
+    adapter: MPNativeAdapter,
+    *,
+    stream_url_fn: Callable[[str, str, str], tuple[str, dict[str, str]]] | None = None,
+    ffprobe_fn: Callable[[str, dict[str, str]], dict] | None = None,
+    min_interval: float = PROBE_MIN_INTERVAL_SECONDS,
+    sleep_fn=sleep,
+    use_cache: bool = True,
+) -> dict:
+    """对单个未命中大包条目执行限速媒体探测（支持永久缓存），并自动重算优先级、规则排除与完整命名路径。"""
+    if not isinstance(item, dict):
+        raise ValueError("探测请求参数无效")
+    source_path = str(item.get("source_path") or "").strip()
+    object_id = str(item.get("object_id") or "").strip()
+    work_key = str(item.get("work_key") or "").strip()
+    if not source_path or not object_id:
+        raise ValueError("探测请求缺少 object_id 或 source_path")
+    if not work_key:
+        raise ValueError("该条目尚未识别出影视身份，无法按优先级规则组重算")
+
+    probe, _ = _fetch_probe_for_item(
+        store,
+        item,
+        config,
+        stream_url_fn=stream_url_fn,
+        ffprobe_fn=ffprobe_fn,
+        min_interval=min_interval,
+        sleep_fn=sleep_fn,
+        use_cache=use_cache,
+    )
+    updated = _apply_probe_to_item(store, item, probe, config, adapter)
+
     latest_summary = None
     latest_job = get_latest_done_job(store, kind="package_screen")
     if latest_job and isinstance(latest_job.get("result"), dict):
@@ -537,5 +691,138 @@ def probe_single_package_item(
         "item": updated,
         "probe": probe,
         "summary": latest_summary,
+        "real_115_writes": 0,
+    }
+
+
+def run_safe_batch_probe(
+    store,
+    config: CoreLoopConfig,
+    adapter: MPNativeAdapter,
+    *,
+    interval_seconds: float = BATCH_PROBE_INTERVAL_SECONDS,
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
+    stream_url_fn: Callable[[str, str, str], tuple[str, dict[str, str]]] | None = None,
+    ffprobe_fn: Callable[[str, dict[str, str]], dict] | None = None,
+    sleep_fn=sleep,
+) -> dict:
+    """串行安全批量探测：仅针对「库内缺失·未命中规则」条目，3.5s/个限速、命中永久缓存免请求、遇 115 限流/403 立即熔断。"""
+    latest_job = get_latest_done_job(store, kind="package_screen")
+    if not latest_job or not isinstance(latest_job.get("result"), dict):
+        raise ValueError("暂无已完成的大包筛选结果，请先点击「开始扫描筛选」")
+
+    if ffprobe_fn is None:
+        check_ffprobe_available()
+
+    res_copy = dict(latest_job["result"])
+    items_list = [dict(r) for r in (res_copy.get("items") or [])]
+    candidate_indices = [
+        idx for idx, row in enumerate(items_list)
+        if not row.get("executed")
+        and row.get("decision") == "KEEP_IN_PACKAGE"
+        and row.get("work_key")
+        and normalize_keep_reason_code(row) == "missing_unmatched"
+    ]
+
+    total = len(candidate_indices)
+    probed = 0
+    cache_hits = 0
+    promoted_add = 0
+    promoted_upgrade = 0
+    moved_excluded = 0
+    still_unmatched = 0
+    failed = 0
+    circuit_broken = False
+    circuit_reason = ""
+    stopped_by_user = False
+
+    ledger_by_work, _ = _load_ledger_maps(store)
+    rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
+
+    def _flush_screen_result() -> dict | None:
+        res_copy["items"] = items_list
+        enriched = enrich_screening_with_executions(store, res_copy)
+        if enriched is not None:
+            update_job_result(store, latest_job["job_id"], enriched)
+            return enriched.get("summary")
+        return None
+
+    for seq, idx in enumerate(candidate_indices, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            stopped_by_user = True
+            break
+        row = items_list[idx]
+        name = str(row.get("name") or "")
+        if on_progress is not None:
+            on_progress({
+                "processed_files": seq - 1,
+                "total_files": total,
+                "recognized": promoted_add + promoted_upgrade,
+                "unrecognized": failed,
+                "cache_hits": cache_hits,
+                "moved_excluded": moved_excluded,
+                "current_path": str(row.get("source_path") or ""),
+                "message": f"正在安全探测 ({seq}/{total}，串行限速 {interval_seconds:.1f}s/个)：{name}",
+            })
+        try:
+            probe, from_cache = _fetch_probe_for_item(
+                store,
+                row,
+                config,
+                stream_url_fn=stream_url_fn,
+                ffprobe_fn=ffprobe_fn,
+                min_interval=interval_seconds,
+                sleep_fn=sleep_fn,
+                cancel_event=cancel_event,
+                use_cache=True,
+            )
+            updated = _apply_probe_to_item(
+                store,
+                row,
+                probe,
+                config,
+                adapter,
+                ledger_by_work=ledger_by_work,
+                rule_exclusions=rule_exclusions,
+            )
+            items_list[idx] = updated
+            probed += 1
+            if from_cache:
+                cache_hits += 1
+            if updated["decision"] == "ADD":
+                promoted_add += 1
+            elif updated["decision"] == "UPGRADE":
+                promoted_upgrade += 1
+            elif updated.get("keep_reason_code") == "unrecognized_or_excluded":
+                moved_excluded += 1
+            else:
+                still_unmatched += 1
+            _flush_screen_result()
+        except InterruptedError:
+            stopped_by_user = True
+            break
+        except Exception as exc:
+            err_msg = str(exc)
+            failed += 1
+            if is_rate_limit_or_forbidden_error(err_msg):
+                circuit_broken = True
+                circuit_reason = err_msg
+                break
+
+    final_summary = _flush_screen_result()
+    return {
+        "total_candidates": total,
+        "probed": probed,
+        "cache_hits": cache_hits,
+        "promoted_add": promoted_add,
+        "promoted_upgrade": promoted_upgrade,
+        "moved_excluded": moved_excluded,
+        "still_unmatched": still_unmatched,
+        "failed": failed,
+        "circuit_broken": circuit_broken,
+        "circuit_reason": circuit_reason,
+        "stopped": stopped_by_user,
+        "summary": final_summary,
         "real_115_writes": 0,
     }

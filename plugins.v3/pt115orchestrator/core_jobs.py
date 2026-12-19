@@ -9,7 +9,7 @@ from time import monotonic, time
 from typing import Any
 from uuid import uuid4
 
-VALID_JOB_KINDS = ("library_scan", "package_screen", "core_execute", "core_rollback")
+VALID_JOB_KINDS = ("library_scan", "package_screen", "core_execute", "core_rollback", "batch_probe")
 
 _JOBS_DDL = (
     """
@@ -246,7 +246,7 @@ class CoreJobManager:
         self._progress_interval = progress_interval
         self._lock = Lock()
         self._cancel = Event()
-        self._active: dict[str, tuple[str, Thread]] = {}
+        self._active: dict[str, tuple[str, Thread, Event]] = {}
 
     def is_running(self, kind: str) -> str | None:
         with self._lock:
@@ -255,6 +255,14 @@ class CoreJobManager:
                 return entry[0]
             self._active.pop(kind, None)
             return None
+
+    def cancel_kind(self, kind: str) -> dict[str, Any]:
+        with self._lock:
+            entry = self._active.get(kind)
+            if entry and entry[1].is_alive():
+                entry[2].set()
+                return {"stopped": True, "job_id": entry[0], "kind": kind, "real_115_writes": 0}
+        return {"stopped": False, "job_id": "", "kind": kind, "real_115_writes": 0}
 
     def submit(
         self,
@@ -275,6 +283,7 @@ class CoreJobManager:
                 return {"job_id": existing_id, "kind": kind, "status": "running", "already_running": True, "real_115_writes": 0}
 
             self._cancel.clear()
+            job_cancel = Event()
             with self._write_store_factory() as store:
                 job = create_job(store, kind)
             job_id = job["job_id"]
@@ -298,14 +307,14 @@ class CoreJobManager:
                             pass
 
                 try:
-                    result, final_progress = runner(report, self._cancel)
+                    result, final_progress = runner(report, job_cancel)
                     latest_progress.update(final_progress or {})
-                    if self._cancel.is_set():
+                    if job_cancel.is_set() or self._cancel.is_set():
                         with self._write_store_factory() as s:
                             finish_job(
                                 s, job_id, status="cancelled", phase="cancelled",
                                 progress=latest_progress, result=result,
-                                error="插件已停止或重载，后台扫描任务已取消",
+                                error=str(latest_progress.get("message") or "后台任务已停止"),
                             )
                     else:
                         with self._write_store_factory() as s:
@@ -331,16 +340,18 @@ class CoreJobManager:
                             self._active.pop(kind, None)
 
             thread = Thread(target=_worker, name=f"pt115-{kind}-{job_id[-8:]}", daemon=True)
-            self._active[kind] = (job_id, thread)
+            self._active[kind] = (job_id, thread, job_cancel)
             thread.start()
             return {**job, "already_running": False}
 
     def stop(self, timeout: float = 2.0) -> None:
         self._cancel.set()
         with self._lock:
-            threads = [thread for _, thread in self._active.values()]
+            entries = list(self._active.values())
+        for _, _, job_cancel in entries:
+            job_cancel.set()
         deadline = monotonic() + timeout
-        for thread in threads:
+        for _, thread, _ in entries:
             remaining = max(0.0, deadline - monotonic())
             thread.join(timeout=remaining)
         with self._lock:

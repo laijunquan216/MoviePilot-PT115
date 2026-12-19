@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.8.7"
+    plugin_version = "0.8.8"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -429,6 +429,8 @@ class PT115Orchestrator(_PluginBase):
             ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
             ("/core/screen", self.run_core_screen, "实时递归扫描 115 大包目录并运行三态筛选"),
             ("/core/screen/probe", self.probe_core_screen_item, "按需手动对单个未命中大包条目执行限速 115 直链与 ffprobe 媒体探测"),
+            ("/core/screen/probe-batch", self.start_core_batch_probe, "启动后台串行安全批量媒体探测（3.5s/个限速+缓存+熔断）"),
+            ("/core/screen/probe-batch/stop", self.stop_core_batch_probe, "立即停止后台批量媒体探测"),
             ("/core/execute", self.run_core_execute, "运行 V0.6 沙箱 Dry-Run 执行闭环"),
             ("/core/executions/{run_id}/rollback", self.rollback_core_execution, "逆序回滚 V0.6 执行批次"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
@@ -957,6 +959,62 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"PT115 媒体探测执行失败：{exc}") from exc
+
+    def start_core_batch_probe(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+            if not cfg.u115_storage:
+                raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
+            core_probe.check_ffprobe_available()
+
+            def _runner(report, cancel):
+                report("probing", {"message": "正在启动串行安全批量探测（3.5s/个限速，已缓存免请求）…"})
+                adapter = core_mp_adapter.MPNativeAdapter()
+                with self._writable_store() as store:
+                    res = core_probe.run_safe_batch_probe(
+                        store,
+                        cfg,
+                        adapter,
+                        on_progress=lambda p: report("probing", p),
+                        cancel_event=cancel,
+                    )
+                if res["circuit_broken"]:
+                    msg = (
+                        f"检测到 115 限流或 403，已自动熔断停止批量探测："
+                        f"已探测 {res['probed']}/{res['total_candidates']}（新增入库 {res['promoted_add']} / 规则排除 {res['moved_excluded']}），原因：{res['circuit_reason']}"
+                    )
+                elif res["stopped"]:
+                    msg = (
+                        f"批量探测已手动停止：已探测 {res['probed']}/{res['total_candidates']}"
+                        f"（缓存命中 {res['cache_hits']} / 新增入库 {res['promoted_add']} / 规则排除 {res['moved_excluded']}）"
+                    )
+                else:
+                    msg = (
+                        f"批量安全探测完成：共处理 {res['probed']}/{res['total_candidates']} 项"
+                        f"（缓存命中 {res['cache_hits']} / 新增入库 {res['promoted_add']} / 洗版 {res['promoted_upgrade']} / 规则排除 {res['moved_excluded']} / 仍未命中 {res['still_unmatched']}）"
+                    )
+                final_progress = {
+                    "processed_files": res["probed"],
+                    "total_files": res["total_candidates"],
+                    "recognized": res["promoted_add"] + res["promoted_upgrade"],
+                    "unrecognized": res["failed"],
+                    "cache_hits": res["cache_hits"],
+                    "moved_excluded": res["moved_excluded"],
+                    "message": msg,
+                }
+                return res, final_progress
+
+            return self._core_jobs.submit("batch_probe", _runner)
+        except HTTPException:
+            raise
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"PT115 批量媒体探测启动失败：{exc}") from exc
+
+    def stop_core_batch_probe(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._core_jobs.cancel_kind("batch_probe")
 
     def read_core_executions(self, limit: PageSize = 20) -> dict[str, Any]:
         store = self._read_store()

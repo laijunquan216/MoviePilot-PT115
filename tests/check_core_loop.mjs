@@ -7,6 +7,7 @@ import {
   formatBytes,
   formatStorageOptions,
   formatUpgradeDelta,
+  groupScreenedItems,
   mergeImportedP115Helper,
   parseMultilinePaths,
   resolveKeepReasonCode,
@@ -70,6 +71,22 @@ assert.deepEqual(filterScreenedItems(rows, 'KEEP_INTRA_DUP').map(r => r.object_i
 assert.deepEqual(filterScreenedItems(rows, 'KEEP_UNRECOGNIZED').map(r => r.object_id), ['6', '10'])
 assert.deepEqual(filterScreenedItems(rows, 'KEEP_NOT_BETTER').map(r => r.object_id), ['7'])
 assert.equal(resolveKeepReasonCode({ decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'MISSING_NO_RULE' }), 'missing_unmatched')
+assert.equal(resolveKeepReasonCode({ decision: 'KEEP_IN_PACKAGE', reason: '触发规则组排除项（!DOLBY：杜比视界已排除）' }), 'unrecognized_or_excluded')
+
+// 剧集按 (tmdb_id + 三态) 折叠验证
+const tvRows = [
+  { object_id: 'm1', media_type: 'movie', tmdb_id: '10', title: '电影A', decision: 'ADD', size: 5000, executed: false },
+  { object_id: 'e1', media_type: 'tv', tmdb_id: '20', title: '国产剧B', year: 2025, season: 1, episode: 1, decision: 'ADD', size: 1000, priority: { pri_order: 98, label: 'P3' }, executed: false },
+  { object_id: 'e2', media_type: 'tv', tmdb_id: '20', title: '国产剧B', year: 2025, season: 1, episode: 2, decision: 'ADD', size: 2000, priority: { pri_order: 95, label: 'P6' }, executed: false },
+]
+const folded = groupScreenedItems(tvRows, { grouped: true })
+assert.equal(folded.length, 2)
+assert.equal(folded[0].is_series_group, false)
+assert.equal(folded[1].is_series_group, true)
+assert.equal(folded[1].episode_count, 2)
+assert.equal(folded[1].total_size, 3000)
+assert.equal(folded[1].priority_label, 'P3')
+assert.equal(groupScreenedItems(tvRows, { grouped: false }).length, 3)
 
 const cfg = buildCoreConfigPayload({
   u115_storage: 'u115-test',

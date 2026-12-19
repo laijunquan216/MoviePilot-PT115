@@ -21,6 +21,44 @@ MAX_LIVE_SCAN_FILES = 200000
 
 _CHINESE_LANGS = frozenset({"zh", "cn", "zh-cn", "zh-tw", "zh-hk", "yue", "wuu", "cmn"})
 _CHINESE_CATEGORY_HINTS = ("华语", "国产", "大陆", "港台", "中国", "国漫", "综艺")
+_DOLBY_VISION_RE = re.compile(
+    r"(?<![a-z0-9])(?:dv|dovi|dolby[ ._-]?vision)(?![a-z0-9])|杜比视界",
+    re.IGNORECASE,
+)
+_BLURAY_DISC_RE = re.compile(
+    r"(?<![a-z0-9])(?:bdmv|bd25|bd50|bd66|bd100|minibd)(?![a-z0-9])|蓝光原盘",
+    re.IGNORECASE,
+)
+
+
+def detect_rule_group_exclusions(adapter: MPNativeAdapter, rule_group_name: str) -> set[str]:
+    """检测所选 MP 优先级规则组是否包含 !DOLBY 或 !BLU 等明确排除项。"""
+    exclusions: set[str] = set()
+    target_name = str(rule_group_name or "").strip()
+    if not target_name:
+        return exclusions
+    try:
+        groups = adapter.list_rule_groups() or []
+    except Exception:
+        groups = []
+    for grp in groups:
+        if not isinstance(grp, dict) or str(grp.get("name") or "").strip() != target_name:
+            continue
+        rule_str = str(grp.get("rule_string") or "")
+        excl_list = grp.get("exclude") or []
+        excl_joined = " ".join(str(x) for x in excl_list) if isinstance(excl_list, (list, tuple)) else str(excl_list)
+        if (
+            re.search(r"!\s*(?:DOLBY|DV|DOVI)\b", rule_str, re.IGNORECASE)
+            or re.search(r"dolby|dovi|\bdv\b|杜比", excl_joined, re.IGNORECASE)
+        ):
+            exclusions.add("dolby")
+        if (
+            re.search(r"!\s*(?:BLU|BLURAY|ISO)\b", rule_str, re.IGNORECASE)
+            or re.search(r"bdmv|bd25|bd50|iso|原盘", excl_joined, re.IGNORECASE)
+        ):
+            exclusions.add("blu")
+        break
+    return exclusions
 _RES_PATTERNS = (
     (4320, re.compile(r"(?<![0-9])(?:4320p|8k|(?:bd|hd|uhd|web)?4320)(?![a-z0-9])", re.IGNORECASE)),
     (2160, re.compile(r"(?<![0-9])(?:2160p|4k|uhd|(?:bd|hd|uhd|web)?2160)(?![a-z0-9])", re.IGNORECASE)),
@@ -359,6 +397,11 @@ def normalize_keep_reason_code(item: dict) -> str:
         "蓝光原盘" in reason
         or ".iso" in reason.lower()
         or name.lower().endswith(".iso")
+        or "杜比视界" in reason
+        or "!DOLBY" in reason
+        or "!BLU" in reason
+        or "触发规则组" in reason
+        or "规则排除" in reason
         or "影视身份未确认" in reason
         or "未识别" in reason
         or (not item.get("work_key") and "完全重复" not in reason and "SHA1" not in reason)
@@ -1266,6 +1309,7 @@ def screen_package_files(
 ) -> dict:
     """大包扫描三态筛选引擎：输出 ADD（新增入库）/ UPGRADE（洗版替换）/ KEEP_IN_PACKAGE（留在原大包）。"""
     ledger_by_work, ledger_exact = _load_ledger_maps(store)
+    rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
     results: list[dict] = []
     counts = {"ADD": 0, "UPGRADE": 0, "KEEP_IN_PACKAGE": 0}
     processed = 0
@@ -1413,17 +1457,29 @@ def screen_package_files(
         )
         if not prio:
             counts["KEEP_IN_PACKAGE"] += 1
-            compat_note = (
-                "（已为华语原声自动补充中文字幕匹配，仍未命中可能因分辨率/编码未达标或触发排除规则）"
-                if chinese_compat
-                else "（可能因缺少中文字幕标签、分辨率/编码未达标或触发排除规则）"
-            )
-            keep_code = "missing_unmatched" if existing is None else "not_better_than_library"
-            keep_reason_text = (
-                f"未命中优先级规则组「{config.priority_rule_group}」{compat_note}，留在原大包（可手动勾选强行迁移）"
-                if existing is None
-                else f"库内已有该作品（现库：{existing.get('priority_label') or '未命中'}），且本文件未命中优先级规则组「{config.priority_rule_group}」{compat_note}，留在原大包（可手动勾选强行洗版）"
-            )
+            is_dv_excluded = "dolby" in rule_exclusions and bool(_DOLBY_VISION_RE.search(cloud_path))
+            is_blu_excluded = "blu" in rule_exclusions and bool(_BLURAY_DISC_RE.search(cloud_path))
+            if is_dv_excluded:
+                keep_code = "unrecognized_or_excluded"
+                keep_reason_text = f"触发规则组「{config.priority_rule_group}」排除项（!DOLBY：杜比视界已排除），留在原大包"
+                manual_ok = False
+            elif is_blu_excluded:
+                keep_code = "unrecognized_or_excluded"
+                keep_reason_text = f"触发规则组「{config.priority_rule_group}」排除项（!BLU：蓝光原盘结构已排除），留在原大包"
+                manual_ok = False
+            else:
+                compat_note = (
+                    "（已为华语原声自动补充中文字幕匹配，仍未命中可能因分辨率/编码未达标或触发排除规则）"
+                    if chinese_compat
+                    else "（可能因缺少中文字幕标签、分辨率/编码未达标或触发排除规则）"
+                )
+                keep_code = "missing_unmatched" if existing is None else "not_better_than_library"
+                keep_reason_text = (
+                    f"未命中优先级规则组「{config.priority_rule_group}」{compat_note}，留在原大包（可手动勾选强行迁移）"
+                    if existing is None
+                    else f"库内已有该作品（现库：{existing.get('priority_label') or '未命中'}），且本文件未命中优先级规则组「{config.priority_rule_group}」{compat_note}，留在原大包（可手动勾选强行洗版）"
+                )
+                manual_ok = True
             results.append({
                 "object_id": oid,
                 "provider_id": provider_id,
@@ -1446,7 +1502,7 @@ def screen_package_files(
                 "decision": "KEEP_IN_PACKAGE",
                 "decision_label": "留在原大包",
                 "keep_reason_code": keep_code,
-                "manual_eligible": True,
+                "manual_eligible": manual_ok,
                 "reason": keep_reason_text,
                 "priority": None,
                 "existing": existing,

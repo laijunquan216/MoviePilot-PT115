@@ -6,7 +6,7 @@ export const DECISION_FILTERS = [
   { value: 'KEEP_MISSING_NO_RULE', label: '库内缺失·未命中规则' },
   { value: 'KEEP_INTRA_DUP', label: '大包内重复·已有更优' },
   { value: 'KEEP_NOT_BETTER', label: '不优于现库' },
-  { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 原盘排除' },
+  { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 规则排除（原盘·杜比）' },
 ]
 
 export const CORE_TABS = [
@@ -60,6 +60,11 @@ export function resolveKeepReasonCode(row) {
     reason.includes('蓝光原盘')
     || reason.toLowerCase().includes('.iso')
     || name.toLowerCase().endsWith('.iso')
+    || reason.includes('杜比视界')
+    || reason.includes('!DOLBY')
+    || reason.includes('!BLU')
+    || reason.includes('触发规则组')
+    || reason.includes('规则排除')
     || reason.includes('影视身份未确认')
     || reason.includes('未识别')
     || (!row.work_key && !reason.includes('完全重复') && !reason.includes('SHA1'))
@@ -92,6 +97,99 @@ export function filterScreenedItems(items, decision = '') {
     return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && resolveKeepReasonCode(row) === 'not_better_than_library')
   }
   return list.filter(row => row.decision === decision && !row.executed)
+}
+
+export function groupScreenedItems(items, { grouped = true } = {}) {
+  const list = Array.isArray(items) ? items : []
+  if (!grouped) {
+    return list.map(row => ({ ...row, is_series_group: false }))
+  }
+  const bucketKeyOf = row => {
+    if (row?.executed) return 'EXECUTED'
+    if (row?.decision === 'ADD' || row?.decision === 'UPGRADE') return row.decision
+    return `KEEP:${resolveKeepReasonCode(row)}`
+  }
+
+  const tvBuckets = new Map()
+  const order = []
+  for (const row of list) {
+    if (row?.media_type === 'tv' && row?.tmdb_id) {
+      const gkey = `tv:${row.tmdb_id}:${bucketKeyOf(row)}`
+      if (!tvBuckets.has(gkey)) {
+        tvBuckets.set(gkey, [])
+        order.push({ kind: 'tv', gkey })
+      }
+      tvBuckets.get(gkey).push(row)
+    } else {
+      order.push({ kind: 'single', row })
+    }
+  }
+
+  const out = []
+  for (const entry of order) {
+    if (entry.kind === 'single') {
+      out.push({ ...entry.row, is_series_group: false })
+      continue
+    }
+    const eps = tvBuckets.get(entry.gkey) || []
+    if (eps.length < 2) {
+      out.push({ ...eps[0], is_series_group: false })
+      continue
+    }
+    const sorted = [...eps].sort(
+      (a, b) => (Number(a.season || 0) - Number(b.season || 0))
+        || (Number(a.episode || 0) - Number(b.episode || 0))
+        || String(a.name || '').localeCompare(String(b.name || '')),
+    )
+    const head = sorted[0]
+    const totalSize = sorted.reduce((acc, e) => acc + Number(e.size || 0), 0)
+    const bestPrioEp = sorted
+      .filter(e => Number(e.priority?.pri_order || 0) > 0)
+      .sort((a, b) => Number(b.priority?.pri_order || 0) - Number(a.priority?.pri_order || 0))[0]
+    const bestResEp = sorted
+      .filter(e => Number(e.resolution || 0) > 0)
+      .sort((a, b) => Number(b.resolution || 0) - Number(a.resolution || 0))[0]
+    const targetPaths = sorted
+      .map(e => e.executed_target_path || e.target?.target_path || e.manual_target?.target_path || '')
+      .filter(Boolean)
+    let commonDir = ''
+    if (targetPaths.length) {
+      const splitDirs = targetPaths.map(p => String(p).split('/').slice(0, -1))
+      const minLen = Math.min(...splitDirs.map(parts => parts.length))
+      const common = []
+      for (let i = 0; i < minLen; i += 1) {
+        const seg = splitDirs[0][i]
+        if (splitDirs.every(parts => parts[i] === seg)) common.push(seg)
+        else break
+      }
+      commonDir = common.join('/')
+    }
+    out.push({
+      is_series_group: true,
+      group_key: entry.gkey,
+      object_id: entry.gkey,
+      media_type: 'tv',
+      tmdb_id: String(head.tmdb_id),
+      title: head.title || head.name,
+      name: head.title || head.name,
+      year: head.year,
+      decision: head.decision,
+      keep_reason_code: resolveKeepReasonCode(head),
+      executed: Boolean(head.executed),
+      executed_run_id: head.executed_run_id || '',
+      episode_count: sorted.length,
+      total_size: totalSize,
+      size: totalSize,
+      priority: bestPrioEp?.priority || null,
+      priority_label: bestPrioEp?.priority?.label || '未命中',
+      resolution: bestResEp?.resolution || 0,
+      resolution_label: bestResEp?.resolution_label || '',
+      reason: head.reason || '',
+      common_target_dir: commonDir,
+      episodes: sorted,
+    })
+  }
+  return out
 }
 
 export function parseMultilinePaths(text) {
