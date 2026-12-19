@@ -392,6 +392,7 @@ def execute_core_tasks(
     storage=None,
     dry_run: bool = True,
     now: int | None = None,
+    on_progress=None,
 ) -> dict:
     """执行已选中的 ADD/UPGRADE 任务，支持 Dry-Run 模拟与显式开启后的真实 115 执行闭环。"""
     if not dry_run and not config.real_115_write_enabled:
@@ -428,161 +429,179 @@ def execute_core_tasks(
     done_count = failed_count = rolled_count = 0
     step_results: list[dict] = []
 
-    for idx, task in enumerate(tasks, 1):
-        decision = str(task.get("decision") or "")
-        if decision not in ("ADD", "UPGRADE"):
-            raise ValueError(f"仅允许执行 ADD 或 UPGRADE 任务，收到: {decision}")
-        work_key = str(task.get("work_key") or "")
-        source_path = str(task.get("source_path") or "")
-        target_info = task.get("target") or {}
-        target_path = str(target_info.get("target_path") or "")
-        if not work_key or not source_path or not target_path:
-            raise ValueError("执行任务缺少 work_key、source_path 或 target_path")
+    try:
+        for idx, task in enumerate(tasks, 1):
+            decision = str(task.get("decision") or "")
+            if decision not in ("ADD", "UPGRADE"):
+                raise ValueError(f"仅允许执行 ADD 或 UPGRADE 任务，收到: {decision}")
+            work_key = str(task.get("work_key") or "")
+            source_path = str(task.get("source_path") or "")
+            target_info = task.get("target") or {}
+            target_path = str(target_info.get("target_path") or "")
+            if not work_key or not source_path or not target_path:
+                raise ValueError("执行任务缺少 work_key、source_path 或 target_path")
 
-        existing = task.get("existing") or {}
-        old_cloud_path = str(existing.get("cloud_path") or "") if decision == "UPGRADE" else ""
-        staging_root = (config.u115_staging_root or "/暂存区").rstrip("/")
-        staging_path = (
-            f"{staging_root}/{run_id}/{PurePosixPath(old_cloud_path).name}"
-            if decision == "UPGRADE" and old_cloud_path
-            else ""
-        )
+            existing = task.get("existing") or {}
+            old_cloud_path = str(existing.get("cloud_path") or "") if decision == "UPGRADE" else ""
+            staging_root = (config.u115_staging_root or "/PT115洗版暂存").rstrip("/")
+            staging_path = (
+                f"{staging_root}/{run_id}/{PurePosixPath(old_cloud_path).name}"
+                if decision == "UPGRADE" and old_cloud_path
+                else ""
+            )
 
-        with store.read() as db:
-            old_row = db.execute("SELECT * FROM core_library_ledger WHERE work_key=?", (work_key,)).fetchone()
-        old_ledger_json = json.dumps(dict(old_row), ensure_ascii=False) if old_row else ""
+            with store.read() as db:
+                old_row = db.execute("SELECT * FROM core_library_ledger WHERE work_key=?", (work_key,)).fetchone()
+            old_ledger_json = json.dumps(dict(old_row), ensure_ascii=False) if old_row else ""
 
-        staged_old = False
-        moved_new = False
-        wrote_strm = False
-        strm_path = ""
-        scraped = False
-        error_msg = ""
-        new_ledger_entry = None
+            staged_old = False
+            moved_new = False
+            wrote_strm = False
+            strm_path = ""
+            scraped = False
+            error_msg = ""
+            new_ledger_entry = None
 
-        try:
-            # 1. 洗版时先将旧文件移入暂存区，绝不硬删
-            if decision == "UPGRADE" and old_cloud_path:
-                storage.move_and_rename(old_cloud_path, staging_path)
-                staged_old = True
+            try:
+                # 1. 洗版时先将旧文件移入暂存区，绝不硬删
+                if decision == "UPGRADE" and old_cloud_path:
+                    storage.move_and_rename(old_cloud_path, staging_path)
+                    staged_old = True
+                    if is_real:
+                        real_writes += 1
+
+                # 2. 移动并重命名新文件到资源库目标路径
+                moved_meta = storage.move_and_rename(source_path, target_path)
+                moved_new = True
                 if is_real:
                     real_writes += 1
+                effective_pickcode = str((moved_meta or {}).get("pickcode") or task.get("pickcode") or "")
 
-            # 2. 移动并重命名新文件到资源库目标路径
-            moved_meta = storage.move_and_rename(source_path, target_path)
-            moved_new = True
-            if is_real:
-                real_writes += 1
-            effective_pickcode = str((moved_meta or {}).get("pickcode") or task.get("pickcode") or "")
+                # 3. 生成兼容 P115StrmHelper 格式的本地 .strm 文件
+                strm_path = compute_local_strm_path(target_path, config.u115_library_roots, config.local_strm_root)
+                if config.local_strm_root and config.strm_helper_origin:
+                    strm_url = build_p115_strm_url(
+                        config.strm_helper_origin,
+                        effective_pickcode,
+                        PurePosixPath(target_path).name,
+                        url_format=config.strm_url_format,
+                    )
+                    write_local_strm(strm_path, config.local_strm_root, strm_url)
+                    wrote_strm = True
 
-            # 3. 生成兼容 P115StrmHelper 格式的本地 .strm 文件
-            strm_path = compute_local_strm_path(target_path, config.u115_library_roots, config.local_strm_root)
-            if config.local_strm_root and config.strm_helper_origin:
-                strm_url = build_p115_strm_url(
-                    config.strm_helper_origin,
-                    effective_pickcode,
-                    PurePosixPath(target_path).name,
-                    url_format=config.strm_url_format,
+                # 4. 触发 MP 原生二次刮削
+                scrape_res = adapter.scrape_strm(strm_path, {
+                    "media_type": task.get("media_type"),
+                    "tmdb_id": task.get("tmdb_id"),
+                    "title": task.get("title"),
+                    "year": task.get("year"),
+                    "season": task.get("season"),
+                    "episode": task.get("episode"),
+                })
+                if not scrape_res.get("scraped", False):
+                    raise RuntimeError(f"scrape_failed:{scrape_res.get('error', 'unknown')}")
+                scraped = True
+
+                # 5. 更新 115 资源库账本
+                prio = task.get("priority") or {}
+                new_ledger_entry = {
+                    "work_key": work_key,
+                    "media_type": str(task.get("media_type") or "movie"),
+                    "tmdb_id": str(task.get("tmdb_id") or ""),
+                    "title": str(task.get("title") or PurePosixPath(target_path).stem),
+                    "year": task.get("year"),
+                    "season": task.get("season"),
+                    "episode": task.get("episode"),
+                    "object_id": str(task.get("object_id") or ""),
+                    "provider_id": str(task.get("provider_id") or task.get("object_id") or ""),
+                    "pickcode": str(task.get("pickcode") or ""),
+                    "sha1": str(task.get("sha1") or "").lower(),
+                    "size": int(task.get("size") or 0),
+                    "cloud_path": target_path,
+                    "rule_group": str(prio.get("rule_group") or config.priority_rule_group),
+                    "priority_rank": int(prio.get("rank") or 999),
+                    "priority_label": str(prio.get("label") or "未命中"),
+                    "pri_order": int(prio.get("pri_order") or 0),
+                    "strm_path": strm_path,
+                    "strm_status": "present" if wrote_strm else "missing",
+                    "updated_at": stamp,
+                }
+                with store.write() as db:
+                    _restore_ledger_row(db, work_key, json.dumps(new_ledger_entry, ensure_ascii=False))
+                step_status = "done"
+                done_count += 1
+            except Exception as exc:
+                error_msg = str(exc)
+                # 任一步骤失败立即逆序回滚本步骤，确保不留脏文件或脏账本
+                if wrote_strm and strm_path:
+                    Path(strm_path).unlink(missing_ok=True)
+                if moved_new and storage.exists(target_path):
+                    storage.move_and_rename(target_path, source_path)
+                if staged_old and staging_path and storage.exists(staging_path):
+                    storage.move_and_rename(staging_path, old_cloud_path)
+                with store.write() as db:
+                    _restore_ledger_row(db, work_key, old_ledger_json)
+                step_status = "rolled_back"
+                failed_count += 1
+                rolled_count += 1
+
+            new_ledger_json = json.dumps(new_ledger_entry, ensure_ascii=False) if new_ledger_entry and step_status == "done" else ""
+            with store.write() as db:
+                db.execute(
+                    """
+                    INSERT INTO core_execution_steps(
+                        run_id, step_order, object_id, work_key, decision, status,
+                        source_path, target_path, staging_path, old_cloud_path,
+                        strm_path, scraped, error, old_ledger_json, new_ledger_json, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        run_id, idx, str(task.get("object_id") or ""), work_key, decision, step_status,
+                        source_path, target_path, staging_path, old_cloud_path,
+                        strm_path, int(scraped), error_msg, old_ledger_json, new_ledger_json, stamp,
+                    ),
                 )
-                write_local_strm(strm_path, config.local_strm_root, strm_url)
-                wrote_strm = True
-
-            # 4. 触发 MP 原生二次刮削
-            scrape_res = adapter.scrape_strm(strm_path, {
-                "media_type": task.get("media_type"),
-                "tmdb_id": task.get("tmdb_id"),
-                "title": task.get("title"),
-                "year": task.get("year"),
-                "season": task.get("season"),
-                "episode": task.get("episode"),
-            })
-            if not scrape_res.get("scraped", False):
-                raise RuntimeError(f"scrape_failed:{scrape_res.get('error', 'unknown')}")
-            scraped = True
-
-            # 5. 更新 115 资源库账本
-            prio = task.get("priority") or {}
-            new_ledger_entry = {
-                "work_key": work_key,
-                "media_type": str(task.get("media_type") or "movie"),
-                "tmdb_id": str(task.get("tmdb_id") or ""),
-                "title": str(task.get("title") or PurePosixPath(target_path).stem),
-                "year": task.get("year"),
-                "season": task.get("season"),
-                "episode": task.get("episode"),
+                db.execute(
+                    """
+                    UPDATE core_execution_runs
+                    SET done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=?
+                    WHERE run_id=?
+                    """,
+                    (done_count, failed_count, rolled_count, real_writes, int(time() * 1000), run_id),
+                )
+            step_results.append({
+                "step_order": idx,
                 "object_id": str(task.get("object_id") or ""),
-                "provider_id": str(task.get("provider_id") or task.get("object_id") or ""),
-                "pickcode": str(task.get("pickcode") or ""),
-                "sha1": str(task.get("sha1") or "").lower(),
-                "size": int(task.get("size") or 0),
-                "cloud_path": target_path,
-                "rule_group": str(prio.get("rule_group") or config.priority_rule_group),
-                "priority_rank": int(prio.get("rank") or 999),
-                "priority_label": str(prio.get("label") or "未命中"),
-                "pri_order": int(prio.get("pri_order") or 0),
+                "work_key": work_key,
+                "decision": decision,
+                "status": step_status,
+                "source_path": source_path,
+                "target_path": target_path,
+                "staging_path": staging_path,
                 "strm_path": strm_path,
-                "strm_status": "present" if wrote_strm else "missing",
-                "updated_at": stamp,
-            }
-            with store.write() as db:
-                _restore_ledger_row(db, work_key, json.dumps(new_ledger_entry, ensure_ascii=False))
-            step_status = "done"
-            done_count += 1
-        except Exception as exc:
-            error_msg = str(exc)
-            # 任一步骤失败立即逆序回滚本步骤，确保不留脏文件或脏账本
-            if wrote_strm and strm_path:
-                Path(strm_path).unlink(missing_ok=True)
-            if moved_new and storage.exists(target_path):
-                storage.move_and_rename(target_path, source_path)
-            if staged_old and staging_path and storage.exists(staging_path):
-                storage.move_and_rename(staging_path, old_cloud_path)
-            with store.write() as db:
-                _restore_ledger_row(db, work_key, old_ledger_json)
-            step_status = "rolled_back"
-            failed_count += 1
-            rolled_count += 1
-
-        new_ledger_json = json.dumps(new_ledger_entry, ensure_ascii=False) if new_ledger_entry and step_status == "done" else ""
+                "scraped": scraped,
+                "error": error_msg,
+            })
+            if on_progress is not None:
+                on_progress({
+                    "processed_files": idx,
+                    "total_files": len(tasks),
+                    "recognized": done_count,
+                    "unrecognized": failed_count,
+                    "current_path": target_path,
+                    "message": f"正在执行批次 {run_id} ({idx}/{len(tasks)})：完成 {done_count} / 失败 {failed_count}",
+                })
+    finally:
+        run_status = "completed" if (failed_count == 0 and done_count == len(tasks)) else ("partial" if done_count > 0 else "rolled_back")
         with store.write() as db:
             db.execute(
                 """
-                INSERT INTO core_execution_steps(
-                    run_id, step_order, object_id, work_key, decision, status,
-                    source_path, target_path, staging_path, old_cloud_path,
-                    strm_path, scraped, error, old_ledger_json, new_ledger_json, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                UPDATE core_execution_runs
+                SET status=?, done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=?
+                WHERE run_id=?
                 """,
-                (
-                    run_id, idx, str(task.get("object_id") or ""), work_key, decision, step_status,
-                    source_path, target_path, staging_path, old_cloud_path,
-                    strm_path, int(scraped), error_msg, old_ledger_json, new_ledger_json, stamp,
-                ),
+                (run_status, done_count, failed_count, rolled_count, real_writes, int(time() * 1000), run_id),
             )
-        step_results.append({
-            "step_order": idx,
-            "object_id": str(task.get("object_id") or ""),
-            "work_key": work_key,
-            "decision": decision,
-            "status": step_status,
-            "source_path": source_path,
-            "target_path": target_path,
-            "staging_path": staging_path,
-            "strm_path": strm_path,
-            "scraped": scraped,
-            "error": error_msg,
-        })
-
-    run_status = "completed" if failed_count == 0 else ("partial" if done_count > 0 else "rolled_back")
-    with store.write() as db:
-        db.execute(
-            """
-            UPDATE core_execution_runs
-            SET status=?, done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=?
-            WHERE run_id=?
-            """,
-            (run_status, done_count, failed_count, rolled_count, real_writes, stamp, run_id),
-        )
     return {
         "run_id": run_id,
         "mode": "live" if is_real else "dry_run",
@@ -681,7 +700,7 @@ def list_execution_runs(store, *, limit: int = 20) -> list[dict]:
             ).fetchall()
         ]
         for run in runs:
-            run["steps"] = [
+            steps = [
                 dict(s) for s in db.execute(
                     """
                     SELECT step_order, object_id, work_key, decision, status,
@@ -692,4 +711,19 @@ def list_execution_runs(store, *, limit: int = 20) -> list[dict]:
                     (run["run_id"],),
                 ).fetchall()
             ]
+            run["steps"] = steps
+            if steps:
+                actual_done = sum(1 for s in steps if s["status"] == "done")
+                actual_rolled = sum(1 for s in steps if s["status"] == "rolled_back")
+                actual_failed = sum(1 for s in steps if s["status"] == "failed" or (s["status"] == "rolled_back" and s["error"]))
+                run["done_steps"] = actual_done
+                run["rolled_back_steps"] = max(int(run.get("rolled_back_steps") or 0), actual_rolled)
+                run["failed_steps"] = max(int(run.get("failed_steps") or 0), actual_failed)
+                if run["status"] == "running" and len(steps) >= int(run.get("total_steps") or len(steps)):
+                    if actual_failed == 0 and actual_done == len(steps):
+                        run["status"] = "completed"
+                    elif actual_done > 0:
+                        run["status"] = "partial"
+                    else:
+                        run["status"] = "rolled_back"
     return runs

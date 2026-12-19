@@ -189,12 +189,128 @@ def _default_evaluate_priority(
         return None
 
 
-def _default_recommend_target(cloud_path: str, recognition: dict, *, library_root: str) -> dict:
+def _detect_mp_library_dirs() -> list[dict]:
+    """读取 MoviePilot「存储&目录」中已配置的媒体库目录规则。"""
+    result: list[dict] = []
+    try:
+        from app.application.directory import DirectoryHelper
+
+        for conf in DirectoryHelper().get_dirs() or []:
+            lib_path = str(getattr(conf, "library_path", "") or "").strip()
+            if not lib_path:
+                continue
+            result.append({
+                "library_path": lib_path,
+                "media_type": str(getattr(conf, "media_type", "") or "").strip(),
+                "media_category": str(getattr(conf, "media_category", "") or "").strip(),
+                "library_type_folder": bool(getattr(conf, "library_type_folder", False)),
+                "library_category_folder": bool(getattr(conf, "library_category_folder", False)),
+            })
+    except Exception:
+        pass
+    return result
+
+
+def _matches_media_type(conf_type: str, media_type: str) -> bool:
+    ct = str(conf_type or "").strip().lower()
+    if not ct or ct in ("all", "全部"):
+        return False
+    if media_type == "movie":
+        return ct in ("movie", "电影")
+    return ct in ("tv", "电视剧", "剧集")
+
+
+def resolve_media_subpath(
+    media_type: str,
+    category: str,
+    library_root: str,
+    *,
+    mp_dirs: list[dict] | None = None,
+    existing_paths: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """按 MP「存储&目录」配置与 115 现库结构解析一级媒体目录 + 二级分类目录，绝不遗漏或重复叠加。"""
+    root_path = PurePosixPath(library_root or "/")
+    root_tail = root_path.name if root_path.name not in ("", "/") else ""
+    clean_cat = str(category or "").strip("/")
+    cat_parts = [p for p in PurePosixPath(clean_cat).parts if p and p != "/"] if clean_cat else []
+    default_top = "电影" if media_type == "movie" else "电视剧"
+
+    # 1. 优先从 MP DirectoryHelper「存储&目录」中匹配对应类别/类型的相对一级目录
+    dirs = mp_dirs if mp_dirs is not None else _detect_mp_library_dirs()
+    best_prefix: list[str] = []
+    best_score = -1
+    for conf in dirs:
+        lib_path = str(conf.get("library_path") or "").strip()
+        if not lib_path:
+            continue
+        lp = PurePosixPath(lib_path)
+        if not lp.is_relative_to(root_path):
+            continue
+        rel_parts = [p for p in lp.relative_to(root_path).parts if p and p != "/"]
+        conf_cat = str(conf.get("media_category") or "").strip("/")
+        conf_type = str(conf.get("media_type") or "").strip()
+        score = -1
+        if conf_cat and clean_cat and (conf_cat == clean_cat or conf_cat in cat_parts):
+            score = 3
+        elif _matches_media_type(conf_type, media_type):
+            score = 2
+        elif (not conf_type or conf_type.lower() in ("all", "全部")) and conf.get("library_type_folder"):
+            score = 1
+            if not rel_parts:
+                rel_parts = [default_top]
+        if score > best_score:
+            best_score = score
+            best_prefix = rel_parts
+
+    # 2. 若 MP 目录未显式命中，参考 115 资源库现有目录结构（例如 /影视资源/电影/华语电影/...）
+    if not best_prefix and existing_paths:
+        for raw_p in existing_paths:
+            try:
+                ep = PurePosixPath(str(raw_p))
+                if not ep.is_relative_to(root_path):
+                    continue
+                rel = [p for p in ep.relative_to(root_path).parts if p and p != "/"]
+                if len(rel) >= 3 and cat_parts and rel[1] == cat_parts[-1]:
+                    best_prefix = [rel[0]]
+                    break
+                if len(rel) >= 2 and cat_parts and rel[0] == cat_parts[0] and rel[0] in ("电影", "电视剧", "动漫", "综艺"):
+                    best_prefix = [rel[0]]
+                    break
+            except Exception:
+                continue
+
+    # 3. 仍无显式一级目录时，按媒体类型补齐一级目录（避免 library_root 已含 /电影 或 category 已含 电影/ 时重复）
+    if not best_prefix:
+        if root_tail in ("电影", "电视剧", "动漫", "综艺"):
+            best_prefix = []
+        elif cat_parts and cat_parts[0] in ("电影", "电视剧", "动漫", "综艺"):
+            best_prefix = [cat_parts[0]]
+        else:
+            best_prefix = [default_top]
+
+    # 4. 合并一级目录与二级分类目录，严格去重（绝不出现 /电影/电影 或 /动漫/动漫）
+    combined: list[str] = []
+    for seg in best_prefix:
+        if seg and seg != root_tail and seg not in combined:
+            combined.append(seg)
+    for seg in cat_parts:
+        if seg and seg != root_tail and seg not in combined:
+            combined.append(seg)
+    return "/".join(combined)
+
+
+def _default_recommend_target(
+    cloud_path: str,
+    recognition: dict,
+    *,
+    library_root: str,
+    existing_paths: list[str] | tuple[str, ...] | None = None,
+) -> dict:
     ext = PurePosixPath(cloud_path).suffix
     title = str(recognition.get("title") or PurePosixPath(cloud_path).stem)
     year = recognition.get("year")
     media_type = recognition.get("media_type") or "movie"
-    category = str(recognition.get("category") or ("电影" if media_type == "movie" else "电视剧")).strip("/")
+    category = str(recognition.get("category") or "").strip("/")
     rel_name = ""
 
     meta = recognition.get("meta")
@@ -222,11 +338,17 @@ def _default_recommend_target(cloud_path: str, recognition: dict, *, library_roo
         else:
             rel_name = f"{base}/{base}{ext}"
 
+    subpath = resolve_media_subpath(
+        media_type,
+        category,
+        library_root,
+        existing_paths=existing_paths,
+    )
     root = library_root.rstrip("/")
-    target_path = f"{root}/{category}/{rel_name}" if category else f"{root}/{rel_name}"
+    target_path = f"{root}/{subpath}/{rel_name}" if subpath else f"{root}/{rel_name}"
     return {
-        "category": category,
-        "relative_path": f"{category}/{rel_name}" if category else rel_name,
+        "category": subpath or category,
+        "relative_path": f"{subpath}/{rel_name}" if subpath else rel_name,
         "target_path": target_path,
         "filename": PurePosixPath(rel_name).name,
     }
@@ -320,8 +442,20 @@ class MPNativeAdapter:
         except TypeError:
             return self._priority_fn(file_name, rule_group=rule_group, size=size, mediainfo=mediainfo)
 
-    def recommend_target(self, cloud_path: str, recognition: dict, *, library_root: str) -> dict:
-        return self._target_fn(cloud_path, recognition, library_root=library_root)
+    def recommend_target(
+        self,
+        cloud_path: str,
+        recognition: dict,
+        *,
+        library_root: str,
+        existing_paths: list[str] | tuple[str, ...] | None = None,
+    ) -> dict:
+        try:
+            return self._target_fn(
+                cloud_path, recognition, library_root=library_root, existing_paths=existing_paths,
+            )
+        except TypeError:
+            return self._target_fn(cloud_path, recognition, library_root=library_root)
 
     def scrape_strm(self, local_strm_path: str, recognition: dict) -> dict:
         return self._scrape_fn(local_strm_path, recognition)

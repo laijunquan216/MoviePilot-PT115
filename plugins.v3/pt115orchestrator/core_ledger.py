@@ -873,7 +873,10 @@ def screen_package_files(
             continue
 
         lib_root = _pick_library_root(rec["media_type"], config.u115_library_roots)
-        target_info = adapter.recommend_target(cloud_path, rec, library_root=lib_root)
+        existing_cloud_paths = [str(r.get("cloud_path") or "") for r in ledger_by_work.values() if r.get("cloud_path")]
+        target_info = adapter.recommend_target(
+            cloud_path, rec, library_root=lib_root, existing_paths=existing_cloud_paths,
+        )
         existing = ledger_by_work.get(work_key)
 
         if existing is None:

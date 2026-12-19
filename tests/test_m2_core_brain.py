@@ -693,3 +693,119 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertEqual(by_id["fb-1"]["tmdb_id"], "155")
             finally:
                 store.stop()
+
+    def test_v068_media_top_folder_and_strm_mirror_alignment(self):
+        mp_dirs = [
+            {"library_path": "/影视资源/电影", "media_type": "电影", "media_category": ""},
+            {"library_path": "/影视资源/电视剧", "media_type": "电视剧", "media_category": ""},
+            {"library_path": "/影视资源/动漫", "media_type": "电视剧", "media_category": "动漫"},
+            {"library_path": "/影视资源/综艺", "media_type": "电视剧", "media_category": "综艺"},
+        ]
+        # 电影 + 华语电影 -> 电影/华语电影，且本地 STRM 严格镜像
+        sub_movie = core_mp_adapter.resolve_media_subpath("movie", "华语电影", "/影视资源", mp_dirs=mp_dirs)
+        self.assertEqual(sub_movie, "电影/华语电影")
+        target = f"/影视资源/{sub_movie}/李茶的姑妈 (2018)/李茶的姑妈 (2018).mp4"
+        strm = core_ledger.compute_local_strm_path(target, ("/影视资源",), "/网盘/STRM")
+        self.assertEqual(strm, "/网盘/STRM/电影/华语电影/李茶的姑妈 (2018)/李茶的姑妈 (2018).strm")
+
+        # 动漫 / 综艺不重复叠加
+        self.assertEqual(core_mp_adapter.resolve_media_subpath("tv", "动漫", "/影视资源", mp_dirs=mp_dirs), "动漫")
+        self.assertEqual(core_mp_adapter.resolve_media_subpath("tv", "综艺", "/影视资源", mp_dirs=mp_dirs), "综艺")
+        # 根目录已含 /电影 时不重复叠加
+        self.assertEqual(core_mp_adapter.resolve_media_subpath("movie", "电影/华语电影", "/影视资源/电影", mp_dirs=[]), "华语电影")
+        # 参考 115 现库结构兜底
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath(
+                "movie", "外语电影", "/影视资源", mp_dirs=[],
+                existing_paths=["/影视资源/电影/外语电影/盗梦空间 (2010)/盗梦空间 (2010).mkv"],
+            ),
+            "电影/外语电影",
+        )
+
+    def test_v068_async_execute_rollback_and_running_status_reconciliation(self):
+        import time as _time
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            instance = plugin.PT115Orchestrator()
+            instance.test_data_path = Path(directory)
+            try:
+                strm_dir = Path(directory) / "strm"
+                strm_dir.mkdir()
+                instance.write_core_config({
+                    "u115_storage": "storage-test",
+                    "u115_library_roots": ["/影视资源"],
+                    "u115_package_roots": ["/测试大包"],
+                    "local_strm_root": str(strm_dir),
+                    "u115_staging_root": "/PT115洗版暂存",
+                    "priority_rule_group": "通用影视洗版规则组",
+                    "strm_helper_origin": "http://127.0.0.1:3000",
+                    "strm_url_format": "pickcode",
+                    "real_115_write_enabled": False,
+                })
+                fake_adapter = core_mp_adapter.MPNativeAdapter(
+                    scrape_fn=lambda path, rec: {"scraped": True, "engine": "mock", "path": path},
+                )
+
+                def _wait_done(job_id):
+                    deadline = _time.monotonic() + 5.0
+                    while _time.monotonic() < deadline:
+                        j = instance.read_core_job(job_id)
+                        if j["status"] != "running":
+                            return j
+                        _time.sleep(0.02)
+                    raise AssertionError(f"job {job_id} timed out")
+
+                tasks = [{
+                    "object_id": "pkg-1",
+                    "provider_id": "pkg-1",
+                    "work_key": "movie:1001",
+                    "media_type": "movie",
+                    "tmdb_id": "1001",
+                    "title": "Alpha",
+                    "year": 2024,
+                    "decision": "ADD",
+                    "pickcode": "pkalpha0001",
+                    "sha1": "a" * 40,
+                    "size": 5000,
+                    "source_path": "/测试大包/Alpha.2024.mkv",
+                    "target": {"target_path": "/影视资源/电影/外语电影/Alpha (2024)/Alpha (2024).mkv"},
+                    "priority": {"rule_group": "通用影视洗版规则组", "rank": 1, "label": "P1", "pri_order": 100},
+                }]
+                with patch.object(core_mp_adapter, "MPNativeAdapter", return_value=fake_adapter):
+                    t0 = _time.monotonic()
+                    exec_job = instance.run_core_execute({"tasks": tasks, "live": False})
+                    self.assertLess(_time.monotonic() - t0, 1.0)
+                    done_exec = _wait_done(exec_job["job_id"])
+                    self.assertEqual(done_exec["status"], "done")
+                    run_id = done_exec["result"]["run_id"]
+
+                    runs = instance.read_core_executions()["items"]
+                    self.assertEqual(runs[0]["run_id"], run_id)
+                    self.assertEqual(runs[0]["mode"], "dry_run")
+                    self.assertEqual(runs[0]["status"], "completed")
+                    self.assertEqual(runs[0]["done_steps"], 1)
+
+                    # 异步回滚
+                    rb_job = instance.rollback_core_execution(run_id)
+                    done_rb = _wait_done(rb_job["job_id"])
+                    self.assertEqual(done_rb["status"], "done")
+                    runs_after = instance.read_core_executions()["items"]
+                    self.assertEqual(runs_after[0]["status"], "rolled_back")
+                    self.assertEqual(runs_after[0]["done_steps"], 0)
+
+                # 模拟历史卡在 running / done_steps=0 但 steps 已完成的脏记录，验证自动校正
+                with instance._writable_store() as store, store.write() as db:
+                    db.execute(
+                        "UPDATE core_execution_runs SET status='running', done_steps=0 WHERE run_id=?",
+                        (run_id,),
+                    )
+                    db.execute(
+                        "UPDATE core_execution_steps SET status='done', error='' WHERE run_id=?",
+                        (run_id,),
+                    )
+                healed = instance.read_core_executions()["items"][0]
+                self.assertEqual(healed["status"], "completed")
+                self.assertEqual(healed["done_steps"], 1)
+            finally:
+                instance.stop_service()

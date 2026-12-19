@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.7"
+    plugin_version = "0.6.8"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -75,6 +75,8 @@ class PT115Orchestrator(_PluginBase):
         self._probe_lock = Lock()
         self._browse_lock = Lock()
         self._last_request = {"browse": 0.0, "probe": 0.0}
+        self._active_write_store: Store | None = None
+        self._write_store_depth = 0
         self._core_jobs = core_jobs.CoreJobManager(
             write_store_factory=self._writable_store,
             read_store_factory=self._read_store,
@@ -644,14 +646,26 @@ class PT115Orchestrator(_PluginBase):
             if self._collector is not None:
                 yield self._collector.store
                 return
+            if self._active_write_store is not None:
+                self._write_store_depth += 1
+                try:
+                    yield self._active_write_store
+                finally:
+                    self._write_store_depth -= 1
+                return
             data_dir = Path(self.get_data_path())
             data_dir.mkdir(parents=True, exist_ok=True)
             store = Store(data_dir / "pt115.sqlite3")
             store.start()
+            self._active_write_store = store
+            self._write_store_depth = 1
             try:
                 yield store
             finally:
-                store.stop()
+                self._write_store_depth -= 1
+                if self._write_store_depth == 0:
+                    self._active_write_store = None
+                    store.stop()
 
     def browse_core_local(self, path: Annotated[str, Query(max_length=1024)] = "/") -> dict[str, Any]:
         try:
@@ -885,14 +899,41 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(503, "PT115 执行记录暂不可读") from None
 
     def run_core_execute(self, body: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(body, dict) or not isinstance(body.get("tasks"), list):
-            raise HTTPException(422, "执行请求须包含 tasks 列表")
+        if not isinstance(body, dict) or not isinstance(body.get("tasks"), list) or not body["tasks"]:
+            raise HTTPException(422, "执行请求须包含非空 tasks 列表")
         try:
             with self._writable_store() as store:
                 cfg = core_config.load_core_config(store)
+            live = bool(body.get("live", False))
+            if live and not cfg.real_115_write_enabled:
+                raise HTTPException(403, "真实 115 执行开关未启用，请先在「通用配置」中显式启用")
+            dry_run = not (live and cfg.real_115_write_enabled)
+            tasks = list(body["tasks"])
+
+            def _runner(report, cancel):
+                mode_label = "真实执行" if not dry_run else "沙箱模拟"
+                report("executing", {"total_files": len(tasks), "message": f"正在启动{mode_label}（共 {len(tasks)} 项）…"})
                 adapter = core_mp_adapter.MPNativeAdapter()
-                dry_run = not (bool(body.get("live", False)) and cfg.real_115_write_enabled)
-                return core_executor.execute_core_tasks(store, body["tasks"], cfg, adapter, dry_run=dry_run)
+                with self._writable_store() as store:
+                    res = core_executor.execute_core_tasks(
+                        store, tasks, cfg, adapter, dry_run=dry_run,
+                        on_progress=lambda p: report("executing", p),
+                    )
+                final_progress = {
+                    "processed_files": len(tasks),
+                    "total_files": len(tasks),
+                    "recognized": res["counts"]["done"],
+                    "unrecognized": res["counts"]["failed"],
+                    "message": (
+                        f"{mode_label}完成（批次 {res['run_id']}）："
+                        f"完成 {res['counts']['done']} / 失败 {res['counts']['failed']} / 回滚 {res['counts']['rolled_back']}"
+                    ),
+                }
+                return res, final_progress
+
+            return self._core_jobs.submit("core_execute", _runner)
+        except HTTPException:
+            raise
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
         except ValueError as exc:
@@ -902,9 +943,27 @@ class PT115Orchestrator(_PluginBase):
 
     def rollback_core_execution(self, run_id: str) -> dict[str, Any]:
         try:
-            with self._writable_store() as store:
-                cfg = core_config.load_core_config(store)
-                return core_executor.rollback_execution_run(store, run_id, config=cfg)
+            store = self._read_store()
+            if not store:
+                raise HTTPException(404, f"未找到执行批次: {run_id}")
+            existing_runs = [r["run_id"] for r in core_executor.list_execution_runs(store, limit=100)]
+            if run_id not in existing_runs:
+                raise HTTPException(404, f"未找到执行批次: {run_id}")
+            cfg = core_config.load_core_config(store)
+
+            def _runner(report, cancel):
+                report("rolling_back", {"message": f"正在按逆序回滚批次 {run_id}…"})
+                with self._writable_store() as wstore:
+                    res = core_executor.rollback_execution_run(wstore, run_id, config=cfg)
+                final_progress = {
+                    "recognized": len(res.get("reverted_work_keys") or []),
+                    "message": f"批次 {run_id} 已按逆序回滚 {len(res.get('reverted_work_keys') or [])} 项",
+                }
+                return res, final_progress
+
+            return self._core_jobs.submit("core_rollback", _runner)
+        except HTTPException:
+            raise
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError):

@@ -16,6 +16,8 @@ const result = ref(null)
 const selectedIds = ref([])
 
 let pollTimer = null
+let execPollTimer = null
+const execJob = ref(null)
 const base = computed(() => `plugin/${props.pluginId}`)
 const jobProgress = computed(() => activeJob.value?.progress || {})
 const jobStatusLabel = computed(() => {
@@ -36,6 +38,10 @@ function stopPolling() {
   if (pollTimer !== null) {
     clearTimeout(pollTimer)
     pollTimer = null
+  }
+  if (execPollTimer !== null) {
+    clearTimeout(execPollTimer)
+    execPollTimer = null
   }
 }
 
@@ -132,18 +138,58 @@ async function runScreen() {
   }
 }
 
-async function runDryExecute() {
+async function pollExecJob(jobId) {
+  if (execPollTimer !== null) {
+    clearTimeout(execPollTimer)
+    execPollTimer = null
+  }
+  try {
+    const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
+    execJob.value = job
+    if (job.status === 'running') {
+      executing.value = true
+      execPollTimer = setTimeout(() => pollExecJob(jobId), 2000)
+      return
+    }
+    executing.value = false
+    if (job.status === 'failed') {
+      feedback.value = { type: 'error', text: `执行失败：${job.error || '未知错误'}` }
+      return
+    }
+    const res = job.result || {}
+    const modeText = res.mode === 'live' ? '真实执行' : '沙箱模拟（未动真实文件）'
+    feedback.value = {
+      type: 'success',
+      text: `${modeText}批次 ${res.run_id || ''} 完成（完成 ${res.counts?.done || 0} / 失败 ${res.counts?.failed || 0}，真实 115 写入 = ${res.real_115_writes || 0}）`,
+    }
+    emit('executed', res)
+  } catch (error) {
+    executing.value = false
+    feedback.value = { type: 'error', text: failure(error, '查询执行任务进度') }
+  }
+}
+
+async function runDryExecute(live = false) {
   if (!selectedTasks.value.length) return
   executing.value = true
   feedback.value = null
   try {
-    const res = await request(props.api.post(`${base.value}/core/execute`, { tasks: selectedTasks.value }))
-    feedback.value = { type: 'success', text: `沙箱演练批次 ${res.run_id} 完成（成功 ${res.counts.done}，真实 115 写入 = 0）` }
-    emit('executed', res)
+    const job = await request(props.api.post(`${base.value}/core/execute`, { tasks: selectedTasks.value, live }))
+    execJob.value = job
+    if (job.status === 'running' && job.job_id) {
+      execPollTimer = setTimeout(() => pollExecJob(job.job_id), 2000)
+    } else {
+      executing.value = false
+      const res = job.result || job
+      feedback.value = {
+        type: 'success',
+        text: `批次 ${res.run_id || ''} 完成（完成 ${res.counts?.done || 0}，真实 115 写入 = ${res.real_115_writes || 0}）`,
+      }
+      emit('executed', res)
+    }
   } catch (error) {
-    feedback.value = { type: 'error', text: failure(error, '执行沙箱闭环') }
-  } finally {
     executing.value = false
+    feedback.value = { type: 'error', text: failure(error, live ? '启动真实执行' : '启动沙箱模拟执行') }
   }
 }
 

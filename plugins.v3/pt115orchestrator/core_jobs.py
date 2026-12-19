@@ -9,7 +9,7 @@ from time import monotonic, time
 from typing import Any
 from uuid import uuid4
 
-VALID_JOB_KINDS = ("library_scan", "package_screen")
+VALID_JOB_KINDS = ("library_scan", "package_screen", "core_execute", "core_rollback")
 
 _JOBS_DDL = (
     """
