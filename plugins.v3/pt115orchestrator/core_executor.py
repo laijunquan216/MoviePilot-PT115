@@ -608,25 +608,41 @@ def execute_core_tasks(
             source_path = str(task.get("source_path") or "")
             target_info = task.get("target") or task.get("manual_target") or {}
             target_path = str(target_info.get("target_path") or "")
-            if not target_path and force_execute and work_key and source_path and task.get("media_type") in ("movie", "tv"):
+            if force_execute and work_key and source_path and task.get("media_type") in ("movie", "tv"):
                 lib_root = _pick_library_root(str(task.get("media_type")), config.u115_library_roots)
-                with store.read() as db:
-                    existing_paths = [
-                        str(r[0]) for r in db.execute("SELECT cloud_path FROM core_library_ledger").fetchall() if r[0]
-                    ]
-                rec_stub = {
-                    "media_type": task.get("media_type"),
-                    "tmdb_id": str(task.get("tmdb_id") or ""),
-                    "title": str(task.get("title") or PurePosixPath(source_path).stem),
-                    "year": task.get("year"),
-                    "season": task.get("season"),
-                    "episode": task.get("episode"),
-                    "category": str(task.get("category") or ""),
-                }
-                target_info = adapter.recommend_target(
-                    source_path, rec_stub, library_root=lib_root, existing_paths=existing_paths,
-                )
-                target_path = str((target_info or {}).get("target_path") or "")
+                needs_unified = not target_path
+                if target_path and lib_root:
+                    try:
+                        rel_parts = PurePosixPath(target_path).relative_to(PurePosixPath(lib_root)).parts
+                        # 例如 /影视资源/电影/片名/片名.mkv 仅 3 层（缺二级分类如 /华语电影）时强制走统一计算补全
+                        if len(rel_parts) <= 3:
+                            needs_unified = True
+                    except ValueError:
+                        pass
+                if needs_unified:
+                    with store.read() as db:
+                        existing_paths = [
+                            str(r[0]) for r in db.execute("SELECT cloud_path FROM core_library_ledger").fetchall() if r[0]
+                        ]
+                    rec_stub = {
+                        "media_type": task.get("media_type"),
+                        "tmdb_id": str(task.get("tmdb_id") or ""),
+                        "title": str(task.get("title") or PurePosixPath(source_path).stem),
+                        "year": task.get("year"),
+                        "season": task.get("season"),
+                        "episode": task.get("episode"),
+                        "category": str(task.get("category") or ""),
+                    }
+                    recomputed = adapter.recommend_target(
+                        source_path,
+                        rec_stub,
+                        library_root=lib_root,
+                        existing_paths=existing_paths,
+                        probe_info=task.get("probe_info"),
+                    )
+                    if recomputed and recomputed.get("target_path"):
+                        target_info = recomputed
+                        target_path = str(recomputed["target_path"])
             if not work_key or not source_path or not target_path:
                 raise ValueError("执行任务缺少 work_key、source_path 或 target_path")
             old_cloud_path = str(existing.get("cloud_path") or "") if decision == "UPGRADE" else ""

@@ -411,10 +411,13 @@ def probe_single_package_item(
 
     lib_root = _pick_library_root(rec_stub["media_type"], config.u115_library_roots)
     existing_cloud_paths = [str(r.get("cloud_path") or "") for r in ledger_by_work.values() if r.get("cloud_path")]
-    target_info = (
-        item.get("target")
-        or item.get("manual_target")
-        or adapter.recommend_target(source_path, rec_stub, library_root=lib_root, existing_paths=existing_cloud_paths)
+    # 探测后统一重新计算目标路径：自动补全 MP classify_media 二级分类（如 /华语电影），并把真实分辨率/编码回填进 MetaInfo 渲染重命名模板
+    target_info = adapter.recommend_target(
+        source_path,
+        rec_stub,
+        library_root=lib_root,
+        existing_paths=existing_cloud_paths,
+        probe_info=probe,
     )
 
     updated = dict(item)
@@ -423,6 +426,10 @@ def probe_single_package_item(
     updated["resolution_label"] = resolution_label(probed_res)
     updated["existing"] = existing
     updated["priority"] = prio
+    if target_info.get("category"):
+        cat_tail = str(target_info["category"]).strip("/").split("/")[-1]
+        if cat_tail:
+            updated["category"] = cat_tail
 
     probe_desc_parts = [probe["resolution_label"]]
     if probe["codec_tag"]:

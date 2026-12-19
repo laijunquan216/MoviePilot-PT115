@@ -1334,3 +1334,148 @@ class M2CoreBrainTests(unittest.TestCase):
                     self.assertEqual(res_fb["probe"]["source"], "U115Pan 直链")
             finally:
                 store.stop()
+
+    def test_v085_unified_target_category_and_metainfo_pix_encode_enrichment(self):
+        from types import SimpleNamespace
+
+        # 1. MetaInfo 分辨率与编码规范化回填（4K->2160p、HEVC->H265、AVC->H264、BD1080->1080p）
+        meta_licha = SimpleNamespace(resource_pix="4K", video_encode="HEVC")
+        pix1, enc1 = core_mp_adapter.enrich_meta_media_fields(
+            meta_licha, "/测试大包/李茶的姑妈 2018 4K.HEVC.mp4",
+        )
+        self.assertEqual((pix1, enc1), ("2160p", "H265"))
+        self.assertEqual(meta_licha.resource_pix, "2160p")
+        self.assertEqual(meta_licha.video_encode, "H265")
+
+        meta_xiuxiu = SimpleNamespace(resource_pix="", video_encode="")
+        pix2, enc2 = core_mp_adapter.enrich_meta_media_fields(
+            meta_xiuxiu,
+            "/测试大包/羞羞的铁拳 (2017).MKV",
+            probe_info={"resolution": 2160, "codec": "hevc"},
+        )
+        self.assertEqual((pix2, enc2), ("2160p", "H265"))
+        self.assertEqual(meta_xiuxiu.resource_pix, "2160p")
+        self.assertEqual(meta_xiuxiu.video_encode, "H265")
+
+        meta_avc = SimpleNamespace(resource_pix="", video_encode="")
+        pix3, enc3 = core_mp_adapter.enrich_meta_media_fields(
+            meta_avc, "/测试大包/新龙门客栈.1992.BD1080.AVC.mp4",
+        )
+        self.assertEqual((pix3, enc3), ("1080p", "H264"))
+        self.assertEqual(meta_avc.resource_pix, "1080p")
+        self.assertEqual(meta_avc.video_encode, "H264")
+
+        # 2. 探测后重算 & 手动强制迁移均统一调用 adapter.recommend_target（绝不沿用缺二级分类的旧 manual_target）
+        with TemporaryDirectory() as directory:
+            strm_root = Path(directory) / "strm"
+            strm_root.mkdir()
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(
+                    dict(
+                        VPS_EQUIVALENT_CORE_CONFIG,
+                        u115_library_roots=["/影视资源"],
+                        local_strm_root=str(strm_root),
+                        real_115_write_enabled=True,
+                    )
+                )
+                target_calls: list[dict] = []
+
+                def fake_unified_target(cloud_path, rec, *, library_root, existing_paths=None, probe_info=None, vdi=None):
+                    pix, enc = core_mp_adapter.enrich_meta_media_fields(None, cloud_path, probe_info=probe_info, vdi=vdi)
+                    tag = ".".join(p for p in (pix, enc) if p)
+                    title = rec.get("title") or "羞羞的铁拳"
+                    year = rec.get("year") or 2017
+                    ext = Path(cloud_path).suffix
+                    fname = f"{title} ({year}) - {tag}{ext}" if tag else f"{title} ({year}){ext}"
+                    out = {
+                        "category": "电影/华语电影",
+                        "relative_path": f"电影/华语电影/{title} ({year})/{fname}",
+                        "target_path": f"{library_root.rstrip('/')}/电影/华语电影/{title} ({year})/{fname}",
+                        "filename": fname,
+                        "resource_pix": pix,
+                        "video_encode": enc,
+                    }
+                    target_calls.append(out)
+                    return out
+
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=fake_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                    target_fn=fake_unified_target,
+                    scrape_fn=lambda p, rec: {"scraped": True, "engine": "mock"},
+                )
+
+                # 2a. 即使旧条目里带着缺少 /华语电影 的 manual_target，探测后也必须重新计算为带 /华语电影 和 2160p.H265 的新路径
+                stale_item = {
+                    "object_id": "xx-1",
+                    "provider_id": "xx-1",
+                    "pickcode": "pkxx2017",
+                    "work_key": "movie:471001",
+                    "media_type": "movie",
+                    "tmdb_id": "471001",
+                    "title": "羞羞的铁拳",
+                    "year": 2017,
+                    "name": "羞羞的铁拳 (2017).MKV",
+                    "source_path": "/测试大包/羞羞的铁拳 (2017).MKV",
+                    "size": 10_000_000_000,
+                    "decision": "KEEP_IN_PACKAGE",
+                    "keep_reason_code": "missing_unmatched",
+                    "manual_target": {"target_path": "/影视资源/电影/羞羞的铁拳 (2017)/羞羞的铁拳 (2017).MKV"},
+                    "existing": None,
+                }
+                fake_hdr = {
+                    "streams": [
+                        {"codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160},
+                        {"codec_type": "subtitle", "tags": {"language": "chi"}},
+                    ]
+                }
+                probed = plugin.core_probe.probe_single_package_item(
+                    store,
+                    stale_item,
+                    cfg,
+                    adapter,
+                    stream_url_fn=lambda sid, p, pc: ("http://127.0.0.1/xx.mkv", {}),
+                    ffprobe_fn=lambda u, h: fake_hdr,
+                    min_interval=0.0,
+                )
+                self.assertEqual(
+                    probed["item"]["target"]["target_path"],
+                    "/影视资源/电影/华语电影/羞羞的铁拳 (2017)/羞羞的铁拳 (2017) - 2160p.H265.MKV",
+                )
+
+                # 2b. 手动勾选强行迁移时，若传入的 target 缺少二级分类（仅 3 层），执行引擎自动走统一计算补全 /华语电影
+                class FakeLiveStorage(plugin.core_executor.SandboxCloudStorage):
+                    is_real_storage = True
+
+                live_storage = FakeLiveStorage({
+                    "/测试大包/李茶的姑妈 2018 4K.HEVC.mp4": {"path": "/测试大包/李茶的姑妈 2018 4K.HEVC.mp4", "pickcode": "pklc2018"},
+                })
+                force_task = {
+                    "object_id": "lc-1",
+                    "provider_id": "lc-1",
+                    "pickcode": "pklc2018",
+                    "work_key": "movie:551001",
+                    "media_type": "movie",
+                    "tmdb_id": "551001",
+                    "title": "李茶的姑妈",
+                    "year": 2018,
+                    "decision": "KEEP_IN_PACKAGE",
+                    "force_execute": True,
+                    "source_path": "/测试大包/李茶的姑妈 2018 4K.HEVC.mp4",
+                    "target": {"target_path": "/影视资源/电影/李茶的姑妈 (2018)/李茶的姑妈 (2018).mp4"},
+                    "existing": None,
+                }
+                exec_res = plugin.core_executor.execute_core_tasks(
+                    store, [force_task], cfg, adapter, storage=live_storage, dry_run=False, now=300,
+                )
+                self.assertEqual(exec_res["status"], "completed")
+                self.assertEqual(
+                    exec_res["steps"][0]["target_path"],
+                    "/影视资源/电影/华语电影/李茶的姑妈 (2018)/李茶的姑妈 (2018) - 2160p.H265.mp4",
+                )
+            finally:
+                store.stop()

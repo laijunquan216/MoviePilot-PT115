@@ -448,12 +448,134 @@ def resolve_media_subpath(
     return "/".join(combined)
 
 
+_PIX_PATTERNS = (
+    ("4320p", re.compile(r"(?<![0-9])(?:4320p|8k|(?:bd|hd|uhd|web)?4320)(?![a-z0-9])", re.IGNORECASE)),
+    ("2160p", re.compile(r"(?<![0-9])(?:2160p|4k|uhd|(?:bd|hd|uhd|web)?2160)(?![a-z0-9])", re.IGNORECASE)),
+    ("1080p", re.compile(r"(?<![0-9])(?:1080p|1080i|fhd|(?:bd|hd|web|bluray)?1080)(?![a-z0-9])", re.IGNORECASE)),
+    ("720p", re.compile(r"(?<![0-9])(?:720p|(?:bd|hd|web)?720)(?![a-z0-9])", re.IGNORECASE)),
+    ("576p", re.compile(r"(?<![0-9])(?:576p|576i|(?:bd|hd)?576)(?![a-z0-9])", re.IGNORECASE)),
+    ("480p", re.compile(r"(?<![0-9])(?:480p|480i|(?:bd|hd)?480)(?![a-z0-9])", re.IGNORECASE)),
+)
+_VDI_PIX_MAP = {
+    1: "480p", 2: "720p", 3: "1080p", 4: "2160p", 5: "2160p",
+    480: "480p", 576: "576p", 720: "720p", 1080: "1080p", 2160: "2160p", 4320: "4320p",
+}
+
+
+def normalize_resource_pix(value: object) -> str:
+    """将各种分辨率写法规范化为 MP 模板标准值（4K/UHD/2160 -> 2160p，BD1080 -> 1080p）。"""
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        return _VDI_PIX_MAP.get(int(value), "")
+    text = str(value).strip()
+    if not text:
+        return ""
+    if text.isdigit():
+        return _VDI_PIX_MAP.get(int(text), "")
+    for label, pattern in _PIX_PATTERNS:
+        if pattern.search(text):
+            return label
+    return ""
+
+
+def normalize_video_encode(value: object) -> str:
+    """将各种视频编码写法规范化为 MP 模板标准值（HEVC/x265 -> H265，AVC/x264 -> H264）。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    if re.search(r"(?<![a-z0-9])(?:hevc|[hx]\.?265)(?![a-z0-9])", low):
+        return "H265"
+    if re.search(r"(?<![a-z0-9])(?:avc|[hx]\.?264)(?![a-z0-9])", low):
+        return "H264"
+    if re.search(r"(?<![a-z0-9])av1(?![a-z0-9])", low):
+        return "AV1"
+    if re.search(r"(?<![a-z0-9])vc-?1(?![a-z0-9])", low):
+        return "VC1"
+    if re.search(r"(?<![a-z0-9])mpeg-?2(?![a-z0-9])", low):
+        return "MPEG2"
+    return ""
+
+
+def enrich_meta_media_fields(
+    meta: object,
+    cloud_path: str,
+    *,
+    probe_info: dict | None = None,
+    vdi: object = None,
+) -> tuple[str, str]:
+    """将 ffprobe 探测及容错解析得到的真实分辨率与编码规范化后回填至 MP MetaInfo（resource_pix / video_encode）。"""
+    probe = probe_info if isinstance(probe_info, dict) else {}
+    existing_pix = getattr(meta, "resource_pix", None) if meta is not None else None
+    existing_enc = getattr(meta, "video_encode", None) if meta is not None else None
+
+    pix = (
+        normalize_resource_pix(probe.get("resolution"))
+        or normalize_resource_pix(probe.get("resolution_label"))
+        or normalize_resource_pix(existing_pix)
+        or normalize_resource_pix(cloud_path)
+        or normalize_resource_pix(vdi)
+    )
+    encode = (
+        normalize_video_encode(probe.get("codec"))
+        or normalize_video_encode(probe.get("codec_tag"))
+        or normalize_video_encode(existing_enc)
+        or normalize_video_encode(cloud_path)
+    )
+    if meta is not None:
+        if pix:
+            try:
+                setattr(meta, "resource_pix", pix)
+            except Exception:
+                pass
+        if encode:
+            try:
+                setattr(meta, "video_encode", encode)
+            except Exception:
+                pass
+    return pix, encode
+
+
+def _hydrate_mp_meta_and_mediainfo(cloud_path: str, recognition: dict) -> tuple[object | None, object | None]:
+    """当 recognition 来自 JSON 缓存（如探测后重算或手动强制迁移）缺少 meta/mediainfo 时，自动向 MP 补全以保证 classify_media 与 recommend_name 一致生效。"""
+    meta = recognition.get("meta")
+    mediainfo = recognition.get("mediainfo")
+    if meta is not None and mediainfo is not None:
+        return meta, mediainfo
+    try:
+        from app.chain.media import MediaChain
+        from app.schemas.types import MediaType
+        from app.sdk.media import MetaInfoPath
+
+        if meta is None:
+            meta = MetaInfoPath(Path(cloud_path))
+            if recognition.get("media_type") == "tv":
+                if getattr(meta, "begin_season", None) is None and recognition.get("season") is not None:
+                    meta.begin_season = int(recognition["season"])
+                if getattr(meta, "begin_episode", None) is None and recognition.get("episode") is not None:
+                    meta.begin_episode = int(recognition["episode"])
+        if mediainfo is None:
+            chain = MediaChain()
+            tmdb_raw = str(recognition.get("tmdb_id") or "").strip()
+            mtype = MediaType.TV if recognition.get("media_type") == "tv" else MediaType.MOVIE
+            if tmdb_raw.isdigit():
+                mediainfo = chain.recognize_media(meta=meta, tmdbid=int(tmdb_raw), mtype=mtype)
+            if mediainfo is None:
+                mediainfo = chain.recognize_media(meta=meta)
+    except Exception:
+        pass
+    return meta, mediainfo
+
+
 def _default_recommend_target(
     cloud_path: str,
     recognition: dict,
     *,
     library_root: str,
     existing_paths: list[str] | tuple[str, ...] | None = None,
+    probe_info: dict | None = None,
+    vdi: object = None,
 ) -> dict:
     ext = PurePosixPath(cloud_path).suffix
     title = str(recognition.get("title") or PurePosixPath(cloud_path).stem)
@@ -462,8 +584,9 @@ def _default_recommend_target(
     category = str(recognition.get("category") or "").strip("/")
     rel_name = ""
 
-    meta = recognition.get("meta")
-    mediainfo = recognition.get("mediainfo")
+    meta, mediainfo = _hydrate_mp_meta_and_mediainfo(cloud_path, recognition)
+    pix, encode = enrich_meta_media_fields(meta, cloud_path, probe_info=probe_info, vdi=vdi)
+
     if meta is not None and mediainfo is not None:
         try:
             from app.chain.transfer import TransferChain
@@ -500,6 +623,8 @@ def _default_recommend_target(
         "relative_path": f"{subpath}/{rel_name}" if subpath else rel_name,
         "target_path": target_path,
         "filename": PurePosixPath(rel_name).name,
+        "resource_pix": pix,
+        "video_encode": encode,
     }
 
 
@@ -598,13 +723,25 @@ class MPNativeAdapter:
         *,
         library_root: str,
         existing_paths: list[str] | tuple[str, ...] | None = None,
+        probe_info: dict | None = None,
+        vdi: object = None,
     ) -> dict:
         try:
             return self._target_fn(
-                cloud_path, recognition, library_root=library_root, existing_paths=existing_paths,
+                cloud_path,
+                recognition,
+                library_root=library_root,
+                existing_paths=existing_paths,
+                probe_info=probe_info,
+                vdi=vdi,
             )
         except TypeError:
-            return self._target_fn(cloud_path, recognition, library_root=library_root)
+            try:
+                return self._target_fn(
+                    cloud_path, recognition, library_root=library_root, existing_paths=existing_paths,
+                )
+            except TypeError:
+                return self._target_fn(cloud_path, recognition, library_root=library_root)
 
     def scrape_strm(self, local_strm_path: str, recognition: dict) -> dict:
         return self._scrape_fn(local_strm_path, recognition)

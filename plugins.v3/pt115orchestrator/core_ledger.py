@@ -1394,7 +1394,7 @@ def screen_package_files(
         lib_root = _pick_library_root(rec["media_type"], config.u115_library_roots)
         existing_cloud_paths = [str(r.get("cloud_path") or "") for r in ledger_by_work.values() if r.get("cloud_path")]
         target_info = adapter.recommend_target(
-            cloud_path, rec, library_root=lib_root, existing_paths=existing_cloud_paths,
+            cloud_path, rec, library_root=lib_root, existing_paths=existing_cloud_paths, vdi=raw.get("vdi"),
         )
         existing = ledger_by_work.get(work_key)
         item_cat = str(target_info.get("category") or rec.get("category") or "").strip("/")
