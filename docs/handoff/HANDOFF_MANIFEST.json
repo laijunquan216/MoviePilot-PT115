@@ -1,0 +1,59 @@
+{
+  "generated_at": "2026-12-19T02:04:10.912931+00:00",
+  "repository": "/home/codexdev/mp-dev/pt115-workspace/MoviePilot-PT115",
+  "branch": "develop/pt115-v040-unified",
+  "head": "5f915704d0bcab26ca2440a8e97871792fc9e120",
+  "remote": "local-archive (GitHub remote not configured)",
+  "documents": {
+    "ANTIGRAVITY_HANDOFF.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "7bee1cae892879d8e9bad35f02469e1813224e2a4893f939439e1486f25ba2ef",
+      "size": 4369
+    },
+    "ANTIGRAVITY_QUICKSTART.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "c1577de8d5418c5ff7f95f98c9f00fe82d46f04aba1edce873be2e9f5a6c87af",
+      "size": 966
+    },
+    "ARCHITECTURE.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "dbbcf5cfcac17fe1a94dbc3edbb2699142d54ae829c4ac3321b5e817063117c5",
+      "size": 1544
+    },
+    "DEVELOPMENT_PLAN.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "0ddefddca6be226675471a332442a3f16d7db6c00840d08169d7e9750ace39dc",
+      "size": 933
+    },
+    "GIT_HISTORY.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "287ed8669cfa36113893477c4a68ddce63d1bde3c3aae21ea9b96b850dcb56a9",
+      "size": 1956
+    },
+    "KNOWN_ISSUES.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "8a13b5b8c8e82dcd3838717190eefc0846b8d14a3e770d2ec6b958f63016e377",
+      "size": 1099
+    },
+    "PROJECT_REQUIREMENTS.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "010fd0ca7bab2fe5322befdc80a1ae51656ff9d15d562ff0366dda55436f581b",
+      "size": 1230
+    },
+    "PROJECT_STATUS.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "e0eb330c4845b03ba04c300cc524ed4b5eecedd52a6a7bdc3f09e2a157b6aac7",
+      "size": 1264
+    },
+    "RELEASE_CHECKLIST.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "3bc8739f2f69a07d9cc581173d5903c099a03f6be75de7bd1ac477e3513b1226",
+      "size": 405
+    },
+    "TEST_AND_ACCEPTANCE.md": {
+      "purpose": "Gemini Antigravity交接材料",
+      "sha256": "213fade5e9590b1c797f14b7f17bf887f628dd9cab81c8f47fc24b8877b15210",
+      "size": 534
+    }
+  }
+}
