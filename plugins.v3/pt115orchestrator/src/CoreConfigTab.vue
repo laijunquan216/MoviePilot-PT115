@@ -18,6 +18,7 @@ const form = ref({
   priority_rule_group: '',
   strm_helper_origin: '',
   strm_url_format: 'pickcode',
+  real_115_write_enabled: false,
 })
 
 const base = computed(() => `plugin/${props.pluginId}`)
@@ -37,6 +38,7 @@ async function loadConfig() {
       priority_rule_group: cfg.priority_rule_group || '',
       strm_helper_origin: cfg.strm_helper_origin || '',
       strm_url_format: cfg.strm_url_format || 'pickcode',
+      real_115_write_enabled: Boolean(cfg.real_115_write_enabled),
     }
   } catch (error) {
     feedback.value = { type: 'error', text: failure(error, '加载通用配置') }
@@ -51,7 +53,12 @@ async function saveConfig() {
   try {
     const payload = buildCoreConfigPayload(form.value)
     await request(props.api.post(`${base.value}/core/config`, payload))
-    feedback.value = { type: 'success', text: '通用配置已保存至插件 SQLite（真实 115 写入保持默认关闭）' }
+    feedback.value = {
+      type: 'success',
+      text: payload.real_115_write_enabled
+        ? '通用配置已保存（已显式开启真实 115 执行，洗版旧文件仅移入暂存区不硬删）'
+        : '通用配置已保存（当前为安全 Dry-Run 模拟模式）',
+    }
   } catch (error) {
     feedback.value = { type: 'error', text: failure(error, '保存通用配置') }
   } finally {
@@ -95,6 +102,13 @@ onMounted(loadConfig)
         label="P115StrmHelper .strm 链接格式"
         density="compact"
         variant="outlined"
+        hide-details
+      />
+      <v-switch
+        v-model="form.real_115_write_enabled"
+        color="warning"
+        label="启用真实 115 执行（默认关闭为安全 Dry-Run 模拟；开启后仅执行所选移动重命名，洗版旧文件移入暂存区绝不硬删）"
+        density="compact"
         hide-details
       />
     </div>

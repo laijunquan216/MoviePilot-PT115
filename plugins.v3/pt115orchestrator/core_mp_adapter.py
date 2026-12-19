@@ -64,6 +64,7 @@ def _default_evaluate_priority(
     rule_group: str,
     size: int = 0,
     mediainfo=None,
+    description: str = "",
 ) -> dict | None:
     if not rule_group:
         return None
@@ -71,7 +72,8 @@ def _default_evaluate_priority(
         from app.chain.base import ChainBase
         from app.sdk.media import TorrentInfo
 
-        torrent = TorrentInfo(title=file_name, description=file_name, size=int(size or 0))
+        desc = f"{description} {file_name}".strip() if description else file_name
+        torrent = TorrentInfo(title=file_name, description=desc, size=int(size or 0))
         matched = ChainBase().filter_torrents(
             rule_groups=[rule_group],
             torrent_list=[torrent],
@@ -139,8 +141,16 @@ def _default_recommend_target(cloud_path: str, recognition: dict, *, library_roo
 
 def _default_scrape_strm(local_strm_path: str, recognition: dict) -> dict:
     try:
-        from app.chain.media import MediaChain
         from app.schemas import FileItem
+
+        try:
+            from app.chain.scraping import ScrapingChain
+
+            scraper = ScrapingChain()
+        except ImportError:
+            from app.chain.media import MediaChain
+
+            scraper = MediaChain()
 
         path = Path(local_strm_path)
         item = FileItem(
@@ -151,12 +161,19 @@ def _default_scrape_strm(local_strm_path: str, recognition: dict) -> dict:
             basename=path.stem,
             extension=path.suffix.lstrip("."),
         )
-        MediaChain().scrape_metadata(
+        res = scraper.scrape_metadata(
             fileitem=item,
             meta=recognition.get("meta"),
             mediainfo=recognition.get("mediainfo"),
             overwrite=False,
         )
+        if isinstance(res, tuple) and res and res[0] is False:
+            return {
+                "scraped": False,
+                "engine": "mp_native",
+                "path": str(path),
+                "error": str(res[1] if len(res) > 1 else "scrape_returned_false"),
+            }
         return {"scraped": True, "engine": "mp_native", "path": str(path)}
     except Exception as exc:
         return {"scraped": False, "engine": "mp_native", "path": str(local_strm_path), "error": str(exc)}
@@ -193,8 +210,14 @@ class MPNativeAdapter:
         rule_group: str,
         size: int = 0,
         mediainfo=None,
+        description: str = "",
     ) -> dict | None:
-        return self._priority_fn(file_name, rule_group=rule_group, size=size, mediainfo=mediainfo)
+        try:
+            return self._priority_fn(
+                file_name, rule_group=rule_group, size=size, mediainfo=mediainfo, description=description,
+            )
+        except TypeError:
+            return self._priority_fn(file_name, rule_group=rule_group, size=size, mediainfo=mediainfo)
 
     def recommend_target(self, cloud_path: str, recognition: dict, *, library_root: str) -> dict:
         return self._target_fn(cloud_path, recognition, library_root=library_root)

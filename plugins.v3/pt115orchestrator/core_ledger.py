@@ -108,11 +108,13 @@ def sync_library_ledger(
             unrecognized += 1
             continue
         size = int(raw.get("size") or 0)
+        parent_name = PurePosixPath(cloud_path).parent.name
         prio = adapter.evaluate_priority(
             name,
             rule_group=config.priority_rule_group,
             size=size,
             mediainfo=rec.get("mediainfo"),
+            description=parent_name,
         )
         pri_order = int(prio["pri_order"]) if prio else 0
         rank = int(prio["rank"]) if prio else 999
@@ -304,12 +306,14 @@ def screen_package_files(
             })
             continue
 
-        # 3. MP 原生优先级规则组求值
+        # 3. MP 原生优先级规则组求值（同时传入父目录名作为描述线索，兼容目录承载质量标签的 115 资源包）
+        parent_name = PurePosixPath(cloud_path).parent.name
         prio = adapter.evaluate_priority(
             name,
             rule_group=config.priority_rule_group,
             size=size,
             mediainfo=rec.get("mediainfo"),
+            description=parent_name,
         )
         if not prio:
             counts["KEEP_IN_PACKAGE"] += 1

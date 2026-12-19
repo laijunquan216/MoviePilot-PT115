@@ -20,7 +20,7 @@ def load_builder():
 class P4ReleaseBundleTests(unittest.TestCase):
     def test_version_consistency_and_deterministic_bundle_build(self):
         builder = load_builder()
-        self.assertEqual(builder.verify_version_consistency(ROOT), "0.4.0.0")
+        self.assertEqual(builder.verify_version_consistency(ROOT), "0.6.0")
         with TemporaryDirectory() as tmp:
             out1 = Path(tmp) / "run1"
             out2 = Path(tmp) / "run2"
@@ -38,6 +38,9 @@ class P4ReleaseBundleTests(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertIn("package.v3.json", names)
                 self.assertIn("plugins.v3/pt115orchestrator/__init__.py", names)
-                self.assertIn("plugins.v3/pt115orchestrator/package_readonly_plan.py", names)
+                self.assertIn("plugins.v3/pt115orchestrator/core_config.py", names)
+                self.assertIn("plugins.v3/pt115orchestrator/core_mp_adapter.py", names)
+                self.assertIn("plugins.v3/pt115orchestrator/core_ledger.py", names)
+                self.assertIn("plugins.v3/pt115orchestrator/core_executor.py", names)
                 self.assertIn("plugins.v3/pt115orchestrator/dist/assets/remoteEntry.js", names)
                 self.assertFalse(any("__pycache__" in n or "node_modules" in n or "runtime/" in n for n in names))

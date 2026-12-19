@@ -45,6 +45,6 @@ export function buildCoreConfigPayload(form) {
     priority_rule_group: String(form?.priority_rule_group || '').trim(),
     strm_helper_origin: String(form?.strm_helper_origin || '').trim(),
     strm_url_format: form?.strm_url_format === 'pickname' ? 'pickname' : 'pickcode',
-    real_115_write_enabled: false,
+    real_115_write_enabled: Boolean(form?.real_115_write_enabled),
   }
 }

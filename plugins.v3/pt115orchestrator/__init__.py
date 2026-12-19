@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.4.0.0"
+    plugin_version = "0.6.0"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -673,7 +673,8 @@ class PT115Orchestrator(_PluginBase):
         try:
             cfg = core_config.load_core_config(store)
             adapter = core_mp_adapter.MPNativeAdapter()
-            return core_executor.execute_core_tasks(store, body["tasks"], cfg, adapter, dry_run=True)
+            dry_run = not (bool(body.get("live", False)) and cfg.real_115_write_enabled)
+            return core_executor.execute_core_tasks(store, body["tasks"], cfg, adapter, dry_run=dry_run)
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
         except ValueError as exc:
@@ -686,7 +687,8 @@ class PT115Orchestrator(_PluginBase):
         if not store:
             raise HTTPException(409, "插件数据库未就绪，请先启用插件")
         try:
-            return core_executor.rollback_execution_run(store, run_id)
+            cfg = core_config.load_core_config(store)
+            return core_executor.rollback_execution_run(store, run_id, config=cfg)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         except sqlite3.Error:

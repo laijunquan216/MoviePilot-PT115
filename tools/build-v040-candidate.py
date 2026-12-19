@@ -1,4 +1,4 @@
-"""构建并校验 MoviePilot-PT115 v0.4.0.0 正式候选包及 SHA256 清单。"""
+"""构建并校验 MoviePilot-PT115 v0.6.0 正式候选包及 SHA256 清单。"""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-EXPECTED_VERSION = "0.4.0.0"
+EXPECTED_VERSION = "0.6.0"
 FORBIDDEN_PARTS = {"__pycache__", "node_modules", "runtime", ".git"}
 FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".sqlite", ".sqlite3", ".db", ".log"}
 
@@ -86,7 +86,7 @@ def build_candidate(root: Path, destination: Path, *, dist_dir: Path | None = No
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="构建 PT115 v0.4.0.0 正式候选包")
+    parser = argparse.ArgumentParser(description="构建 PT115 v0.6.0 正式候选包")
     parser.add_argument("destination", type=Path, help="输出目录")
     parser.add_argument("--dist", type=Path, default=None, help="可选的新鲜前端 dist 目录")
     args = parser.parse_args()

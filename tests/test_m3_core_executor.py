@@ -164,3 +164,101 @@ class M3CoreExecutorTests(unittest.TestCase):
                 self.assertEqual(ledger["movie:1001"]["priority_label"], "P7")
             finally:
                 store.stop()
+
+    def test_real_write_toggle_and_mp_storage_adapter_paced_move(self):
+        with TemporaryDirectory() as directory:
+            strm_root = Path(directory) / "strm"
+            strm_root.mkdir()
+            cfg_off = core_config.CoreLoopConfig.load(dict(VPS_EQUIVALENT_CORE_CONFIG, local_strm_root=str(strm_root), real_115_write_enabled=False))
+            cfg_on = core_config.CoreLoopConfig.load(dict(VPS_EQUIVALENT_CORE_CONFIG, local_strm_root=str(strm_root), real_115_write_enabled=True))
+            seen_descriptions = []
+
+            def priority_fn(name, rule_group, size=0, mediainfo=None, description=""):
+                seen_descriptions.append(description)
+                return evaluate_fixture_rule_group(f"{name} {description}", rule_group)
+
+            adapter = core_mp_adapter.MPNativeAdapter(
+                recognize_fn=fake_recognize,
+                priority_fn=priority_fn,
+                scrape_fn=lambda p, rec: {"scraped": True, "engine": "mock_scraping_chain"},
+            )
+            store = plugin.Store(Path(directory) / "pt115.sqlite3")
+            store.start()
+            try:
+                src_path = "/测试待处理/大包01/Gamma.S01E02.2160p.WEB-DL.CHS.H265/Gamma.S01E02.mkv"
+                screened = core_ledger.screen_package_files(
+                    store,
+                    [{"id": "pkg-g", "provider_id": "pg", "kind": "file", "path": src_path, "size": 4000, "sha1": "3" * 40, "pickcode": "pkgamma0000000002"}],
+                    cfg_on, adapter,
+                )["items"]
+                self.assertEqual(screened[0]["decision"], "ADD")
+                self.assertIn("Gamma.S01E02.2160p.WEB-DL.CHS.H265", seen_descriptions)
+
+                class FakeLiveStorage(core_executor.SandboxCloudStorage):
+                    is_real_storage = True
+
+                live_storage = FakeLiveStorage({src_path: {"path": src_path, "pickcode": "pkgamma0000000002"}})
+                with self.assertRaises(PermissionError):
+                    core_executor.execute_core_tasks(store, screened, cfg_off, adapter, storage=live_storage, dry_run=False, now=100)
+
+                res = core_executor.execute_core_tasks(store, screened, cfg_on, adapter, storage=live_storage, dry_run=False, now=200)
+                self.assertEqual(res["mode"], "live")
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["real_115_writes"], 1)
+
+                rb = core_executor.rollback_execution_run(store, res["run_id"], storage=live_storage, config=cfg_on, now=300)
+                self.assertEqual(rb["status"], "rolled_back")
+                self.assertEqual(rb["real_115_writes"], 1)
+                self.assertTrue(live_storage.exists(src_path))
+            finally:
+                store.stop()
+
+    def test_mp_storage_adapter_splits_u115_move_and_caches_dirs(self):
+        class FakeItem:
+            def __init__(self, fileid, path, name, kind="file", pickcode="pk1", size=123):
+                self.fileid = str(fileid)
+                self.path = str(path)
+                self.name = name
+                self.type = kind
+                self.pickcode = pickcode
+                self.size = size
+
+        class FakeU115Client:
+            def __init__(self):
+                self.calls = []
+                self.items = {
+                    "/pkg/a.mkv": FakeItem(101, "/pkg/a.mkv", "a.mkv"),
+                    "/lib": FakeItem(10, "/lib", "lib", kind="dir"),
+                }
+
+            def get_item_strict(self, path):
+                p = str(path)
+                self.calls.append(("get_item_strict", p))
+                return self.items.get(p)
+
+            def create_folder(self, parent, name):
+                p = f"{parent.path.rstrip('/')}/{name}"
+                self.calls.append(("create_folder", p))
+                item = FakeItem(len(self.items) + 10, p, name, kind="dir")
+                self.items[p] = item
+                return item
+
+            def _request_api(self, method, endpoint, retry_limit=0, data=None):
+                self.calls.append((method, endpoint, data))
+                src_item = self.items.pop("/pkg/a.mkv")
+                self.items["/lib/movie/a.mkv"] = FakeItem(src_item.fileid, "/lib/movie/a.mkv", "a.mkv", size=src_item.size)
+                return {"state": True}
+
+            def rename(self, fileitem, new_name):
+                self.calls.append(("rename", fileitem.fileid, new_name))
+                moved = self.items.pop("/lib/movie/a.mkv")
+                self.items[f"/lib/movie/{new_name}"] = FakeItem(moved.fileid, f"/lib/movie/{new_name}", new_name, size=moved.size)
+                return True
+
+        fake = FakeU115Client()
+        storage = core_executor.MPStorageAdapter("u115-test", client=fake, min_interval_seconds=0.0)
+        res = storage.move_and_rename("/pkg/a.mkv", "/lib/movie/Movie (2024).mkv")
+        self.assertEqual(res["fileid"], "101")
+        self.assertEqual(res["path"], "/lib/movie/Movie (2024).mkv")
+        self.assertIn(("POST", "/open/ufile/move", {"file_ids": 101, "to_cid": 12}), fake.calls)
+        self.assertIn(("rename", "101", "Movie (2024).mkv"), fake.calls)

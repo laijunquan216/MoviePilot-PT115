@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path, PurePosixPath
 import re
-from time import time
+from time import sleep, time
 from typing import Final
 from urllib.parse import quote
 from uuid import uuid4
@@ -20,7 +20,6 @@ from .core_config import CoreLoopConfig
 from .core_ledger import _LEDGER_DDL, compute_local_strm_path
 from .core_mp_adapter import MPNativeAdapter
 
-REAL_115_WRITE_ENABLED: Final[bool] = False
 _PICKCODE_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
 
 _EXEC_DDL = (
@@ -100,6 +99,8 @@ def write_local_strm(strm_path: str, local_strm_root: str, url: str) -> Path:
 class SandboxCloudStorage:
     """离线与双宿主测试专用的内存 115 存储替身，真实 115 写入恒为 0。"""
 
+    is_real_storage = False
+
     def __init__(self, initial_files: dict[str, dict] | None = None):
         self.files: dict[str, dict] = {k: dict(v) for k, v in (initial_files or {}).items()}
         self.ops: list[tuple[str, str, str]] = []
@@ -120,6 +121,226 @@ class SandboxCloudStorage:
         self.files[dst] = meta
         self.ops.append(("move", src, dst))
         return meta
+
+
+class MPStorageAdapter:
+    """复用 MoviePilot 原生 U115Pan / StorageChain 的真实 115 存储适配层。"""
+
+    is_real_storage = True
+
+    def __init__(self, storage_id: str, client=None, *, min_interval_seconds: float = 1.5):
+        self.storage_id = str(storage_id or "").strip()
+        if not self.storage_id:
+            raise ValueError("未配置 115 存储实例 ID (u115_storage)")
+        self._client = client
+        self._min_interval = max(0.0, float(min_interval_seconds))
+        self._last_call = 0.0
+        self._dir_cache: dict[str, object] = {}
+
+    def _pace(self) -> None:
+        if self._min_interval <= 0:
+            return
+        now_t = time()
+        wait = self._min_interval - (now_t - self._last_call)
+        if wait > 0:
+            sleep(wait)
+        self._last_call = time()
+
+    def _resolve_storage_id(self) -> str:
+        """支持按存储 ID 或显示名称（如 PT115-Test）解析 MP 的精确 storage_id。"""
+        try:
+            from app.db.systemconfig_oper import SystemConfigOper
+            from app.schemas.types import SystemConfigKey
+
+            storages = SystemConfigOper().get(SystemConfigKey.Storages) or []
+            for item in storages:
+                if not isinstance(item, dict) or item.get("type") != "u115":
+                    continue
+                if item.get("id") == self.storage_id or item.get("name") == self.storage_id:
+                    return str(item.get("id") or self.storage_id)
+        except Exception:
+            pass
+        return self.storage_id
+
+    def _get_client(self, probe_path: str = ""):
+        if self._client is not None:
+            return self._client
+        from app.modules.filemanager.storages.u115 import U115Pan
+
+        resolved_id = self._resolve_storage_id()
+        client = U115Pan.get_existing_instance(resolved_id)
+        if client is None:
+            try:
+                from app.core.module import ModuleManager
+
+                fm = ModuleManager().get_running_module("FileManagerModule")
+                if fm is not None:
+                    getter = getattr(fm, "_FileManagerModule__get_storage_oper", None)
+                    if callable(getter):
+                        client = getter(resolved_id)
+            except Exception:
+                client = None
+        if client is None and probe_path and probe_path != "/":
+            from app.chain.storage import StorageChain
+
+            StorageChain().get_file_item_strict(resolved_id, Path(probe_path))
+            client = U115Pan.get_existing_instance(resolved_id)
+        if client is None:
+            raise RuntimeError(f"未找到已初始化的 115 客户端实例: {self.storage_id}")
+        self.storage_id = resolved_id
+        self._client = client
+        return client
+
+    def exists(self, path: str) -> bool:
+        if path == "/":
+            return True
+        client = self._get_client(probe_path=path)
+        self._pace()
+        return client.get_item_strict(Path(path)) is not None
+
+    def ensure_dir(self, dir_path: str):
+        client = self._get_client(probe_path=dir_path)
+        target = PurePosixPath(dir_path)
+        target_str = str(target)
+        if target_str == "/":
+            from app.schemas import FileItem
+            return FileItem(storage=self.storage_id, fileid="0", path="/", name="/", type="dir")
+        if target_str in self._dir_cache:
+            return self._dir_cache[target_str]
+
+        # 自底向上查找最近的已存在祖先目录，避免从根目录重复查询触发 115 限流。
+        missing: list[PurePosixPath] = []
+        cur = target
+        base_item = None
+        while str(cur) != "/":
+            cur_str = str(cur)
+            if cur_str in self._dir_cache:
+                base_item = self._dir_cache[cur_str]
+                break
+            self._pace()
+            found = client.get_item_strict(Path(cur_str))
+            if found is not None and getattr(found, "type", "") == "dir":
+                self._dir_cache[cur_str] = found
+                base_item = found
+                break
+            missing.append(cur)
+            cur = cur.parent
+
+        if base_item is None:
+            from app.schemas import FileItem
+            base_item = FileItem(storage=self.storage_id, fileid="0", path="/", name="/", type="dir")
+
+        cur_item = base_item
+        for folder in reversed(missing):
+            self._pace()
+            created = client.create_folder(cur_item, folder.name)
+            if created is None:
+                raise RuntimeError(f"创建 115 目录失败: {folder}")
+            self._dir_cache[str(folder)] = created
+            cur_item = created
+        return cur_item
+
+    def move_and_rename(self, src: str, dst: str) -> dict:
+        client = self._get_client(probe_path=src)
+        self._pace()
+        source = client.get_item_strict(Path(src))
+        if source is None or not getattr(source, "fileid", None):
+            raise FileNotFoundError(f"115 源文件不存在: {src}")
+        dst_posix = PurePosixPath(dst)
+        dest_dir = self.ensure_dir(str(dst_posix.parent))
+        dest_cid = getattr(dest_dir, "fileid", None)
+
+        request_api = getattr(client, "_request_api", None)
+        rename_fn = getattr(client, "rename", None)
+        if callable(request_api) and callable(rename_fn) and dest_cid:
+            # 拆步限速调用 U115Pan，避免 U115Pan.move_item 内部连续 6 次无间隔请求触发 115 非 VIP 账号 QPS 风控。
+            self._pace()
+            if client.get_item_strict(Path(dst)) is not None:
+                raise FileExistsError(f"115 目标文件已存在: {dst}")
+            self._pace()
+            resp = request_api(
+                "POST",
+                "/open/ufile/move",
+                retry_limit=0,
+                data={"file_ids": int(source.fileid), "to_cid": int(dest_cid)},
+            )
+            if not isinstance(resp, dict) or not resp.get("state"):
+                raise RuntimeError(f"115 移动失败: {src} -> {dst}")
+            if str(getattr(source, "name", "")) != dst_posix.name:
+                self._pace()
+                if not rename_fn(source, dst_posix.name):
+                    raise RuntimeError(f"115 移动后重命名失败: {src} -> {dst}")
+            self._pace()
+            moved = client.get_item_strict(Path(dst))
+            if moved is None or str(getattr(moved, "fileid", "")) != str(source.fileid):
+                raise RuntimeError(f"115 移动目标身份核验失败: {dst}")
+        else:
+            self._pace()
+            moved = client.move_item(source, Path(str(dst_posix.parent)), dst_posix.name)
+            if moved is None:
+                raise RuntimeError(f"115 移动重命名失败: {src} -> {dst}")
+
+        return {
+            "path": dst,
+            "fileid": str(getattr(moved, "fileid", "") or getattr(source, "fileid", "")),
+            "pickcode": str(getattr(moved, "pickcode", "") or getattr(source, "pickcode", "")),
+            "size": int(getattr(moved, "size", 0) or getattr(source, "size", 0) or 0),
+        }
+
+    def list_files_recursive(
+        self,
+        root_path: str,
+        *,
+        max_dirs: int = 200,
+        delay_seconds: float = 1.5,
+        retries: int = 2,
+    ) -> list[dict]:
+        """只读递归列举指定 115 目录下的所有文件（内置温和限速与风控感知，保留 fileid/pickcode/sha1/size）。"""
+        client = self._get_client(probe_path=root_path)
+        root_item = client.get_item_strict(Path(root_path))
+        if root_item is None:
+            return []
+        files: list[dict] = []
+        queue = [root_item]
+        visited = 0
+        while queue and visited < max_dirs:
+            cur = queue.pop(0)
+            if visited > 0 and delay_seconds > 0:
+                sleep(delay_seconds)
+            visited += 1
+            children = None
+            last_err = None
+            for attempt in range(max(1, int(retries))):
+                try:
+                    children = client.list(cur) or []
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    # 若宿主客户端已进入风控冷却则立即停止重试，避免放大限流。
+                    limit_until = getattr(client, "_limit_until", 0) or 0
+                    if limit_until > time():
+                        break
+                    sleep(2.0 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+            for child in children:
+                kind = getattr(child, "type", "file")
+                child_path = str(getattr(child, "path", "") or "").rstrip("/")
+                if kind == "dir":
+                    queue.append(child)
+                else:
+                    files.append({
+                        "id": str(getattr(child, "fileid", "") or ""),
+                        "provider_id": str(getattr(child, "fileid", "") or ""),
+                        "kind": "file",
+                        "path": child_path,
+                        "name": str(getattr(child, "name", "") or PurePosixPath(child_path).name),
+                        "size": int(getattr(child, "size", 0) or 0),
+                        "sha1": str(getattr(child, "sha1", "") or "").lower(),
+                        "pickcode": str(getattr(child, "pickcode", "") or ""),
+                    })
+        return files
 
 
 def _ensure_tables(db) -> None:
@@ -168,25 +389,28 @@ def execute_core_tasks(
     config: CoreLoopConfig,
     adapter: MPNativeAdapter,
     *,
-    storage: SandboxCloudStorage | None = None,
+    storage=None,
     dry_run: bool = True,
     now: int | None = None,
 ) -> dict:
-    """执行已选中的 ADD/UPGRADE 任务，完整串联 115 移动重命名、洗版暂存、STRM 生成、MP 刮削与账本更新。"""
-    if not dry_run and (not REAL_115_WRITE_ENABLED or not config.real_115_write_enabled):
+    """执行已选中的 ADD/UPGRADE 任务，支持 Dry-Run 模拟与显式开启后的真实 115 执行闭环。"""
+    if not dry_run and not config.real_115_write_enabled:
         raise PermissionError("real_115_write_disabled")
     if storage is None:
-        if not dry_run:
-            raise PermissionError("real_115_write_disabled")
-        initial = {}
-        for task in tasks:
-            if task.get("source_path"):
-                initial[task["source_path"]] = {"path": task["source_path"], "pickcode": task.get("pickcode", "")}
-            existing = task.get("existing") or {}
-            if existing.get("cloud_path"):
-                initial[existing["cloud_path"]] = {"path": existing["cloud_path"], "pickcode": existing.get("pickcode", "")}
-        storage = SandboxCloudStorage(initial)
+        if dry_run:
+            initial = {}
+            for task in tasks:
+                if task.get("source_path"):
+                    initial[task["source_path"]] = {"path": task["source_path"], "pickcode": task.get("pickcode", "")}
+                existing = task.get("existing") or {}
+                if existing.get("cloud_path"):
+                    initial[existing["cloud_path"]] = {"path": existing["cloud_path"], "pickcode": existing.get("pickcode", "")}
+            storage = SandboxCloudStorage(initial)
+        else:
+            storage = MPStorageAdapter(config.u115_storage)
 
+    is_real = bool(getattr(storage, "is_real_storage", False)) and not dry_run
+    real_writes = 0
     stamp = int(time() * 1000) if now is None else int(now)
     run_id = f"run-{stamp}-{uuid4().hex[:6]}"
     with store.write() as db:
@@ -198,7 +422,7 @@ def execute_core_tasks(
                 rolled_back_steps, real_115_writes, created_at, updated_at
             ) VALUES (?,?,?,?,?,?,?,?,?,?)
             """,
-            (run_id, "dry_run" if dry_run else "controlled", "running", len(tasks), 0, 0, 0, 0, stamp, stamp),
+            (run_id, "live" if is_real else "dry_run", "running", len(tasks), 0, 0, 0, 0, stamp, stamp),
         )
 
     done_count = failed_count = rolled_count = 0
@@ -241,17 +465,22 @@ def execute_core_tasks(
             if decision == "UPGRADE" and old_cloud_path:
                 storage.move_and_rename(old_cloud_path, staging_path)
                 staged_old = True
+                if is_real:
+                    real_writes += 1
 
             # 2. 移动并重命名新文件到资源库目标路径
-            storage.move_and_rename(source_path, target_path)
+            moved_meta = storage.move_and_rename(source_path, target_path)
             moved_new = True
+            if is_real:
+                real_writes += 1
+            effective_pickcode = str((moved_meta or {}).get("pickcode") or task.get("pickcode") or "")
 
             # 3. 生成兼容 P115StrmHelper 格式的本地 .strm 文件
             strm_path = compute_local_strm_path(target_path, config.u115_library_roots, config.local_strm_root)
             if config.local_strm_root and config.strm_helper_origin:
                 strm_url = build_p115_strm_url(
                     config.strm_helper_origin,
-                    str(task.get("pickcode") or ""),
+                    effective_pickcode,
                     PurePosixPath(target_path).name,
                     url_format=config.strm_url_format,
                 )
@@ -349,16 +578,16 @@ def execute_core_tasks(
         db.execute(
             """
             UPDATE core_execution_runs
-            SET status=?, done_steps=?, failed_steps=?, rolled_back_steps=?, updated_at=?
+            SET status=?, done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=?
             WHERE run_id=?
             """,
-            (run_status, done_count, failed_count, rolled_count, stamp, run_id),
+            (run_status, done_count, failed_count, rolled_count, real_writes, stamp, run_id),
         )
     return {
         "run_id": run_id,
-        "mode": "dry_run" if dry_run else "controlled",
+        "mode": "live" if is_real else "dry_run",
         "status": run_status,
-        "real_115_writes": 0,
+        "real_115_writes": real_writes,
         "counts": {
             "total": len(tasks),
             "done": done_count,
@@ -373,7 +602,8 @@ def rollback_execution_run(
     store,
     run_id: str,
     *,
-    storage: SandboxCloudStorage | None = None,
+    storage=None,
+    config: CoreLoopConfig | None = None,
     now: int | None = None,
 ) -> dict:
     """按执行逆序回滚指定批次的全部已完成步骤（删除新 STRM、还原新旧云端路径、恢复账本快照）。"""
@@ -394,6 +624,11 @@ def rollback_execution_run(
             ).fetchall()
         ]
 
+    if storage is None and run["mode"] == "live" and config is not None and config.u115_storage:
+        storage = MPStorageAdapter(config.u115_storage)
+
+    is_real = bool(getattr(storage, "is_real_storage", False))
+    real_writes = 0
     reverted: list[str] = []
     for step in steps:
         if step["strm_path"]:
@@ -401,8 +636,12 @@ def rollback_execution_run(
         if storage is not None:
             if storage.exists(step["target_path"]):
                 storage.move_and_rename(step["target_path"], step["source_path"])
+                if is_real:
+                    real_writes += 1
             if step["staging_path"] and step["old_cloud_path"] and storage.exists(step["staging_path"]):
                 storage.move_and_rename(step["staging_path"], step["old_cloud_path"])
+                if is_real:
+                    real_writes += 1
         with store.write() as db:
             _restore_ledger_row(db, step["work_key"], step["old_ledger_json"])
             db.execute(
@@ -424,7 +663,7 @@ def rollback_execution_run(
         "run_id": run_id,
         "status": "rolled_back",
         "reverted_work_keys": reverted,
-        "real_115_writes": 0,
+        "real_115_writes": real_writes,
     }
 
 
