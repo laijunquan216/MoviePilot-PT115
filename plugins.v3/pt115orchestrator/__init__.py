@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -393,6 +393,8 @@ class PT115Orchestrator(_PluginBase):
             ("/packages/preview", self.read_package_preview, "PT115 资源包索引预览"),
             ("/packages/readonly-plan", self.read_readonly_plan, "PT115 145项只读索引整理计划"),
             ("/packages/checkpoints", self.read_plan_checkpoints, "PT115 模拟执行检查点与回滚预览"),
+            ("/core/config", self.read_core_config, "PT115 V0.6 通用核心配置与 MP 优先级规则组"),
+            ("/core/library", self.read_core_library, "PT115 V0.6 115 资源库账本"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
@@ -411,6 +413,8 @@ class PT115Orchestrator(_PluginBase):
             ("/packages/sealed", self.package_sealed_case, "隔离封存识别与模拟"),
             ("/packages/readonly-plan/review", self.review_readonly_plan, "保存只读索引计划本地人工复核状态"),
             ("/packages/checkpoints/dry-run", self.run_plan_dry_run, "运行内存模拟Dry-Run与逆序回滚演练"),
+            ("/core/config", self.write_core_config, "保存 V0.6 通用核心配置"),
+            ("/core/screen", self.run_core_screen, "运行 V0.6 大包扫描三态筛选"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
             ("/packages/task", self.package_action, "管理员只读核验和单包扫描"),
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
@@ -592,6 +596,61 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, str(exc)) from exc
         except sqlite3.Error:
             raise HTTPException(503, "PT115 检查点暂不可写") from None
+
+    def read_core_config(self) -> dict[str, Any]:
+        store = self._read_store()
+        config = core_config.load_core_config(store) if store else core_config.CoreLoopConfig()
+        return {
+            "config": config.to_dict(),
+            "rule_groups": core_mp_adapter.list_mp_rule_groups(),
+            "real_115_writes": 0,
+        }
+
+    def write_core_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
+        try:
+            saved = core_config.save_core_config(store, body)
+            return {"config": saved.to_dict(), "real_115_writes": 0}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 核心配置暂不可写") from None
+
+    def read_core_library(
+        self,
+        media_type: Search = "",
+        query: Search = "",
+        page: Page = 1,
+        page_size: PageSize = 50,
+    ) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            return {"total": 0, "page": page, "page_size": page_size, "items": [], "real_115_writes": 0}
+        try:
+            data = core_ledger.list_library_ledger(
+                store, media_type=media_type, query=query, page=page, page_size=page_size,
+            )
+            data["real_115_writes"] = 0
+            return data
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 资源库账本暂不可读") from None
+
+    def run_core_screen(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
+        try:
+            cfg = core_config.load_core_config(store)
+            with store.read() as db:
+                pkg_files = package_readonly_plan._indexed_files_by_role(db, "package")
+            adapter = core_mp_adapter.MPNativeAdapter()
+            return core_ledger.screen_package_files(store, pkg_files, cfg, adapter)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 大包筛选暂不可读") from None
 
     def package_recognize(self, root_id: int, task: int, body: dict[str, Any], page: Page = 1) -> dict:
         host = self._package_host()
