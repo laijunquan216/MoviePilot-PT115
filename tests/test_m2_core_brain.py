@@ -556,3 +556,140 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertIn("未命中优先级规则组", by_id["p-en"]["reason"])
             finally:
                 store.stop()
+
+    def test_v067_rate_limit_retry_failed_dirs_and_grouped_library_pagination(self):
+        from types import SimpleNamespace
+
+        tree = {
+            "/影视资源": [
+                SimpleNamespace(type="dir", path="/影视资源/电视剧/", name="电视剧", fileid="10"),
+                SimpleNamespace(type="dir", path="/影视资源/动漫/", name="动漫", fileid="20"),
+                SimpleNamespace(type="dir", path="/影视资源/故障目录/", name="故障目录", fileid="30"),
+            ],
+            "/影视资源/电视剧": [
+                SimpleNamespace(type="file", path="/影视资源/电视剧/Gamma.S01E01.2160p.WEB-DL.CHS.HEVC.mkv", name="Gamma.S01E01.2160p.WEB-DL.CHS.HEVC.mkv", fileid="11", size=3000),
+                SimpleNamespace(type="file", path="/影视资源/电视剧/Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv", name="Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv", fileid="12", size=3000),
+            ],
+            "/影视资源/动漫": [
+                SimpleNamespace(type="file", path="/影视资源/动漫/Alpha.2024.1080p.WEB-DL.CHS.H265.mkv", name="Alpha.2024.1080p.WEB-DL.CHS.H265.mkv", fileid="21", size=4000),
+            ],
+        }
+        attempts = {"/影视资源/电视剧": 0}
+        sleeps = []
+
+        def fake_get_item(sid, p):
+            key = str(p).rstrip("/") or "/"
+            return SimpleNamespace(type="dir", path=key, name=Path(key).name, fileid=f"id-{key}") if key in tree else None
+
+        def fake_list_files(item):
+            key = str(item.path).rstrip("/") or "/"
+            if key == "/影视资源/故障目录":
+                raise RuntimeError("115 rate limit 429")
+            if key == "/影视资源/电视剧":
+                attempts[key] += 1
+                if attempts[key] <= 2:
+                    raise RuntimeError("115 transient 429")
+            return list(tree.get(key, []))
+
+        videos, stats = core_ledger.scan_115_roots_live(
+            "storage-test",
+            ["/影视资源"],
+            throttle_seconds=0.0,
+            max_retries=2,
+            retry_backoff_seconds=0.5,
+            get_item_fn=fake_get_item,
+            list_files_fn=fake_list_files,
+            sleep_fn=sleeps.append,
+        )
+        # /影视资源/电视剧 经 2 次退避重试后完整扫出；/影视资源/故障目录 记入 failed_dirs 不静默丢失
+        self.assertEqual(len(videos), 3)
+        self.assertGreaterEqual(stats["retried_calls"], 4)
+        self.assertIn("/影视资源/故障目录", stats["failed_dirs"])
+        self.assertIn(0.5, sleeps)
+        self.assertIn(1.0, sleeps)
+
+        # 资源库清单：剧集按作品折叠汇总 + 分页
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(VPS_EQUIVALENT_CORE_CONFIG)
+
+                def _rec(path: str):
+                    name = Path(path).name
+                    if "S01E01" in name:
+                        return {"media_type": "tv", "tmdb_id": "2001", "title": "Gamma", "year": 2025, "season": 1, "episode": 1}
+                    if "S01E02" in name:
+                        return {"media_type": "tv", "tmdb_id": "2001", "title": "Gamma", "year": 2025, "season": 1, "episode": 2}
+                    if "Alpha" in name:
+                        return {"media_type": "movie", "tmdb_id": "1001", "title": "Alpha", "year": 2024}
+                    return None
+
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=_rec,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(name, rule_group),
+                )
+                core_ledger.sync_library_ledger(store, videos, cfg, adapter, now=100)
+                page1 = core_ledger.list_library_ledger(store, grouped=True, page=1, page_size=1)
+                self.assertEqual(page1["total"], 2)
+                self.assertEqual(page1["total_works"], 2)
+                self.assertEqual(page1["total_movies"], 1)
+                self.assertEqual(page1["total_episodes"], 2)
+                self.assertEqual(page1["total_pages"], 2)
+                all_grouped = core_ledger.list_library_ledger(store, grouped=True, page=1, page_size=10)
+                tv_row = next(r for r in all_grouped["items"] if r["media_type"] == "tv")
+                self.assertTrue(tv_row["is_series_group"])
+                self.assertEqual(tv_row["episode_count"], 2)
+                self.assertEqual(len(tv_row["episodes"]), 2)
+            finally:
+                store.stop()
+
+    def test_v067_fallback_recognition_and_iso_exclusion(self):
+        cands = core_mp_adapter.build_fallback_recognize_candidates(
+            "/大包/（7.2）[DIY简繁][40.38GB] The.Dark.Knight.2008.2160p.REMUX.mkv"
+        )
+        self.assertTrue(any("The Dark Knight (2008)" in c for c in cands), cands)
+
+        # 首次识别失败（带评分前缀与方括号），二次兜底识别命中
+        def _strict_rec(path_or_title: str):
+            if "（7.2）" in path_or_title or "[DIY" in path_or_title:
+                return None
+            if "The Dark Knight (2008)" in path_or_title:
+                return {"media_type": "movie", "tmdb_id": "155", "title": "蝙蝠侠：黑暗骑士", "year": 2008, "category": "电影/外语电影"}
+            return None
+
+        adapter = core_mp_adapter.MPNativeAdapter(
+            rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+            recognize_fn=_strict_rec,
+            priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(name, rule_group),
+        )
+        rec = adapter.recognize("/大包/（7.2）[DIY简繁][40.38GB] The.Dark.Knight.2008.2160p.REMUX.CHS.HEVC.mkv")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["tmdb_id"], "155")
+
+        # .iso 蓝光原盘直接标明已排除，而非影视身份未确认
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(VPS_EQUIVALENT_CORE_CONFIG)
+                screened = core_ledger.screen_package_files(
+                    store,
+                    [
+                        {"id": "iso-1", "provider_id": "iso-1", "kind": "file", "path": "/大包/Avatar.2009.BluRay.iso", "size": 50000},
+                        {"id": "fb-1", "provider_id": "fb-1", "kind": "file", "path": "/大包/（7.2）[DIY简繁][40.38GB] The.Dark.Knight.2008.2160p.REMUX.CHS.HEVC.mkv", "size": 40000},
+                    ],
+                    cfg,
+                    adapter,
+                )
+                by_id = {row["object_id"]: row for row in screened["items"]}
+                self.assertEqual(by_id["iso-1"]["decision"], "KEEP_IN_PACKAGE")
+                self.assertIn("蓝光原盘", by_id["iso-1"]["reason"])
+                self.assertNotIn("身份未确认", by_id["iso-1"]["reason"])
+                self.assertEqual(by_id["fb-1"]["decision"], "ADD")
+                self.assertEqual(by_id["fb-1"]["tmdb_id"], "155")
+            finally:
+                store.stop()

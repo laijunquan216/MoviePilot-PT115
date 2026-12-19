@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.6"
+    plugin_version = "0.6.7"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -688,13 +688,18 @@ class PT115Orchestrator(_PluginBase):
         query: Search = "",
         page: Page = 1,
         page_size: PageSize = 50,
+        grouped: bool = False,
     ) -> dict[str, Any]:
         store = self._read_store()
         if not store:
-            return {"total": 0, "page": page, "page_size": page_size, "items": [], "real_115_writes": 0}
+            return {
+                "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
+                "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped,
+                "items": [], "real_115_writes": 0,
+            }
         try:
             data = core_ledger.list_library_ledger(
-                store, media_type=media_type, query=query, page=page, page_size=page_size,
+                store, media_type=media_type, query=query, page=page, page_size=page_size, grouped=grouped,
             )
             data["real_115_writes"] = 0
             return data

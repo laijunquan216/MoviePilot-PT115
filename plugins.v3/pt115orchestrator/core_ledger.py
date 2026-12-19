@@ -14,8 +14,10 @@ from .package_groups import _VIDEOS
 
 _VIDEO_EXTS = _VIDEOS | {"ts", "m2ts", "flv", "wmv", "rmvb", "iso"}
 DEFAULT_SCAN_THROTTLE_SECONDS = 0.35
-MAX_LIVE_SCAN_DIRS = 2000
-MAX_LIVE_SCAN_FILES = 20000
+DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
+DEFAULT_MAX_RETRIES = 3
+MAX_LIVE_SCAN_DIRS = 50000
+MAX_LIVE_SCAN_FILES = 200000
 
 _CHINESE_LANGS = frozenset({"zh", "cn", "zh-cn", "zh-tw", "zh-hk", "yue", "wuu", "cmn"})
 _CHINESE_CATEGORY_HINTS = ("华语", "国产", "大陆", "港台", "中国")
@@ -207,13 +209,15 @@ def scan_115_roots_live(
     throttle_seconds: float = DEFAULT_SCAN_THROTTLE_SECONDS,
     max_dirs: int = MAX_LIVE_SCAN_DIRS,
     max_files: int = MAX_LIVE_SCAN_FILES,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
     get_item_fn: Callable[[str, Path], object] | None = None,
     list_files_fn: Callable[[object], list | None] | None = None,
     sleep_fn: Callable[[float], None] = sleep,
     on_progress: Callable[[dict], None] | None = None,
     cancel_event=None,
 ) -> tuple[list[dict], dict]:
-    """通过 MP 原生 StorageChain 实时递归扫描 115 目录，带防风控节流与明确诊断信息。"""
+    """通过 MP 原生 StorageChain 实时递归扫描 115 目录，带防风控节流、限流退避重试与明确诊断信息。"""
     clean_roots = [str(r).strip() for r in (roots or ()) if str(r).strip()]
     stats: dict[str, object] = {
         "storage": str(storage or "").strip(),
@@ -222,6 +226,8 @@ def scan_115_roots_live(
         "scanned_files": 0,
         "video_files": 0,
         "missing_roots": [],
+        "failed_dirs": [],
+        "retried_calls": 0,
         "errors": [],
         "truncated": False,
         "reason": "",
@@ -270,14 +276,37 @@ def scan_115_roots_live(
             sleep_fn(throttle_seconds)
         api_calls += 1
 
+    def _call_with_retry(fn, *args, require_list: bool = False):
+        last_exc: Exception | None = None
+        attempts = max(1, int(max_retries) + 1)
+        for attempt in range(attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                return None, None
+            if attempt > 0:
+                stats["retried_calls"] = int(stats["retried_calls"]) + 1
+                backoff = retry_backoff_seconds * (2 ** (attempt - 1))
+                if backoff > 0:
+                    sleep_fn(backoff)
+            else:
+                _pace()
+            try:
+                val = fn(*args)
+            except Exception as exc:
+                last_exc = exc
+                continue
+            if require_list and not isinstance(val, list):
+                last_exc = RuntimeError("115 返回空响应（可能触发限流或登录失效）")
+                continue
+            return val, None
+        return None, last_exc
+
     for root_path in clean_roots:
         if cancel_event is not None and cancel_event.is_set():
             break
-        _pace()
-        try:
-            root_item = get_item_fn(resolved_storage, Path(root_path))
-        except Exception as exc:
-            stats["errors"].append(f"读取目录 {root_path} 失败：{exc}")
+        root_item, root_err = _call_with_retry(get_item_fn, resolved_storage, Path(root_path), require_list=False)
+        if root_err is not None:
+            stats["failed_dirs"].append(root_path)
+            stats["errors"].append(f"读取目录 {root_path} 失败（已重试 {max_retries} 次）：{root_err}")
             continue
         if root_item is None or getattr(root_item, "type", "") != "dir":
             stats["missing_roots"].append(root_path)
@@ -289,6 +318,10 @@ def scan_115_roots_live(
                 break
             if stats["scanned_dirs"] >= max_dirs or len(videos) >= max_files:
                 stats["truncated"] = True
+                for remaining in queue:
+                    rem_path = str(getattr(remaining, "path", "") or "").rstrip("/") or "/"
+                    if rem_path not in stats["failed_dirs"]:
+                        stats["failed_dirs"].append(rem_path)
                 break
             current = queue.popleft()
             cur_path = str(getattr(current, "path", "") or "").rstrip("/") or "/"
@@ -297,16 +330,12 @@ def scan_115_roots_live(
                 continue
             seen_dirs.add(cur_key)
 
-            _pace()
-            try:
-                rows = list_files_fn(current)
-            except Exception as exc:
-                stats["errors"].append(f"列举目录 {cur_path} 失败：{exc}")
+            rows, list_err = _call_with_retry(list_files_fn, current, require_list=True)
+            if list_err is not None or not isinstance(rows, list):
+                stats["failed_dirs"].append(cur_path)
+                stats["errors"].append(f"列举目录 {cur_path} 失败（已重试 {max_retries} 次）：{list_err}")
                 continue
             stats["scanned_dirs"] = int(stats["scanned_dirs"]) + 1
-            if not isinstance(rows, list):
-                stats["errors"].append(f"列举目录 {cur_path} 返回空响应，请检查 115 授权或风控状态")
-                continue
 
             for row in rows:
                 row_type = getattr(row, "type", "")
@@ -520,13 +549,17 @@ def list_library_ledger(
     query: str = "",
     page: int = 1,
     page_size: int = 50,
+    grouped: bool = False,
 ) -> dict:
     with store.read() as db:
         exists = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
         ).fetchone()
         if not exists:
-            return {"total": 0, "page": page, "page_size": page_size, "items": []}
+            return {
+                "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
+                "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped, "items": [],
+            }
         where = ["1=1"]
         params: list[object] = []
         if media_type in ("movie", "tv"):
@@ -536,16 +569,120 @@ def list_library_ledger(
             where.append("(instr(lower(title), lower(?))>0 OR instr(lower(cloud_path), lower(?))>0 OR tmdb_id=?)")
             params.extend([query, query, query])
         clause = " AND ".join(where)
-        total = db.execute(f"SELECT COUNT(*) FROM core_library_ledger WHERE {clause}", params).fetchone()[0]
-        rows = db.execute(
-            f"SELECT * FROM core_library_ledger WHERE {clause} ORDER BY updated_at DESC, work_key ASC LIMIT ? OFFSET ?",
-            (*params, page_size, (page - 1) * page_size),
-        ).fetchall()
+        all_rows = [
+            dict(row)
+            for row in db.execute(
+                f"SELECT * FROM core_library_ledger WHERE {clause} ORDER BY updated_at DESC, work_key ASC",
+                params,
+            ).fetchall()
+        ]
+
+    total_movies = sum(1 for r in all_rows if r["media_type"] == "movie")
+    total_episodes = sum(1 for r in all_rows if r["media_type"] == "tv")
+    distinct_works = len({(r["media_type"], r["tmdb_id"]) for r in all_rows})
+
+    if not grouped:
+        total = len(all_rows)
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+        start = (page - 1) * page_size
+        return {
+            "total": total,
+            "total_works": distinct_works,
+            "total_movies": total_movies,
+            "total_episodes": total_episodes,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "grouped": False,
+            "items": all_rows[start:start + page_size],
+        }
+
+    # grouped=True：电影保持单行，剧集按 (media_type, tmdb_id) 折叠为作品汇总行并附带分集明细
+    grouped_items: list[dict] = []
+    tv_groups: dict[str, list[dict]] = {}
+    tv_order: list[str] = []
+    for row in all_rows:
+        if row["media_type"] == "tv":
+            tid = str(row["tmdb_id"])
+            if tid not in tv_groups:
+                tv_groups[tid] = []
+                tv_order.append(tid)
+            tv_groups[tid].append(row)
+        else:
+            grouped_items.append({**row, "is_series_group": False, "episode_count": 1})
+
+    for tid in tv_order:
+        eps = sorted(
+            tv_groups[tid],
+            key=lambda e: (int(e.get("season") or 0), int(e.get("episode") or 0), e["work_key"]),
+        )
+        head = eps[0]
+        seasons = sorted({int(e.get("season") or 0) for e in eps if e.get("season") is not None})
+        present_cnt = sum(1 for e in eps if e.get("strm_status") == "present")
+        missing_cnt = len(eps) - present_cnt
+        strm_status = "present" if missing_cnt == 0 else ("missing" if present_cnt == 0 else "partial")
+        ranks = [int(e.get("priority_rank") or 999) for e in eps if int(e.get("pri_order") or 0) > 0]
+        if not ranks:
+            prio_summary = "未命中"
+        elif min(ranks) == max(ranks):
+            prio_summary = f"P{min(ranks)}"
+        else:
+            prio_summary = f"P{min(ranks)}–P{max(ranks)}"
+        # 计算剧集公共父目录
+        parent_parts = [PurePosixPath(e["cloud_path"]).parent.parts for e in eps if e.get("cloud_path")]
+        common_dir = head["cloud_path"]
+        if parent_parts:
+            common = []
+            for idx in range(min(len(p) for p in parent_parts)):
+                seg = parent_parts[0][idx]
+                if all(p[idx] == seg for p in parent_parts):
+                    common.append(seg)
+                else:
+                    break
+            if len(common) >= 2:
+                common_dir = str(PurePosixPath(*common))
+        grouped_items.append({
+            "work_key": f"tv:{tid}",
+            "media_type": "tv",
+            "tmdb_id": tid,
+            "title": head["title"],
+            "year": head["year"],
+            "is_series_group": True,
+            "episode_count": len(eps),
+            "seasons": seasons,
+            "priority_label": prio_summary,
+            "strm_status": strm_status,
+            "strm_present_count": present_cnt,
+            "strm_missing_count": missing_cnt,
+            "cloud_path": common_dir,
+            "updated_at": max(int(e.get("updated_at") or 0) for e in eps),
+            "episodes": [
+                {
+                    "work_key": e["work_key"],
+                    "season": e.get("season"),
+                    "episode": e.get("episode"),
+                    "priority_label": e.get("priority_label", "未命中"),
+                    "strm_status": e.get("strm_status", "missing"),
+                    "cloud_path": e.get("cloud_path", ""),
+                }
+                for e in eps
+            ],
+        })
+
+    grouped_items.sort(key=lambda item: (-int(item.get("updated_at") or 0), str(item.get("work_key") or "")))
+    total = len(grouped_items)
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+    start = (page - 1) * page_size
     return {
         "total": total,
+        "total_works": distinct_works,
+        "total_movies": total_movies,
+        "total_episodes": total_episodes,
         "page": page,
         "page_size": page_size,
-        "items": [dict(row) for row in rows],
+        "total_pages": total_pages,
+        "grouped": True,
+        "items": grouped_items[start:start + page_size],
     }
 
 
@@ -617,6 +754,40 @@ def screen_package_files(
                 "staging_path": "",
                 "real_115_writes": 0,
             })
+            continue
+
+        # 1b. .iso 蓝光原盘直接按规则排除，不再报「影视身份未确认」
+        if PurePosixPath(name).suffix.lower() == ".iso":
+            counts["KEEP_IN_PACKAGE"] += 1
+            results.append({
+                "object_id": oid,
+                "provider_id": provider_id,
+                "pickcode": pickcode,
+                "sha1": sha1,
+                "size": size,
+                "name": name,
+                "source_path": cloud_path,
+                "work_key": None,
+                "resolution": extract_resolution(cloud_path),
+                "resolution_label": resolution_label(extract_resolution(cloud_path)),
+                "decision": "KEEP_IN_PACKAGE",
+                "decision_label": "留在原大包",
+                "reason": "蓝光原盘 (.iso) 已排除（按规则不入库），留在原大包",
+                "priority": None,
+                "existing": None,
+                "target": None,
+                "staging_path": "",
+                "real_115_writes": 0,
+            })
+            if on_progress is not None:
+                on_progress({
+                    "processed_files": processed,
+                    "total_files": total_candidates,
+                    "recognized": recognized,
+                    "unrecognized": unrecognized,
+                    "current_path": cloud_path,
+                    "message": f"蓝光原盘已排除 ({processed}/{total_candidates})：{name}",
+                })
             continue
 
         # 2. MP 原生识别

@@ -7,7 +7,78 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
+import re
 from typing import Callable
+
+_LEADING_RATING_RE = re.compile(
+    r"^\s*(?:豆瓣\s*)?(?:[\(\（\[\【]\s*\d+(?:\.\d+)?\s*(?:分)?\s*[\)\）\]\】]|\d+\.\d+\s*分)\s*"
+)
+_BRACKET_TAG_RE = re.compile(r"\[[^\]]*\]|【[^】]*】")
+_SIZE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*(?:GB|MB|TB|GiB|MiB)(?![A-Za-z0-9])", re.IGNORECASE)
+_EN_TITLE_YEAR_RE = re.compile(r"([A-Za-z][A-Za-z0-9'&\-\.\s]{1,80}?)[.\s_\-\(\（]+((?:19|20)\d{2})(?![0-9])")
+_ANY_TITLE_YEAR_RE = re.compile(r"([^\[\]【】\(\)（）]{1,80}?)[.\s_\-\(\（]+((?:19|20)\d{2})(?![0-9])")
+
+
+def _clean_media_noise(text: str) -> str:
+    cleaned = str(text or "").strip()
+    while True:
+        updated = _LEADING_RATING_RE.sub("", cleaned, count=1).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = _BRACKET_TAG_RE.sub(" ", cleaned)
+    cleaned = _SIZE_TOKEN_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[._]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -_.")
+    return cleaned
+
+
+def build_fallback_recognize_candidates(cloud_path: str) -> list[str]:
+    """当 MP 原生首次识别失败时，清洗评分前缀/方括号标签并提取英文片名+年份作为二次兜底候选。"""
+    p = PurePosixPath(str(cloud_path or ""))
+    stem = p.stem
+    suffix = p.suffix
+    parent_name = p.parent.name if p.parent and p.parent.name not in ("", "/") else ""
+    candidates: list[str] = []
+
+    def _add(val: str) -> None:
+        v = str(val or "").strip()
+        if v and v not in candidates:
+            candidates.append(v)
+
+    cleaned_stem = _clean_media_noise(stem)
+    if cleaned_stem and cleaned_stem != stem:
+        _add(f"{cleaned_stem}{suffix}" if suffix else cleaned_stem)
+
+    for source in (cleaned_stem, _BRACKET_TAG_RE.sub(" ", stem)):
+        en_match = _EN_TITLE_YEAR_RE.search(source)
+        if en_match:
+            en_title = re.sub(r"[._]+", " ", en_match.group(1)).strip(" -_.")
+            en_year = en_match.group(2)
+            if len(en_title) >= 2:
+                _add(f"{en_title} ({en_year}){suffix}" if suffix else f"{en_title} ({en_year})")
+        any_match = _ANY_TITLE_YEAR_RE.search(source)
+        if any_match:
+            title = re.sub(r"[._]+", " ", any_match.group(1)).strip(" -_.")
+            year = any_match.group(2)
+            if len(title) >= 2:
+                _add(f"{title} ({year}){suffix}" if suffix else f"{title} ({year})")
+
+    if parent_name:
+        cleaned_parent = _clean_media_noise(parent_name)
+        if cleaned_parent and cleaned_parent != cleaned_stem:
+            en_p = _EN_TITLE_YEAR_RE.search(cleaned_parent)
+            if en_p:
+                en_title = re.sub(r"[._]+", " ", en_p.group(1)).strip(" -_.")
+                if len(en_title) >= 2:
+                    _add(f"{en_title} ({en_p.group(2)}){suffix}" if suffix else f"{en_title} ({en_p.group(2)})")
+            any_p = _ANY_TITLE_YEAR_RE.search(cleaned_parent)
+            if any_p:
+                title = re.sub(r"[._]+", " ", any_p.group(1)).strip(" -_.")
+                if len(title) >= 2:
+                    _add(f"{title} ({any_p.group(2)}){suffix}" if suffix else f"{title} ({any_p.group(2)})")
+
+    return candidates
 
 
 def list_mp_rule_groups() -> list[dict]:
@@ -32,34 +103,50 @@ def list_mp_rule_groups() -> list[dict]:
         return []
 
 
+def _pack_recognition(meta, mediainfo) -> dict:
+    raw_type = getattr(getattr(mediainfo, "type", None), "value", None) or str(getattr(mediainfo, "type", ""))
+    media_type = "tv" if "剧" in raw_type or raw_type.lower() == "tv" else "movie"
+    orig_lang = str(
+        getattr(mediainfo, "original_language", None)
+        or (getattr(mediainfo, "tmdb_info", None) or {}).get("original_language", "")
+        or ""
+    ).strip().lower()
+    return {
+        "media_type": media_type,
+        "tmdb_id": str(mediainfo.tmdb_id),
+        "title": str(getattr(mediainfo, "title", "") or getattr(meta, "name", "")),
+        "year": int(mediainfo.year) if str(getattr(mediainfo, "year", "")).isdigit() else None,
+        "season": getattr(meta, "begin_season", None) if media_type == "tv" else None,
+        "episode": getattr(meta, "begin_episode", None) if media_type == "tv" else None,
+        "category": str(getattr(mediainfo, "category", "") or ""),
+        "original_language": orig_lang,
+        "meta": meta,
+        "mediainfo": mediainfo,
+    }
+
+
 def _default_recognize(cloud_path: str) -> dict | None:
     try:
         from app.chain.media import MediaChain
-        from app.sdk.media import MetaInfoPath
+        from app.sdk.media import MetaInfo, MetaInfoPath
 
+        chain = MediaChain()
         meta = MetaInfoPath(Path(cloud_path))
-        mediainfo = MediaChain().recognize_media(meta=meta)
-        if not mediainfo or not getattr(mediainfo, "tmdb_id", None):
-            return None
-        raw_type = getattr(getattr(mediainfo, "type", None), "value", None) or str(getattr(mediainfo, "type", ""))
-        media_type = "tv" if "剧" in raw_type or raw_type.lower() == "tv" else "movie"
-        orig_lang = str(
-            getattr(mediainfo, "original_language", None)
-            or (getattr(mediainfo, "tmdb_info", None) or {}).get("original_language", "")
-            or ""
-        ).strip().lower()
-        return {
-            "media_type": media_type,
-            "tmdb_id": str(mediainfo.tmdb_id),
-            "title": str(getattr(mediainfo, "title", "") or getattr(meta, "name", "")),
-            "year": int(mediainfo.year) if str(getattr(mediainfo, "year", "")).isdigit() else None,
-            "season": getattr(meta, "begin_season", None) if media_type == "tv" else None,
-            "episode": getattr(meta, "begin_episode", None) if media_type == "tv" else None,
-            "category": str(getattr(mediainfo, "category", "") or ""),
-            "original_language": orig_lang,
-            "meta": meta,
-            "mediainfo": mediainfo,
-        }
+        mediainfo = chain.recognize_media(meta=meta)
+        if mediainfo and getattr(mediainfo, "tmdb_id", None):
+            return _pack_recognition(meta, mediainfo)
+
+        # 二次兜底识别：清洗评分前缀、方括号标签或提取英文片名+年份二次调用 MediaChain.recognize_media
+        for cand in build_fallback_recognize_candidates(cloud_path):
+            fb_meta = MetaInfo(title=cand)
+            if getattr(fb_meta, "begin_season", None) is None and getattr(meta, "begin_season", None) is not None:
+                fb_meta.begin_season = meta.begin_season
+            if getattr(fb_meta, "begin_episode", None) is None and getattr(meta, "begin_episode", None) is not None:
+                fb_meta.begin_episode = meta.begin_episode
+            fb_info = chain.recognize_media(meta=fb_meta)
+            if fb_info and getattr(fb_info, "tmdb_id", None):
+                return _pack_recognition(fb_meta, fb_info)
+        return None
     except Exception:
         return None
 
@@ -207,7 +294,15 @@ class MPNativeAdapter:
         return list(self._rule_groups_fn())
 
     def recognize(self, cloud_path: str) -> dict | None:
-        return self._recognize_fn(cloud_path)
+        res = self._recognize_fn(cloud_path)
+        if res is not None:
+            return res
+        if self._recognize_fn is not _default_recognize:
+            for cand in build_fallback_recognize_candidates(cloud_path):
+                fb = self._recognize_fn(cand)
+                if fb is not None:
+                    return fb
+        return None
 
     def evaluate_priority(
         self,
