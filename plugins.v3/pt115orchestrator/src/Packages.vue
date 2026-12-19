@@ -2,6 +2,7 @@
 import PackageScan from './PackageScan.vue'
 import PackagePreview from './PackagePreview.vue'
 import ReadonlyPlanPanel from './ReadonlyPlanPanel.vue'
+import DryRunCheckpointPanel from './DryRunCheckpointPanel.vue'
 import './workspace.css'
 
 defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
@@ -17,6 +18,7 @@ defineProps({ api: { required: true }, pluginId: { type: String, required: true 
     </header>
     <PackageScan :key="pluginId" :api="api" :plugin-id="pluginId" />
     <ReadonlyPlanPanel :key="pluginId" :api="api" :plugin-id="pluginId" />
+    <DryRunCheckpointPanel :key="pluginId" :api="api" :plugin-id="pluginId" />
     <v-card variant="outlined" class="pa-4">
       <PackagePreview show-roots :key="pluginId" :api="api" :plugin-id="pluginId" />
     </v-card>

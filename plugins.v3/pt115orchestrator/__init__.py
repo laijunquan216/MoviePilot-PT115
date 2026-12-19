@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -392,6 +392,7 @@ class PT115Orchestrator(_PluginBase):
             ("/packages", self.read_package_roots, "PT115 已授权资源包根覆盖"),
             ("/packages/preview", self.read_package_preview, "PT115 资源包索引预览"),
             ("/packages/readonly-plan", self.read_readonly_plan, "PT115 145项只读索引整理计划"),
+            ("/packages/checkpoints", self.read_plan_checkpoints, "PT115 模拟执行检查点与回滚预览"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
@@ -409,6 +410,7 @@ class PT115Orchestrator(_PluginBase):
         } for path, endpoint, summary in (
             ("/packages/sealed", self.package_sealed_case, "隔离封存识别与模拟"),
             ("/packages/readonly-plan/review", self.review_readonly_plan, "保存只读索引计划本地人工复核状态"),
+            ("/packages/checkpoints/dry-run", self.run_plan_dry_run, "运行内存模拟Dry-Run与逆序回滚演练"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
             ("/packages/task", self.package_action, "管理员只读核验和单包扫描"),
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
@@ -558,6 +560,38 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, str(exc)) from exc
         except sqlite3.Error:
             raise HTTPException(503, "PT115 复核状态暂不可写") from None
+
+    def read_plan_checkpoints(self, limit: PageSize = 50) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            return {"dry_run": True, "writes": 0, "items": []}
+        try:
+            items = package_preflight.list_plan_checkpoints(store, limit=limit)
+            return {"dry_run": True, "writes": 0, "items": items}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 检查点暂不可读") from None
+
+    def run_plan_dry_run(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict) or set(body) - {"plan_id", "item_ids", "mode", "fail_ids", "unknown_ids"}:
+            raise HTTPException(422, "Dry-Run 请求参数无效")
+        store = self._read_store()
+        if not store:
+            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
+        try:
+            return package_preflight.run_dry_run_simulation(
+                store,
+                str(body.get("plan_id", "")),
+                body.get("item_ids", []),
+                mode=str(body.get("mode", "run")),
+                fail_ids=body.get("fail_ids", ()),
+                unknown_ids=body.get("unknown_ids", ()),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 检查点暂不可写") from None
 
     def package_recognize(self, root_id: int, task: int, body: dict[str, Any], page: Page = 1) -> dict:
         host = self._package_host()

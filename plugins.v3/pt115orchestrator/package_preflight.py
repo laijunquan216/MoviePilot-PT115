@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import re
 from time import time
 
 
@@ -295,3 +296,117 @@ class PersistentExecutor(MemoryExecutor):
         result = super().reconcile(completed)
         self._persist()
         return result
+
+
+_PLAN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+DRY_RUN_MODES = ("run", "rollback", "reconcile")
+
+
+def list_plan_checkpoints(store, *, limit: int = 50) -> list[dict]:
+    """只读列出 SQLite 中已持久化的模拟检查点，便于前端查看断点与回滚预览。"""
+    if not 1 <= int(limit) <= 200:
+        raise ValueError("limit 必须在 1 到 200 之间")
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pkg_plan_checkpoints'"
+        ).fetchone()
+        if not exists:
+            return []
+        rows = db.execute(
+            "SELECT plan_id, state_json, updated_at FROM pkg_plan_checkpoints ORDER BY updated_at DESC, plan_id ASC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    result = []
+    for row in rows:
+        loaded = json.loads(row["state_json"])
+        done = list(loaded.get("done") or [])
+        failed = list(loaded.get("failed") or [])
+        unknown = list(loaded.get("unknown") or [])
+        log = list(loaded.get("log") or [])
+        result.append({
+            "plan_id": row["plan_id"],
+            "updated_at": row["updated_at"],
+            "done": done,
+            "failed": failed,
+            "unknown": unknown,
+            "log": log[-50:],
+            "rollback_preview": list(reversed(done)),
+            "counts": {
+                "done": len(done),
+                "failed": len(failed),
+                "unknown": len(unknown),
+                "log": len(log),
+            },
+        })
+    return result
+
+
+def run_dry_run_simulation(
+    store,
+    plan_id: str,
+    item_ids: list[str | int],
+    *,
+    mode: str = "run",
+    fail_ids: list[str | int] | tuple[str | int, ...] = (),
+    unknown_ids: list[str | int] | tuple[str | int, ...] = (),
+    now: int | None = None,
+) -> dict:
+    """在内存模拟目标上执行 Dry-Run / 逆序回滚 / 对账，仅持久化本地 SQLite 检查点，真实 115 写入恒为 0。"""
+    pid = str(plan_id or "").strip()
+    if not _PLAN_ID_RE.fullmatch(pid):
+        raise ValueError("无效的模拟计划标识")
+    if mode not in DRY_RUN_MODES:
+        raise ValueError("模拟模式必须为 run、rollback 或 reconcile")
+    if not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 100:
+        raise ValueError("模拟条目列表长度须在 1 到 100 之间")
+    normalized_ids = []
+    for raw in item_ids:
+        text = str(raw).strip()
+        if not text or len(text) > 64:
+            raise ValueError("模拟条目 ID 无效")
+        if text not in normalized_ids:
+            normalized_ids.append(text)
+    fail_set = {str(x).strip() for x in fail_ids}
+    unknown_set = {str(x).strip() for x in unknown_ids}
+
+    sim_plan = {
+        key: {
+            "allowed": True,
+            "conflicts": [],
+            "unknown": key in unknown_set,
+        }
+        for key in normalized_ids
+    }
+    executor = PersistentExecutor(
+        store,
+        pid,
+        retries=0,
+        now_fn=(lambda: int(now)) if now is not None else None,
+    )
+    events: list[tuple[str, str]] = []
+    if mode == "run":
+        def sim_apply(key, _item):
+            if key in fail_set:
+                raise RuntimeError("dry_run_simulated_failure")
+            events.append((key, "simulated_apply"))
+        state = executor.run(sim_plan, sim_apply)
+    elif mode == "rollback":
+        def sim_revert(key, _item):
+            if key in fail_set:
+                raise RuntimeError("dry_run_simulated_rollback_failure")
+            events.append((key, "simulated_revert"))
+        state = executor.rollback(sim_plan, sim_revert)
+    else:
+        state = executor.reconcile(set(normalized_ids))
+        events.append((pid, "reconciled"))
+
+    return {
+        "plan_id": pid,
+        "mode": mode,
+        "dry_run": True,
+        "writes": 0,
+        "real_115_writes": 0,
+        "events": [list(e) for e in events],
+        "checkpoint": state,
+        "rollback_preview": list(reversed(state["done"])),
+    }
