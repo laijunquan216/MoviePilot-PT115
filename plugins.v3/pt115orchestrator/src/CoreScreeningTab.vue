@@ -9,15 +9,17 @@ const emit = defineEmits(['executed'])
 
 const loading = ref(false)
 const executing = ref(false)
+const realWriteEnabled = ref(false)
+const confirmLiveDialog = ref(false)
 const feedback = ref(null)
 const activeJob = ref(null)
+const execJob = ref(null)
 const decisionFilter = ref('')
 const result = ref(null)
 const selectedIds = ref([])
 
 let pollTimer = null
 let execPollTimer = null
-const execJob = ref(null)
 const base = computed(() => `plugin/${props.pluginId}`)
 const jobProgress = computed(() => activeJob.value?.progress || {})
 const jobStatusLabel = computed(() => {
@@ -30,9 +32,51 @@ const jobStatusLabel = computed(() => {
 })
 
 const visibleItems = computed(() => filterScreenedItems(result.value?.items || [], decisionFilter.value))
+const visibleActionableIds = computed(() => visibleItems.value
+  .filter(row => row.decision === 'ADD' || row.decision === 'UPGRADE')
+  .map(row => row.object_id))
 const selectedTasks = computed(() => (result.value?.items || []).filter(
   row => selectedIds.value.includes(row.object_id) && (row.decision === 'ADD' || row.decision === 'UPGRADE'),
 ))
+const selectedAddCount = computed(() => selectedTasks.value.filter(row => row.decision === 'ADD').length)
+const selectedUpgradeCount = computed(() => selectedTasks.value.filter(row => row.decision === 'UPGRADE').length)
+
+const allVisibleSelected = computed(() => (
+  visibleActionableIds.value.length > 0
+  && visibleActionableIds.value.every(id => selectedIds.value.includes(id))
+))
+const someVisibleSelected = computed(() => (
+  visibleActionableIds.value.some(id => selectedIds.value.includes(id))
+  && !allVisibleSelected.value
+))
+
+function selectAllVisible() {
+  const next = new Set(selectedIds.value)
+  for (const id of visibleActionableIds.value) next.add(id)
+  selectedIds.value = Array.from(next)
+}
+
+function clearSelection() {
+  selectedIds.value = []
+}
+
+function invertSelection() {
+  const cur = new Set(selectedIds.value)
+  for (const id of visibleActionableIds.value) {
+    if (cur.has(id)) cur.delete(id)
+    else cur.add(id)
+  }
+  selectedIds.value = Array.from(cur)
+}
+
+function toggleAllVisible() {
+  if (allVisibleSelected.value) {
+    const visibleSet = new Set(visibleActionableIds.value)
+    selectedIds.value = selectedIds.value.filter(id => !visibleSet.has(id))
+  } else {
+    selectAllVisible()
+  }
+}
 
 function stopPolling() {
   if (pollTimer !== null) {
@@ -43,6 +87,13 @@ function stopPolling() {
     clearTimeout(execPollTimer)
     execPollTimer = null
   }
+}
+
+async function loadCoreConfigFlag() {
+  try {
+    const data = await request(props.api.get(`${base.value}/core/config`))
+    realWriteEnabled.value = Boolean(data?.config?.real_115_write_enabled)
+  } catch (_) {}
 }
 
 function applyFinishedJob(job, { silentSuccess = false } = {}) {
@@ -169,7 +220,7 @@ async function pollExecJob(jobId) {
   }
 }
 
-async function runDryExecute(live = false) {
+async function runExecute(live = false) {
   if (!selectedTasks.value.length) return
   const isLive = live === true
   executing.value = true
@@ -198,7 +249,20 @@ async function runDryExecute(live = false) {
   }
 }
 
-onMounted(restoreLatestJob)
+function openLiveConfirm() {
+  if (!realWriteEnabled.value || !selectedTasks.value.length) return
+  confirmLiveDialog.value = true
+}
+
+function confirmLiveExecute() {
+  confirmLiveDialog.value = false
+  runExecute(true)
+}
+
+onMounted(async () => {
+  await loadCoreConfigFlag()
+  await restoreLatestJob()
+})
 onUnmounted(stopPolling)
 </script>
 
@@ -208,15 +272,39 @@ onUnmounted(stopPolling)
       <div>
         <h2 class="text-h6">大包扫描与三态筛选</h2>
         <p class="text-body-2 text-medium-emphasis mb-0">
-          后台异步递归扫描配置的 115 资源大包目录（不受 60 秒反代超时限制），切页或刷新自动恢复进度与最新结果。
+          后台异步递归扫描 115 资源大包，支持「沙箱演练（零磁盘/零云端写入）」与「真实执行（带二次确认与一键回滚）」。
         </p>
       </div>
-      <div class="d-flex ga-2">
+      <div class="d-flex flex-wrap ga-2">
         <v-btn size="small" variant="tonal" prepend-icon="mdi-radar" :loading="loading" @click="runScreen">开始扫描筛选</v-btn>
-        <v-btn size="small" color="primary" :disabled="!selectedTasks.length || loading" :loading="executing" @click="runDryExecute(false)">
+        <v-btn
+          size="small"
+          color="secondary"
+          variant="tonal"
+          prepend-icon="mdi-play-box-outline"
+          :disabled="!selectedTasks.length || loading || executing"
+          :loading="executing && execJob?.status === 'running'"
+          @click="runExecute(false)"
+        >
           沙箱演练已选 ({{ selectedTasks.length }})
         </v-btn>
+        <v-btn
+          size="small"
+          color="error"
+          variant="flat"
+          prepend-icon="mdi-rocket-launch-outline"
+          :disabled="!realWriteEnabled || !selectedTasks.length || loading || executing"
+          :loading="executing && execJob?.status === 'running'"
+          :title="realWriteEnabled ? '对所选文件执行真实 115 移动、STRM 生成与 MP 刮削' : '请先在「4. 通用配置」中开启「启用真实 115 执行」开关并保存'"
+          @click="openLiveConfirm"
+        >
+          真实执行已选 ({{ selectedTasks.length }})
+        </v-btn>
       </div>
+    </div>
+
+    <div v-if="!realWriteEnabled" class="text-caption text-medium-emphasis mb-2">
+      当前「启用真实 115 执行」开关未开启，「真实执行已选」按钮已禁用。如需真实移动 115 文件，请先在「4. 通用配置」开启并保存。
     </div>
 
     <div v-if="activeJob && (loading || activeJob.status === 'running')" class="mb-3">
@@ -230,6 +318,11 @@ onUnmounted(stopPolling)
       <p class="text-caption text-medium-emphasis mb-0">{{ jobProgress.message || '后台正在递归扫描 115 大包目录并匹配优先级规则组（每 2 秒刷新进度）…' }}</p>
     </div>
 
+    <div v-if="executing && execJob" class="mb-3">
+      <v-progress-linear indeterminate color="warning" class="mb-1" />
+      <p class="text-caption text-medium-emphasis mb-0">{{ execJob.progress?.message || '后台正在执行选中任务（每 2 秒刷新进度）…' }}</p>
+    </div>
+
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
     <div v-if="result" class="d-flex flex-wrap ga-2 mb-3">
@@ -241,22 +334,39 @@ onUnmounted(stopPolling)
       <v-chip size="small" variant="outlined">留在原大包 {{ result.summary.keep_in_package }}</v-chip>
     </div>
 
-    <div class="d-flex flex-wrap ga-2 mb-3">
-      <v-btn
-        v-for="opt in DECISION_FILTERS"
-        :key="opt.value || 'all'"
-        size="x-small"
-        :variant="decisionFilter === opt.value ? 'flat' : 'outlined'"
-        @click="decisionFilter = opt.value"
-      >
-        {{ opt.label }}
-      </v-btn>
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <div class="d-flex flex-wrap ga-2">
+        <v-btn
+          v-for="opt in DECISION_FILTERS"
+          :key="opt.value || 'all'"
+          size="x-small"
+          :variant="decisionFilter === opt.value ? 'flat' : 'outlined'"
+          @click="decisionFilter = opt.value"
+        >
+          {{ opt.label }}
+        </v-btn>
+      </div>
+      <div v-if="visibleActionableIds.length" class="d-flex flex-wrap align-center ga-1">
+        <span class="text-caption text-medium-emphasis mr-1">批量勾选：</span>
+        <v-btn size="x-small" variant="outlined" @click="selectAllVisible">全选</v-btn>
+        <v-btn size="x-small" variant="outlined" @click="clearSelection">取消全选</v-btn>
+        <v-btn size="x-small" variant="outlined" @click="invertSelection">反选</v-btn>
+      </div>
     </div>
 
     <v-table v-if="visibleItems.length" density="compact">
       <thead>
         <tr>
-          <th>选中</th>
+          <th style="width: 48px">
+            <input
+              v-if="visibleActionableIds.length"
+              type="checkbox"
+              :checked="allVisibleSelected"
+              :indeterminate.prop="someVisibleSelected"
+              aria-label="全选或取消全选"
+              @change="toggleAllVisible"
+            />
+          </th>
           <th>文件</th>
           <th>三态判定</th>
           <th>档位对比</th>
@@ -286,4 +396,34 @@ onUnmounted(stopPolling)
     </v-table>
     <p v-else class="text-body-2 text-medium-emphasis mb-0">点击「开始扫描筛选」查看大包内各文件的三态判定结果。</p>
   </v-card>
+
+  <v-dialog v-model="confirmLiveDialog" max-width="560">
+    <v-card>
+      <v-card-title class="text-h6 text-error">确认开始真实 115 执行？</v-card-title>
+      <v-card-text>
+        <p class="text-body-2 mb-2">
+          本次共选中 <strong>{{ selectedTasks.length }}</strong> 项（新增入库 {{ selectedAddCount }} 项，洗版替换 {{ selectedUpgradeCount }} 项）。
+        </p>
+        <p class="text-body-2 text-medium-emphasis mb-3">
+          将对 115 云端执行真实移动与重命名（洗版旧文件仅移入暂存区绝不硬删），在本地生成 .strm 文件并触发 MP 刮削；执行后可在「3. 执行记录与回滚」一键逆序回滚并清理本地残留。
+        </p>
+        <v-list density="compact" class="bg-surface-variant rounded pa-2">
+          <v-list-item
+            v-for="task in selectedTasks.slice(0, 5)"
+            :key="task.object_id"
+            :title="task.name"
+            :subtitle="`目标：${task.target?.target_path || ''}`"
+          />
+          <v-list-item
+            v-if="selectedTasks.length > 5"
+            :title="`…… 其余 ${selectedTasks.length - 5} 项`"
+          />
+        </v-list>
+      </v-card-text>
+      <v-card-actions class="justify-end ga-2 pa-3">
+        <v-btn variant="text" @click="confirmLiveDialog = false">取消</v-btn>
+        <v-btn color="error" variant="flat" @click="confirmLiveExecute">确认开始真实执行</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
 </template>

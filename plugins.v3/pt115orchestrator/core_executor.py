@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 from time import sleep, time
 from typing import Final
 from urllib.parse import quote
@@ -81,6 +82,85 @@ def build_p115_strm_url(
     elif url_format != "pickcode":
         raise ValueError("STRM 链接格式仅支持 pickcode 或 pickname")
     return url
+
+
+_SCRAPE_META_NAMES = frozenset({
+    "movie.nfo", "tvshow.nfo", "season.nfo",
+    "poster.jpg", "poster.png", "fanart.jpg", "fanart.png",
+    "backdrop.jpg", "backdrop.png", "banner.jpg", "banner.png",
+    "clearlogo.png", "logo.png", "landscape.jpg", "landscape.png",
+    "disc.png", "folder.jpg", "folder.png", "thumb.jpg", "thumb.png",
+})
+_SCRAPE_EXTS = frozenset({".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".svg"})
+_MEDIA_KEEP_EXTS = frozenset({".strm", ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".iso", ".m4v", ".flv", ".rmvb"})
+
+
+def cleanup_local_strm_artifacts(strm_path: str, local_strm_root: str = "") -> list[str]:
+    """删除本地 .strm、关联刮削产生的 .nfo/图片，并在目录无其他媒体文件时向上清理空目录。"""
+    if not strm_path:
+        return []
+    removed: list[str] = []
+    target = Path(strm_path).resolve()
+    root = Path(local_strm_root).resolve() if local_strm_root else None
+    if root is not None and not target.is_relative_to(root):
+        return []
+
+    parent = target.parent
+    stem_lower = target.stem.lower()
+    if target.exists() and target.is_file():
+        target.unlink(missing_ok=True)
+        removed.append(str(target))
+
+    if parent.exists() and parent.is_dir():
+        # 1. 删除同名前缀的 .nfo / 图片（如 片名.nfo、片名-poster.jpg、片名-thumb.jpg）
+        for child in list(parent.iterdir()):
+            if not child.is_file():
+                continue
+            cname = child.name.lower()
+            if child.suffix.lower() in _SCRAPE_EXTS and (
+                child.stem.lower() == stem_lower
+                or cname.startswith(f"{stem_lower}-")
+                or cname.startswith(f"{stem_lower}.")
+            ):
+                child.unlink(missing_ok=True)
+                removed.append(str(child))
+
+        # 2. 若目录内已无任何其他 .strm 或视频文件，一并清理目录级刮削产物（movie.nfo / poster.jpg / .actors 等）
+        has_other_media = any(
+            c.is_file() and c.suffix.lower() in _MEDIA_KEEP_EXTS
+            for c in parent.iterdir()
+        )
+        if not has_other_media:
+            for child in list(parent.iterdir()):
+                if child.is_file() and (
+                    child.name.lower() in _SCRAPE_META_NAMES or child.suffix.lower() in _SCRAPE_EXTS
+                ):
+                    child.unlink(missing_ok=True)
+                    removed.append(str(child))
+                elif child.is_dir() and child.name.lower() == ".actors":
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(str(child))
+
+        # 3. 向上递归清理空目录（绝不删除 local_strm_root 本身）
+        cur = parent
+        while cur.exists() and cur.is_dir():
+            if root is not None and (cur == root or not cur.is_relative_to(root)):
+                break
+            if root is None and cur == cur.parent:
+                break
+            try:
+                next(cur.iterdir())
+                break  # 目录非空，停止向上清理
+            except StopIteration:
+                try:
+                    cur.rmdir()
+                    removed.append(str(cur))
+                except OSError:
+                    break
+                cur = cur.parent
+            except OSError:
+                break
+    return removed
 
 
 def write_local_strm(strm_path: str, local_strm_root: str, url: str) -> Path:
@@ -477,70 +557,85 @@ def execute_core_tasks(
                     real_writes += 1
                 effective_pickcode = str((moved_meta or {}).get("pickcode") or task.get("pickcode") or "")
 
-                # 3. 生成兼容 P115StrmHelper 格式的本地 .strm 文件
+                # 3. 计算本地 .strm 路径
                 strm_path = compute_local_strm_path(target_path, config.u115_library_roots, config.local_strm_root)
-                if config.local_strm_root and config.strm_helper_origin:
-                    strm_url = build_p115_strm_url(
-                        config.strm_helper_origin,
-                        effective_pickcode,
-                        PurePosixPath(target_path).name,
-                        url_format=config.strm_url_format,
-                    )
-                    write_local_strm(strm_path, config.local_strm_root, strm_url)
-                    wrote_strm = True
+                if dry_run:
+                    # 沙箱模拟严格零磁盘写入与零真实刮削：仅校验 URL 格式，纯内存瞬间完成
+                    if config.local_strm_root and config.strm_helper_origin and effective_pickcode:
+                        build_p115_strm_url(
+                            config.strm_helper_origin,
+                            effective_pickcode,
+                            PurePosixPath(target_path).name,
+                            url_format=config.strm_url_format,
+                        )
+                    scraped = False
+                    wrote_strm = False
+                else:
+                    # 真实执行：原子写入本地 .strm 并触发 MP 原生二次刮削
+                    if config.local_strm_root and config.strm_helper_origin:
+                        strm_url = build_p115_strm_url(
+                            config.strm_helper_origin,
+                            effective_pickcode,
+                            PurePosixPath(target_path).name,
+                            url_format=config.strm_url_format,
+                        )
+                        write_local_strm(strm_path, config.local_strm_root, strm_url)
+                        wrote_strm = True
 
-                # 4. 触发 MP 原生二次刮削
-                scrape_res = adapter.scrape_strm(strm_path, {
-                    "media_type": task.get("media_type"),
-                    "tmdb_id": task.get("tmdb_id"),
-                    "title": task.get("title"),
-                    "year": task.get("year"),
-                    "season": task.get("season"),
-                    "episode": task.get("episode"),
-                })
-                if not scrape_res.get("scraped", False):
-                    raise RuntimeError(f"scrape_failed:{scrape_res.get('error', 'unknown')}")
-                scraped = True
+                    # 4. 触发 MP 原生二次刮削
+                    scrape_res = adapter.scrape_strm(strm_path, {
+                        "media_type": task.get("media_type"),
+                        "tmdb_id": task.get("tmdb_id"),
+                        "title": task.get("title"),
+                        "year": task.get("year"),
+                        "season": task.get("season"),
+                        "episode": task.get("episode"),
+                    })
+                    if not scrape_res.get("scraped", False):
+                        raise RuntimeError(f"scrape_failed:{scrape_res.get('error', 'unknown')}")
+                    scraped = True
 
-                # 5. 更新 115 资源库账本
-                prio = task.get("priority") or {}
-                new_ledger_entry = {
-                    "work_key": work_key,
-                    "media_type": str(task.get("media_type") or "movie"),
-                    "tmdb_id": str(task.get("tmdb_id") or ""),
-                    "title": str(task.get("title") or PurePosixPath(target_path).stem),
-                    "year": task.get("year"),
-                    "season": task.get("season"),
-                    "episode": task.get("episode"),
-                    "object_id": str(task.get("object_id") or ""),
-                    "provider_id": str(task.get("provider_id") or task.get("object_id") or ""),
-                    "pickcode": str(task.get("pickcode") or ""),
-                    "sha1": str(task.get("sha1") or "").lower(),
-                    "size": int(task.get("size") or 0),
-                    "cloud_path": target_path,
-                    "rule_group": str(prio.get("rule_group") or config.priority_rule_group),
-                    "priority_rank": int(prio.get("rank") or 999),
-                    "priority_label": str(prio.get("label") or "未命中"),
-                    "pri_order": int(prio.get("pri_order") or 0),
-                    "strm_path": strm_path,
-                    "strm_status": "present" if wrote_strm else "missing",
-                    "updated_at": stamp,
-                }
-                with store.write() as db:
-                    _restore_ledger_row(db, work_key, json.dumps(new_ledger_entry, ensure_ascii=False))
+                # 5. 更新 115 资源库账本（仅真实执行写入正式账本，沙箱模拟不污染真实账本）
+                if not dry_run:
+                    prio = task.get("priority") or {}
+                    new_ledger_entry = {
+                        "work_key": work_key,
+                        "media_type": str(task.get("media_type") or "movie"),
+                        "tmdb_id": str(task.get("tmdb_id") or ""),
+                        "title": str(task.get("title") or PurePosixPath(target_path).stem),
+                        "year": task.get("year"),
+                        "season": task.get("season"),
+                        "episode": task.get("episode"),
+                        "object_id": str(task.get("object_id") or ""),
+                        "provider_id": str(task.get("provider_id") or task.get("object_id") or ""),
+                        "pickcode": str(task.get("pickcode") or ""),
+                        "sha1": str(task.get("sha1") or "").lower(),
+                        "size": int(task.get("size") or 0),
+                        "cloud_path": target_path,
+                        "rule_group": str(prio.get("rule_group") or config.priority_rule_group),
+                        "priority_rank": int(prio.get("rank") or 999),
+                        "priority_label": str(prio.get("label") or "未命中"),
+                        "pri_order": int(prio.get("pri_order") or 0),
+                        "strm_path": strm_path,
+                        "strm_status": "present" if wrote_strm else "missing",
+                        "updated_at": stamp,
+                    }
+                    with store.write() as db:
+                        _restore_ledger_row(db, work_key, json.dumps(new_ledger_entry, ensure_ascii=False))
                 step_status = "done"
                 done_count += 1
             except Exception as exc:
                 error_msg = str(exc)
-                # 任一步骤失败立即逆序回滚本步骤，确保不留脏文件或脏账本
+                # 任一步骤失败立即逆序回滚本步骤，确保不留脏文件、刮削残留或脏账本
                 if wrote_strm and strm_path:
-                    Path(strm_path).unlink(missing_ok=True)
+                    cleanup_local_strm_artifacts(strm_path, config.local_strm_root)
                 if moved_new and storage.exists(target_path):
                     storage.move_and_rename(target_path, source_path)
                 if staged_old and staging_path and storage.exists(staging_path):
                     storage.move_and_rename(staging_path, old_cloud_path)
-                with store.write() as db:
-                    _restore_ledger_row(db, work_key, old_ledger_json)
+                if not dry_run:
+                    with store.write() as db:
+                        _restore_ledger_row(db, work_key, old_ledger_json)
                 step_status = "rolled_back"
                 failed_count += 1
                 rolled_count += 1
@@ -647,11 +742,13 @@ def rollback_execution_run(
         storage = MPStorageAdapter(config.u115_storage)
 
     is_real = bool(getattr(storage, "is_real_storage", False))
+    local_strm_root = config.local_strm_root if config is not None else ""
     real_writes = 0
     reverted: list[str] = []
+    cleaned_local: list[str] = []
     for step in steps:
-        if step["strm_path"]:
-            Path(step["strm_path"]).unlink(missing_ok=True)
+        if run["mode"] == "live" and step["strm_path"]:
+            cleaned_local.extend(cleanup_local_strm_artifacts(step["strm_path"], local_strm_root))
         if storage is not None:
             if storage.exists(step["target_path"]):
                 storage.move_and_rename(step["target_path"], step["source_path"])
@@ -662,7 +759,8 @@ def rollback_execution_run(
                 if is_real:
                     real_writes += 1
         with store.write() as db:
-            _restore_ledger_row(db, step["work_key"], step["old_ledger_json"])
+            if run["mode"] == "live":
+                _restore_ledger_row(db, step["work_key"], step["old_ledger_json"])
             db.execute(
                 "UPDATE core_execution_steps SET status='rolled_back', updated_at=? WHERE id=?",
                 (stamp, step["id"]),
@@ -682,6 +780,7 @@ def rollback_execution_run(
         "run_id": run_id,
         "status": "rolled_back",
         "reverted_work_keys": reverted,
+        "cleaned_local_paths": cleaned_local,
         "real_115_writes": real_writes,
     }
 

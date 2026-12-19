@@ -75,19 +75,42 @@ class M3CoreExecutorTests(unittest.TestCase):
                 tasks = [t for t in screened["items"] if t["decision"] in ("ADD", "UPGRADE")]
                 self.assertEqual(len(tasks), 2)
 
-                # 3. 拒绝非 dry_run 真实写入请求（硬安全门禁）
+                # 3. 拒绝未开启开关时的真实写入请求（硬安全门禁）
                 with self.assertRaises(PermissionError):
                     core_executor.execute_core_tasks(store, tasks, cfg, adapter, dry_run=False)
 
-                # 4. 沙箱存储执行完整闭环
-                sandbox = core_executor.SandboxCloudStorage({
+                # 4. 沙箱模拟（dry_run=True）严格零磁盘写入、零真实刮削、不污染真实账本
+                sandbox_dry = core_executor.SandboxCloudStorage({
                     old_alpha_path: {"path": old_alpha_path, "pickcode": "pkoldalpha0000001"},
                     pkg_alpha_path: {"path": pkg_alpha_path, "pickcode": "pknewalpha0000001"},
                     pkg_gamma_path: {"path": pkg_gamma_path, "pickcode": "pknewgamma0000002"},
                 })
-                res = core_executor.execute_core_tasks(store, tasks, cfg, adapter, storage=sandbox, dry_run=True, now=200)
+                dry_res = core_executor.execute_core_tasks(store, tasks, cfg, adapter, storage=sandbox_dry, dry_run=True, now=190)
+                self.assertEqual(dry_res["status"], "completed")
+                self.assertEqual(dry_res["mode"], "dry_run")
+                self.assertEqual(dry_res["real_115_writes"], 0)
+                self.assertEqual(len(scraped_calls), 0)
+                self.assertEqual(list(strm_root.rglob("*")), [])
+                ledger_after_dry = {r["work_key"]: r for r in core_ledger.list_library_ledger(store)["items"]}
+                self.assertEqual(ledger_after_dry["movie:1001"]["priority_label"], "P7")
+                self.assertNotIn("tv:2001:S01E02", ledger_after_dry)
+
+                # 5. 开启真实写入开关后执行完整闭环（移动 + 暂存 + STRM + 刮削 + 账本）
+                cfg_live = core_config.CoreLoopConfig.load(
+                    dict(VPS_EQUIVALENT_CORE_CONFIG, local_strm_root=str(strm_root), real_115_write_enabled=True)
+                )
+
+                class FakeLiveStorage(core_executor.SandboxCloudStorage):
+                    is_real_storage = True
+
+                sandbox = FakeLiveStorage({
+                    old_alpha_path: {"path": old_alpha_path, "pickcode": "pkoldalpha0000001"},
+                    pkg_alpha_path: {"path": pkg_alpha_path, "pickcode": "pknewalpha0000001"},
+                    pkg_gamma_path: {"path": pkg_gamma_path, "pickcode": "pknewgamma0000002"},
+                })
+                res = core_executor.execute_core_tasks(store, tasks, cfg_live, adapter, storage=sandbox, dry_run=False, now=200)
                 self.assertEqual(res["status"], "completed")
-                self.assertEqual(res["real_115_writes"], 0)
+                self.assertEqual(res["mode"], "live")
                 self.assertEqual(res["counts"]["done"], 2)
                 self.assertEqual(len(scraped_calls), 2)
 
@@ -96,28 +119,41 @@ class M3CoreExecutorTests(unittest.TestCase):
                 self.assertTrue(sandbox.exists(alpha_step["staging_path"]))
                 self.assertFalse(sandbox.exists(old_alpha_path))
                 self.assertTrue(sandbox.exists(alpha_step["target_path"]))
-                self.assertTrue(Path(alpha_step["strm_path"]).is_file())
-                self.assertIn("redirect_url?pickcode=pknewalpha0000001", Path(alpha_step["strm_path"]).read_text(encoding="utf-8"))
+                alpha_strm = Path(alpha_step["strm_path"])
+                self.assertTrue(alpha_strm.is_file())
+                self.assertIn("redirect_url?pickcode=pknewalpha0000001", alpha_strm.read_text(encoding="utf-8"))
+
+                # 模拟 MP 刮削生成的 .nfo / poster.jpg / .actors 残留文件
+                alpha_nfo = alpha_strm.with_suffix(".nfo")
+                alpha_nfo.write_text("<movie/>", encoding="utf-8")
+                (alpha_strm.parent / "poster.jpg").write_bytes(b"jpg")
+                actors_dir = alpha_strm.parent / ".actors"
+                actors_dir.mkdir()
+                (actors_dir / "actor.jpg").write_bytes(b"jpg")
 
                 # 账本已更新为 Alpha P1 + Gamma P3
                 ledger = {r["work_key"]: r for r in core_ledger.list_library_ledger(store)["items"]}
                 self.assertEqual(ledger["movie:1001"]["priority_label"], "P1")
                 self.assertEqual(ledger["tv:2001:S01E02"]["priority_label"], "P3")
 
-                # 5. 重启 SQLite 后执行一键逆序回滚，确认全量恢复
+                # 6. 重启 SQLite 后执行一键逆序回滚，确认云端还原 + 本地 .strm/刮削残留/空目录全部清理
                 store.stop()
                 store = plugin.Store(db_path)
                 store.start()
 
                 runs = core_executor.list_execution_runs(store)
-                self.assertEqual(len(runs), 1)
-                rb = core_executor.rollback_execution_run(store, res["run_id"], storage=sandbox, now=300)
+                self.assertEqual(len(runs), 2)
+                rb = core_executor.rollback_execution_run(store, res["run_id"], storage=sandbox, config=cfg_live, now=300)
                 self.assertEqual(rb["status"], "rolled_back")
-                self.assertEqual(rb["real_115_writes"], 0)
                 self.assertTrue(sandbox.exists(old_alpha_path))
                 self.assertTrue(sandbox.exists(pkg_alpha_path))
                 self.assertTrue(sandbox.exists(pkg_gamma_path))
-                self.assertFalse(Path(alpha_step["strm_path"]).exists())
+                self.assertFalse(alpha_strm.exists())
+                self.assertFalse(alpha_nfo.exists())
+                self.assertFalse((alpha_strm.parent / "poster.jpg").exists())
+                self.assertFalse(actors_dir.exists())
+                self.assertFalse(alpha_strm.parent.exists())
+                self.assertTrue(strm_root.exists())
 
                 ledger_after = {r["work_key"]: r for r in core_ledger.list_library_ledger(store)["items"]}
                 self.assertEqual(ledger_after["movie:1001"]["priority_label"], "P7")
@@ -150,11 +186,18 @@ class M3CoreExecutorTests(unittest.TestCase):
                     [{"id": "pkg-1", "provider_id": "ppkg1", "kind": "file", "path": pkg_alpha, "size": 15000, "sha1": "1" * 40, "pickcode": "pknewalpha0000001"}],
                     cfg, adapter,
                 )["items"]
-                sandbox = core_executor.SandboxCloudStorage({
+                cfg_live = core_config.CoreLoopConfig.load(
+                    dict(VPS_EQUIVALENT_CORE_CONFIG, local_strm_root=str(strm_root), real_115_write_enabled=True)
+                )
+
+                class FakeLiveStorage(core_executor.SandboxCloudStorage):
+                    is_real_storage = True
+
+                sandbox = FakeLiveStorage({
                     old_alpha: {"path": old_alpha, "pickcode": "pkoldalpha0000001"},
                     pkg_alpha: {"path": pkg_alpha, "pickcode": "pknewalpha0000001"},
                 })
-                res = core_executor.execute_core_tasks(store, tasks, cfg, adapter, storage=sandbox, dry_run=True, now=200)
+                res = core_executor.execute_core_tasks(store, tasks, cfg_live, adapter, storage=sandbox, dry_run=False, now=200)
                 self.assertEqual(res["status"], "rolled_back")
                 self.assertEqual(res["counts"]["rolled_back"], 1)
                 self.assertTrue(sandbox.exists(old_alpha))
