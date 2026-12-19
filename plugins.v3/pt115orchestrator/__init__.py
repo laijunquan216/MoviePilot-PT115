@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.3"
+    plugin_version = "0.6.4"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -417,7 +417,8 @@ class PT115Orchestrator(_PluginBase):
             ("/packages/readonly-plan/review", self.review_readonly_plan, "保存只读索引计划本地人工复核状态"),
             ("/packages/checkpoints/dry-run", self.run_plan_dry_run, "运行内存模拟Dry-Run与逆序回滚演练"),
             ("/core/config", self.write_core_config, "保存 V0.6 通用核心配置"),
-            ("/core/screen", self.run_core_screen, "运行 V0.6 大包扫描三态筛选"),
+            ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
+            ("/core/screen", self.run_core_screen, "实时递归扫描 115 大包目录并运行三态筛选"),
             ("/core/execute", self.run_core_execute, "运行 V0.6 沙箱 Dry-Run 执行闭环"),
             ("/core/executions/{run_id}/rollback", self.rollback_core_execution, "逆序回滚 V0.6 执行批次"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
@@ -693,20 +694,44 @@ class PT115Orchestrator(_PluginBase):
         except sqlite3.Error:
             raise HTTPException(503, "PT115 资源库账本暂不可读") from None
 
-    def run_core_screen(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        store = self._read_store()
-        if not store:
-            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
+    def scan_core_library(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
-            cfg = core_config.load_core_config(store)
-            with store.read() as db:
-                pkg_files = package_readonly_plan._indexed_files_by_role(db, "package")
-            adapter = core_mp_adapter.MPNativeAdapter()
-            return core_ledger.screen_package_files(store, pkg_files, cfg, adapter)
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+                if not cfg.u115_storage:
+                    raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
+                if not cfg.u115_library_roots:
+                    raise HTTPException(422, "请先在「通用配置」中配置 115 资源库根目录并保存")
+                lib_files, scan_stats = core_ledger.scan_115_roots_live(cfg.u115_storage, cfg.u115_library_roots)
+                adapter = core_mp_adapter.MPNativeAdapter()
+                sync_res = core_ledger.sync_library_ledger(store, lib_files, cfg, adapter)
+                return {**sync_res, "scan": scan_stats}
+        except HTTPException:
+            raise
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        except sqlite3.Error:
-            raise HTTPException(503, "PT115 大包筛选暂不可读") from None
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"PT115 资源库账本暂不可写：{exc}") from exc
+
+    def run_core_screen(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+                if not cfg.u115_storage:
+                    raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
+                if not cfg.u115_package_roots:
+                    raise HTTPException(422, "请先在「通用配置」中配置待扫描 115 资源大包目录并保存")
+                pkg_files, scan_stats = core_ledger.scan_115_roots_live(cfg.u115_storage, cfg.u115_package_roots)
+                adapter = core_mp_adapter.MPNativeAdapter()
+                screened = core_ledger.screen_package_files(store, pkg_files, cfg, adapter)
+                screened["scan"] = scan_stats
+                return screened
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"PT115 大包筛选暂不可读：{exc}") from exc
 
     def read_core_executions(self, limit: PageSize = 20) -> dict[str, Any]:
         store = self._read_store()

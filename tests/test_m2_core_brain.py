@@ -283,3 +283,120 @@ class M2CoreBrainTests(unittest.TestCase):
             res = plugin.browse(uuid_storage, "/", 0)
             self.assertEqual(res["directory"], {"id": "0", "path": "/"})
             self.assertEqual(res["items"], [{"id": "101", "path": "/影视资源"}])
+
+    def test_live_recursive_115_scan_for_library_and_package_on_empty_db(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        tree = {
+            "/影视资源": [
+                SimpleNamespace(type="dir", path="/影视资源/电影/", name="电影", fileid="10"),
+            ],
+            "/影视资源/电影": [
+                SimpleNamespace(
+                    type="file", path="/影视资源/电影/Alpha.2024.1080p.WEB-DL.CHS.H265.mkv",
+                    name="Alpha.2024.1080p.WEB-DL.CHS.H265.mkv", fileid="11", size=5000,
+                    sha1="a" * 40, pickcode="pkalpha001",
+                ),
+                SimpleNamespace(type="file", path="/影视资源/电影/poster.jpg", name="poster.jpg", fileid="12", size=100),
+            ],
+            "/测试大包": [
+                SimpleNamespace(type="dir", path="/测试大包/子目录/", name="子目录", fileid="20"),
+            ],
+            "/测试大包/子目录": [
+                SimpleNamespace(
+                    type="file", path="/测试大包/子目录/Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv",
+                    name="Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv", fileid="21", size=4000,
+                    sha1="2" * 40, pickcode="pkgamma002",
+                ),
+            ],
+        }
+        sleeps = []
+
+        def fake_get_item(sid, p):
+            key = str(p).rstrip("/") or "/"
+            if key in tree:
+                return SimpleNamespace(type="dir", path=key, name=Path(key).name, fileid=f"id-{key}")
+            return None
+
+        def fake_list_files(item):
+            key = str(item.path).rstrip("/") or "/"
+            return list(tree.get(key, []))
+
+        videos, stats = core_ledger.scan_115_roots_live(
+            "storage-test",
+            ["/测试大包"],
+            throttle_seconds=0.1,
+            get_item_fn=fake_get_item,
+            list_files_fn=fake_list_files,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(len(videos), 1)
+        self.assertEqual(stats["scanned_dirs"], 2)
+        self.assertEqual(stats["video_files"], 1)
+        self.assertEqual(stats["reason"], "")
+        self.assertGreaterEqual(len(sleeps), 2)
+
+        # 不存在的目录应给出明确原因
+        empty_videos, missing_stats = core_ledger.scan_115_roots_live(
+            "storage-test",
+            ["/不存在目录"],
+            throttle_seconds=0.0,
+            get_item_fn=fake_get_item,
+            list_files_fn=fake_list_files,
+        )
+        self.assertEqual(empty_videos, [])
+        self.assertIn("/不存在目录", missing_stats["reason"])
+
+        # 全新空库：配置 -> 实时扫描资源库入账本 -> 实时扫描大包筛选
+        with TemporaryDirectory() as directory:
+            instance = plugin.PT115Orchestrator()
+            instance.test_data_path = Path(directory)
+            instance.write_core_config({
+                "u115_storage": "storage-test",
+                "u115_library_roots": ["/影视资源"],
+                "u115_package_roots": ["/测试大包"],
+                "local_strm_root": "/网盘/STRM",
+                "priority_rule_group": "通用影视洗版规则组",
+            })
+            fake_adapter = core_mp_adapter.MPNativeAdapter(
+                rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                recognize_fn=fake_recognize,
+                priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(name, rule_group),
+            )
+            with (
+                patch.object(
+                    core_ledger,
+                    "scan_115_roots_live",
+                    side_effect=lambda st, roots, **kw: core_ledger.scan_115_roots_live.__wrapped__(st, roots)
+                    if hasattr(core_ledger.scan_115_roots_live, "__wrapped__") else (
+                        [
+                            {
+                                "id": "11", "provider_id": "11", "kind": "file",
+                                "path": "/影视资源/电影/Alpha.2024.1080p.WEB-DL.CHS.H265.mkv",
+                                "name": "Alpha.2024.1080p.WEB-DL.CHS.H265.mkv",
+                                "size": 5000, "sha1": "a" * 40, "pickcode": "pkalpha001",
+                            }
+                        ] if roots == ("/影视资源",) else [
+                            {
+                                "id": "21", "provider_id": "21", "kind": "file",
+                                "path": "/测试大包/子目录/Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv",
+                                "name": "Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv",
+                                "size": 4000, "sha1": "2" * 40, "pickcode": "pkgamma002",
+                            }
+                        ],
+                        {"scanned_dirs": 2, "scanned_files": 1, "video_files": 1, "reason": "", "real_115_writes": 0},
+                    ),
+                ),
+                patch.object(core_mp_adapter, "MPNativeAdapter", return_value=fake_adapter),
+            ):
+                lib_res = instance.scan_core_library({})
+                self.assertEqual(lib_res["indexed"], 1)
+                self.assertEqual(lib_res["scan"]["scanned_dirs"], 2)
+                self.assertEqual(instance.read_core_library()["total"], 1)
+
+                screen_res = instance.run_core_screen({})
+                self.assertEqual(screen_res["summary"]["total"], 1)
+                self.assertEqual(screen_res["summary"]["add"], 1)
+                self.assertEqual(screen_res["scan"]["scanned_dirs"], 2)
+                self.assertEqual(screen_res["scan"]["video_files"], 1)

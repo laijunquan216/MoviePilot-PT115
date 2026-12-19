@@ -1,14 +1,20 @@
 """115 资源库账本与大包扫描三态筛选引擎（新增入库 / 洗版替换 / 留在原大包）。"""
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path, PurePosixPath
-from time import time
+from time import sleep, time
+from typing import Callable
 
+from .cloud_provider import configured_storages
 from .core_config import CoreLoopConfig
 from .core_mp_adapter import MPNativeAdapter
 from .package_groups import _VIDEOS
 
 _VIDEO_EXTS = _VIDEOS | {"ts", "m2ts", "flv", "wmv", "rmvb", "iso"}
+DEFAULT_SCAN_THROTTLE_SECONDS = 0.35
+MAX_LIVE_SCAN_DIRS = 2000
+MAX_LIVE_SCAN_FILES = 20000
 
 _LEDGER_DDL = """
 CREATE TABLE IF NOT EXISTS core_library_ledger (
@@ -80,6 +86,162 @@ def _pick_library_root(media_type: str, library_roots: tuple[str, ...]) -> str:
         if hint in root:
             return root
     return library_roots[0]
+
+
+def _resolve_u115_storage_id(storage: str) -> str:
+    clean = str(storage or "").strip()
+    if not clean:
+        return ""
+    try:
+        entries = configured_storages()
+    except Exception:
+        return clean
+    by_id = {entry["id"]: entry["id"] for entry in entries if entry.get("id")}
+    by_name = {entry.get("name"): entry["id"] for entry in entries if entry.get("id") and entry.get("name")}
+    return by_id.get(clean) or by_name.get(clean) or clean
+
+
+def scan_115_roots_live(
+    storage: str,
+    roots: tuple[str, ...] | list[str],
+    *,
+    throttle_seconds: float = DEFAULT_SCAN_THROTTLE_SECONDS,
+    max_dirs: int = MAX_LIVE_SCAN_DIRS,
+    max_files: int = MAX_LIVE_SCAN_FILES,
+    get_item_fn: Callable[[str, Path], object] | None = None,
+    list_files_fn: Callable[[object], list | None] | None = None,
+    sleep_fn: Callable[[float], None] = sleep,
+) -> tuple[list[dict], dict]:
+    """通过 MP 原生 StorageChain 实时递归扫描 115 目录，带防风控节流与明确诊断信息。"""
+    clean_roots = [str(r).strip() for r in (roots or ()) if str(r).strip()]
+    stats: dict[str, object] = {
+        "storage": str(storage or "").strip(),
+        "scanned_roots": clean_roots,
+        "scanned_dirs": 0,
+        "scanned_files": 0,
+        "video_files": 0,
+        "missing_roots": [],
+        "errors": [],
+        "truncated": False,
+        "reason": "",
+        "real_115_writes": 0,
+    }
+    if not stats["storage"]:
+        stats["reason"] = "未配置 115 存储实例，请先在「通用配置」中选择 115 存储实例并保存"
+        return [], stats
+    if not clean_roots:
+        stats["reason"] = "未配置待扫描的 115 目录，请先在「通用配置」中添加目录并保存"
+        return [], stats
+
+    resolved_storage = _resolve_u115_storage_id(str(stats["storage"]))
+    stats["storage"] = resolved_storage
+
+    if get_item_fn is None or list_files_fn is None:
+        from app.chain.storage import StorageChain
+        from app.schemas.file import FileItem
+
+        chain = StorageChain()
+
+        def _default_get_item(sid: str, p: Path):
+            if str(p) == "/":
+                return FileItem(storage=sid, path="/", type="dir", fileid="0")
+            try:
+                item = chain.get_file_item_strict(sid, p)
+                if item is not None:
+                    return item
+            except Exception:
+                pass
+            return chain.get_file_item(sid, p)
+
+        def _default_list_files(dir_item):
+            return chain.list_files(dir_item, recursion=False)
+
+        get_item_fn = get_item_fn or _default_get_item
+        list_files_fn = list_files_fn or _default_list_files
+
+    videos: list[dict] = []
+    seen_dirs: set[str] = set()
+    api_calls = 0
+
+    def _pace() -> None:
+        nonlocal api_calls
+        if api_calls > 0 and throttle_seconds > 0:
+            sleep_fn(throttle_seconds)
+        api_calls += 1
+
+    for root_path in clean_roots:
+        _pace()
+        try:
+            root_item = get_item_fn(resolved_storage, Path(root_path))
+        except Exception as exc:
+            stats["errors"].append(f"读取目录 {root_path} 失败：{exc}")
+            continue
+        if root_item is None or getattr(root_item, "type", "") != "dir":
+            stats["missing_roots"].append(root_path)
+            continue
+
+        queue: deque = deque([root_item])
+        while queue:
+            if stats["scanned_dirs"] >= max_dirs or len(videos) >= max_files:
+                stats["truncated"] = True
+                break
+            current = queue.popleft()
+            cur_path = str(getattr(current, "path", "") or "").rstrip("/") or "/"
+            cur_key = f"{getattr(current, 'fileid', '')}:{cur_path}"
+            if cur_key in seen_dirs:
+                continue
+            seen_dirs.add(cur_key)
+
+            _pace()
+            try:
+                rows = list_files_fn(current)
+            except Exception as exc:
+                stats["errors"].append(f"列举目录 {cur_path} 失败：{exc}")
+                continue
+            stats["scanned_dirs"] = int(stats["scanned_dirs"]) + 1
+            if not isinstance(rows, list):
+                stats["errors"].append(f"列举目录 {cur_path} 返回空响应，请检查 115 授权或风控状态")
+                continue
+
+            for row in rows:
+                row_type = getattr(row, "type", "")
+                raw_path = str(getattr(row, "path", "") or "")
+                clean_path = raw_path.rstrip("/") or "/"
+                row_name = str(getattr(row, "name", "") or PurePosixPath(clean_path).name)
+                if row_type == "dir":
+                    queue.append(row)
+                elif row_type == "file":
+                    stats["scanned_files"] = int(stats["scanned_files"]) + 1
+                    if is_video_file(row_name):
+                        fid = str(getattr(row, "fileid", "") or "")
+                        sha1_val = getattr(row, "sha1", None)
+                        videos.append({
+                            "id": fid or clean_path,
+                            "provider_id": fid,
+                            "kind": "file",
+                            "path": clean_path,
+                            "name": row_name,
+                            "size": int(getattr(row, "size", 0) or 0),
+                            "sha1": str(sha1_val or "").lower(),
+                            "pickcode": str(getattr(row, "pickcode", "") or ""),
+                        })
+                        stats["video_files"] = len(videos)
+
+    if len(videos) == 0:
+        if stats["errors"]:
+            stats["reason"] = f"扫描过程中出现异常：{stats['errors'][0]}"
+        elif stats["missing_roots"]:
+            stats["reason"] = f"115 云端未找到以下目录：{', '.join(stats['missing_roots'])}，请检查「通用配置」中的路径是否正确"
+        elif int(stats["scanned_dirs"]) == 0:
+            stats["reason"] = "未能扫描到任何 115 目录，请确认 115 存储实例已登录且目录配置正确"
+        elif int(stats["scanned_files"]) == 0:
+            stats["reason"] = f"已实时扫描 {stats['scanned_dirs']} 个目录，但目录下暂无任何文件"
+        else:
+            stats["reason"] = (
+                f"已实时扫描 {stats['scanned_dirs']} 个目录（共 {stats['scanned_files']} 个文件），"
+                "但未发现支持的视频文件（.mkv/.mp4/.ts/.iso 等）"
+            )
+    return videos, stats
 
 
 def sync_library_ledger(

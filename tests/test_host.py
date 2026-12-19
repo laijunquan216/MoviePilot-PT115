@@ -37,7 +37,7 @@ class HostContractTests(unittest.TestCase):
             ("/packages/checkpoints", "GET"), ("/packages/checkpoints/dry-run", "POST"),
             ("/core/config", "GET"), ("/core/config", "POST"),
             ("/core/browse-local", "GET"), ("/core/import-p115-helper", "GET"),
-            ("/core/library", "GET"), ("/core/screen", "POST"),
+            ("/core/library", "GET"), ("/core/library/scan", "POST"), ("/core/screen", "POST"),
             ("/core/executions", "GET"), ("/core/execute", "POST"),
             ("/core/executions/{run_id}/rollback", "POST"),
         })

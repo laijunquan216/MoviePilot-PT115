@@ -28,6 +28,18 @@ async function runScreen() {
     selectedIds.value = (result.value.items || [])
       .filter(row => row.decision === 'ADD' || row.decision === 'UPGRADE')
       .map(row => row.object_id)
+    const scan = result.value?.scan || {}
+    if (Number(result.value?.summary?.total || 0) === 0) {
+      feedback.value = {
+        type: 'warning',
+        text: scan.reason || `已扫描 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，暂无可筛选项目。`,
+      }
+    } else {
+      feedback.value = {
+        type: 'success',
+        text: `实时扫描完成：已扫描 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，新增 ${result.value.summary.add}、洗版 ${result.value.summary.upgrade}、留在原大包 ${result.value.summary.keep_in_package}。`,
+      }
+    }
   } catch (error) {
     feedback.value = { type: 'error', text: failure(error, '大包三态筛选') }
   } finally {
@@ -57,20 +69,27 @@ async function runDryExecute() {
       <div>
         <h2 class="text-h6">大包扫描与三态筛选</h2>
         <p class="text-body-2 text-medium-emphasis mb-0">
-          调用 MP 原生识别与优先级规则组，自动判定「新增入库 / 洗版替换 / 留在原大包」。当前为只读沙箱演练模式（real_115_writes = 0）。
+          实时递归扫描配置的 115 资源大包目录，调用 MP 原生识别与优先级规则组判定「新增入库 / 洗版替换 / 留在原大包」。
         </p>
       </div>
       <div class="d-flex ga-2">
-        <v-btn size="small" variant="tonal" :loading="loading" @click="runScreen">开始扫描筛选</v-btn>
-        <v-btn size="small" color="primary" :disabled="!selectedTasks.length" :loading="executing" @click="runDryExecute">
+        <v-btn size="small" variant="tonal" prepend-icon="mdi-radar" :loading="loading" @click="runScreen">开始扫描筛选</v-btn>
+        <v-btn size="small" color="primary" :disabled="!selectedTasks.length || loading" :loading="executing" @click="runDryExecute">
           沙箱演练已选 ({{ selectedTasks.length }})
         </v-btn>
       </div>
     </div>
 
+    <div v-if="loading" class="mb-3">
+      <v-progress-linear indeterminate color="primary" class="mb-1" />
+      <p class="text-caption text-medium-emphasis mb-0">正在实时递归扫描 115 大包目录并匹配优先级规则组（已启用 115 防风控节流），请稍候…</p>
+    </div>
+
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
     <div v-if="result" class="d-flex flex-wrap ga-2 mb-3">
+      <v-chip v-if="result.scan" size="small" variant="outlined">已扫目录 {{ result.scan.scanned_dirs || 0 }}</v-chip>
+      <v-chip v-if="result.scan" size="small" variant="outlined">视频数 {{ result.scan.video_files || 0 }}</v-chip>
       <v-chip size="small" variant="tonal">总计 {{ result.summary.total }}</v-chip>
       <v-chip size="small" color="success" variant="tonal">新增入库 {{ result.summary.add }}</v-chip>
       <v-chip size="small" color="info" variant="tonal">洗版替换 {{ result.summary.upgrade }}</v-chip>
