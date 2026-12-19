@@ -1490,10 +1490,10 @@ class M2CoreBrainTests(unittest.TestCase):
         )
         self.assertEqual(target_xiuxiu["resource_pix"], "2160p")
         self.assertEqual(target_xiuxiu["video_encode"], "H264")
-        self.assertEqual(target_xiuxiu["filename"], "羞羞的铁拳 (2017) - 2160p.H264.MKV")
+        self.assertEqual(target_xiuxiu["filename"], "羞羞的铁拳 (2017) - 2160p.H264.mkv")
         self.assertEqual(
             target_xiuxiu["target_path"],
-            "/影视资源/电影/华语电影/羞羞的铁拳 (2017)/羞羞的铁拳 (2017) - 2160p.H264.MKV",
+            "/影视资源/电影/华语电影/羞羞的铁拳 (2017)/羞羞的铁拳 (2017) - 2160p.H264.mkv",
         )
 
         # 同理「龙虾刑警.mkv」探测 (1080p, x264) -> 1080p.H264
@@ -1588,3 +1588,39 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertEqual(cached_after_rb["result"]["summary"]["add"], 1)
             finally:
                 store.stop()
+
+    def test_v087_lowercase_extension_and_move_verify_retry_case_insensitive(self):
+        from pathlib import PurePosixPath
+        from types import SimpleNamespace
+
+        self.assertEqual(core_mp_adapter.normalize_lower_ext("/影视资源/电影/片名.MKV"), "/影视资源/电影/片名.mkv")
+        self.assertEqual(core_mp_adapter.normalize_lower_ext("/影视资源/电影/片名.MP4"), "/影视资源/电影/片名.mp4")
+
+        # 模拟 115 云端前两次严格路径查询返回 None（同步延迟），第 3 次通过目录大小写不敏感匹配成功核验
+        calls = {"strict": 0, "list": 0, "sleeps": []}
+
+        class DelayedCaseClient:
+            def get_item_strict(self, path):
+                calls["strict"] += 1
+                return None
+
+            def list(self, dir_item):
+                calls["list"] += 1
+                if calls["list"] < 3:
+                    return []
+                return [SimpleNamespace(fileid="987654", name="羞羞的铁拳 (2017) - 2160p.H264.MKV", pickcode="pkxx", size=1000)]
+
+        adapter = plugin.core_executor.MPStorageAdapter("u115-test", min_interval_seconds=0.0)
+        verified = adapter._verify_moved_target(
+            DelayedCaseClient(),
+            SimpleNamespace(fileid="dir1"),
+            PurePosixPath("/影视资源/电影/华语电影/羞羞的铁拳 (2017)/羞羞的铁拳 (2017) - 2160p.H264.mkv"),
+            "987654",
+            retries=3,
+            retry_delay=1.5,
+            sleep_fn=lambda s: calls["sleeps"].append(s),
+        )
+        self.assertIsNotNone(verified)
+        self.assertEqual(verified.fileid, "987654")
+        self.assertEqual(calls["strict"], 3)
+        self.assertEqual(calls["sleeps"], [1.5, 1.5])

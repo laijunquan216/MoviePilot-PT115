@@ -28,7 +28,7 @@ from .core_ledger import (
     infer_directory_categories,
     normalize_keep_reason_code,
 )
-from .core_mp_adapter import MPNativeAdapter
+from .core_mp_adapter import MPNativeAdapter, normalize_lower_ext
 
 _PICKCODE_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
 
@@ -394,13 +394,50 @@ class MPStorageAdapter:
             cur_item = created
         return cur_item
 
+    def _verify_moved_target(
+        self,
+        client,
+        dest_dir,
+        dst_posix: PurePosixPath,
+        expected_fileid: str,
+        *,
+        retries: int = 3,
+        retry_delay: float = 1.5,
+        sleep_fn=sleep,
+    ):
+        """核验 115 移动重命名后的目标身份：支持大小写不敏感匹配与最多 3 次退避重试（间隔 1.5s）。"""
+        expected_id = str(expected_fileid or "")
+        expected_name_lower = dst_posix.name.lower()
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            if attempt > 0 and retry_delay > 0:
+                sleep_fn(retry_delay)
+            self._pace()
+            moved = client.get_item_strict(Path(str(dst_posix)))
+            if moved is not None and str(getattr(moved, "fileid", "")) == expected_id:
+                return moved
+            list_fn = getattr(client, "list", None)
+            if callable(list_fn) and dest_dir is not None:
+                try:
+                    children = list_fn(dest_dir) or []
+                except Exception:
+                    children = []
+                for child in children:
+                    if (
+                        str(getattr(child, "fileid", "")) == expected_id
+                        and str(getattr(child, "name", "")).lower() == expected_name_lower
+                    ):
+                        return child
+        return None
+
     def move_and_rename(self, src: str, dst: str) -> dict:
         client = self._get_client(probe_path=src)
         self._pace()
         source = client.get_item_strict(Path(src))
         if source is None or not getattr(source, "fileid", None):
             raise FileNotFoundError(f"115 源文件不存在: {src}")
-        dst_posix = PurePosixPath(dst)
+        dst_norm = normalize_lower_ext(dst)
+        dst_posix = PurePosixPath(dst_norm)
         dest_dir = self.ensure_dir(str(dst_posix.parent))
         dest_cid = getattr(dest_dir, "fileid", None)
 
@@ -409,8 +446,8 @@ class MPStorageAdapter:
         if callable(request_api) and callable(rename_fn) and dest_cid:
             # 拆步限速调用 U115Pan，避免 U115Pan.move_item 内部连续 6 次无间隔请求触发 115 非 VIP 账号 QPS 风控。
             self._pace()
-            if client.get_item_strict(Path(dst)) is not None:
-                raise FileExistsError(f"115 目标文件已存在: {dst}")
+            if client.get_item_strict(Path(dst_norm)) is not None:
+                raise FileExistsError(f"115 目标文件已存在: {dst_norm}")
             self._pace()
             resp = request_api(
                 "POST",
@@ -419,23 +456,22 @@ class MPStorageAdapter:
                 data={"file_ids": int(source.fileid), "to_cid": int(dest_cid)},
             )
             if not isinstance(resp, dict) or not resp.get("state"):
-                raise RuntimeError(f"115 移动失败: {src} -> {dst}")
+                raise RuntimeError(f"115 移动失败: {src} -> {dst_norm}")
             if str(getattr(source, "name", "")) != dst_posix.name:
                 self._pace()
                 if not rename_fn(source, dst_posix.name):
-                    raise RuntimeError(f"115 移动后重命名失败: {src} -> {dst}")
-            self._pace()
-            moved = client.get_item_strict(Path(dst))
-            if moved is None or str(getattr(moved, "fileid", "")) != str(source.fileid):
-                raise RuntimeError(f"115 移动目标身份核验失败: {dst}")
+                    raise RuntimeError(f"115 移动后重命名失败: {src} -> {dst_norm}")
+            moved = self._verify_moved_target(client, dest_dir, dst_posix, str(source.fileid))
+            if moved is None:
+                raise RuntimeError(f"115 移动目标身份核验失败: {dst_norm}")
         else:
             self._pace()
             moved = client.move_item(source, Path(str(dst_posix.parent)), dst_posix.name)
             if moved is None:
-                raise RuntimeError(f"115 移动重命名失败: {src} -> {dst}")
+                raise RuntimeError(f"115 移动重命名失败: {src} -> {dst_norm}")
 
         return {
-            "path": dst,
+            "path": dst_norm,
             "fileid": str(getattr(moved, "fileid", "") or getattr(source, "fileid", "")),
             "pickcode": str(getattr(moved, "pickcode", "") or getattr(source, "pickcode", "")),
             "size": int(getattr(moved, "size", 0) or getattr(source, "size", 0) or 0),
@@ -644,6 +680,7 @@ def execute_core_tasks(
                     if recomputed and recomputed.get("target_path"):
                         target_info = recomputed
                         target_path = str(recomputed["target_path"])
+            target_path = normalize_lower_ext(target_path)
             if not work_key or not source_path or not target_path:
                 raise ValueError("执行任务缺少 work_key、source_path 或 target_path")
             old_cloud_path = str(existing.get("cloud_path") or "") if decision == "UPGRADE" else ""

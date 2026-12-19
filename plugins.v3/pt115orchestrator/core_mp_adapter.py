@@ -582,6 +582,17 @@ def _hydrate_mp_meta_and_mediainfo(cloud_path: str, recognition: dict) -> tuple[
     return meta, mediainfo
 
 
+def normalize_lower_ext(path_str: str) -> str:
+    """将目标路径或文件名的扩展名统一规范为小写（如 .MKV -> .mkv、.MP4 -> .mp4）。"""
+    text = str(path_str or "")
+    if not text:
+        return text
+    p = PurePosixPath(text)
+    if p.suffix and p.suffix != p.suffix.lower():
+        return str(p.with_suffix(p.suffix.lower()))
+    return text
+
+
 def _default_recommend_target(
     cloud_path: str,
     recognition: dict,
@@ -591,7 +602,7 @@ def _default_recommend_target(
     probe_info: dict | None = None,
     vdi: object = None,
 ) -> dict:
-    ext = PurePosixPath(cloud_path).suffix
+    ext = PurePosixPath(cloud_path).suffix.lower()
     title = str(recognition.get("title") or PurePosixPath(cloud_path).stem)
     year = recognition.get("year")
     media_type = recognition.get("media_type") or "movie"
@@ -617,7 +628,7 @@ def _default_recommend_target(
                 setattr(meta, "video_encode", encode)
             recommended = TransferChain().recommend_name(meta=meta, mediainfo=classified)
             if recommended:
-                rel_name = str(recommended).lstrip("/")
+                rel_name = normalize_lower_ext(str(recommended).lstrip("/"))
         except Exception:
             rel_name = ""
 
@@ -631,6 +642,8 @@ def _default_recommend_target(
             rel_name = f"{base}/Season {s}/{ep_stem} - {tech_tag}{ext}" if tech_tag else f"{base}/Season {s}/{ep_stem}{ext}"
         else:
             rel_name = f"{base}/{base} - {tech_tag}{ext}" if tech_tag else f"{base}/{base}{ext}"
+    else:
+        rel_name = normalize_lower_ext(rel_name)
 
     subpath = resolve_media_subpath(
         media_type,
