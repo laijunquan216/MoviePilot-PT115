@@ -111,6 +111,8 @@ def scan_115_roots_live(
     get_item_fn: Callable[[str, Path], object] | None = None,
     list_files_fn: Callable[[object], list | None] | None = None,
     sleep_fn: Callable[[float], None] = sleep,
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
 ) -> tuple[list[dict], dict]:
     """通过 MP 原生 StorageChain 实时递归扫描 115 目录，带防风控节流与明确诊断信息。"""
     clean_roots = [str(r).strip() for r in (roots or ()) if str(r).strip()]
@@ -170,6 +172,8 @@ def scan_115_roots_live(
         api_calls += 1
 
     for root_path in clean_roots:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         _pace()
         try:
             root_item = get_item_fn(resolved_storage, Path(root_path))
@@ -182,6 +186,8 @@ def scan_115_roots_live(
 
         queue: deque = deque([root_item])
         while queue:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if stats["scanned_dirs"] >= max_dirs or len(videos) >= max_files:
                 stats["truncated"] = True
                 break
@@ -226,6 +232,14 @@ def scan_115_roots_live(
                             "pickcode": str(getattr(row, "pickcode", "") or ""),
                         })
                         stats["video_files"] = len(videos)
+            if on_progress is not None:
+                on_progress({
+                    "scanned_dirs": stats["scanned_dirs"],
+                    "scanned_files": stats["scanned_files"],
+                    "video_files": stats["video_files"],
+                    "current_path": cur_path,
+                    "message": f"正在递归扫描 115 目录：{cur_path}（已扫 {stats['scanned_dirs']} 目录，发现 {stats['video_files']} 个视频）",
+                })
 
     if len(videos) == 0:
         if stats["errors"]:
@@ -244,30 +258,45 @@ def scan_115_roots_live(
     return videos, stats
 
 
-def sync_library_ledger(
-    store,
+def collect_library_ledger_entries(
     library_files: list[dict],
     config: CoreLoopConfig,
     adapter: MPNativeAdapter,
     *,
     now: int | None = None,
-) -> dict:
-    """将 115 资源库已索引文件同步至资源库账本，记录命中优先级档位与本地 STRM 状态。"""
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
+) -> tuple[dict[str, dict], int]:
+    """仅执行视频识别、优先级求值与 STRM 检测，不持有任何数据库锁。"""
     stamp = int(time() * 1000) if now is None else int(now)
     best_by_work: dict[str, dict] = {}
     unrecognized = 0
+    processed = 0
+    total_candidates = len(library_files)
 
     for raw in library_files:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         if raw.get("kind", "file") != "file":
             continue
         cloud_path = str(raw.get("path") or raw.get("cloud_path") or "")
         name = str(raw.get("name") or PurePosixPath(cloud_path).name)
         if not cloud_path or not is_video_file(name):
             continue
+        processed += 1
         rec = adapter.recognize(cloud_path)
         work_key = build_work_key(rec) if rec else None
         if not rec or not work_key:
             unrecognized += 1
+            if on_progress is not None:
+                on_progress({
+                    "processed_files": processed,
+                    "total_files": total_candidates,
+                    "recognized": len(best_by_work),
+                    "unrecognized": unrecognized,
+                    "current_path": cloud_path,
+                    "message": f"正在识别入账本 ({processed}/{total_candidates})：{name}",
+                })
             continue
         size = int(raw.get("size") or 0)
         parent_name = PurePosixPath(cloud_path).parent.name
@@ -309,7 +338,25 @@ def sync_library_ledger(
         prev = best_by_work.get(work_key)
         if prev is None or entry["pri_order"] > prev["pri_order"]:
             best_by_work[work_key] = entry
+        if on_progress is not None:
+            on_progress({
+                "processed_files": processed,
+                "total_files": total_candidates,
+                "recognized": len(best_by_work),
+                "unrecognized": unrecognized,
+                "current_path": cloud_path,
+                "message": f"正在识别入账本 ({processed}/{total_candidates})：{entry['title']}",
+            })
+    return best_by_work, unrecognized
 
+
+def persist_library_ledger_entries(
+    store,
+    best_by_work: dict[str, dict],
+    *,
+    unrecognized: int,
+    rule_group: str,
+) -> dict:
     with store.write() as db:
         db.execute(_LEDGER_DDL)
         for entry in best_by_work.values():
@@ -342,9 +389,28 @@ def sync_library_ledger(
     return {
         "indexed": len(best_by_work),
         "unrecognized": unrecognized,
-        "rule_group": config.priority_rule_group,
+        "rule_group": rule_group,
         "real_115_writes": 0,
     }
+
+
+def sync_library_ledger(
+    store,
+    library_files: list[dict],
+    config: CoreLoopConfig,
+    adapter: MPNativeAdapter,
+    *,
+    now: int | None = None,
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
+) -> dict:
+    """将 115 资源库已索引文件同步至资源库账本，记录命中优先级档位与本地 STRM 状态。"""
+    best_by_work, unrecognized = collect_library_ledger_entries(
+        library_files, config, adapter, now=now, on_progress=on_progress, cancel_event=cancel_event,
+    )
+    return persist_library_ledger_entries(
+        store, best_by_work, unrecognized=unrecognized, rule_group=config.priority_rule_group,
+    )
 
 
 def list_library_ledger(
@@ -401,19 +467,29 @@ def screen_package_files(
     package_files: list[dict],
     config: CoreLoopConfig,
     adapter: MPNativeAdapter,
+    *,
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
 ) -> dict:
     """大包扫描三态筛选引擎：输出 ADD（新增入库）/ UPGRADE（洗版替换）/ KEEP_IN_PACKAGE（留在原大包）。"""
     ledger_by_work, ledger_exact = _load_ledger_maps(store)
     results: list[dict] = []
     counts = {"ADD": 0, "UPGRADE": 0, "KEEP_IN_PACKAGE": 0}
+    processed = 0
+    recognized = 0
+    unrecognized = 0
+    total_candidates = len(package_files)
 
     for raw in package_files:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         if raw.get("kind", "file") != "file":
             continue
         cloud_path = str(raw.get("path") or raw.get("cloud_path") or "")
         name = str(raw.get("name") or PurePosixPath(cloud_path).name)
         if not cloud_path or not is_video_file(name):
             continue
+        processed += 1
         oid = str(raw.get("id", raw.get("object_id", raw.get("provider_id", ""))))
         provider_id = str(raw.get("provider_id") or oid)
         pickcode = str(raw.get("pickcode") or "")
@@ -447,6 +523,7 @@ def screen_package_files(
         rec = adapter.recognize(cloud_path)
         work_key = build_work_key(rec) if rec else None
         if not rec or not work_key:
+            unrecognized += 1
             counts["KEEP_IN_PACKAGE"] += 1
             results.append({
                 "object_id": oid,
@@ -466,7 +543,17 @@ def screen_package_files(
                 "staging_path": "",
                 "real_115_writes": 0,
             })
+            if on_progress is not None:
+                on_progress({
+                    "processed_files": processed,
+                    "total_files": total_candidates,
+                    "recognized": recognized,
+                    "unrecognized": unrecognized,
+                    "current_path": cloud_path,
+                    "message": f"正在识别筛选 ({processed}/{total_candidates})：{name}",
+                })
             continue
+        recognized += 1
 
         # 3. MP 原生优先级规则组求值（同时传入父目录名作为描述线索，兼容目录承载质量标签的 115 资源包）
         parent_name = PurePosixPath(cloud_path).parent.name
@@ -564,6 +651,15 @@ def screen_package_files(
             "staging_path": staging_path,
             "real_115_writes": 0,
         })
+        if on_progress is not None:
+            on_progress({
+                "processed_files": processed,
+                "total_files": total_candidates,
+                "recognized": recognized,
+                "unrecognized": unrecognized,
+                "current_path": cloud_path,
+                "message": f"正在识别筛选 ({processed}/{total_candidates})：{rec['title']}",
+            })
 
     return {
         "schema": "core-screening:v1",

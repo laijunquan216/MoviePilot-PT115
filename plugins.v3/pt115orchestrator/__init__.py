@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.4"
+    plugin_version = "0.6.5"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -75,6 +75,10 @@ class PT115Orchestrator(_PluginBase):
         self._probe_lock = Lock()
         self._browse_lock = Lock()
         self._last_request = {"browse": 0.0, "probe": 0.0}
+        self._core_jobs = core_jobs.CoreJobManager(
+            write_store_factory=self._writable_store,
+            read_store_factory=self._read_store,
+        )
 
     def init_plugin(self, config: dict[str, Any] | None = None) -> None:
         with self._lifecycle:
@@ -302,6 +306,7 @@ class PT115Orchestrator(_PluginBase):
             return package_root_source.RootReview(audit, active)
 
     def stop_service(self) -> None:
+        self._core_jobs.stop(timeout=2.0)
         with self._lifecycle:
             self._status = "disabled"
             self._public_native = None
@@ -397,6 +402,8 @@ class PT115Orchestrator(_PluginBase):
             ("/core/browse-local", self.browse_core_local, "PT115 V0.6 本地目录树浏览"),
             ("/core/import-p115-helper", self.import_p115_helper, "PT115 V0.6 一键导入 115网盘STRM助手 非敏感配置"),
             ("/core/library", self.read_core_library, "PT115 V0.6 115 资源库账本"),
+            ("/core/jobs/latest", self.read_latest_core_job, "PT115 V0.6 查询最新后台扫描任务状态与结果"),
+            ("/core/jobs/{job_id}", self.read_core_job, "PT115 V0.6 查询指定后台扫描任务进度与结果"),
             ("/core/executions", self.read_core_executions, "PT115 V0.6 执行记录与回滚列表"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
@@ -694,44 +701,173 @@ class PT115Orchestrator(_PluginBase):
         except sqlite3.Error:
             raise HTTPException(503, "PT115 资源库账本暂不可读") from None
 
+    def read_latest_core_job(self, kind: Search = "") -> dict[str, Any]:
+        clean_kind = kind.strip()
+        if clean_kind and clean_kind not in core_jobs.VALID_JOB_KINDS:
+            raise HTTPException(422, "无效的任务类型筛选")
+        store = self._read_store()
+        if not store:
+            return {"job": None, "real_115_writes": 0}
+        try:
+            job = core_jobs.get_latest_job(store, kind=clean_kind)
+            return {"job": job, "real_115_writes": 0}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 后台任务状态暂不可读") from None
+
+    def read_core_job(self, job_id: str) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            raise HTTPException(404, "未找到对应的后台扫描任务")
+        try:
+            job = core_jobs.get_job(store, job_id)
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 后台任务状态暂不可读") from None
+        if job is None:
+            raise HTTPException(404, "未找到对应的后台扫描任务")
+        return job
+
     def scan_core_library(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
             with self._writable_store() as store:
                 cfg = core_config.load_core_config(store)
-                if not cfg.u115_storage:
-                    raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
-                if not cfg.u115_library_roots:
-                    raise HTTPException(422, "请先在「通用配置」中配置 115 资源库根目录并保存")
-                lib_files, scan_stats = core_ledger.scan_115_roots_live(cfg.u115_storage, cfg.u115_library_roots)
+            if not cfg.u115_storage:
+                raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
+            if not cfg.u115_library_roots:
+                raise HTTPException(422, "请先在「通用配置」中配置 115 资源库根目录并保存")
+
+            def _runner(report, cancel):
+                report("scanning", {"message": "正在递归扫描 115 资源库目录…"})
+                lib_files, scan_stats = core_ledger.scan_115_roots_live(
+                    cfg.u115_storage,
+                    cfg.u115_library_roots,
+                    on_progress=lambda p: report("scanning", p),
+                    cancel_event=cancel,
+                )
+                if cancel.is_set():
+                    return {"indexed": 0, "unrecognized": 0, "scan": scan_stats, "real_115_writes": 0}, {
+                        "scanned_dirs": scan_stats["scanned_dirs"],
+                        "scanned_files": scan_stats["scanned_files"],
+                        "video_files": scan_stats["video_files"],
+                        "message": "扫描已取消",
+                    }
+                report("recognizing", {
+                    "scanned_dirs": scan_stats["scanned_dirs"],
+                    "scanned_files": scan_stats["scanned_files"],
+                    "video_files": scan_stats["video_files"],
+                    "total_files": len(lib_files),
+                    "message": f"目录扫描完成（{scan_stats['scanned_dirs']} 目录 / {len(lib_files)} 视频），正在识别入账本…",
+                })
                 adapter = core_mp_adapter.MPNativeAdapter()
-                sync_res = core_ledger.sync_library_ledger(store, lib_files, cfg, adapter)
-                return {**sync_res, "scan": scan_stats}
+                best_by_work, unrecognized = core_ledger.collect_library_ledger_entries(
+                    lib_files,
+                    cfg,
+                    adapter,
+                    on_progress=lambda p: report("recognizing", p),
+                    cancel_event=cancel,
+                )
+                with self._writable_store() as store:
+                    sync_res = core_ledger.persist_library_ledger_entries(
+                        store, best_by_work, unrecognized=unrecognized, rule_group=cfg.priority_rule_group,
+                    )
+                final_progress = {
+                    "scanned_dirs": scan_stats["scanned_dirs"],
+                    "scanned_files": scan_stats["scanned_files"],
+                    "video_files": scan_stats["video_files"],
+                    "processed_files": len(lib_files),
+                    "total_files": len(lib_files),
+                    "recognized": sync_res["indexed"],
+                    "unrecognized": sync_res["unrecognized"],
+                    "current_path": "",
+                    "message": scan_stats["reason"] if scan_stats["video_files"] == 0 else (
+                        f"扫描完成：已扫 {scan_stats['scanned_dirs']} 目录、发现 {scan_stats['video_files']} 视频、入账本 {sync_res['indexed']} 条作品"
+                    ),
+                }
+                return {**sync_res, "scan": scan_stats}, final_progress
+
+            return self._core_jobs.submit("library_scan", _runner)
         except HTTPException:
             raise
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
-            raise HTTPException(503, f"PT115 资源库账本暂不可写：{exc}") from exc
+            raise HTTPException(503, f"PT115 资源库账本任务启动失败：{exc}") from exc
 
     def run_core_screen(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
             with self._writable_store() as store:
                 cfg = core_config.load_core_config(store)
-                if not cfg.u115_storage:
-                    raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
-                if not cfg.u115_package_roots:
-                    raise HTTPException(422, "请先在「通用配置」中配置待扫描 115 资源大包目录并保存")
-                pkg_files, scan_stats = core_ledger.scan_115_roots_live(cfg.u115_storage, cfg.u115_package_roots)
+            if not cfg.u115_storage:
+                raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
+            if not cfg.u115_package_roots:
+                raise HTTPException(422, "请先在「通用配置」中配置待扫描 115 资源大包目录并保存")
+
+            def _runner(report, cancel):
+                report("scanning", {"message": "正在递归扫描 115 大包目录…"})
+                pkg_files, scan_stats = core_ledger.scan_115_roots_live(
+                    cfg.u115_storage,
+                    cfg.u115_package_roots,
+                    on_progress=lambda p: report("scanning", p),
+                    cancel_event=cancel,
+                )
+                if cancel.is_set():
+                    return {
+                        "schema": "core-screening:v1",
+                        "rule_group": cfg.priority_rule_group,
+                        "real_115_writes": 0,
+                        "summary": {"total": 0, "add": 0, "upgrade": 0, "keep_in_package": 0},
+                        "items": [],
+                        "scan": scan_stats,
+                    }, {
+                        "scanned_dirs": scan_stats["scanned_dirs"],
+                        "scanned_files": scan_stats["scanned_files"],
+                        "video_files": scan_stats["video_files"],
+                        "message": "扫描已取消",
+                    }
+                report("screening", {
+                    "scanned_dirs": scan_stats["scanned_dirs"],
+                    "scanned_files": scan_stats["scanned_files"],
+                    "video_files": scan_stats["video_files"],
+                    "total_files": len(pkg_files),
+                    "message": f"目录扫描完成（{scan_stats['scanned_dirs']} 目录 / {len(pkg_files)} 视频），正在识别并匹配优先级规则组…",
+                })
                 adapter = core_mp_adapter.MPNativeAdapter()
-                screened = core_ledger.screen_package_files(store, pkg_files, cfg, adapter)
+                read_store = self._read_store()
+                screened = core_ledger.screen_package_files(
+                    read_store,
+                    pkg_files,
+                    cfg,
+                    adapter,
+                    on_progress=lambda p: report("screening", p),
+                    cancel_event=cancel,
+                )
                 screened["scan"] = scan_stats
-                return screened
+                recognized_count = sum(1 for row in screened["items"] if row.get("work_key"))
+                unrecognized_count = len(screened["items"]) - recognized_count
+                final_progress = {
+                    "scanned_dirs": scan_stats["scanned_dirs"],
+                    "scanned_files": scan_stats["scanned_files"],
+                    "video_files": scan_stats["video_files"],
+                    "processed_files": len(pkg_files),
+                    "total_files": len(pkg_files),
+                    "recognized": recognized_count,
+                    "unrecognized": unrecognized_count,
+                    "current_path": "",
+                    "message": scan_stats["reason"] if scan_stats["video_files"] == 0 else (
+                        f"筛选完成：已扫 {scan_stats['scanned_dirs']} 目录、发现 {scan_stats['video_files']} 视频，"
+                        f"新增 {screened['summary']['add']}、洗版 {screened['summary']['upgrade']}、留在原大包 {screened['summary']['keep_in_package']}"
+                    ),
+                }
+                return screened, final_progress
+
+            return self._core_jobs.submit("package_screen", _runner)
         except HTTPException:
             raise
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
-            raise HTTPException(503, f"PT115 大包筛选暂不可读：{exc}") from exc
+            raise HTTPException(503, f"PT115 大包筛选任务启动失败：{exc}") from exc
 
     def read_core_executions(self, limit: PageSize = 20) -> dict[str, Any]:
         store = self._read_store()

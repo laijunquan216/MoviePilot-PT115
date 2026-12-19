@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
 
@@ -7,13 +7,31 @@ const props = defineProps({ api: { required: true }, pluginId: { type: String, r
 const loading = ref(false)
 const scanning = ref(false)
 const feedback = ref(null)
-const lastScan = ref(null)
+const activeJob = ref(null)
 const mediaType = ref('')
 const query = ref('')
 const total = ref(0)
 const items = ref([])
 
+let pollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
+
+const jobProgress = computed(() => activeJob.value?.progress || {})
+const jobStatusLabel = computed(() => {
+  const status = activeJob.value?.status
+  if (status === 'running') return '后台运行中'
+  if (status === 'done') return '已完成'
+  if (status === 'failed') return '执行失败'
+  if (status === 'cancelled') return '已取消'
+  return ''
+})
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
 
 async function loadLedger() {
   loading.value = true
@@ -31,33 +49,96 @@ async function loadLedger() {
   }
 }
 
+function applyFinishedJob(job) {
+  scanning.value = false
+  stopPolling()
+  if (!job) return
+  if (job.status === 'failed') {
+    feedback.value = { type: 'error', text: `资源库扫描失败：${job.error || '未知错误'}` }
+    return
+  }
+  if (job.status === 'cancelled') {
+    feedback.value = { type: 'warning', text: job.error || '资源库扫描任务已取消' }
+    return
+  }
+  const res = job.result || {}
+  const scan = res.scan || {}
+  if (Number(scan.video_files || 0) === 0) {
+    feedback.value = {
+      type: 'warning',
+      text: scan.reason || `已扫描 ${scan.scanned_dirs || 0} 个目录，未发现可入账本的视频文件。`,
+    }
+  } else {
+    feedback.value = {
+      type: 'success',
+      text: `实时扫描完成：已扫 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，已入账本 ${res.indexed || 0} 条作品（未识别 ${res.unrecognized || 0}）。`,
+    }
+  }
+}
+
+async function pollJob(jobId) {
+  stopPolling()
+  try {
+    const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
+    activeJob.value = job
+    if (job.status === 'running') {
+      scanning.value = true
+      pollTimer = setTimeout(() => pollJob(jobId), 2000)
+      return
+    }
+    applyFinishedJob(job)
+    await loadLedger()
+  } catch (error) {
+    scanning.value = false
+    stopPolling()
+    feedback.value = { type: 'error', text: failure(error, '查询资源库扫描进度') }
+  }
+}
+
+async function restoreLatestJob() {
+  try {
+    const data = await request(props.api.get(`${base.value}/core/jobs/latest`, { params: { kind: 'library_scan' } }))
+    const job = data?.job || null
+    if (!job) return
+    activeJob.value = job
+    if (job.status === 'running') {
+      scanning.value = true
+      pollTimer = setTimeout(() => pollJob(job.job_id), 2000)
+    } else if (job.status === 'failed') {
+      feedback.value = { type: 'error', text: `上次资源库扫描失败：${job.error || '未知错误'}` }
+    }
+  } catch (error) {
+    feedback.value = { type: 'error', text: failure(error, '恢复资源库扫描状态') }
+  }
+}
+
 async function scanLibrary() {
   scanning.value = true
   feedback.value = null
   try {
-    const data = await request(props.api.post(`${base.value}/core/library/scan`, {}))
-    const scan = data.scan || {}
-    lastScan.value = scan
-    if (Number(scan.video_files || 0) === 0) {
-      feedback.value = {
-        type: 'warning',
-        text: scan.reason || `已扫描 ${scan.scanned_dirs || 0} 个目录，未发现可入账本的视频文件。`,
-      }
-    } else {
-      feedback.value = {
-        type: 'success',
-        text: `实时扫描完成：扫描 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，已入账本 ${data.indexed || 0} 条作品（未识别 ${data.unrecognized || 0}）。`,
-      }
+    const job = await request(props.api.post(`${base.value}/core/library/scan`, {}))
+    activeJob.value = job
+    if (job.already_running) {
+      feedback.value = { type: 'info', text: '已有资源库扫描任务在后台运行，已自动续接实时进度。' }
     }
-    await loadLedger()
+    if (job.status === 'running' && job.job_id) {
+      pollTimer = setTimeout(() => pollJob(job.job_id), 2000)
+    } else {
+      applyFinishedJob(job)
+      await loadLedger()
+    }
   } catch (error) {
-    feedback.value = { type: 'error', text: failure(error, '扫描 115 资源库入账本') }
-  } finally {
     scanning.value = false
+    feedback.value = { type: 'error', text: failure(error, '启动 115 资源库扫描') }
   }
 }
 
-onMounted(loadLedger)
+onMounted(async () => {
+  await loadLedger()
+  await restoreLatestJob()
+})
+
+onUnmounted(stopPolling)
 </script>
 
 <template>
@@ -65,26 +146,34 @@ onMounted(loadLedger)
     <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
       <div>
         <h2 class="text-h6">115 资源库清单（账本）</h2>
-        <p class="text-body-2 text-medium-emphasis mb-0">共 {{ total }} 条在库记录，展示当前命中优先级档位与本地 .strm 状态。</p>
+        <p class="text-body-2 text-medium-emphasis mb-0">共 {{ total }} 条在库记录，展示当前命中优先级档位与本地 .strm 状态（后台异步扫描，不受 60 秒反代超时影响）。</p>
       </div>
       <div class="d-flex flex-wrap ga-2">
         <v-btn size="small" color="primary" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary">
           一键扫描 115 资源库入账本
         </v-btn>
-        <v-btn size="small" variant="tonal" :loading="loading" :disabled="scanning" @click="loadLedger">刷新账本</v-btn>
+        <v-btn size="small" variant="tonal" :loading="loading" @click="loadLedger">刷新账本</v-btn>
       </div>
     </div>
 
-    <div v-if="scanning" class="mb-3">
-      <v-progress-linear indeterminate color="primary" class="mb-1" />
-      <p class="text-caption text-medium-emphasis mb-0">正在实时递归扫描 115 资源库并识别入账本（已启用 115 防风控节流），请稍候…</p>
+    <div v-if="activeJob && (scanning || activeJob.status === 'running')" class="mb-3">
+      <v-progress-linear indeterminate color="primary" class="mb-2" />
+      <div class="d-flex flex-wrap align-center ga-2 mb-1">
+        <v-chip size="x-small" color="primary" variant="tonal">{{ jobStatusLabel }}</v-chip>
+        <v-chip size="x-small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
+        <v-chip size="x-small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
+        <v-chip size="x-small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
+      </div>
+      <p class="text-caption text-medium-emphasis mb-0">{{ jobProgress.message || '后台正在递归扫描 115 资源库并识别入账本（每 2 秒刷新进度）…' }}</p>
     </div>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
-    <div v-if="lastScan" class="d-flex flex-wrap ga-2 mb-3">
-      <v-chip size="x-small" variant="tonal">已扫目录 {{ lastScan.scanned_dirs || 0 }}</v-chip>
-      <v-chip size="x-small" variant="tonal">发现视频 {{ lastScan.video_files || 0 }}</v-chip>
+    <div v-if="activeJob && activeJob.status === 'done'" class="d-flex flex-wrap ga-2 mb-3">
+      <v-chip size="x-small" color="success" variant="tonal">最近任务：{{ jobStatusLabel }}</v-chip>
+      <v-chip size="x-small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
+      <v-chip size="x-small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
+      <v-chip size="x-small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
     </div>
 
     <div class="d-flex flex-wrap ga-2 mb-3">

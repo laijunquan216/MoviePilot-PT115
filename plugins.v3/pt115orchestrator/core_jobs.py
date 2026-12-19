@@ -1,0 +1,307 @@
+"""V0.6 后台异步扫描任务管理器（SQLite 持久化 + 实时进度 + 安全退出）。"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+import json
+from threading import Event, Lock, Thread
+from time import monotonic, time
+from typing import Any
+from uuid import uuid4
+
+VALID_JOB_KINDS = ("library_scan", "package_screen")
+
+_JOBS_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS core_jobs (
+        job_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        phase TEXT NOT NULL DEFAULT '',
+        progress_json TEXT NOT NULL DEFAULT '{}',
+        result_json TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        finished_at INTEGER
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_core_jobs_kind_created ON core_jobs(kind, created_at DESC)",
+)
+
+
+def default_progress(message: str = "") -> dict[str, Any]:
+    return {
+        "scanned_dirs": 0,
+        "scanned_files": 0,
+        "video_files": 0,
+        "processed_files": 0,
+        "total_files": 0,
+        "recognized": 0,
+        "unrecognized": 0,
+        "current_path": "",
+        "message": message,
+    }
+
+
+def _row_to_job(row) -> dict[str, Any]:
+    progress = default_progress()
+    try:
+        parsed = json.loads(row["progress_json"] or "{}")
+        if isinstance(parsed, dict):
+            progress.update(parsed)
+    except Exception:
+        pass
+    result = None
+    if row["result_json"]:
+        try:
+            result = json.loads(row["result_json"])
+        except Exception:
+            result = None
+    return {
+        "job_id": row["job_id"],
+        "kind": row["kind"],
+        "status": row["status"],
+        "phase": row["phase"],
+        "progress": progress,
+        "result": result,
+        "error": row["error"] or "",
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "finished_at": row["finished_at"],
+        "real_115_writes": 0,
+    }
+
+
+def create_job(store, kind: str, *, message: str = "任务已创建，准备扫描 115 目录…", now: int | None = None) -> dict[str, Any]:
+    if kind not in VALID_JOB_KINDS:
+        raise ValueError(f"不支持的任务类型: {kind}")
+    stamp = int(time() * 1000) if now is None else int(now)
+    job_id = f"{kind}-{uuid4().hex[:12]}"
+    progress = default_progress(message)
+    with store.write() as db:
+        for ddl in _JOBS_DDL:
+            db.execute(ddl)
+        db.execute(
+            """
+            INSERT INTO core_jobs(
+                job_id, kind, status, phase, progress_json, result_json, error, created_at, updated_at, finished_at
+            ) VALUES (?, ?, 'running', 'starting', ?, '', '', ?, ?, NULL)
+            """,
+            (job_id, kind, json.dumps(progress, ensure_ascii=False), stamp, stamp),
+        )
+    return {
+        "job_id": job_id,
+        "kind": kind,
+        "status": "running",
+        "phase": "starting",
+        "progress": progress,
+        "result": None,
+        "error": "",
+        "created_at": stamp,
+        "updated_at": stamp,
+        "finished_at": None,
+        "real_115_writes": 0,
+    }
+
+
+def update_job_progress(
+    store,
+    job_id: str,
+    *,
+    phase: str,
+    progress: dict[str, Any],
+    now: int | None = None,
+) -> None:
+    stamp = int(time() * 1000) if now is None else int(now)
+    merged = default_progress()
+    merged.update(progress or {})
+    with store.write() as db:
+        for ddl in _JOBS_DDL:
+            db.execute(ddl)
+        db.execute(
+            """
+            UPDATE core_jobs
+            SET status='running', phase=?, progress_json=?, updated_at=?
+            WHERE job_id=?
+            """,
+            (phase, json.dumps(merged, ensure_ascii=False), stamp, job_id),
+        )
+
+
+def finish_job(
+    store,
+    job_id: str,
+    *,
+    status: str,
+    phase: str,
+    progress: dict[str, Any],
+    result: dict[str, Any] | None = None,
+    error: str = "",
+    now: int | None = None,
+) -> None:
+    stamp = int(time() * 1000) if now is None else int(now)
+    merged = default_progress()
+    merged.update(progress or {})
+    result_json = json.dumps(result, ensure_ascii=False) if result is not None else ""
+    with store.write() as db:
+        for ddl in _JOBS_DDL:
+            db.execute(ddl)
+        db.execute(
+            """
+            UPDATE core_jobs
+            SET status=?, phase=?, progress_json=?, result_json=?, error=?, updated_at=?, finished_at=?
+            WHERE job_id=?
+            """,
+            (status, phase, json.dumps(merged, ensure_ascii=False), result_json, str(error or ""), stamp, stamp, job_id),
+        )
+
+
+def get_job(store, job_id: str) -> dict[str, Any] | None:
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_jobs'"
+        ).fetchone()
+        if not exists:
+            return None
+        row = db.execute("SELECT * FROM core_jobs WHERE job_id=?", (job_id,)).fetchone()
+    return _row_to_job(row) if row is not None else None
+
+
+def get_latest_job(store, kind: str = "") -> dict[str, Any] | None:
+    if kind and kind not in VALID_JOB_KINDS:
+        raise ValueError(f"不支持的任务类型: {kind}")
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_jobs'"
+        ).fetchone()
+        if not exists:
+            return None
+        if kind:
+            row = db.execute(
+                "SELECT * FROM core_jobs WHERE kind=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (kind,),
+            ).fetchone()
+        else:
+            row = db.execute(
+                "SELECT * FROM core_jobs ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            ).fetchone()
+    return _row_to_job(row) if row is not None else None
+
+
+class CoreJobManager:
+    """管理后台扫描任务线程，防重复并发，确保插件停用时安全收尾。"""
+
+    def __init__(
+        self,
+        *,
+        write_store_factory: Callable[[], AbstractContextManager],
+        read_store_factory: Callable[[], Any],
+        progress_interval: float = 0.4,
+    ) -> None:
+        self._write_store_factory = write_store_factory
+        self._read_store_factory = read_store_factory
+        self._progress_interval = progress_interval
+        self._lock = Lock()
+        self._cancel = Event()
+        self._active: dict[str, tuple[str, Thread]] = {}
+
+    def is_running(self, kind: str) -> str | None:
+        with self._lock:
+            entry = self._active.get(kind)
+            if entry and entry[1].is_alive():
+                return entry[0]
+            self._active.pop(kind, None)
+            return None
+
+    def submit(
+        self,
+        kind: str,
+        runner: Callable[[Callable[[str, dict[str, Any]], None], Event], tuple[dict[str, Any], dict[str, Any]]],
+    ) -> dict[str, Any]:
+        with self._lock:
+            for k in list(self._active):
+                if not self._active[k][1].is_alive():
+                    self._active.pop(k, None)
+            existing = self._active.get(kind)
+            if existing and existing[1].is_alive():
+                existing_id = existing[0]
+                store = self._read_store_factory()
+                job = get_job(store, existing_id) if store else None
+                if job:
+                    return {**job, "already_running": True}
+                return {"job_id": existing_id, "kind": kind, "status": "running", "already_running": True, "real_115_writes": 0}
+
+            self._cancel.clear()
+            with self._write_store_factory() as store:
+                job = create_job(store, kind)
+            job_id = job["job_id"]
+
+            def _worker() -> None:
+                last_flush = 0.0
+                last_phase = "starting"
+                latest_progress = dict(job["progress"])
+
+                def report(phase: str, patch: dict[str, Any]) -> None:
+                    nonlocal last_flush, last_phase
+                    latest_progress.update(patch or {})
+                    now_mono = monotonic()
+                    if phase != last_phase or (now_mono - last_flush) >= self._progress_interval:
+                        last_phase = phase
+                        last_flush = now_mono
+                        try:
+                            with self._write_store_factory() as s:
+                                update_job_progress(s, job_id, phase=phase, progress=latest_progress)
+                        except Exception:
+                            pass
+
+                try:
+                    result, final_progress = runner(report, self._cancel)
+                    latest_progress.update(final_progress or {})
+                    if self._cancel.is_set():
+                        with self._write_store_factory() as s:
+                            finish_job(
+                                s, job_id, status="cancelled", phase="cancelled",
+                                progress=latest_progress, result=result,
+                                error="插件已停止或重载，后台扫描任务已取消",
+                            )
+                    else:
+                        with self._write_store_factory() as s:
+                            finish_job(
+                                s, job_id, status="done", phase="done",
+                                progress=latest_progress, result=result, error="",
+                            )
+                except Exception as exc:
+                    latest_progress["message"] = f"任务失败：{exc}"
+                    try:
+                        with self._write_store_factory() as s:
+                            finish_job(
+                                s, job_id, status="failed", phase="failed",
+                                progress=latest_progress, result=None,
+                                error=str(exc) or exc.__class__.__name__,
+                            )
+                    except Exception:
+                        pass
+                finally:
+                    with self._lock:
+                        cur = self._active.get(kind)
+                        if cur and cur[0] == job_id:
+                            self._active.pop(kind, None)
+
+            thread = Thread(target=_worker, name=f"pt115-{kind}-{job_id[-8:]}", daemon=True)
+            self._active[kind] = (job_id, thread)
+            thread.start()
+            return {**job, "already_running": False}
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._cancel.set()
+        with self._lock:
+            threads = [thread for _, thread in self._active.values()]
+        deadline = monotonic() + timeout
+        for thread in threads:
+            remaining = max(0.0, deadline - monotonic())
+            thread.join(timeout=remaining)
+        with self._lock:
+            for k in list(self._active):
+                if not self._active[k][1].is_alive():
+                    self._active.pop(k, None)

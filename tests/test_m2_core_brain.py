@@ -348,55 +348,92 @@ class M2CoreBrainTests(unittest.TestCase):
         self.assertEqual(empty_videos, [])
         self.assertIn("/不存在目录", missing_stats["reason"])
 
-        # 全新空库：配置 -> 实时扫描资源库入账本 -> 实时扫描大包筛选
+        # 全新空库：配置 -> 后台异步扫描资源库入账本 -> 后台异步扫描大包筛选 -> 持久化恢复与失败记录
+        import time as _time
         with TemporaryDirectory() as directory:
             instance = plugin.PT115Orchestrator()
             instance.test_data_path = Path(directory)
-            instance.write_core_config({
-                "u115_storage": "storage-test",
-                "u115_library_roots": ["/影视资源"],
-                "u115_package_roots": ["/测试大包"],
-                "local_strm_root": "/网盘/STRM",
-                "priority_rule_group": "通用影视洗版规则组",
-            })
-            fake_adapter = core_mp_adapter.MPNativeAdapter(
-                rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
-                recognize_fn=fake_recognize,
-                priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(name, rule_group),
-            )
-            with (
-                patch.object(
-                    core_ledger,
-                    "scan_115_roots_live",
-                    side_effect=lambda st, roots, **kw: core_ledger.scan_115_roots_live.__wrapped__(st, roots)
-                    if hasattr(core_ledger.scan_115_roots_live, "__wrapped__") else (
-                        [
-                            {
-                                "id": "11", "provider_id": "11", "kind": "file",
-                                "path": "/影视资源/电影/Alpha.2024.1080p.WEB-DL.CHS.H265.mkv",
-                                "name": "Alpha.2024.1080p.WEB-DL.CHS.H265.mkv",
-                                "size": 5000, "sha1": "a" * 40, "pickcode": "pkalpha001",
-                            }
-                        ] if roots == ("/影视资源",) else [
-                            {
-                                "id": "21", "provider_id": "21", "kind": "file",
-                                "path": "/测试大包/子目录/Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv",
-                                "name": "Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv",
-                                "size": 4000, "sha1": "2" * 40, "pickcode": "pkgamma002",
-                            }
-                        ],
-                        {"scanned_dirs": 2, "scanned_files": 1, "video_files": 1, "reason": "", "real_115_writes": 0},
-                    ),
-                ),
-                patch.object(core_mp_adapter, "MPNativeAdapter", return_value=fake_adapter),
-            ):
-                lib_res = instance.scan_core_library({})
-                self.assertEqual(lib_res["indexed"], 1)
-                self.assertEqual(lib_res["scan"]["scanned_dirs"], 2)
-                self.assertEqual(instance.read_core_library()["total"], 1)
+            try:
+                instance.write_core_config({
+                    "u115_storage": "storage-test",
+                    "u115_library_roots": ["/影视资源"],
+                    "u115_package_roots": ["/测试大包"],
+                    "local_strm_root": "/网盘/STRM",
+                    "priority_rule_group": "通用影视洗版规则组",
+                })
+                fake_adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=fake_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(name, rule_group),
+                )
 
-                screen_res = instance.run_core_screen({})
-                self.assertEqual(screen_res["summary"]["total"], 1)
-                self.assertEqual(screen_res["summary"]["add"], 1)
-                self.assertEqual(screen_res["scan"]["scanned_dirs"], 2)
-                self.assertEqual(screen_res["scan"]["video_files"], 1)
+                def _fake_scan(st, roots, **kw):
+                    on_prog = kw.get("on_progress")
+                    if on_prog:
+                        on_prog({"scanned_dirs": 2, "scanned_files": 1, "video_files": 1, "current_path": roots[0]})
+                    if tuple(roots) == ("/影视资源",):
+                        files = [{
+                            "id": "11", "provider_id": "11", "kind": "file",
+                            "path": "/影视资源/电影/Alpha.2024.1080p.WEB-DL.CHS.H265.mkv",
+                            "name": "Alpha.2024.1080p.WEB-DL.CHS.H265.mkv",
+                            "size": 5000, "sha1": "a" * 40, "pickcode": "pkalpha001",
+                        }]
+                    else:
+                        files = [{
+                            "id": "21", "provider_id": "21", "kind": "file",
+                            "path": "/测试大包/子目录/Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv",
+                            "name": "Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv",
+                            "size": 4000, "sha1": "2" * 40, "pickcode": "pkgamma002",
+                        }]
+                    return files, {"scanned_dirs": 2, "scanned_files": 1, "video_files": 1, "reason": "", "real_115_writes": 0}
+
+                def _wait_done(job_id):
+                    deadline = _time.monotonic() + 5.0
+                    while _time.monotonic() < deadline:
+                        j = instance.read_core_job(job_id)
+                        if j["status"] != "running":
+                            return j
+                        _time.sleep(0.02)
+                    raise AssertionError(f"job {job_id} timed out")
+
+                with (
+                    patch.object(core_ledger, "scan_115_roots_live", side_effect=_fake_scan),
+                    patch.object(core_mp_adapter, "MPNativeAdapter", return_value=fake_adapter),
+                ):
+                    t0 = _time.monotonic()
+                    lib_job = instance.scan_core_library({})
+                    self.assertLess(_time.monotonic() - t0, 1.0)
+                    self.assertIn("job_id", lib_job)
+                    done_lib = _wait_done(lib_job["job_id"])
+                    self.assertEqual(done_lib["status"], "done")
+                    self.assertEqual(done_lib["result"]["indexed"], 1)
+                    self.assertEqual(done_lib["progress"]["scanned_dirs"], 2)
+                    self.assertEqual(done_lib["progress"]["recognized"], 1)
+                    self.assertEqual(instance.read_core_library()["total"], 1)
+                    latest_lib = instance.read_latest_core_job("library_scan")["job"]
+                    self.assertEqual(latest_lib["job_id"], lib_job["job_id"])
+
+                    t1 = _time.monotonic()
+                    scr_job = instance.run_core_screen({})
+                    self.assertLess(_time.monotonic() - t1, 1.0)
+                    done_scr = _wait_done(scr_job["job_id"])
+                    self.assertEqual(done_scr["status"], "done")
+                    self.assertEqual(done_scr["result"]["summary"]["total"], 1)
+                    self.assertEqual(done_scr["result"]["summary"]["add"], 1)
+                    self.assertEqual(done_scr["result"]["scan"]["scanned_dirs"], 2)
+                    latest_scr = instance.read_latest_core_job("package_screen")["job"]
+                    self.assertEqual(latest_scr["job_id"], scr_job["job_id"])
+                    self.assertEqual(latest_scr["result"]["summary"]["add"], 1)
+
+                # 异常任务应持久化 failed 状态与明确错误原因
+                with patch.object(core_ledger, "scan_115_roots_live", side_effect=RuntimeError("115 授权已过期")):
+                    fail_job = instance.run_core_screen({})
+                    done_fail = _wait_done(fail_job["job_id"])
+                    self.assertEqual(done_fail["status"], "failed")
+                    self.assertIn("115 授权已过期", done_fail["error"])
+
+                with self.assertRaises(plugin.HTTPException) as ctx404:
+                    instance.read_core_job("nonexistent-job-id")
+                self.assertEqual(ctx404.exception.status_code, 404)
+            finally:
+                instance.stop_service()

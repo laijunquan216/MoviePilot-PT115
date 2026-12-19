@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
 import { DECISION_FILTERS, filterScreenedItems, formatUpgradeDelta } from './coreLoop.js'
@@ -10,40 +10,119 @@ const emit = defineEmits(['executed'])
 const loading = ref(false)
 const executing = ref(false)
 const feedback = ref(null)
+const activeJob = ref(null)
 const decisionFilter = ref('')
 const result = ref(null)
 const selectedIds = ref([])
 
+let pollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
+const jobProgress = computed(() => activeJob.value?.progress || {})
+const jobStatusLabel = computed(() => {
+  const status = activeJob.value?.status
+  if (status === 'running') return '后台运行中'
+  if (status === 'done') return '已完成'
+  if (status === 'failed') return '执行失败'
+  if (status === 'cancelled') return '已取消'
+  return ''
+})
+
 const visibleItems = computed(() => filterScreenedItems(result.value?.items || [], decisionFilter.value))
 const selectedTasks = computed(() => (result.value?.items || []).filter(
   row => selectedIds.value.includes(row.object_id) && (row.decision === 'ADD' || row.decision === 'UPGRADE'),
 ))
 
-async function runScreen() {
-  loading.value = true
-  feedback.value = null
-  try {
-    result.value = await request(props.api.post(`${base.value}/core/screen`, {}))
-    selectedIds.value = (result.value.items || [])
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function applyFinishedJob(job, { silentSuccess = false } = {}) {
+  loading.value = false
+  stopPolling()
+  if (!job) return
+  if (job.status === 'failed') {
+    feedback.value = { type: 'error', text: `大包扫描筛选失败：${job.error || '未知错误'}` }
+    return
+  }
+  if (job.status === 'cancelled') {
+    feedback.value = { type: 'warning', text: job.error || '大包扫描筛选任务已取消' }
+    return
+  }
+  if (job.result) {
+    result.value = job.result
+    selectedIds.value = (job.result.items || [])
       .filter(row => row.decision === 'ADD' || row.decision === 'UPGRADE')
       .map(row => row.object_id)
-    const scan = result.value?.scan || {}
-    if (Number(result.value?.summary?.total || 0) === 0) {
+    const scan = job.result.scan || {}
+    if (Number(job.result.summary?.total || 0) === 0) {
       feedback.value = {
         type: 'warning',
         text: scan.reason || `已扫描 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，暂无可筛选项目。`,
       }
-    } else {
+    } else if (!silentSuccess) {
       feedback.value = {
         type: 'success',
-        text: `实时扫描完成：已扫描 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，新增 ${result.value.summary.add}、洗版 ${result.value.summary.upgrade}、留在原大包 ${result.value.summary.keep_in_package}。`,
+        text: `实时扫描完成：已扫 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，新增 ${job.result.summary.add}、洗版 ${job.result.summary.upgrade}、留在原大包 ${job.result.summary.keep_in_package}。`,
       }
     }
+  }
+}
+
+async function pollJob(jobId) {
+  stopPolling()
+  try {
+    const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
+    activeJob.value = job
+    if (job.status === 'running') {
+      loading.value = true
+      pollTimer = setTimeout(() => pollJob(jobId), 2000)
+      return
+    }
+    applyFinishedJob(job)
   } catch (error) {
-    feedback.value = { type: 'error', text: failure(error, '大包三态筛选') }
-  } finally {
     loading.value = false
+    stopPolling()
+    feedback.value = { type: 'error', text: failure(error, '查询大包扫描筛选进度') }
+  }
+}
+
+async function restoreLatestJob() {
+  try {
+    const data = await request(props.api.get(`${base.value}/core/jobs/latest`, { params: { kind: 'package_screen' } }))
+    const job = data?.job || null
+    if (!job) return
+    activeJob.value = job
+    if (job.status === 'running') {
+      loading.value = true
+      pollTimer = setTimeout(() => pollJob(job.job_id), 2000)
+    } else {
+      applyFinishedJob(job, { silentSuccess: true })
+    }
+  } catch (error) {
+    feedback.value = { type: 'error', text: failure(error, '恢复大包扫描任务状态') }
+  }
+}
+
+async function runScreen() {
+  loading.value = true
+  feedback.value = null
+  try {
+    const job = await request(props.api.post(`${base.value}/core/screen`, {}))
+    activeJob.value = job
+    if (job.already_running) {
+      feedback.value = { type: 'info', text: '已有大包扫描筛选任务在后台运行，已自动续接实时进度。' }
+    }
+    if (job.status === 'running' && job.job_id) {
+      pollTimer = setTimeout(() => pollJob(job.job_id), 2000)
+    } else {
+      applyFinishedJob(job)
+    }
+  } catch (error) {
+    loading.value = false
+    feedback.value = { type: 'error', text: failure(error, '启动大包三态筛选') }
   }
 }
 
@@ -61,6 +140,9 @@ async function runDryExecute() {
     executing.value = false
   }
 }
+
+onMounted(restoreLatestJob)
+onUnmounted(stopPolling)
 </script>
 
 <template>
@@ -69,7 +151,7 @@ async function runDryExecute() {
       <div>
         <h2 class="text-h6">大包扫描与三态筛选</h2>
         <p class="text-body-2 text-medium-emphasis mb-0">
-          实时递归扫描配置的 115 资源大包目录，调用 MP 原生识别与优先级规则组判定「新增入库 / 洗版替换 / 留在原大包」。
+          后台异步递归扫描配置的 115 资源大包目录（不受 60 秒反代超时限制），切页或刷新自动恢复进度与最新结果。
         </p>
       </div>
       <div class="d-flex ga-2">
@@ -80,9 +162,15 @@ async function runDryExecute() {
       </div>
     </div>
 
-    <div v-if="loading" class="mb-3">
-      <v-progress-linear indeterminate color="primary" class="mb-1" />
-      <p class="text-caption text-medium-emphasis mb-0">正在实时递归扫描 115 大包目录并匹配优先级规则组（已启用 115 防风控节流），请稍候…</p>
+    <div v-if="activeJob && (loading || activeJob.status === 'running')" class="mb-3">
+      <v-progress-linear indeterminate color="primary" class="mb-2" />
+      <div class="d-flex flex-wrap align-center ga-2 mb-1">
+        <v-chip size="x-small" color="primary" variant="tonal">{{ jobStatusLabel }}</v-chip>
+        <v-chip size="x-small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
+        <v-chip size="x-small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
+        <v-chip size="x-small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
+      </div>
+      <p class="text-caption text-medium-emphasis mb-0">{{ jobProgress.message || '后台正在递归扫描 115 大包目录并匹配优先级规则组（每 2 秒刷新进度）…' }}</p>
     </div>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
