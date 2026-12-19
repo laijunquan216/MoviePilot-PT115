@@ -148,8 +148,11 @@ def advise(row: dict, package: list, library: list, prefs: dict, gap: bool) -> d
         if (set(differences) - {"height", "video_bps"} or package or prefs
                 or any(not measured(p) for p in candidates)):
             return result("coexist", relation, reason)
-    if (measured_rank and not package and not prefs and not row.get("version_review")
-            and not row.get("suggestion", {}).get("protected")
+    cross_comparable = cross_result.get("action") in ("upgrade", "keep")
+    if (measured_rank and not package and not prefs
+            and (not row.get("version_review") or cross_comparable)
+            and (not row.get("suggestion", {}).get("protected") or cross_comparable)
+            and not row.get("protected")
             and not row["target"]["conflicts"] and not dupes["issues"]
             and all(measured(p) and not p["traits"].get("edition")
                     and not p["quality"]["external_subtitles"] for p in candidates)):

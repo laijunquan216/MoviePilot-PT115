@@ -15,6 +15,9 @@ REASON_LABELS = {
     "version_coexist_review": "多版本共存待人工复核",
     "version_review_required": "版本决策待人工复核",
     "identity_unconfirmed": "作品身份待确认",
+    "ignored_metadata": "默认忽略旧元数据附件",
+    "attachment_followup": "外挂附件随正片核验",
+    "size_conflict": "同SHA1文件大小冲突",
     "realtime_source_unverified": "缺失实时源核验",
     "target_unauthorized": "目标未授权",
     "write_unauthorized": "无写授权",
@@ -50,7 +53,7 @@ def build(items: list[dict], *, allowed_prefixes: tuple[str, ...] = ("/影视资
             conflicts.append("existing_library_hit")
         if row.get("identity_confirmed") is False:
             conflicts.append("identity_unconfirmed")
-        if advice_action == "skip":
+        if advice_action == "skip" and advice.get("relation") != "忽略旧元数据":
             conflicts.append("exact_duplicate")
         elif advice_action == "coexist":
             conflicts.append("version_coexist_review")

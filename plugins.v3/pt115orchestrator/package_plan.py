@@ -32,6 +32,7 @@ from .package_compare import (_review_snapshot, LIBRARY_FRESH_MS, FileComparison
 from .package_scope import RootProof, package_position, require_scope
 from .package_groups import group_tree
 from .package_snapshot import _INVALID_MEMBER_PATH, _package_read_guard, _snapshot_job, _tree_members, checked_manifest, released_manifest, verify_manifest
+from .package_readonly_plan import convert_readonly_index
 from .store import Store
 
 Selection = tuple[tuple[PackageRef, TimedMovieEvidence], ...]
@@ -3622,3 +3623,25 @@ def _review_summary_libraries(db: sqlite3.Connection, pid: int,
         if observed is not None and (latest_evidence is None or observed > latest_evidence):
             latest_evidence = observed
     return changed, latest_evidence
+
+
+def build_readonly_index_plan(
+    package_items: list[dict],
+    library_items: list[dict],
+    *,
+    identities: dict[str, dict] | None = None,
+    allowed_prefixes: tuple[str, ...] = ("/PT115测试/媒体库/", "/影视资源/"),
+    target_roots: dict[str, str] | None = None,
+    realtime_source_verified: bool = False,
+    target_authorized: bool = False,
+) -> dict:
+    """基于只读索引产出逐项可审计整理计划，严格禁止执行与写入。"""
+    return convert_readonly_index(
+        package_items,
+        library_items,
+        identities=identities,
+        allowed_prefixes=allowed_prefixes,
+        target_roots=target_roots,
+        realtime_source_verified=realtime_source_verified,
+        target_authorized=target_authorized,
+    )
