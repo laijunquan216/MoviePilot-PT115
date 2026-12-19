@@ -2,7 +2,7 @@
   "project": "PT115",
   "mode": "project-level-autonomous",
   "stage": "V0.4-unified-business-validation",
-  "status": "v040_unified_tree_compatibility_tests_passed",
+  "status": "handoff_complete_paused",
   "baseline": "V0.3.4.1 business baseline",
   "completed": [
     "MoviePilot 3.3.0/3.3.2 offline validation history retained",
@@ -33,8 +33,8 @@
     "版本比较对无序音轨、字幕和编码证据采用集合语义，避免因返回顺序差异误判版本共存",
     "整理预检输出现在按具体冲突类型生成可审计原因，覆盖目标范围、批内冲突、现有库命中和授权缺口"
   ],
-  "current_blocker": "统一树双宿主新鲜验收仍待完成；旧Worker任务已记录并跳过，不再消耗模型调用。",
-  "next_step": "继续将145项索引结果接入完整预检报告，核对每项version_advice、preflight、conflict_reason和actual_eligible门禁的一致性。",
+  "current_blocker": "项目已暂停，等待Gemini Antigravity CLI接手",
+  "next_step": "Gemini Antigravity CLI首项任务：核对交接文档、仓库HEAD和未完成P1业务项",
   "authorization": {
     "allowed_paths": [
       "/PT115测试/待处理/首包01",
@@ -47,7 +47,7 @@
     "actual_eligible": 1
   },
   "evidence": "runtime/deliveries/PT115-V0.4-unified-candidate.zip",
-  "updated_utc": "2026-12-19T00:05:00Z",
+  "updated_utc": "2026-12-19T02:05:22.247321+00:00",
   "validation": {
     "project_tests": "169 passed, 3 skipped",
     "regression_cloud_tests": "16 passed",
@@ -149,5 +149,11 @@
       "全项目180 passed, 3 skipped"
     ],
     "business_task": "145项只读索引到整理计划的业务转换"
+  },
+  "handoff": {
+    "commit": "f61bd3549a699ee68834a4f2e71a8e64a3a91104",
+    "package": "runtime/deliveries/PT115-antigravity-handoff-2026-12-19.zip",
+    "sha256": "cb548014336ef8151cf2a2231b6c709699ddafec38627968dfcd5ec55790a596",
+    "worker_stopped": true
   }
 }
