@@ -1021,3 +1021,112 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertEqual(enriched["summary"]["keep_not_better"], 1)
             finally:
                 store.stop()
+
+    def test_v082_existing_movie_reclassified_and_tv_transfer_history_incremental_recalc(self):
+        from types import SimpleNamespace
+
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(
+                    dict(VPS_EQUIVALENT_CORE_CONFIG, u115_library_roots=["/影视资源"])
+                )
+
+                def tv_recognize(path: str):
+                    if "妖铃铃" in path:
+                        return {"media_type": "movie", "tmdb_id": "491001", "title": "妖铃铃", "year": 2017, "original_language": "zh"}
+                    if "难哄" in path and "S01E01" in path:
+                        return {"media_type": "tv", "tmdb_id": "255001", "title": "难哄", "year": 2025, "season": 1, "episode": 1, "original_language": "zh"}
+                    if "难哄" in path and "S01E02" in path:
+                        return {"media_type": "tv", "tmdb_id": "255001", "title": "难哄", "year": 2025, "season": 1, "episode": 2, "original_language": "zh"}
+                    return fake_recognize(path)
+
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=tv_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                )
+
+                # 1. 初始入库：暂无 TransferHistory 索引时，重命名后的国产剧「难哄」两集均显示「未命中」
+                lib_files = [
+                    {"id": "m1", "provider_id": "m1", "kind": "file", "path": "/影视资源/电影/华语电影/妖铃铃 (2017)/妖铃铃.2017.2160p.WEB-DL.H265.mkv", "size": 9_000, "sha1": "a" * 40},
+                    {"id": "t1", "provider_id": "t1", "kind": "file", "path": "/影视资源/电视剧/国产剧/难哄 (2025)/Season 1/难哄 - S01E01 - 第 1 集.mkv", "size": 3_000, "sha1": "b" * 40},
+                    {"id": "t2", "provider_id": "t2", "kind": "file", "path": "/影视资源/电视剧/国产剧/难哄 (2025)/Season 1/难哄 - S01E02 - 第 2 集.mkv", "size": 3_100, "sha1": "c" * 40},
+                ]
+                core_ledger.sync_library_ledger(
+                    store, lib_files, cfg, adapter, now=100, transfer_index={}, incremental=True,
+                )
+                before_tv = core_ledger.list_library_ledger(store, top_category="电视剧", grouped=True, library_roots=cfg.u115_library_roots)
+                self.assertEqual(before_tv["items"][0]["priority_label"], "未命中")
+
+                # 2. 模拟 MP V3 TransferHistoryOper（dest 为 /media/link/电视剧/...，与 /影视资源/电视剧/国产剧/... 路径前缀不同）
+                class FakeV3TransferOper:
+                    def list_by_title(self, query="", page=1, count=500):
+                        return [
+                            SimpleNamespace(
+                                status=True,
+                                src="/downloads/难哄.The.First.Frost.S01E01.2160p.WEB-DL.H265-PT.mkv",
+                                dest="/media/link/电视剧/国产剧/难哄 (2025)/Season 1/难哄 - S01E01 - 第 1 集.mkv",
+                                type="电视剧",
+                                category="国产剧",
+                                media_id="255001",
+                                seasons="S01",
+                                episodes="E01",
+                                image="/poster_nanhong.jpg",
+                            ),
+                            SimpleNamespace(
+                                status=True,
+                                src="/downloads/难哄.The.First.Frost.S01E02.1080p.WEB-DL.H265-PT.mkv",
+                                dest="/media/link/电视剧/国产剧/难哄 (2025)/Season 1/难哄 - S01E02 - 第 2 集.mkv",
+                                type="电视剧",
+                                category="国产剧",
+                                media_id="255001",
+                                seasons="S01",
+                                episodes="E02",
+                                image="/poster_nanhong.jpg",
+                            ),
+                        ] if page == 1 else []
+
+                t_index = core_mp_adapter.load_mp_transfer_history_index(oper=FakeV3TransferOper())
+                self.assertIn("tv:255001:S01E01", t_index["by_work"])
+                self.assertIn("tv:255001:S01E02", t_index["by_work"])
+
+                # 3. 增量同步（incremental=True）：路径/大小/SHA1未变，但当前为「未命中」的记录必须自动重算档位！
+                #    E01 为 2160p WEB-DL（国产剧自动补中字 -> P3），E02 为 1080p WEB-DL（更低档位）
+                #    剧集折叠视图应汇总展示子集命中的最高优先级档位 P3！
+                inc_res = core_ledger.sync_library_ledger(
+                    store, lib_files, cfg, adapter, now=200, transfer_index=t_index, incremental=True,
+                )
+                self.assertEqual(inc_res["skipped_unchanged"], 3)
+                after_tv = core_ledger.list_library_ledger(store, top_category="电视剧", grouped=True, library_roots=cfg.u115_library_roots)
+                self.assertEqual(after_tv["items"][0]["priority_label"], "P3")
+                ep_labels = {ep["episode"]: ep["priority_label"] for ep in after_tv["items"][0]["episodes"]}
+                self.assertEqual(ep_labels[1], "P3")
+                self.assertNotEqual(ep_labels[2], "未命中")
+
+                # 4. Bug 1 验证：旧缓存里「妖铃铃」另一未命中版本曾标为 missing_unmatched，加载时动态对照账本后必须归为 not_better_than_library
+                stale_screen = {
+                    "schema": "core-screening:v1",
+                    "summary": {"total": 1, "add": 0, "upgrade": 0, "keep_in_package": 1, "keep_missing_no_rule": 1},
+                    "items": [
+                        {
+                            "object_id": "pkg-yll-720p",
+                            "decision": "KEEP_IN_PACKAGE",
+                            "keep_reason_code": "missing_unmatched",
+                            "work_key": "movie:491001",
+                            "existing": None,
+                            "reason": "未命中优先级规则组「通用」，留在原大包",
+                        },
+                    ],
+                }
+                refreshed = plugin.core_executor.enrich_screening_with_executions(store, stale_screen)
+                item = refreshed["items"][0]
+                self.assertEqual(item["keep_reason_code"], "not_better_than_library")
+                self.assertIn("库内已有该作品", item["reason"])
+                self.assertIsNotNone(item["existing"])
+                self.assertEqual(refreshed["summary"]["keep_missing_no_rule"], 0)
+                self.assertEqual(refreshed["summary"]["keep_not_better"], 1)
+            finally:
+                store.stop()

@@ -20,6 +20,7 @@ from .cloud_verify import REDIRECT_PATH, parse_origin
 from .core_config import CoreLoopConfig
 from .core_ledger import (
     _LEDGER_DDL,
+    _load_ledger_maps,
     _pick_library_root,
     compute_local_strm_path,
     ensure_ledger_schema,
@@ -872,10 +873,11 @@ def list_live_executed_map(store) -> tuple[dict[str, dict], dict[str, dict]]:
 
 
 def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
-    """将已完成且未回滚的真实执行记录同步标记到大包筛选结果上，并对旧缓存记录补齐 4 类 keep_reason_code。"""
+    """将已完成且未回滚的真实执行记录与当前资源库账本动态同步到大包筛选结果上，防止重复执行与库内已有误报缺失。"""
     if not isinstance(result, dict) or not isinstance(result.get("items"), list):
         return result
     by_object, by_source = list_live_executed_map(store)
+    ledger_by_work, _ = _load_ledger_maps(store)
     executed_count = 0
     add_pending = 0
     upgrade_pending = 0
@@ -889,14 +891,24 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
     new_items: list[dict] = []
     for raw in result["items"]:
         item = dict(raw)
+        wk = str(item.get("work_key") or "").strip()
+        current_lib = ledger_by_work.get(wk) if wk else None
+        if current_lib is not None:
+            item["existing"] = current_lib
         if item.get("decision") == "KEEP_IN_PACKAGE":
             code = normalize_keep_reason_code(item)
+            if current_lib is not None and code == "missing_unmatched":
+                code = "not_better_than_library"
+                item["reason"] = (
+                    f"库内已有该作品（现库：{current_lib.get('priority_label') or '未命中'}），"
+                    "本文件未命中优先级规则组，留在原大包（可手动勾选强行洗版）"
+                )
             item["keep_reason_code"] = code
             if "manual_eligible" not in item or item.get("manual_eligible") is None:
                 item["manual_eligible"] = bool(
                     item.get("work_key") and code != "unrecognized_or_excluded"
                 )
-            elif code == "missing_unmatched" and item.get("work_key"):
+            elif code in ("missing_unmatched", "not_better_than_library") and item.get("work_key"):
                 item["manual_eligible"] = True
         oid = str(item.get("object_id") or "")
         src = str(item.get("source_path") or "")

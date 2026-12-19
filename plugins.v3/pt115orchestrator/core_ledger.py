@@ -20,7 +20,7 @@ MAX_LIVE_SCAN_DIRS = 50000
 MAX_LIVE_SCAN_FILES = 200000
 
 _CHINESE_LANGS = frozenset({"zh", "cn", "zh-cn", "zh-tw", "zh-hk", "yue", "wuu", "cmn"})
-_CHINESE_CATEGORY_HINTS = ("华语", "国产", "大陆", "港台", "中国")
+_CHINESE_CATEGORY_HINTS = ("华语", "国产", "大陆", "港台", "中国", "国漫", "综艺")
 _RES_PATTERNS = (
     (4320, re.compile(r"(?<![0-9])(4320p|8k)(?![a-z0-9])", re.IGNORECASE)),
     (2160, re.compile(r"(?<![0-9])(2160p|4k|uhd)(?![a-z0-9])", re.IGNORECASE)),
@@ -66,8 +66,11 @@ def is_chinese_original(recognition: dict | None) -> bool:
             ).strip().lower()
     if lang in _CHINESE_LANGS or lang.startswith("zh-"):
         return True
-    category = str(recognition.get("category") or "")
-    return any(hint in category for hint in _CHINESE_CATEGORY_HINTS)
+    hay = " ".join(
+        str(recognition.get(k) or "")
+        for k in ("category", "top_category", "cloud_path")
+    )
+    return any(hint in hay for hint in _CHINESE_CATEGORY_HINTS)
 
 
 def _evaluate_priority_with_compat(
@@ -322,7 +325,8 @@ def _lookup_transfer_meta(
 
     clean_path = str(PurePosixPath(cloud_path)) if cloud_path else ""
     fname = PurePosixPath(clean_path).name if clean_path else ""
-    hit = by_dest.get(clean_path) or by_work.get(work_key) or (by_dest.get(fname) if fname else None) or {}
+    # 剧集/电影均优先按 (tmdbid, media_type, season, episode) 精准匹配，不依赖 dest 路径前缀一致
+    hit = by_work.get(work_key) or by_dest.get(clean_path) or (by_dest.get(fname) if fname else None) or {}
     series_hit = by_series.get(f"{media_type}:{tmdb_id}") or {}
     return {
         "original_name": str(hit.get("original_name") or ""),
@@ -646,9 +650,19 @@ def collect_library_ledger_entries(
             pri_order = int(prev_by_p.get("pri_order") or 0)
             rank = int(prev_by_p.get("priority_rank") or 999)
             label = str(prev_by_p.get("priority_label") or "未命中")
-            if str(prev_by_p.get("rule_group") or "") != config.priority_rule_group:
+            needs_recalc = (
+                str(prev_by_p.get("rule_group") or "") != config.priority_rule_group
+                or pri_order <= 0
+                or label in ("", "未命中")
+            )
+            if needs_recalc:
                 parent_name = PurePosixPath(cloud_path).parent.name
-                rec_stub = {"media_type": prev_by_p["media_type"], "category": sub_cat or top_cat}
+                rec_stub = {
+                    "media_type": prev_by_p["media_type"],
+                    "top_category": top_cat,
+                    "category": sub_cat or top_cat,
+                    "cloud_path": cloud_path,
+                }
                 prio, _ = _evaluate_priority_with_compat(
                     adapter, name, rule_group=config.priority_rule_group,
                     size=size, recognition=rec_stub, parent_name=parent_name,
@@ -737,13 +751,24 @@ def collect_library_ledger_entries(
         )
         # 优先保留 PT115 自己迁移记录的原大包文件名，其次关联 MP TransferHistory 的 src 原始文件名
         original_name = str(prev_row.get("original_name") or t_meta.get("original_name") or "").strip()
+        title = str(rec.get("title") or name)
+        # 严格按 115 资源库真实目录层级提取一级分类与二级分类，绝不把作品目录当二级分类
+        top_cat, sub_cat = infer_directory_categories(
+            cloud_path, config.u115_library_roots, title=title,
+        )
+        rec_with_dir = {
+            **rec,
+            "top_category": top_cat,
+            "category": sub_cat or top_cat or str(rec.get("category") or ""),
+            "cloud_path": cloud_path,
+        }
 
         prio, _ = _evaluate_priority_with_compat(
             adapter,
             name,
             rule_group=config.priority_rule_group,
             size=size,
-            recognition=rec,
+            recognition=rec_with_dir,
             parent_name=parent_name,
         )
         if original_name and original_name != name:
@@ -752,7 +777,7 @@ def collect_library_ledger_entries(
                 original_name,
                 rule_group=config.priority_rule_group,
                 size=size,
-                recognition=rec,
+                recognition=rec_with_dir,
                 parent_name=parent_name,
             )
             if prio_orig is not None and (
@@ -766,11 +791,6 @@ def collect_library_ledger_entries(
         strm_path = compute_local_strm_path(cloud_path, config.u115_library_roots, config.local_strm_root)
         strm_status = "present" if (strm_path and Path(strm_path).is_file()) else "missing"
 
-        title = str(rec.get("title") or name)
-        # 严格按 115 资源库真实目录层级提取一级分类与二级分类，绝不把作品目录当二级分类
-        top_cat, sub_cat = infer_directory_categories(
-            cloud_path, config.u115_library_roots, title=title,
-        )
         if not sub_cat:
             # 仅当路径本身位于根目录浅层且无真实二级目录时，若未命中作品名才参考 TransferHistory / MP 分类
             for candidate_cat in (t_meta.get("category"),):
@@ -1080,13 +1100,12 @@ def list_library_ledger(
         present_cnt = sum(1 for e in eps if e.get("strm_status") == "present")
         missing_cnt = len(eps) - present_cnt
         strm_status = "present" if missing_cnt == 0 else ("missing" if present_cnt == 0 else "partial")
-        ranks = [int(e.get("priority_rank") or 999) for e in eps if int(e.get("pri_order") or 0) > 0]
-        if not ranks:
+        matched_eps = [e for e in eps if int(e.get("pri_order") or 0) > 0]
+        if not matched_eps:
             prio_summary = "未命中"
-        elif min(ranks) == max(ranks):
-            prio_summary = f"P{min(ranks)}"
         else:
-            prio_summary = f"P{min(ranks)}–P{max(ranks)}"
+            best_ep = max(matched_eps, key=lambda e: (int(e.get("pri_order") or 0), -int(e.get("priority_rank") or 999)))
+            prio_summary = str(best_ep.get("priority_label") or f"P{int(best_ep.get('priority_rank') or 999)}")
         series_size = sum(int(e.get("size") or 0) for e in eps)
         series_top = next((str(e.get("top_category") or "") for e in eps if e.get("top_category")), "")
         series_cat = next((str(e.get("category") or "") for e in eps if e.get("category")), "")
@@ -1334,6 +1353,11 @@ def screen_package_files(
                 else "（可能因缺少中文字幕标签、分辨率/编码未达标或触发排除规则）"
             )
             keep_code = "missing_unmatched" if existing is None else "not_better_than_library"
+            keep_reason_text = (
+                f"未命中优先级规则组「{config.priority_rule_group}」{compat_note}，留在原大包（可手动勾选强行迁移）"
+                if existing is None
+                else f"库内已有该作品（现库：{existing.get('priority_label') or '未命中'}），且本文件未命中优先级规则组「{config.priority_rule_group}」{compat_note}，留在原大包（可手动勾选强行洗版）"
+            )
             results.append({
                 "object_id": oid,
                 "provider_id": provider_id,
@@ -1357,7 +1381,7 @@ def screen_package_files(
                 "decision_label": "留在原大包",
                 "keep_reason_code": keep_code,
                 "manual_eligible": True,
-                "reason": f"未命中优先级规则组「{config.priority_rule_group}」{compat_note}，留在原大包（可手动勾选强行迁移）",
+                "reason": keep_reason_text,
                 "priority": None,
                 "existing": existing,
                 "target": None,

@@ -114,17 +114,56 @@ def _normalize_poster_url(raw: object) -> str:
     return text
 
 
-def load_mp_transfer_history_index(*, max_records: int = 5000) -> dict[str, dict]:
-    """读取 MP 原生 TransferHistory 整理历史，按目标路径与作品身份建立原名/分类/海报索引。"""
+def _expand_episode_numbers(episodes_txt: str) -> list[int]:
+    """解析 MP TransferHistory.episodes 字段（支持 E01、E01-E03、E01,E02 等格式）。"""
+    text = str(episodes_txt or "").strip()
+    if not text:
+        return []
+    nums: list[int] = []
+    for part in re.split(r"[,，\s]+", text):
+        part = part.strip()
+        if not part:
+            continue
+        rng = re.fullmatch(r"E?(\d+)\s*[-~]\s*E?(\d+)", part, re.IGNORECASE)
+        if rng:
+            start, end = int(rng.group(1)), int(rng.group(2))
+            if 0 <= start <= end and (end - start) <= 200:
+                nums.extend(range(start, end + 1))
+            continue
+        single = re.search(r"E?(\d+)", part, re.IGNORECASE)
+        if single:
+            nums.append(int(single.group(1)))
+    return nums
+
+
+def load_mp_transfer_history_index(*, max_records: int = 10000, oper=None) -> dict[str, dict]:
+    """读取 MP 原生 TransferHistory 整理历史，按作品身份 (tmdbid,type,season,episode) 与目标路径建立原名/分类/海报索引。"""
     by_dest: dict[str, dict] = {}
     by_work: dict[str, dict] = {}
     by_series: dict[str, dict] = {}
     rows: list[object] = []
     try:
-        from app.db.oper.transferhistory import TransferHistoryOper
+        if oper is None:
+            from app.db.oper.transferhistory import TransferHistoryOper
+            oper = TransferHistoryOper()
 
-        oper = TransferHistoryOper()
-        if hasattr(oper, "list_by_title"):
+        if hasattr(oper, "query"):
+            from app.schemas.query import QueryPageRequest, TransferHistoryFilter
+
+            page = 1
+            page_size = 200
+            while len(rows) < max_records:
+                batch, total = oper.query(
+                    TransferHistoryFilter(status=True),
+                    QueryPageRequest(page=page, count=page_size),
+                )
+                if not batch:
+                    break
+                rows.extend(batch)
+                if len(batch) < page_size or len(rows) >= int(total or 0):
+                    break
+                page += 1
+        elif hasattr(oper, "list_by_title"):
             page = 1
             page_size = 500
             while len(rows) < max_records:
@@ -173,10 +212,12 @@ def load_mp_transfer_history_index(*, max_records: int = 5000) -> dict[str, dict
                 by_work.setdefault(series_key, meta)
             else:
                 s_match = re.search(r"S?(\d+)", seasons_txt, re.IGNORECASE)
-                e_match = re.search(r"E?(\d+)", episodes_txt, re.IGNORECASE)
-                if s_match and e_match:
-                    wk = f"tv:{mid}:S{int(s_match.group(1)):02d}E{int(e_match.group(1)):02d}"
-                    by_work.setdefault(wk, meta)
+                ep_nums = _expand_episode_numbers(episodes_txt)
+                if s_match and ep_nums:
+                    s_num = int(s_match.group(1))
+                    for e_num in ep_nums:
+                        wk = f"tv:{mid}:S{s_num:02d}E{e_num:02d}"
+                        by_work.setdefault(wk, meta)
     return {"by_dest": by_dest, "by_work": by_work, "by_series": by_series}
 
 
