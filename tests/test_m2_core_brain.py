@@ -1285,5 +1285,52 @@ class M2CoreBrainTests(unittest.TestCase):
                 with patch("shutil.which", return_value=None):
                     with self.assertRaisesRegex(RuntimeError, "未安装 ffprobe"):
                         plugin.core_probe.check_ffprobe_available()
+
+                # v0.8.4 验证：默认优先走 P115StrmHelper 302 链接（支持容器内本机回环兜底），失败再回退 U115Pan 直链
+                probed_urls: list[str] = []
+
+                def fake_ffprobe_302(url: str, hdrs: dict):
+                    probed_urls.append(url)
+                    self.assertIn("User-Agent", hdrs)
+                    if "127.0.0.1:3001" in url:
+                        return fake_hdr_payload
+                    raise RuntimeError("lan_unreachable")
+
+                cfg_lan = core_config.CoreLoopConfig.load(
+                    dict(
+                        VPS_EQUIVALENT_CORE_CONFIG,
+                        u115_library_roots=["/影视资源"],
+                        strm_helper_origin="http://192.168.88.9:3000",
+                    )
+                )
+                res_302 = plugin.core_probe.probe_single_package_item(
+                    store,
+                    unmatched_item,
+                    cfg_lan,
+                    adapter,
+                    ffprobe_fn=fake_ffprobe_302,
+                    min_interval=0.0,
+                )
+                self.assertEqual(res_302["item"]["decision"], "ADD")
+                self.assertIn("192.168.88.9:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pkprobe1", probed_urls[0])
+                self.assertIn("127.0.0.1:3001/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pkprobe1", probed_urls[1])
+                self.assertIn("302", res_302["probe"]["source"])
+
+                # 全部 302 不可达时自动回退至 U115Pan.get_stream_url 直链
+                with patch.object(
+                    plugin.core_probe,
+                    "resolve_115_stream_url",
+                    return_value=("https://cdn115.example/direct.mkv", {"User-Agent": "u115"}),
+                ):
+                    res_fb = plugin.core_probe.probe_single_package_item(
+                        store,
+                        unmatched_item,
+                        cfg_lan,
+                        adapter,
+                        ffprobe_fn=lambda url, hdrs: fake_hdr_payload if "cdn115.example" in url else (_ for _ in ()).throw(RuntimeError("302_down")),
+                        min_interval=0.0,
+                    )
+                    self.assertEqual(res_fb["item"]["decision"], "ADD")
+                    self.assertEqual(res_fb["probe"]["source"], "U115Pan 直链")
             finally:
                 store.stop()

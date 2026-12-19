@@ -1,4 +1,4 @@
-"""第三层按需手动媒体探测（严格防风控：仅单文件人工触发、内置限速、ffprobe 读取真实流信息并重算优先级）。"""
+"""第三层按需手动媒体探测（严格防风控：仅单文件人工触发、内置限速、优先 P115StrmHelper 302 链接 + U115Pan 直链回退 + ffprobe）。"""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,7 @@ from time import monotonic, sleep
 from typing import Callable
 
 from .core_config import CoreLoopConfig
-from .core_executor import enrich_screening_with_executions
+from .core_executor import build_p115_strm_url, enrich_screening_with_executions
 from .core_jobs import get_latest_done_job, update_job_result
 from .core_ledger import (
     _evaluate_priority_with_compat,
@@ -24,6 +24,10 @@ from .core_mp_adapter import MPNativeAdapter
 
 PROBE_MIN_INTERVAL_SECONDS = 2.0
 PROBE_TIMEOUT_SECONDS = 25
+DEFAULT_PROBE_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
 
 _PROBE_LOCK = threading.Lock()
 _LAST_PROBE_TS = 0.0
@@ -51,52 +55,138 @@ def _enforce_probe_throttle(*, min_interval: float = PROBE_MIN_INTERVAL_SECONDS,
         _LAST_PROBE_TS = monotonic()
 
 
+def build_p115_probe_302_candidates(
+    config: CoreLoopConfig,
+    pickcode: str,
+    file_name: str,
+) -> list[tuple[str, dict[str, str], str]]:
+    """按通用配置构造 P115StrmHelper 302 候选直链（优先用户配置地址，并兼容容器内本机回环地址）。"""
+    pc = str(pickcode or "").strip()
+    if not pc:
+        return []
+    origins: list[tuple[str, str]] = []
+    if config.strm_helper_origin:
+        origins.append((config.strm_helper_origin.strip(), "P115StrmHelper 302"))
+    for loopback in ("http://127.0.0.1:3001", "http://127.0.0.1:3000"):
+        if all(o[0].rstrip("/") != loopback for o in origins):
+            origins.append((loopback, f"本机回环 302 ({loopback})"))
+
+    candidates: list[tuple[str, dict[str, str], str]] = []
+    for origin, source_label in origins:
+        try:
+            url = build_p115_strm_url(
+                origin,
+                pc,
+                file_name,
+                url_format=config.strm_url_format,
+            )
+            candidates.append((url, {"User-Agent": DEFAULT_PROBE_USER_AGENT}, source_label))
+        except ValueError:
+            continue
+    return candidates
+
+
+def _get_u115_pan_client(storage_id: str, probe_path: str = ""):
+    """按 MP 3.3.2 真实路径获取已初始化的 U115Pan 客户端实例。"""
+    resolved_id = _resolve_u115_storage_id(storage_id)
+    if not resolved_id:
+        return None, ""
+    client = None
+    try:
+        from app.modules.filemanager.storages.u115 import U115Pan
+
+        client = U115Pan.get_existing_instance(resolved_id)
+    except Exception:
+        client = None
+    if client is None:
+        try:
+            from app.core.module import ModuleManager
+
+            fm = ModuleManager().get_running_module("FileManagerModule")
+            if fm is not None:
+                getter = getattr(fm, "_FileManagerModule__get_storage_oper", None)
+                if callable(getter):
+                    client = getter(resolved_id)
+        except Exception:
+            client = None
+    if client is None and probe_path and probe_path != "/":
+        try:
+            from app.chain.storage import StorageChain
+            from app.modules.filemanager.storages.u115 import U115Pan
+
+            StorageChain().get_file_item_strict(resolved_id, Path(probe_path))
+            client = U115Pan.get_existing_instance(resolved_id)
+        except Exception:
+            client = None
+    return client, resolved_id
+
+
 def resolve_115_stream_url(storage_id: str, cloud_path: str, pickcode: str = "") -> tuple[str, dict[str, str]]:
-    """通过 MP 原生 U115 存储客户端获取单个文件的临时直链与请求头（仅按需单文件调用）。"""
-    resolved_storage = _resolve_u115_storage_id(storage_id)
-    if not resolved_storage:
+    """备选回退：通过 MP 3.3.2 原生 U115Pan.get_stream_url 获取单个文件的临时直链与请求头。"""
+    client, resolved_id = _get_u115_pan_client(storage_id, probe_path=cloud_path)
+    if not resolved_id:
         raise ValueError("未配置 115 存储实例，无法获取文件直链")
-    from app.core.module import ModuleManager
+    if client is None or not hasattr(client, "get_stream_url"):
+        raise RuntimeError("未找到已就绪的 U115Pan 存储客户端实例，请检查 115 存储登录状态")
     from app.schemas.file import FileItem
 
     file_item = FileItem(
-        storage=resolved_storage,
+        storage=resolved_id,
         path=str(cloud_path or ""),
         pickcode=str(pickcode or ""),
         type="file",
     )
-    module = ModuleManager().get_running_module("StorageModule")
-    storage_client = None
-    if module is not None:
-        get_storage = getattr(module, "get_storage", None)
-        if callable(get_storage):
-            storage_client = get_storage(resolved_storage)
-        if storage_client is None:
-            storages_map = getattr(module, "_storages", None) or {}
-            storage_client = storages_map.get(resolved_storage)
-    if storage_client is None or not hasattr(storage_client, "get_stream_url"):
-        raise RuntimeError("当前 115 存储客户端不支持按需获取直链（请确认 MoviePilot 已登录 115 存储）")
-    res = storage_client.get_stream_url(file_item)
+    res = client.get_stream_url(file_item)
     if not res or not res[0]:
-        raise RuntimeError("获取 115 文件直链失败（可能触发限流或文件不存在，请稍后重试）")
+        raise RuntimeError("U115Pan 获取文件直链返回空响应（可能触发限流或文件不存在，请稍后重试）")
     url, headers = res[0], (res[1] if len(res) > 1 and isinstance(res[1], dict) else {})
     return str(url), {str(k): str(v) for k, v in headers.items()}
 
 
+def _ensure_pickcode(storage_id: str, cloud_path: str, pickcode: str) -> str:
+    pc = str(pickcode or "").strip()
+    if pc:
+        return pc
+    resolved_id = _resolve_u115_storage_id(storage_id)
+    if not resolved_id or not cloud_path:
+        return ""
+    try:
+        from app.chain.storage import StorageChain
+
+        item = StorageChain().get_file_item_strict(resolved_id, Path(cloud_path))
+        if item is not None and getattr(item, "pickcode", None):
+            return str(item.pickcode).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def run_ffprobe_on_url(url: str, headers: dict[str, str] | None = None, *, timeout: int = PROBE_TIMEOUT_SECONDS) -> dict:
-    """调用 ffprobe 读取远程媒体流元信息（仅拉取头部封装数据，不下载整部视频）。"""
+    """调用 ffprobe 读取远程媒体流元信息（原生跟随 HTTP 302，仅拉取文件头，不下载整部视频）。"""
     exe = check_ffprobe_available()
     cmd = [
         exe,
         "-v", "quiet",
+        "-analyzeduration", "5000000",
+        "-probesize", "5000000",
         "-print_format", "json",
         "-show_streams",
         "-show_format",
     ]
+    ua = ""
+    extra_headers: list[str] = []
     if headers:
-        header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k and v)
-        if header_lines:
-            cmd.extend(["-headers", header_lines])
+        for k, v in headers.items():
+            if not k or not v:
+                continue
+            if k.lower() == "user-agent":
+                ua = str(v)
+            else:
+                extra_headers.append(f"{k}: {v}\r\n")
+    if ua:
+        cmd.extend(["-user_agent", ua])
+    if extra_headers:
+        cmd.extend(["-headers", "".join(extra_headers)])
     cmd.append(str(url))
     try:
         proc = subprocess.run(
@@ -234,7 +324,7 @@ def probe_single_package_item(
     min_interval: float = PROBE_MIN_INTERVAL_SECONDS,
     sleep_fn=sleep,
 ) -> dict:
-    """对单个未命中大包条目执行限速 115 直链 + ffprobe 真实媒体探测，并自动重算优先级与三态决策。"""
+    """对单个未命中大包条目执行限速媒体探测（优先 P115StrmHelper 302 链接，失败回退 U115Pan 直链），并自动重算优先级与三态决策。"""
     if not isinstance(item, dict):
         raise ValueError("探测请求参数无效")
     source_path = str(item.get("source_path") or "").strip()
@@ -251,11 +341,46 @@ def probe_single_package_item(
         check_ffprobe_available()
     _enforce_probe_throttle(min_interval=min_interval, sleep_fn=sleep_fn)
 
-    url_resolver = stream_url_fn or resolve_115_stream_url
     probe_runner = ffprobe_fn or run_ffprobe_on_url
-    stream_url, headers = url_resolver(config.u115_storage, source_path, pickcode)
-    raw_probe = probe_runner(stream_url, headers)
+    raw_probe: dict | None = None
+    probe_source = ""
+    errors: list[str] = []
+
+    if stream_url_fn is not None:
+        # 显式注入直链解析器（测试或定制链路）
+        stream_url, headers = stream_url_fn(config.u115_storage, source_path, pickcode)
+        raw_probe = probe_runner(stream_url, headers)
+        probe_source = "custom_stream_url"
+    else:
+        effective_pc = _ensure_pickcode(config.u115_storage, source_path, pickcode)
+        # 1. 优先使用 P115StrmHelper 302 链接（与 .strm 相同，含容器本机回环兜底），ffprobe 原生跟随 302 读取文件头
+        for url_302, hdrs_302, label_302 in build_p115_probe_302_candidates(config, effective_pc, name):
+            try:
+                candidate_res = probe_runner(url_302, hdrs_302)
+                if isinstance(candidate_res, dict) and candidate_res.get("streams"):
+                    raw_probe = candidate_res
+                    probe_source = label_302
+                    break
+            except Exception as exc:
+                errors.append(f"{label_302}: {exc}")
+
+        # 2. 备选回退：MP 3.3.2 原生 U115Pan.get_stream_url 直链
+        if raw_probe is None:
+            try:
+                stream_url, headers = resolve_115_stream_url(config.u115_storage, source_path, effective_pc)
+                candidate_res = probe_runner(stream_url, headers)
+                if isinstance(candidate_res, dict) and candidate_res.get("streams"):
+                    raw_probe = candidate_res
+                    probe_source = "U115Pan 直链"
+            except Exception as exc:
+                errors.append(f"U115Pan 直链: {exc}")
+
+    if raw_probe is None:
+        detail = "；".join(errors[:2]) if errors else "未读取到有效视频流"
+        raise RuntimeError(f"媒体探测失败（已尝试 P115StrmHelper 302 与 U115Pan 直链）：{detail}")
+
     probe = parse_ffprobe_json(raw_probe)
+    probe["source"] = probe_source
 
     ledger_by_work, _ = _load_ledger_maps(store)
     existing = ledger_by_work.get(work_key) or item.get("existing")
