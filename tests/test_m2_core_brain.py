@@ -162,3 +162,33 @@ class M2CoreBrainTests(unittest.TestCase):
                     self.assertIsNone(by_id[keep_id]["target"])
             finally:
                 store.stop()
+
+    def test_p115_helper_import_sanitizes_secrets_and_local_dir_browse(self):
+        res = core_config.extract_p115_helper_config({
+            "cookies": "UID=secret_should_never_leak",
+            "token": "secret_token",
+            "moviepilot_address": "http://192.168.1.5:3000/",
+            "strm_url_format": "pickname",
+            "full_sync_strm_paths": "/vol1/strm/movies#/媒体库/电影\n/vol1/strm/tv#/媒体库/电视剧#0",
+            "monitor_life_paths": "/vol1/strm/movies#/媒体库/电影",
+        })
+        self.assertTrue(res["found"])
+        imported = res["imported"]
+        self.assertEqual(imported["u115_library_roots"], ["/媒体库/电影", "/媒体库/电视剧"])
+        self.assertEqual(imported["local_strm_root"], "/vol1/strm")
+        self.assertEqual(imported["strm_helper_origin"], "http://192.168.1.5:3000")
+        self.assertEqual(imported["strm_url_format"], "pickname")
+        self.assertNotIn("cookies", str(res))
+        self.assertNotIn("secret_should_never_leak", str(res))
+        self.assertNotIn("secret_token", str(res))
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "movies").mkdir()
+            (root / "tv").mkdir()
+            (root / "ignore.txt").write_text("x", encoding="utf-8")
+            listing = core_config.browse_local_directories(str(root))
+            self.assertEqual(listing["directory"]["path"], str(root))
+            self.assertEqual([item["name"] for item in listing["items"]], ["movies", "tv"])
+            with self.assertRaises(FileNotFoundError):
+                core_config.browse_local_directories(str(root / "nonexistent"))

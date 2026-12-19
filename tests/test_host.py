@@ -36,6 +36,7 @@ class HostContractTests(unittest.TestCase):
             ("/packages/readonly-plan", "GET"), ("/packages/readonly-plan/review", "POST"),
             ("/packages/checkpoints", "GET"), ("/packages/checkpoints/dry-run", "POST"),
             ("/core/config", "GET"), ("/core/config", "POST"),
+            ("/core/browse-local", "GET"), ("/core/import-p115-helper", "GET"),
             ("/core/library", "GET"), ("/core/screen", "POST"),
             ("/core/executions", "GET"), ("/core/execute", "POST"),
             ("/core/executions/{run_id}/rollback", "POST"),

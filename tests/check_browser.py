@@ -183,11 +183,30 @@ def run() -> None:
                 "config": {
                     "u115_storage": "mock-115", "u115_library_roots": ["/媒体库"],
                     "u115_package_roots": ["/待处理"], "local_strm_root": "/strm",
-                    "u115_staging_root": "/暂存区", "priority_rule_group": "通用影视洗版规则组",
+                    "u115_staging_root": "/PT115洗版暂存", "priority_rule_group": "通用影视洗版规则组",
                     "strm_helper_origin": "http://127.0.0.1:3000", "strm_url_format": "pickcode",
                     "real_115_write_enabled": False,
                 },
-                "mp_rule_groups": [{"name": "通用影视洗版规则组", "rule_string": "!BLU & !DOLBY & 4K"}],
+                "rule_groups": [{"name": "通用影视洗版规则组", "rule_string": "!BLU & !DOLBY & 4K"}],
+                "storages": [{"id": "mock-115", "name": "示例网盘"}],
+                "defaults": {"u115_staging_root": "/PT115洗版暂存", "strm_helper_origin": "http://127.0.0.1:3000"},
+                "p115_helper_detected": True,
+            })
+        if url.path == PREFIX + "/core/import-p115-helper":
+            return route.fulfill(json={
+                "found": True,
+                "imported": {
+                    "u115_library_roots": ["/媒体库/电影"],
+                    "local_strm_root": "/vol1/strm",
+                    "strm_helper_origin": "http://192.168.1.5:3000",
+                    "strm_url_format": "pickname",
+                },
+                "message": "已从 P115StrmHelper 导入 1 个 115 资源库目录及 STRM 配置",
+            })
+        if url.path == PREFIX + "/core/browse-local":
+            return route.fulfill(json={
+                "directory": {"path": "/vol1", "parent": "/"},
+                "items": [{"name": "strm", "path": "/vol1/strm"}],
             })
         if url.path == PREFIX + "/core/executions":
             return route.fulfill(json={"items": []})
@@ -247,6 +266,13 @@ def run() -> None:
             expect(page.get_by_role("tab", name="执行记录与回滚")).to_be_visible()
             expect(page.get_by_role("tab", name="通用配置")).to_be_visible()
             expect(page.get_by_text("蝙蝠侠：黑暗骑士", exact=False)).to_be_visible()
+            page.get_by_role("tab", name="通用配置").click()
+            expect(page.get_by_role("button", name="一键从 115网盘STRM助手 导入")).to_be_visible()
+            page.get_by_role("button", name="一键从 115网盘STRM助手 导入").click()
+            expect(page.get_by_text("已从 P115StrmHelper 导入", exact=False)).to_be_visible()
+            page.get_by_role("button", name="选择目录").click()
+            expect(page.get_by_text("选择 NAS 本地 STRM 输出根目录")).to_be_visible()
+            page.get_by_role("button", name="选择当前目录").click()
             page.get_by_role("tab", name="辅助/观察").click()
             expect(page.get_by_text("预计 PT 消耗", exact=True)).to_be_visible(timeout=10000)
             expect(page.locator('[title="175,921,860,444,160 B"]').first).to_be_visible()

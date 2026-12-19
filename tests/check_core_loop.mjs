@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import {
   CORE_TABS,
+  appendUniquePath,
   buildCoreConfigPayload,
   filterScreenedItems,
+  formatStorageOptions,
   formatUpgradeDelta,
+  mergeImportedP115Helper,
   parseMultilinePaths,
 } from '../plugins.v3/pt115orchestrator/src/coreLoop.js'
 
@@ -11,6 +14,25 @@ assert.equal(CORE_TABS.length, 4)
 assert.deepEqual(CORE_TABS.map(t => t.id), ['library', 'screening', 'executions', 'config'])
 
 assert.deepEqual(parseMultilinePaths('/媒体库/电影\n\n /媒体库/电视剧 \n'), ['/媒体库/电影', '/媒体库/电视剧'])
+assert.equal(appendUniquePath('/媒体库/电影', '/媒体库/电视剧'), '/媒体库/电影\n/媒体库/电视剧')
+assert.equal(appendUniquePath('/媒体库/电影', '/媒体库/电影'), '/媒体库/电影')
+assert.deepEqual(
+  formatStorageOptions([{ id: 'st-1', name: '主力115' }], 'st-1'),
+  [{ value: 'st-1', title: '主力115 (st-1)' }],
+)
+const merged = mergeImportedP115Helper(
+  { u115_storage: 'st-1', u115_staging_root: '/PT115洗版暂存' },
+  {
+    u115_library_roots: ['/媒体库/电影'],
+    local_strm_root: '/vol1/strm',
+    strm_helper_origin: 'http://192.168.1.5:3000',
+    strm_url_format: 'pickname',
+  },
+)
+assert.equal(merged.u115_library_roots_text, '/媒体库/电影')
+assert.equal(merged.local_strm_root, '/vol1/strm')
+assert.equal(merged.strm_url_format, 'pickname')
+assert.equal(merged.u115_staging_root, '/PT115洗版暂存')
 assert.equal(formatUpgradeDelta({ upgrade_compare: { old_label: 'P7', new_label: 'P1' } }), 'P7 → P1')
 assert.equal(formatUpgradeDelta({ priority: { label: 'P3' } }), 'P3')
 

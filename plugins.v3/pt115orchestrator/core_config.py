@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from time import time
 
 from .cloud_verify import parse_origin
 from .config import absolute_path
 
 VALID_STRM_FORMATS = ("pickcode", "pickname")
+DEFAULT_STAGING_ROOT = "/PT115洗版暂存"
 
 _SETTINGS_DDL = """
 CREATE TABLE IF NOT EXISTS core_loop_settings (
@@ -136,3 +137,137 @@ def save_core_config(store, raw: dict, *, now: int | None = None) -> CoreLoopCon
             (payload, stamp),
         )
     return config
+
+
+def browse_local_directories(path: str = "/", *, limit: int = 200) -> dict:
+    """安全浏览 NAS 本地目录树（仅返回子目录列表，用于 STRM 输出根目录选择）。"""
+    normalized = str(absolute_path(path or "/"))
+    target = Path(normalized)
+    if not target.exists() or not target.is_dir():
+        raise FileNotFoundError(f"本地目录不存在: {normalized}")
+    parent = str(target.parent) if str(target) != "/" else "/"
+    items: list[dict[str, str]] = []
+    try:
+        entries = sorted(target.iterdir(), key=lambda entry: entry.name.lower())
+    except PermissionError as exc:
+        raise PermissionError(f"无权访问本地目录: {normalized}") from exc
+    for entry in entries:
+        if len(items) >= limit:
+            break
+        try:
+            if entry.is_dir():
+                items.append({"name": entry.name, "path": str(entry)})
+        except OSError:
+            continue
+    return {
+        "directory": {"path": str(target), "parent": parent},
+        "items": items,
+    }
+
+
+def detect_mp_origin() -> str:
+    """探测当前 MoviePilot 实例地址作为 115网盘STRM助手 默认地址。"""
+    try:
+        from app.core.config import settings
+
+        domain = str(getattr(settings, "MP_DOMAIN", "") or "").strip()
+        if domain:
+            return parse_origin(domain)
+        port = int(getattr(settings, "NGINX_PORT", 0) or getattr(settings, "PORT", 3000) or 3000)
+        return f"http://127.0.0.1:{port}"
+    except Exception:
+        return ""
+
+
+def _parse_p115_path_lines(raw: object) -> tuple[list[str], list[str]]:
+    """解析 P115StrmHelper 路径映射行（格式: 本地目录#网盘目录[#0]）。"""
+    local_paths: list[str] = []
+    cloud_paths: list[str] = []
+    if not isinstance(raw, str):
+        return local_paths, cloud_paths
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text or "#" not in text:
+            continue
+        parts = [part.strip() for part in text.split("#")]
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            continue
+        try:
+            local_p = str(absolute_path(parts[0]))
+            cloud_p = str(absolute_path(parts[1]))
+        except ValueError:
+            continue
+        local_paths.append(local_p)
+        cloud_paths.append(cloud_p)
+    return local_paths, cloud_paths
+
+
+def extract_p115_helper_config(raw: dict | None) -> dict:
+    """仅从 P115StrmHelper 配置中提取非敏感路径与格式字段，严禁读取任何 Cookie/Token。"""
+    if not isinstance(raw, dict) or not raw:
+        return {"found": False, "imported": {}, "message": "未检测到已配置的 P115StrmHelper 插件"}
+
+    local_candidates: list[str] = []
+    cloud_candidates: list[str] = []
+    for key in ("full_sync_strm_paths", "increment_sync_strm_paths", "monitor_life_paths"):
+        locals_, clouds_ = _parse_p115_path_lines(raw.get(key))
+        local_candidates.extend(locals_)
+        cloud_candidates.extend(clouds_)
+
+    u115_library_roots = list(dict.fromkeys(cloud_candidates))[:32]
+    local_strm_root = ""
+    unique_locals = list(dict.fromkeys(local_candidates))
+    if len(unique_locals) == 1:
+        local_strm_root = unique_locals[0]
+    elif len(unique_locals) > 1:
+        # 多个子目录映射到同一根时，取公共父目录（避免退化为根目录 "/"）。
+        parts_list = [PurePosixPath(p).parts for p in unique_locals]
+        common: list[str] = []
+        for idx in range(min(len(p) for p in parts_list)):
+            seg = parts_list[0][idx]
+            if all(p[idx] == seg for p in parts_list):
+                common.append(seg)
+            else:
+                break
+        if len(common) >= 2:
+            local_strm_root = str(PurePosixPath(*common))
+        else:
+            local_strm_root = unique_locals[0]
+
+    origin = ""
+    raw_addr = str(raw.get("moviepilot_address") or "").strip()
+    if raw_addr:
+        try:
+            origin = parse_origin(raw_addr)
+        except ValueError:
+            origin = ""
+
+    raw_fmt = str(raw.get("strm_url_format") or "").strip()
+    strm_url_format = "pickname" if raw_fmt == "pickname" else "pickcode"
+
+    imported = {
+        "u115_library_roots": u115_library_roots,
+        "local_strm_root": local_strm_root,
+        "strm_helper_origin": origin,
+        "strm_url_format": strm_url_format,
+    }
+    return {
+        "found": True,
+        "imported": imported,
+        "message": f"已从 P115StrmHelper 导入 {len(u115_library_roots)} 个 115 资源库目录及 STRM 配置（未读取任何 Cookie/Token）",
+    }
+
+
+def read_p115_helper_config() -> dict:
+    """从当前 MoviePilot 实例读取 P115StrmHelper 非敏感配置。"""
+    try:
+        from app.db.systemconfig_oper import SystemConfigOper
+
+        oper = SystemConfigOper()
+        for key in ("plugin.P115StrmHelper", "plugin.p115strmhelper"):
+            raw = oper.get(key)
+            if isinstance(raw, dict) and raw:
+                return extract_p115_helper_config(raw)
+    except Exception:
+        pass
+    return extract_p115_helper_config(None)

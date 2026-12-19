@@ -31,6 +31,47 @@ export function parseMultilinePaths(text) {
     .filter(Boolean)
 }
 
+export function appendUniquePath(text, newPath) {
+  const clean = String(newPath || '').trim()
+  if (!clean) return String(text || '')
+  const existing = parseMultilinePaths(text)
+  if (!existing.includes(clean)) existing.push(clean)
+  return existing.join('\n')
+}
+
+export function formatStorageOptions(storages, currentId = '') {
+  const list = Array.isArray(storages) ? storages : []
+  const options = list
+    .filter(item => item && item.id)
+    .map(item => ({
+      value: String(item.id),
+      title: item.name && item.name !== item.id ? `${item.name} (${item.id})` : String(item.id),
+    }))
+  const cur = String(currentId || '').trim()
+  if (cur && !options.some(item => item.value === cur)) {
+    options.push({ value: cur, title: `${cur}（已保存）` })
+  }
+  return options
+}
+
+export function mergeImportedP115Helper(form, imported) {
+  const next = { ...(form || {}) }
+  const data = imported || {}
+  if (Array.isArray(data.u115_library_roots) && data.u115_library_roots.length) {
+    next.u115_library_roots_text = data.u115_library_roots.join('\n')
+  }
+  if (data.local_strm_root) {
+    next.local_strm_root = String(data.local_strm_root)
+  }
+  if (data.strm_helper_origin) {
+    next.strm_helper_origin = String(data.strm_helper_origin)
+  }
+  if (data.strm_url_format === 'pickname' || data.strm_url_format === 'pickcode') {
+    next.strm_url_format = data.strm_url_format
+  }
+  return next
+}
+
 export function buildCoreConfigPayload(form) {
   return {
     u115_storage: String(form?.u115_storage || '').trim(),

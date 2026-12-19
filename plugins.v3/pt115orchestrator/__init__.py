@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.1"
+    plugin_version = "0.6.2"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -394,6 +394,8 @@ class PT115Orchestrator(_PluginBase):
             ("/packages/readonly-plan", self.read_readonly_plan, "PT115 145项只读索引整理计划"),
             ("/packages/checkpoints", self.read_plan_checkpoints, "PT115 模拟执行检查点与回滚预览"),
             ("/core/config", self.read_core_config, "PT115 V0.6 通用核心配置与 MP 优先级规则组"),
+            ("/core/browse-local", self.browse_core_local, "PT115 V0.6 本地目录树浏览"),
+            ("/core/import-p115-helper", self.import_p115_helper, "PT115 V0.6 一键导入 115网盘STRM助手 非敏感配置"),
             ("/core/library", self.read_core_library, "PT115 V0.6 115 资源库账本"),
             ("/core/executions", self.read_core_executions, "PT115 V0.6 执行记录与回滚列表"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
@@ -603,11 +605,45 @@ class PT115Orchestrator(_PluginBase):
     def read_core_config(self) -> dict[str, Any]:
         store = self._read_store()
         config = core_config.load_core_config(store) if store else core_config.CoreLoopConfig()
+        try:
+            storages = configured_storages()
+        except Exception:
+            storages = []
+        cfg_dict = config.to_dict()
+        detected_origin = core_config.detect_mp_origin()
+        if not cfg_dict.get("u115_storage") and storages:
+            cfg_dict["u115_storage"] = str(storages[0].get("id") or "")
+        if not cfg_dict.get("u115_staging_root"):
+            cfg_dict["u115_staging_root"] = core_config.DEFAULT_STAGING_ROOT
+        if not cfg_dict.get("strm_helper_origin") and detected_origin:
+            cfg_dict["strm_helper_origin"] = detected_origin
+        helper_probe = core_config.read_p115_helper_config()
         return {
-            "config": config.to_dict(),
+            "config": cfg_dict,
             "rule_groups": core_mp_adapter.list_mp_rule_groups(),
+            "storages": storages,
+            "defaults": {
+                "u115_staging_root": core_config.DEFAULT_STAGING_ROOT,
+                "strm_helper_origin": detected_origin,
+            },
+            "p115_helper_detected": bool(helper_probe.get("found")),
             "real_115_writes": 0,
         }
+
+    def browse_core_local(self, path: SourcePath = "/") -> dict[str, Any]:
+        try:
+            return core_config.browse_local_directories(path)
+        except ValueError as exc:
+            raise HTTPException(422, "本地目录路径无效") from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+
+    def import_p115_helper(self) -> dict[str, Any]:
+        result = core_config.read_p115_helper_config()
+        result["real_115_writes"] = 0
+        return result
 
     def write_core_config(self, body: dict[str, Any]) -> dict[str, Any]:
         store = self._read_store()
