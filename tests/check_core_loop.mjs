@@ -9,6 +9,7 @@ import {
   formatUpgradeDelta,
   mergeImportedP115Helper,
   parseMultilinePaths,
+  resolveKeepReasonCode,
 } from '../plugins.v3/pt115orchestrator/src/coreLoop.js'
 
 assert.equal(CORE_TABS.length, 4)
@@ -49,21 +50,26 @@ assert.equal(formatBytes(1024 * 1024 * 1024 * 18.5), '18.50 GB')
 const rows = [
   { object_id: '1', decision: 'ADD', executed: false },
   { object_id: '2', decision: 'UPGRADE', executed: false },
-  { object_id: '3', decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'MISSING_NO_RULE', executed: false },
+  { object_id: '3', decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'missing_unmatched', executed: false },
   { object_id: '4', decision: 'ADD', executed: true },
-  { object_id: '5', decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'INTRA_PACKAGE_DUP', executed: false },
-  { object_id: '6', decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'UNRECOGNIZED_OR_ISO', executed: false },
-  { object_id: '7', decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'NOT_BETTER_THAN_LIB', executed: false },
+  { object_id: '5', decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'duplicate_in_package', executed: false },
+  { object_id: '6', decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'unrecognized_or_excluded', executed: false },
+  { object_id: '7', decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'not_better_than_library', executed: false },
+  // 旧缓存记录（无 keep_reason_code）按 reason 精准兜底归类
+  { object_id: '8', decision: 'KEEP_IN_PACKAGE', work_key: 'movie:99', existing: null, reason: '未命中优先级规则组「通用」，留在原大包', executed: false },
+  { object_id: '9', decision: 'KEEP_IN_PACKAGE', work_key: 'movie:99', reason: '大包内同作品存在更优版本，已被「X」替代，留在原大包', executed: false },
+  { object_id: '10', decision: 'KEEP_IN_PACKAGE', name: 'Disc.iso', reason: '蓝光原盘 (.iso) 已排除，留在原大包', executed: false },
 ]
-assert.equal(filterScreenedItems(rows, '').length, 7)
+assert.equal(filterScreenedItems(rows, '').length, 10)
 assert.equal(filterScreenedItems(rows, 'ADD').length, 1)
 assert.equal(filterScreenedItems(rows, 'UPGRADE').length, 1)
 assert.equal(filterScreenedItems(rows, 'EXECUTED').length, 1)
 assert.equal(filterScreenedItems(rows, 'EXECUTED')[0].object_id, '4')
-assert.equal(filterScreenedItems(rows, 'KEEP_MISSING_NO_RULE')[0].object_id, '3')
-assert.equal(filterScreenedItems(rows, 'KEEP_INTRA_DUP')[0].object_id, '5')
-assert.equal(filterScreenedItems(rows, 'KEEP_UNRECOGNIZED')[0].object_id, '6')
-assert.equal(filterScreenedItems(rows, 'KEEP_NOT_BETTER')[0].object_id, '7')
+assert.deepEqual(filterScreenedItems(rows, 'KEEP_MISSING_NO_RULE').map(r => r.object_id), ['3', '8'])
+assert.deepEqual(filterScreenedItems(rows, 'KEEP_INTRA_DUP').map(r => r.object_id), ['5', '9'])
+assert.deepEqual(filterScreenedItems(rows, 'KEEP_UNRECOGNIZED').map(r => r.object_id), ['6', '10'])
+assert.deepEqual(filterScreenedItems(rows, 'KEEP_NOT_BETTER').map(r => r.object_id), ['7'])
+assert.equal(resolveKeepReasonCode({ decision: 'KEEP_IN_PACKAGE', keep_reason_code: 'MISSING_NO_RULE' }), 'missing_unmatched')
 
 const cfg = buildCoreConfigPayload({
   u115_storage: 'u115-test',

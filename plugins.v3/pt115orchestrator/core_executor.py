@@ -18,7 +18,14 @@ from uuid import uuid4
 
 from .cloud_verify import REDIRECT_PATH, parse_origin
 from .core_config import CoreLoopConfig
-from .core_ledger import _LEDGER_DDL, compute_local_strm_path, ensure_ledger_schema
+from .core_ledger import (
+    _LEDGER_DDL,
+    _pick_library_root,
+    compute_local_strm_path,
+    ensure_ledger_schema,
+    infer_directory_categories,
+    normalize_keep_reason_code,
+)
 from .core_mp_adapter import MPNativeAdapter
 
 _PICKCODE_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
@@ -439,8 +446,8 @@ def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
                 work_key, media_type, tmdb_id, title, year, season, episode,
                 object_id, provider_id, pickcode, sha1, size, cloud_path,
                 rule_group, priority_rank, priority_label, pri_order,
-                strm_path, strm_status, category, poster_url, original_name, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                strm_path, strm_status, top_category, category, poster_url, original_name, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(work_key) DO UPDATE SET
                 title=excluded.title, year=excluded.year,
                 object_id=excluded.object_id, provider_id=excluded.provider_id,
@@ -448,9 +455,9 @@ def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
                 cloud_path=excluded.cloud_path, rule_group=excluded.rule_group,
                 priority_rank=excluded.priority_rank, priority_label=excluded.priority_label,
                 pri_order=excluded.pri_order, strm_path=excluded.strm_path,
-                strm_status=excluded.strm_status, category=excluded.category,
-                poster_url=excluded.poster_url, original_name=excluded.original_name,
-                updated_at=excluded.updated_at
+                strm_status=excluded.strm_status, top_category=excluded.top_category,
+                category=excluded.category, poster_url=excluded.poster_url,
+                original_name=excluded.original_name, updated_at=excluded.updated_at
             """,
             (
                 old["work_key"], old["media_type"], old["tmdb_id"], old["title"],
@@ -459,8 +466,8 @@ def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
                 int(old.get("size", 0)), old["cloud_path"], old.get("rule_group", ""),
                 int(old.get("priority_rank", 999)), old.get("priority_label", "未命中"),
                 int(old.get("pri_order", 0)), old.get("strm_path", ""),
-                old.get("strm_status", "missing"), old.get("category", ""),
-                old.get("poster_url", ""), old.get("original_name", ""),
+                old.get("strm_status", "missing"), old.get("top_category", ""),
+                old.get("category", ""), old.get("poster_url", ""), old.get("original_name", ""),
                 int(old.get("updated_at", 0)),
             ),
         )
@@ -529,6 +536,25 @@ def execute_core_tasks(
             source_path = str(task.get("source_path") or "")
             target_info = task.get("target") or task.get("manual_target") or {}
             target_path = str(target_info.get("target_path") or "")
+            if not target_path and force_execute and work_key and source_path and task.get("media_type") in ("movie", "tv"):
+                lib_root = _pick_library_root(str(task.get("media_type")), config.u115_library_roots)
+                with store.read() as db:
+                    existing_paths = [
+                        str(r[0]) for r in db.execute("SELECT cloud_path FROM core_library_ledger").fetchall() if r[0]
+                    ]
+                rec_stub = {
+                    "media_type": task.get("media_type"),
+                    "tmdb_id": str(task.get("tmdb_id") or ""),
+                    "title": str(task.get("title") or PurePosixPath(source_path).stem),
+                    "year": task.get("year"),
+                    "season": task.get("season"),
+                    "episode": task.get("episode"),
+                    "category": str(task.get("category") or ""),
+                }
+                target_info = adapter.recommend_target(
+                    source_path, rec_stub, library_root=lib_root, existing_paths=existing_paths,
+                )
+                target_path = str((target_info or {}).get("target_path") or "")
             if not work_key or not source_path or not target_path:
                 raise ValueError("执行任务缺少 work_key、source_path 或 target_path")
             old_cloud_path = str(existing.get("cloud_path") or "") if decision == "UPGRADE" else ""
@@ -627,7 +653,15 @@ def execute_core_tasks(
                         "pri_order": int(prio.get("pri_order") or 0),
                         "strm_path": strm_path,
                         "strm_status": "present" if wrote_strm else "missing",
-                        "category": str(task.get("category") or ""),
+                        "top_category": infer_directory_categories(
+                            target_path, config.u115_library_roots, title=str(task.get("title") or ""),
+                        )[0],
+                        "category": (
+                            infer_directory_categories(
+                                target_path, config.u115_library_roots, title=str(task.get("title") or ""),
+                            )[1]
+                            or str(task.get("category") or "")
+                        ),
                         "poster_url": str(task.get("poster_url") or ""),
                         "original_name": PurePosixPath(source_path).name,
                         "updated_at": stamp,
@@ -838,7 +872,7 @@ def list_live_executed_map(store) -> tuple[dict[str, dict], dict[str, dict]]:
 
 
 def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
-    """将已完成且未回滚的真实执行记录同步标记到大包筛选结果上，防止重复执行。"""
+    """将已完成且未回滚的真实执行记录同步标记到大包筛选结果上，并对旧缓存记录补齐 4 类 keep_reason_code。"""
     if not isinstance(result, dict) or not isinstance(result.get("items"), list):
         return result
     by_object, by_source = list_live_executed_map(store)
@@ -846,9 +880,24 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
     add_pending = 0
     upgrade_pending = 0
     keep_count = 0
+    keep_sub = {
+        "missing_unmatched": 0,
+        "duplicate_in_package": 0,
+        "unrecognized_or_excluded": 0,
+        "not_better_than_library": 0,
+    }
     new_items: list[dict] = []
     for raw in result["items"]:
         item = dict(raw)
+        if item.get("decision") == "KEEP_IN_PACKAGE":
+            code = normalize_keep_reason_code(item)
+            item["keep_reason_code"] = code
+            if "manual_eligible" not in item or item.get("manual_eligible") is None:
+                item["manual_eligible"] = bool(
+                    item.get("work_key") and code != "unrecognized_or_excluded"
+                )
+            elif code == "missing_unmatched" and item.get("work_key"):
+                item["manual_eligible"] = True
         oid = str(item.get("object_id") or "")
         src = str(item.get("source_path") or "")
         exec_info = by_object.get(oid) or by_source.get(src)
@@ -872,6 +921,9 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
                 upgrade_pending += 1
             else:
                 keep_count += 1
+                code = item.get("keep_reason_code") or "not_better_than_library"
+                if code in keep_sub:
+                    keep_sub[code] += 1
         new_items.append(item)
     summary = dict(result.get("summary") or {})
     summary["total"] = len(new_items)
@@ -879,6 +931,10 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
     summary["add"] = add_pending
     summary["upgrade"] = upgrade_pending
     summary["keep_in_package"] = keep_count
+    summary["keep_missing_no_rule"] = keep_sub["missing_unmatched"]
+    summary["keep_intra_dup"] = keep_sub["duplicate_in_package"]
+    summary["keep_unrecognized_or_iso"] = keep_sub["unrecognized_or_excluded"]
+    summary["keep_not_better"] = keep_sub["not_better_than_library"]
     return {**result, "summary": summary, "items": new_items}
 
 

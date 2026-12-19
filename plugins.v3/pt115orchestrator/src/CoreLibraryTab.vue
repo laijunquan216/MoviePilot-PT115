@@ -9,9 +9,10 @@ const loading = ref(false)
 const scanning = ref(false)
 const feedback = ref(null)
 const activeJob = ref(null)
-const mediaType = ref('')
+const topCategory = ref('')
 const category = ref('')
-const categoriesByType = ref({ movie: [], tv: [] })
+const topCategories = ref([])
+const categoriesByTop = ref({})
 const query = ref('')
 const grouped = ref(true)
 const page = ref(1)
@@ -28,9 +29,20 @@ let pollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
 
 const activeSubCategories = computed(() => {
-  if (mediaType.value === 'movie') return categoriesByType.value.movie || []
-  if (mediaType.value === 'tv') return categoriesByType.value.tv || []
-  return Array.from(new Set([...(categoriesByType.value.movie || []), ...(categoriesByType.value.tv || [])]))
+  if (topCategory.value) {
+    return Array.isArray(categoriesByTop.value[topCategory.value])
+      ? categoriesByTop.value[topCategory.value]
+      : []
+  }
+  const merged = []
+  for (const list of Object.values(categoriesByTop.value || {})) {
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (item && !merged.includes(item)) merged.push(item)
+      }
+    }
+  }
+  return merged
 })
 
 const jobProgress = computed(() => activeJob.value?.progress || {})
@@ -61,8 +73,8 @@ function toggleSeries(workKey) {
   }
 }
 
-function selectMediaType(nextType) {
-  mediaType.value = nextType
+function selectTopCategory(nextTop) {
+  topCategory.value = nextTop
   category.value = ''
   loadLedger(true)
 }
@@ -81,7 +93,7 @@ async function loadLedger(resetPage = false) {
       page_size: pageSize.value,
       grouped: grouped.value,
     }
-    if (mediaType.value) params.media_type = mediaType.value
+    if (topCategory.value) params.top_category = topCategory.value
     if (category.value) params.category = category.value
     if (query.value.trim()) params.query = query.value.trim()
     const data = await request(props.api.get(`${base.value}/core/library`, { params }))
@@ -90,12 +102,10 @@ async function loadLedger(resetPage = false) {
     totalMovies.value = Number(data.total_movies || 0)
     totalEpisodes.value = Number(data.total_episodes || 0)
     totalWorks.value = Number(data.total_works || 0)
-    if (data.categories_by_type && typeof data.categories_by_type === 'object') {
-      categoriesByType.value = {
-        movie: Array.isArray(data.categories_by_type.movie) ? data.categories_by_type.movie : [],
-        tv: Array.isArray(data.categories_by_type.tv) ? data.categories_by_type.tv : [],
-      }
-    }
+    topCategories.value = Array.isArray(data.top_categories) ? data.top_categories : []
+    categoriesByTop.value = (data.categories_by_top && typeof data.categories_by_top === 'object')
+      ? data.categories_by_top
+      : {}
     items.value = Array.isArray(data.items) ? data.items : []
   } catch (error) {
     feedback.value = { type: 'error', text: failure(error, '加载 115 资源库账本') }
@@ -137,9 +147,13 @@ function applyFinishedJob(job) {
       text: `扫描完成（有 ${failed.length} 个目录经重试仍读取失败）：已扫 ${scan.scanned_dirs || 0} 目录、发现 ${scan.video_files || 0} 视频、入账本 ${res.indexed || 0} 条。未扫：${failed.slice(0, 5).join('、')}`,
     }
   } else {
+    const modeText = res.incremental === false ? '全量重扫' : '增量同步'
+    const skipped = Number(res.skipped_unchanged || 0)
+    const newly = Number(res.newly_recognized || 0)
+    const pruned = Number(res.pruned || 0)
     feedback.value = {
       type: 'success',
-      text: `实时扫描完成：已扫 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，已入账本 ${res.indexed || 0} 条（未识别 ${res.unrecognized || 0}）。`,
+      text: `${modeText}完成：已扫 ${scan.scanned_dirs || 0} 个目录、${scan.video_files || 0} 个视频，入账本 ${res.indexed || 0} 条（新增识别 ${newly} / 跳过未变 ${skipped} / 清理已删 ${pruned}）。`,
     }
   }
 }
@@ -180,11 +194,14 @@ async function restoreLatestJob() {
   }
 }
 
-async function scanLibrary() {
+async function scanLibrary(fullRescan = false) {
   scanning.value = true
   feedback.value = null
   try {
-    const job = await request(props.api.post(`${base.value}/core/library/scan`, {}))
+    const job = await request(props.api.post(`${base.value}/core/library/scan`, {
+      full_rescan: fullRescan === true,
+      incremental: fullRescan !== true,
+    }))
     activeJob.value = job
     if (job.already_running) {
       feedback.value = { type: 'info', text: '已有资源库扫描任务在后台运行，已自动续接实时进度。' }
@@ -197,7 +214,7 @@ async function scanLibrary() {
     }
   } catch (error) {
     scanning.value = false
-    feedback.value = { type: 'error', text: failure(error, '启动 115 资源库扫描') }
+    feedback.value = { type: 'error', text: failure(error, fullRescan ? '启动全量重扫' : '启动 115 资源库增量同步') }
   }
 }
 
@@ -211,67 +228,80 @@ onUnmounted(stopPolling)
 
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <div class="d-flex align-center ga-2">
-        <v-avatar color="primary" variant="tonal" size="36" rounded="lg">
-          <v-icon icon="mdi-movie-open-outline" />
+    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
+      <div class="d-flex align-center ga-3">
+        <v-avatar color="primary" variant="tonal" size="42" rounded="lg">
+          <v-icon icon="mdi-movie-open-outline" size="24" />
         </v-avatar>
         <div>
-          <h2 class="text-subtitle-1 font-weight-bold mb-0">115 资源库清单（账本）</h2>
-          <p class="text-caption text-medium-emphasis mb-0">
-            自动关联 MP 整理历史还原原始文件名、封面海报与二级分类，支持按作品折叠与两级分类筛选。
+          <h2 class="text-h6 font-weight-bold mb-0">115 资源库清单（账本）</h2>
+          <p class="text-body-2 text-medium-emphasis mb-0">
+            默认增量同步跳过未变更文件大幅提速，严格按真实目录层级展示一级与二级分类。
           </p>
         </div>
       </div>
       <div class="d-flex flex-wrap ga-2">
-        <v-btn size="small" color="primary" variant="flat" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary">
-          一键扫描 115 资源库入账本
+        <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary(false)">
+          一键增量同步 115 资源库
         </v-btn>
-        <v-btn size="small" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadLedger(false)">刷新</v-btn>
+        <v-btn class="pt115-action-btn" variant="outlined" color="primary" prepend-icon="mdi-reload" :disabled="scanning" @click="scanLibrary(true)">
+          全量重扫
+        </v-btn>
+        <v-btn class="pt115-action-btn" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadLedger(false)">刷新</v-btn>
       </div>
     </div>
 
-    <div class="pt115-kpi-grid mb-3">
-      <v-card variant="tonal" color="primary" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption">在库作品</div>
-        <div class="text-h6 font-weight-bold">{{ totalWorks || total }}</div>
+    <div class="pt115-kpi-grid mb-4">
+      <v-card variant="tonal" color="primary" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">在库作品</div>
+        <div class="pt115-kpi-value">{{ totalWorks || total }}</div>
       </v-card>
-      <v-card variant="tonal" color="info" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption">电影</div>
-        <div class="text-h6 font-weight-bold">{{ totalMovies }}</div>
+      <v-card variant="tonal" color="info" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">电影</div>
+        <div class="pt115-kpi-value">{{ totalMovies }}</div>
       </v-card>
-      <v-card variant="tonal" color="secondary" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption">剧集 / 动漫 / 综艺分集</div>
-        <div class="text-h6 font-weight-bold">{{ totalEpisodes }}</div>
+      <v-card variant="tonal" color="secondary" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">剧集 / 动漫 / 综艺分集</div>
+        <div class="pt115-kpi-value">{{ totalEpisodes }}</div>
       </v-card>
-      <v-card v-if="activeJob && activeJob.status === 'done'" variant="outlined" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption text-medium-emphasis">最近扫描</div>
-        <div class="text-body-2 font-weight-medium">{{ jobProgress.scanned_dirs || 0 }} 目录 · {{ jobProgress.video_files || 0 }} 视频</div>
-        <div v-if="failedDirs.length" class="text-caption text-warning">未扫 {{ failedDirs.length }} 目录</div>
+      <v-card v-if="activeJob && activeJob.status === 'done'" variant="outlined" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">最近同步</div>
+        <div class="text-subtitle-1 font-weight-bold">{{ jobProgress.scanned_dirs || 0 }} 目录 · {{ jobProgress.video_files || 0 }} 视频</div>
+        <div v-if="failedDirs.length" class="text-body-2 text-warning">未扫 {{ failedDirs.length }} 目录</div>
       </v-card>
     </div>
 
     <v-card v-if="activeJob && (scanning || activeJob.status === 'running')" variant="tonal" color="primary" rounded="lg" class="pa-3 mb-3">
       <v-progress-linear indeterminate color="primary" rounded class="mb-2" />
       <div class="d-flex flex-wrap align-center ga-2 mb-1">
-        <v-chip size="x-small" color="primary" variant="flat">{{ jobStatusLabel }}</v-chip>
-        <v-chip size="x-small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
-        <v-chip size="x-small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
-        <v-chip size="x-small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
+        <v-chip size="small" color="primary" variant="flat">{{ jobStatusLabel }}</v-chip>
+        <v-chip size="small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
+        <v-chip size="small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
+        <v-chip size="small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
+        <v-chip v-if="jobProgress.skipped_unchanged" size="small" variant="outlined">跳过未变 {{ jobProgress.skipped_unchanged }}</v-chip>
       </div>
-      <p class="text-caption mb-0 pt115-wrap">{{ jobProgress.message || '后台正在递归扫描 115 资源库并识别入账本（每 2 秒刷新进度）…' }}</p>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ jobProgress.message || '后台正在递归扫描 115 资源库并识别入账本（每 2 秒刷新进度）…' }}</p>
     </v-card>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
-    <!-- 一级媒体类型筛选 + 折叠切换 + 搜索 -->
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
-      <div class="d-flex flex-wrap ga-1">
-        <v-btn size="x-small" rounded="pill" :color="mediaType === '' ? 'primary' : undefined" :variant="mediaType === '' ? 'flat' : 'outlined'" @click="selectMediaType('')">全部</v-btn>
-        <v-btn size="x-small" rounded="pill" :color="mediaType === 'movie' ? 'primary' : undefined" :variant="mediaType === 'movie' ? 'flat' : 'outlined'" @click="selectMediaType('movie')">电影</v-btn>
-        <v-btn size="x-small" rounded="pill" :color="mediaType === 'tv' ? 'primary' : undefined" :variant="mediaType === 'tv' ? 'flat' : 'outlined'" @click="selectMediaType('tv')">电视剧 / 动漫 / 综艺</v-btn>
+    <!-- 一级目录分类（动态取 115 资源库根目录下的真实一级目录）+ 折叠切换 + 搜索 -->
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <div class="d-flex flex-wrap align-center ga-2">
+        <v-btn class="pt115-pill-btn" rounded="pill" :color="topCategory === '' ? 'primary' : undefined" :variant="topCategory === '' ? 'flat' : 'outlined'" @click="selectTopCategory('')">全部</v-btn>
         <v-btn
-          size="x-small"
+          v-for="top in topCategories"
+          :key="top"
+          class="pt115-pill-btn"
+          rounded="pill"
+          :color="topCategory === top ? 'primary' : undefined"
+          :variant="topCategory === top ? 'flat' : 'outlined'"
+          @click="selectTopCategory(top)"
+        >
+          {{ top }}
+        </v-btn>
+        <v-btn
+          class="pt115-pill-btn"
           rounded="pill"
           :variant="grouped ? 'flat' : 'outlined'"
           color="secondary"
@@ -287,16 +317,16 @@ onUnmounted(stopPolling)
         density="compact"
         variant="outlined"
         hide-details
-        style="min-width: 200px; max-width: 280px"
+        style="min-width: 220px; max-width: 300px"
         @keyup.enter="loadLedger(true)"
       />
     </div>
 
-    <!-- 二级动态分类筛选 -->
-    <div v-if="activeSubCategories.length" class="d-flex flex-wrap align-center ga-1 mb-3">
-      <span class="text-caption text-medium-emphasis mr-1">二级分类：</span>
+    <!-- 二级真实目录分类筛选（严格排除作品目录与年份目录） -->
+    <div v-if="activeSubCategories.length" class="d-flex flex-wrap align-center ga-2 mb-4">
+      <span class="text-body-2 font-weight-medium text-medium-emphasis mr-1">二级分类：</span>
       <v-btn
-        size="x-small"
+        class="pt115-pill-btn"
         rounded="pill"
         :color="category === '' ? 'info' : undefined"
         :variant="category === '' ? 'flat' : 'tonal'"
@@ -307,7 +337,7 @@ onUnmounted(stopPolling)
       <v-btn
         v-for="cat in activeSubCategories"
         :key="cat"
-        size="x-small"
+        class="pt115-pill-btn"
         rounded="pill"
         :color="category === cat ? 'info' : undefined"
         :variant="category === cat ? 'flat' : 'tonal'"
@@ -319,7 +349,7 @@ onUnmounted(stopPolling)
 
     <!-- 对标 MP「媒体整理」风格的紧凑海报卡片列表 -->
     <div v-if="items.length" class="d-flex flex-column ga-2">
-      <v-card v-for="row in items" :key="row.work_key" variant="outlined" rounded="lg" class="pa-2 pa-sm-3">
+      <v-card v-for="row in items" :key="row.work_key" variant="outlined" rounded="lg" class="pa-3">
         <div class="d-flex align-start ga-3">
           <div class="pt115-poster-box flex-shrink-0">
             <img
@@ -330,7 +360,7 @@ onUnmounted(stopPolling)
               class="pt115-poster-img"
             />
             <div v-else class="pt115-poster-fallback">
-              <v-icon :icon="row.media_type === 'tv' ? 'mdi-television-classic' : 'mdi-filmstrip'" size="24" color="medium-emphasis" />
+              <v-icon :icon="row.media_type === 'tv' ? 'mdi-television-classic' : 'mdi-filmstrip'" size="26" color="medium-emphasis" />
             </div>
           </div>
 
@@ -339,23 +369,24 @@ onUnmounted(stopPolling)
               <div class="d-flex flex-wrap align-center ga-2" style="min-width: 0">
                 <v-btn
                   v-if="row.is_series_group"
-                  size="x-small"
+                  size="small"
                   variant="tonal"
                   density="compact"
                   :icon="expandedSeries[row.work_key] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
                   @click="toggleSeries(row.work_key)"
                 />
-                <span class="text-subtitle-1 font-weight-bold pt115-wrap">
+                <span class="text-h6 font-weight-bold pt115-wrap" style="font-size: 1.06rem !important; line-height: 1.35">
                   {{ row.title }}<span v-if="row.year" class="text-body-2 font-weight-regular text-medium-emphasis ml-1">({{ row.year }})</span>
                 </span>
-                <v-chip v-if="row.category" size="x-small" color="info" variant="tonal">{{ row.category }}</v-chip>
-                <v-chip v-if="row.is_series_group" size="x-small" color="primary" variant="tonal">共 {{ row.episode_count }} 集</v-chip>
+                <v-chip v-if="row.top_category" size="small" color="primary" variant="outlined">{{ row.top_category }}</v-chip>
+                <v-chip v-if="row.category" size="small" color="info" variant="tonal">{{ row.category }}</v-chip>
+                <v-chip v-if="row.is_series_group" size="small" color="primary" variant="tonal">共 {{ row.episode_count }} 集</v-chip>
               </div>
-              <div class="d-flex flex-wrap align-center ga-1">
-                <v-chip size="x-small" variant="outlined" prepend-icon="mdi-harddisk">{{ formatBytes(row.total_size || row.size) }}</v-chip>
-                <v-chip size="x-small" :color="row.priority_label === '未命中' ? 'default' : 'secondary'" variant="tonal">{{ row.priority_label }}</v-chip>
+              <div class="d-flex flex-wrap align-center ga-2">
+                <v-chip size="small" variant="outlined" prepend-icon="mdi-harddisk">{{ formatBytes(row.total_size || row.size) }}</v-chip>
+                <v-chip size="small" :color="row.priority_label === '未命中' ? 'default' : 'secondary'" variant="tonal">{{ row.priority_label }}</v-chip>
                 <v-chip
-                  size="x-small"
+                  size="small"
                   :color="row.strm_status === 'present' ? 'success' : row.strm_status === 'partial' ? 'info' : 'warning'"
                   variant="tonal"
                 >
@@ -364,21 +395,21 @@ onUnmounted(stopPolling)
               </div>
             </div>
 
-            <div class="text-caption text-medium-emphasis pt115-wrap">
-              <span class="mr-2">{{ row.work_key }}</span>
+            <div class="pt115-path-text text-medium-emphasis pt115-wrap">
+              <span class="mr-2 font-weight-medium">{{ row.work_key }}</span>
               <span>{{ row.cloud_path }}</span>
             </div>
-            <div v-if="row.original_name" class="text-caption text-medium-emphasis pt115-wrap">
+            <div v-if="row.original_name" class="pt115-path-text text-medium-emphasis pt115-wrap">
               原始命名：{{ row.original_name }}
             </div>
 
             <div v-if="row.is_series_group && expandedSeries[row.work_key]" class="mt-2 pt-2 border-t">
-              <div class="d-flex flex-column ga-1">
-                <div v-for="ep in (row.episodes || [])" :key="ep.work_key" class="d-flex flex-wrap align-center ga-2 text-caption">
-                  <v-chip size="x-small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
-                  <v-chip size="x-small" variant="outlined">{{ formatBytes(ep.size) }}</v-chip>
-                  <v-chip size="x-small" variant="tonal">{{ ep.priority_label }}</v-chip>
-                  <v-chip size="x-small" :color="ep.strm_status === 'present' ? 'success' : 'warning'" variant="tonal">{{ ep.strm_status }}</v-chip>
+              <div class="d-flex flex-column ga-2">
+                <div v-for="ep in (row.episodes || [])" :key="ep.work_key" class="d-flex flex-wrap align-center ga-2 pt115-path-text">
+                  <v-chip size="small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
+                  <v-chip size="small" variant="outlined">{{ formatBytes(ep.size) }}</v-chip>
+                  <v-chip size="small" variant="tonal">{{ ep.priority_label }}</v-chip>
+                  <v-chip size="small" :color="ep.strm_status === 'present' ? 'success' : 'warning'" variant="tonal">{{ ep.strm_status }}</v-chip>
                   <span class="text-medium-emphasis pt115-wrap">{{ ep.cloud_path }}</span>
                 </div>
               </div>
@@ -387,16 +418,16 @@ onUnmounted(stopPolling)
         </div>
       </v-card>
     </div>
-    <v-card v-else variant="tonal" rounded="lg" class="pa-6 text-center">
-      <v-icon size="32" color="medium-emphasis" icon="mdi-database-search-outline" class="mb-2" />
-      <p class="text-body-2 text-medium-emphasis mb-0">资源库账本暂无记录，请点击右上角「一键扫描 115 资源库入账本」。</p>
+    <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center">
+      <v-icon size="38" color="medium-emphasis" icon="mdi-database-search-outline" class="mb-2" />
+      <p class="text-body-1 text-medium-emphasis mb-0">资源库账本暂无记录，请点击右上角「一键增量同步 115 资源库」。</p>
     </v-card>
 
-    <div v-if="totalPages > 1" class="d-flex flex-wrap align-center justify-space-between ga-2 mt-3">
-      <span class="text-caption text-medium-emphasis">第 {{ page }} / {{ totalPages }} 页（当前筛选共 {{ total }} 项）</span>
+    <div v-if="totalPages > 1" class="d-flex flex-wrap align-center justify-space-between ga-2 mt-4">
+      <span class="text-body-2 text-medium-emphasis">第 {{ page }} / {{ totalPages }} 页（当前筛选共 {{ total }} 项）</span>
       <div class="d-flex ga-2">
-        <v-btn size="x-small" variant="outlined" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</v-btn>
-        <v-btn size="x-small" variant="outlined" :disabled="page >= totalPages || loading" @click="goPage(page + 1)">下一页</v-btn>
+        <v-btn class="pt115-pill-btn" variant="outlined" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</v-btn>
+        <v-btn class="pt115-pill-btn" variant="outlined" :disabled="page >= totalPages || loading" @click="goPage(page + 1)">下一页</v-btn>
       </div>
     </div>
   </v-card>
@@ -405,12 +436,12 @@ onUnmounted(stopPolling)
 <style scoped>
 .pt115-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
 }
 .pt115-poster-box {
-  width: 52px;
-  height: 78px;
+  width: 58px;
+  height: 86px;
   border-radius: 8px;
   overflow: hidden;
   background: rgba(var(--v-theme-on-surface), 0.06);

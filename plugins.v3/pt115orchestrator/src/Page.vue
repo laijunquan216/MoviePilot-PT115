@@ -181,13 +181,14 @@ onBeforeUnmount(() => {
         {{ collectionStates[status?.status] || '读取状态中' }}
       </v-chip>
     </header>
-    <v-tabs v-model="tab" color="primary" aria-label="PT115 核心功能">
+    <v-tabs v-model="tab" color="primary" aria-label="PT115 核心功能" class="pt115-main-tabs">
       <v-tab value="library" prepend-icon="mdi-filmstrip-box-multiple">资源库清单</v-tab>
       <v-tab value="screening" prepend-icon="mdi-package-variant-closed-check">大包扫描与筛选</v-tab>
       <v-tab value="executions" prepend-icon="mdi-history">执行记录与回滚</v-tab>
       <v-tab value="config" prepend-icon="mdi-cog-outline">通用配置</v-tab>
       <v-tab value="observe" prepend-icon="mdi-eye-outline">辅助/观察</v-tab>
     </v-tabs>
+    <div class="pt115-tab-scroll">
     <CoreLibraryTab v-if="tab === 'library'" :key="`lib-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
     <CoreScreeningTab v-else-if="tab === 'screening'" :key="`scr-${pluginId}`" :api="props.api" :plugin-id="pluginId" @executed="onCoreExecuted" />
     <CoreExecutionsTab v-else-if="tab === 'executions'" ref="executionsRef" :key="`exe-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
@@ -338,6 +339,7 @@ onBeforeUnmount(() => {
       </template>
       </template>
     </template>
+    </div>
   </section>
 </template>
 

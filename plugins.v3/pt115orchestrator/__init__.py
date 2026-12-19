@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.8.0"
+    plugin_version = "0.8.1"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -699,6 +699,7 @@ class PT115Orchestrator(_PluginBase):
     def read_core_library(
         self,
         media_type: Search = "",
+        top_category: Search = "",
         category: Search = "",
         query: Search = "",
         page: Page = 1,
@@ -710,13 +711,16 @@ class PT115Orchestrator(_PluginBase):
             return {
                 "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
                 "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped,
+                "top_categories": [], "categories_by_top": {},
                 "categories_by_type": {"movie": [], "tv": []},
                 "items": [], "real_115_writes": 0,
             }
         try:
+            cfg = core_config.load_core_config(store)
             data = core_ledger.list_library_ledger(
-                store, media_type=media_type, category=category, query=query,
-                page=page, page_size=page_size, grouped=grouped,
+                store, media_type=media_type, top_category=top_category, category=category,
+                query=query, page=page, page_size=page_size, grouped=grouped,
+                library_roots=cfg.u115_library_roots,
             )
             data["real_115_writes"] = 0
             return data
@@ -773,9 +777,13 @@ class PT115Orchestrator(_PluginBase):
                 raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
             if not cfg.u115_library_roots:
                 raise HTTPException(422, "请先在「通用配置」中配置 115 资源库根目录并保存")
+            req_body = body if isinstance(body, dict) else {}
+            full_rescan = bool(req_body.get("full_rescan")) or (req_body.get("incremental") is False)
+            incremental = not full_rescan
+            mode_label = "增量同步" if incremental else "全量重扫"
 
             def _runner(report, cancel):
-                report("scanning", {"message": "正在递归扫描 115 资源库目录…"})
+                report("scanning", {"message": f"正在递归扫描 115 资源库目录（{mode_label}）…"})
                 lib_files, scan_stats = core_ledger.scan_115_roots_live(
                     cfg.u115_storage,
                     cfg.u115_library_roots,
@@ -794,11 +802,12 @@ class PT115Orchestrator(_PluginBase):
                     "scanned_files": scan_stats["scanned_files"],
                     "video_files": scan_stats["video_files"],
                     "total_files": len(lib_files),
-                    "message": f"目录扫描完成（{scan_stats['scanned_dirs']} 目录 / {len(lib_files)} 视频），正在识别入账本…",
+                    "message": f"目录扫描完成（{scan_stats['scanned_dirs']} 目录 / {len(lib_files)} 视频），正在执行{mode_label}入账本…",
                 })
                 adapter = core_mp_adapter.MPNativeAdapter()
                 read_store = self._read_store()
                 existing_by_work = core_ledger._load_ledger_maps(read_store)[0] if read_store else {}
+                sync_stats: dict[str, Any] = {}
                 best_by_work, unrecognized = core_ledger.collect_library_ledger_entries(
                     lib_files,
                     cfg,
@@ -806,11 +815,27 @@ class PT115Orchestrator(_PluginBase):
                     on_progress=lambda p: report("recognizing", p),
                     cancel_event=cancel,
                     existing_ledger=existing_by_work,
+                    incremental=incremental,
+                    stats_out=sync_stats,
+                )
+                can_prune = (
+                    not cancel.is_set()
+                    and not scan_stats.get("failed_dirs")
+                    and not scan_stats.get("missing_roots")
+                    and not scan_stats.get("truncated")
                 )
                 with self._writable_store() as store:
                     sync_res = core_ledger.persist_library_ledger_entries(
-                        store, best_by_work, unrecognized=unrecognized, rule_group=cfg.priority_rule_group,
+                        store,
+                        best_by_work,
+                        unrecognized=unrecognized,
+                        rule_group=cfg.priority_rule_group,
+                        prune_missing=can_prune,
                     )
+                sync_res.update(sync_stats)
+                skipped = int(sync_stats.get("skipped_unchanged") or 0)
+                newly = int(sync_stats.get("newly_recognized") or 0)
+                pruned = int(sync_res.get("pruned") or 0)
                 final_progress = {
                     "scanned_dirs": scan_stats["scanned_dirs"],
                     "scanned_files": scan_stats["scanned_files"],
@@ -819,9 +844,13 @@ class PT115Orchestrator(_PluginBase):
                     "total_files": len(lib_files),
                     "recognized": sync_res["indexed"],
                     "unrecognized": sync_res["unrecognized"],
+                    "skipped_unchanged": skipped,
+                    "newly_recognized": newly,
+                    "pruned": pruned,
                     "current_path": "",
                     "message": scan_stats["reason"] if scan_stats["video_files"] == 0 else (
-                        f"扫描完成：已扫 {scan_stats['scanned_dirs']} 目录、发现 {scan_stats['video_files']} 视频、入账本 {sync_res['indexed']} 条作品"
+                        f"{mode_label}完成：已扫 {scan_stats['scanned_dirs']} 目录、{scan_stats['video_files']} 视频，"
+                        f"入账本 {sync_res['indexed']} 条（新增识别 {newly} / 跳过未变 {skipped} / 清理已删 {pruned}）"
                     ),
                 }
                 return {**sync_res, "scan": scan_stats}, final_progress

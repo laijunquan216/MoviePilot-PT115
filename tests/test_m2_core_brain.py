@@ -892,10 +892,10 @@ class M2CoreBrainTests(unittest.TestCase):
                 ]
                 screened = core_ledger.screen_package_files(store, pkg_files, cfg, adapter)
                 by_id = {r["object_id"]: r for r in screened["items"]}
-                self.assertEqual(by_id["p-miss"]["keep_reason_code"], "MISSING_NO_RULE")
+                self.assertEqual(by_id["p-miss"]["keep_reason_code"], "missing_unmatched")
                 self.assertTrue(by_id["p-miss"]["manual_eligible"])
                 self.assertIsNotNone(by_id["p-miss"]["manual_target"])
-                self.assertEqual(by_id["p-iso"]["keep_reason_code"], "UNRECOGNIZED_OR_ISO")
+                self.assertEqual(by_id["p-iso"]["keep_reason_code"], "unrecognized_or_excluded")
                 self.assertFalse(by_id["p-iso"]["manual_eligible"])
 
                 # 手动勾选强行迁移 p-miss -> 真实执行后落盘并在账本中永久保存 original_name
@@ -910,5 +910,114 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertEqual(exec_res["status"], "completed")
                 ledger_after = {r["work_key"]: r for r in core_ledger.list_library_ledger(store)["items"]}
                 self.assertEqual(ledger_after["movie:1002"]["original_name"], "Beta.2023.720p.mkv")
+            finally:
+                store.stop()
+
+    def test_v081_incremental_sync_real_directory_categories_and_keep_fallback(self):
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(
+                    dict(
+                        VPS_EQUIVALENT_CORE_CONFIG,
+                        u115_library_roots=["/影视资源"],
+                    )
+                )
+                recognize_calls: list[str] = []
+
+                def counting_recognize(path: str):
+                    recognize_calls.append(path)
+                    if "哈哈哈哈哈" in path:
+                        return {"media_type": "tv", "tmdb_id": "9001", "title": "哈哈哈哈哈", "year": 2020, "season": 1, "episode": 1}
+                    if "进击的巨人" in path:
+                        return {"media_type": "tv", "tmdb_id": "9002", "title": "进击的巨人", "year": 2013, "season": 1, "episode": 1}
+                    if "流浪地球2" in path:
+                        return {"media_type": "movie", "tmdb_id": "9003", "title": "流浪地球2", "year": 2023}
+                    if "狂飙" in path:
+                        return {"media_type": "tv", "tmdb_id": "9004", "title": "狂飙", "year": 2023, "season": 1, "episode": 1}
+                    return fake_recognize(path)
+
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=counting_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                )
+
+                initial_files = [
+                    {"id": "f1", "provider_id": "f1", "kind": "file", "path": "/影视资源/电影/华语电影/流浪地球2 (2023)/流浪地球2.2023.2160p.CHS.mkv", "size": 20_000, "sha1": "1" * 40},
+                    {"id": "f2", "provider_id": "f2", "kind": "file", "path": "/影视资源/动漫/日番/进击的巨人 (2013)/Season 1/S01E01.mkv", "size": 3_000, "sha1": "2" * 40},
+                    {"id": "f3", "provider_id": "f3", "kind": "file", "path": "/影视资源/综艺/哈哈哈哈哈 (2020)/Season 1/S01E01.mkv", "size": 4_000, "sha1": "3" * 40},
+                ]
+                res1 = core_ledger.sync_library_ledger(
+                    store, initial_files, cfg, adapter, now=100, transfer_index={}, incremental=True, prune_missing=True,
+                )
+                self.assertEqual(res1["indexed"], 3)
+                self.assertEqual(res1["newly_recognized"], 3)
+                self.assertEqual(res1["skipped_unchanged"], 0)
+                self.assertEqual(len(recognize_calls), 3)
+
+                # 1. 验证真实目录层级一二级分类（严禁把 哈哈哈哈哈 (2020) 当二级分类）
+                lib = core_ledger.list_library_ledger(store, grouped=True, library_roots=cfg.u115_library_roots)
+                self.assertEqual(lib["top_categories"], ["电影", "动漫", "综艺"])
+                self.assertEqual(lib["categories_by_top"]["电影"], ["华语电影"])
+                self.assertEqual(lib["categories_by_top"]["动漫"], ["日番"])
+                self.assertEqual(lib["categories_by_top"]["综艺"], [])
+
+                # 按一级目录「综艺」筛选应只返回哈哈哈哈哈，且二级分类为空
+                lib_variety = core_ledger.list_library_ledger(store, top_category="综艺", grouped=True, library_roots=cfg.u115_library_roots)
+                self.assertEqual(lib_variety["total"], 1)
+                self.assertEqual(lib_variety["items"][0]["title"], "哈哈哈哈哈")
+                self.assertEqual(lib_variety["items"][0]["category"], "")
+
+                # 2. 增量同步：保留 f1/f2 未变，删除 f3，新增 f4 -> 仅识别 f4，跳过 f1/f2，清理 f3
+                recognize_calls.clear()
+                second_files = [
+                    initial_files[0],
+                    initial_files[1],
+                    {"id": "f4", "provider_id": "f4", "kind": "file", "path": "/影视资源/电视剧/国产剧/狂飙 (2023)/Season 1/S01E01.mkv", "size": 5_000, "sha1": "4" * 40},
+                ]
+                res2 = core_ledger.sync_library_ledger(
+                    store, second_files, cfg, adapter, now=200, transfer_index={}, incremental=True, prune_missing=True,
+                )
+                self.assertEqual(res2["indexed"], 3)
+                self.assertEqual(res2["skipped_unchanged"], 2)
+                self.assertEqual(res2["newly_recognized"], 1)
+                self.assertEqual(res2["pruned"], 1)
+                self.assertEqual(len(recognize_calls), 1)
+
+                # 全量重扫：incremental=False 必须重新识别全部 3 个文件
+                recognize_calls.clear()
+                res3 = core_ledger.sync_library_ledger(
+                    store, second_files, cfg, adapter, now=300, transfer_index={}, incremental=False, prune_missing=True,
+                )
+                self.assertEqual(res3["skipped_unchanged"], 0)
+                self.assertEqual(res3["newly_recognized"], 3)
+                self.assertEqual(len(recognize_calls), 3)
+
+                # 3. 验证旧缓存筛选记录（缺失 keep_reason_code）精准兜底归入 4 类，不再全部归入不优于现库
+                legacy_cached = {
+                    "schema": "core-screening:v1",
+                    "summary": {"total": 4, "add": 0, "upgrade": 0, "keep_in_package": 4},
+                    "items": [
+                        {"object_id": "old-1", "decision": "KEEP_IN_PACKAGE", "work_key": "movie:500", "existing": None, "reason": "未命中优先级规则组「通用」，留在原大包"},
+                        {"object_id": "old-2", "decision": "KEEP_IN_PACKAGE", "work_key": "movie:501", "replaced_by": "Best.mkv", "reason": "大包内同作品存在更优版本，已被「Best.mkv」替代，留在原大包"},
+                        {"object_id": "old-3", "decision": "KEEP_IN_PACKAGE", "name": "Movie.iso", "work_key": None, "reason": "蓝光原盘 (.iso) 已排除，留在原大包"},
+                        {"object_id": "old-4", "decision": "KEEP_IN_PACKAGE", "work_key": "movie:502", "existing": {"work_key": "movie:502"}, "reason": "新版本不优于现库，留在原大包"},
+                    ],
+                }
+                enriched = plugin.core_executor.enrich_screening_with_executions(store, legacy_cached)
+                emap = {r["object_id"]: r for r in enriched["items"]}
+                self.assertEqual(emap["old-1"]["keep_reason_code"], "missing_unmatched")
+                self.assertTrue(emap["old-1"]["manual_eligible"])
+                self.assertEqual(emap["old-2"]["keep_reason_code"], "duplicate_in_package")
+                self.assertEqual(emap["old-3"]["keep_reason_code"], "unrecognized_or_excluded")
+                self.assertFalse(emap["old-3"]["manual_eligible"])
+                self.assertEqual(emap["old-4"]["keep_reason_code"], "not_better_than_library")
+                self.assertEqual(enriched["summary"]["keep_missing_no_rule"], 1)
+                self.assertEqual(enriched["summary"]["keep_intra_dup"], 1)
+                self.assertEqual(enriched["summary"]["keep_unrecognized_or_iso"], 1)
+                self.assertEqual(enriched["summary"]["keep_not_better"], 1)
             finally:
                 store.stop()

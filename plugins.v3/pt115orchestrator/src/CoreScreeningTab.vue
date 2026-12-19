@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
-import { DECISION_FILTERS, filterScreenedItems, formatBytes, formatUpgradeDelta } from './coreLoop.js'
+import { DECISION_FILTERS, filterScreenedItems, formatBytes, formatUpgradeDelta, resolveKeepReasonCode } from './coreLoop.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const emit = defineEmits(['executed'])
@@ -38,16 +38,21 @@ function isAutoActionable(row) {
 function isSelectable(row) {
   if (!row || row.executed) return false
   if (row.decision === 'ADD' || row.decision === 'UPGRADE') return true
-  return Boolean(row.decision === 'KEEP_IN_PACKAGE' && row.manual_eligible && row.work_key && (row.manual_target?.target_path || row.target?.target_path))
+  if (row.decision === 'KEEP_IN_PACKAGE') {
+    const code = resolveKeepReasonCode(row)
+    return Boolean(row.work_key && code !== 'unrecognized_or_excluded' && row.manual_eligible !== false)
+  }
+  return false
 }
 
 function decisionMeta(item) {
   if (item?.executed) return { label: '已执行', color: 'success', icon: 'mdi-check-circle' }
   if (item?.decision === 'ADD') return { label: '新增入库', color: 'primary', icon: 'mdi-plus-circle-outline' }
   if (item?.decision === 'UPGRADE') return { label: '洗版替换', color: 'info', icon: 'mdi-arrow-up-bold-circle-outline' }
-  if (item?.keep_reason_code === 'MISSING_NO_RULE') return { label: '缺失·未命中规则', color: 'warning', icon: 'mdi-alert-circle-outline' }
-  if (item?.keep_reason_code === 'INTRA_PACKAGE_DUP') return { label: '包内重复·已有更优', color: 'default', icon: 'mdi-content-duplicate' }
-  if (item?.keep_reason_code === 'UNRECOGNIZED_OR_ISO') return { label: '未识别 / 原盘排除', color: 'default', icon: 'mdi-disc-alert' }
+  const code = resolveKeepReasonCode(item)
+  if (code === 'missing_unmatched') return { label: '缺失·未命中规则', color: 'warning', icon: 'mdi-alert-circle-outline' }
+  if (code === 'duplicate_in_package') return { label: '包内重复·已有更优', color: 'default', icon: 'mdi-content-duplicate' }
+  if (code === 'unrecognized_or_excluded') return { label: '未识别 / 原盘排除', color: 'default', icon: 'mdi-disc-alert' }
   return { label: '不优于现库', color: 'default', icon: 'mdi-package-variant' }
 }
 
@@ -309,24 +314,24 @@ onUnmounted(stopPolling)
 
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <div class="d-flex align-center ga-2">
-        <v-avatar color="primary" variant="tonal" size="36" rounded="lg">
-          <v-icon icon="mdi-radar" />
+    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
+      <div class="d-flex align-center ga-3">
+        <v-avatar color="primary" variant="tonal" size="42" rounded="lg">
+          <v-icon icon="mdi-radar" size="24" />
         </v-avatar>
         <div>
-          <h2 class="text-subtitle-1 font-weight-bold mb-0">大包扫描与三态筛选</h2>
-          <p class="text-caption text-medium-emphasis mb-0">
+          <h2 class="text-h6 font-weight-bold mb-0">大包扫描与三态筛选</h2>
+          <p class="text-body-2 text-medium-emphasis mb-0">
             细分「留在原大包」4 类原因并支持对已识别条目手动勾选强行迁移，已执行条目自动锁定防重复。
           </p>
         </div>
       </div>
       <div class="d-flex flex-wrap ga-2">
-        <v-btn size="small" color="primary" variant="tonal" prepend-icon="mdi-radar" :loading="loading" @click="runScreen">
+        <v-btn class="pt115-action-btn" color="primary" variant="tonal" prepend-icon="mdi-radar" :loading="loading" @click="runScreen">
           开始扫描筛选
         </v-btn>
         <v-btn
-          size="small"
+          class="pt115-action-btn"
           color="secondary"
           variant="tonal"
           prepend-icon="mdi-play-box-outline"
@@ -337,7 +342,7 @@ onUnmounted(stopPolling)
           沙箱演练已选 ({{ selectedTasks.length }})
         </v-btn>
         <v-btn
-          size="small"
+          class="pt115-action-btn"
           color="error"
           variant="flat"
           prepend-icon="mdi-rocket-launch-outline"
@@ -351,58 +356,58 @@ onUnmounted(stopPolling)
       </div>
     </div>
 
-    <v-alert v-if="!realWriteEnabled" type="info" variant="tonal" density="compact" rounded="lg" class="mb-3">
+    <v-alert v-if="!realWriteEnabled" type="info" variant="tonal" density="comfortable" rounded="lg" class="mb-3">
       当前「启用真实 115 执行」开关未开启，「真实执行已选」按钮已禁用。如需真实移动 115 文件，请先在「4. 通用配置」开启并保存。
     </v-alert>
 
     <v-card v-if="activeJob && (loading || activeJob.status === 'running')" variant="tonal" color="primary" rounded="lg" class="pa-3 mb-3">
       <v-progress-linear indeterminate color="primary" rounded class="mb-2" />
       <div class="d-flex flex-wrap align-center ga-2 mb-1">
-        <v-chip size="x-small" color="primary" variant="flat">{{ jobStatusLabel }}</v-chip>
-        <v-chip size="x-small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
-        <v-chip size="x-small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
-        <v-chip size="x-small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
+        <v-chip size="small" color="primary" variant="flat">{{ jobStatusLabel }}</v-chip>
+        <v-chip size="small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
+        <v-chip size="small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
+        <v-chip size="small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
       </div>
-      <p class="text-caption mb-0 pt115-wrap">{{ jobProgress.message || '后台正在递归扫描 115 大包目录并匹配优先级规则组（每 2 秒刷新进度）…' }}</p>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ jobProgress.message || '后台正在递归扫描 115 大包目录并匹配优先级规则组（每 2 秒刷新进度）…' }}</p>
     </v-card>
 
     <v-card v-if="executing && execJob" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3">
       <v-progress-linear indeterminate color="warning" rounded class="mb-1" />
-      <p class="text-caption mb-0 pt115-wrap">{{ execJob.progress?.message || '后台正在执行选中任务（每 2 秒刷新进度）…' }}</p>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ execJob.progress?.message || '后台正在执行选中任务（每 2 秒刷新进度）…' }}</p>
     </v-card>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
-    <div v-if="result" class="pt115-kpi-grid mb-3">
-      <v-card variant="tonal" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption text-medium-emphasis">总计视频</div>
-        <div class="text-h6 font-weight-bold">{{ summaryStats.total }}</div>
-        <div v-if="result.scan" class="text-caption text-medium-emphasis">已扫 {{ result.scan.scanned_dirs || 0 }} 目录</div>
+    <div v-if="result" class="pt115-kpi-grid mb-4">
+      <v-card variant="tonal" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">总计视频</div>
+        <div class="pt115-kpi-value">{{ summaryStats.total }}</div>
+        <div v-if="result.scan" class="text-body-2 text-medium-emphasis">已扫 {{ result.scan.scanned_dirs || 0 }} 目录</div>
       </v-card>
-      <v-card variant="tonal" color="primary" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption">待新增入库</div>
-        <div class="text-h6 font-weight-bold">{{ summaryStats.add }}</div>
+      <v-card variant="tonal" color="primary" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">待新增入库</div>
+        <div class="pt115-kpi-value">{{ summaryStats.add }}</div>
       </v-card>
-      <v-card variant="tonal" color="info" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption">待洗版替换</div>
-        <div class="text-h6 font-weight-bold">{{ summaryStats.upgrade }}</div>
+      <v-card variant="tonal" color="info" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">待洗版替换</div>
+        <div class="pt115-kpi-value">{{ summaryStats.upgrade }}</div>
       </v-card>
-      <v-card variant="tonal" color="success" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption">已执行完成</div>
-        <div class="text-h6 font-weight-bold">{{ summaryStats.executed }}</div>
+      <v-card variant="tonal" color="success" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">已执行完成</div>
+        <div class="pt115-kpi-value">{{ summaryStats.executed }}</div>
       </v-card>
-      <v-card variant="outlined" rounded="lg" class="pa-2 px-3">
-        <div class="text-caption text-medium-emphasis">留在原大包</div>
-        <div class="text-h6 font-weight-bold">{{ summaryStats.keep }}</div>
+      <v-card variant="outlined" rounded="lg" class="pa-3">
+        <div class="pt115-kpi-label">留在原大包</div>
+        <div class="pt115-kpi-value">{{ summaryStats.keep }}</div>
       </v-card>
     </div>
 
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <div class="d-flex flex-wrap ga-1">
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-4">
+      <div class="d-flex flex-wrap ga-2">
         <v-btn
           v-for="opt in DECISION_FILTERS"
           :key="opt.value || 'all'"
-          size="x-small"
+          class="pt115-pill-btn"
           rounded="pill"
           :color="opt.value === 'EXECUTED' ? 'success' : opt.value === 'UPGRADE' ? 'info' : opt.value === 'ADD' ? 'primary' : opt.value === 'KEEP_MISSING_NO_RULE' ? 'warning' : undefined"
           :variant="decisionFilter === opt.value ? 'flat' : 'outlined'"
@@ -412,9 +417,10 @@ onUnmounted(stopPolling)
         </v-btn>
       </div>
       <div v-if="visibleSelectableIds.length" class="d-flex flex-wrap align-center ga-2">
-        <label class="d-inline-flex align-center ga-1 text-caption cursor-pointer">
+        <label class="d-inline-flex align-center ga-2 text-body-2 cursor-pointer">
           <input
             type="checkbox"
+            class="pt115-checkbox"
             :checked="allVisibleSelected"
             :indeterminate.prop="someVisibleSelected"
             aria-label="全选或取消全选"
@@ -422,9 +428,9 @@ onUnmounted(stopPolling)
           />
           <span>本视图全选</span>
         </label>
-        <v-btn size="x-small" variant="outlined" @click="selectAllVisible">全选</v-btn>
-        <v-btn size="x-small" variant="outlined" @click="clearSelection">取消全选</v-btn>
-        <v-btn size="x-small" variant="outlined" @click="invertSelection">反选</v-btn>
+        <v-btn class="pt115-pill-btn" variant="outlined" @click="selectAllVisible">全选</v-btn>
+        <v-btn class="pt115-pill-btn" variant="outlined" @click="clearSelection">取消全选</v-btn>
+        <v-btn class="pt115-pill-btn" variant="outlined" @click="invertSelection">反选</v-btn>
       </div>
     </div>
 
@@ -434,56 +440,57 @@ onUnmounted(stopPolling)
         :key="item.object_id"
         variant="outlined"
         rounded="lg"
-        class="pa-2 pa-sm-3"
+        class="pa-3"
         :class="{ 'pt115-item-executed': item.executed }"
       >
-        <div class="d-flex align-start ga-2">
+        <div class="d-flex align-start ga-3">
           <div class="pt-1">
             <input
               v-if="isSelectable(item) || item.executed"
               v-model="selectedIds"
               type="checkbox"
+              class="pt115-checkbox"
               :value="item.object_id"
               :disabled="Boolean(item.executed)"
               :title="item.executed ? '该条目已真实执行完成，已自动禁用防重复执行' : item.decision === 'KEEP_IN_PACKAGE' ? '手动勾选以强制迁移入库' : '勾选此项'"
             />
-            <v-icon v-else size="16" color="medium-emphasis" icon="mdi-minus-circle-outline" />
+            <v-icon v-else size="18" color="medium-emphasis" icon="mdi-minus-circle-outline" />
           </div>
           <div class="flex-grow-1" style="min-width: 0">
-            <div class="d-flex flex-wrap align-center ga-1 mb-1">
-              <span class="text-body-2 font-weight-bold pt115-wrap">{{ item.name }}</span>
+            <div class="d-flex flex-wrap align-center ga-2 mb-1">
+              <span class="text-subtitle-1 font-weight-bold pt115-wrap">{{ item.name }}</span>
               <v-chip
-                size="x-small"
+                size="small"
                 :color="decisionMeta(item).color"
                 :prepend-icon="decisionMeta(item).icon"
                 :variant="item.executed ? 'flat' : 'tonal'"
               >
                 {{ decisionMeta(item).label }}
               </v-chip>
-              <v-chip v-if="item.size" size="x-small" variant="outlined">{{ formatBytes(item.size) }}</v-chip>
-              <v-chip v-if="item.resolution_label && item.resolution_label !== '未知分辨率'" size="x-small" variant="outlined">
+              <v-chip v-if="item.size" size="small" variant="outlined">{{ formatBytes(item.size) }}</v-chip>
+              <v-chip v-if="item.resolution_label && item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
                 {{ item.resolution_label }}
               </v-chip>
-              <v-chip v-if="formatUpgradeDelta(item) !== '—'" size="x-small" color="secondary" variant="tonal">
+              <v-chip v-if="formatUpgradeDelta(item) !== '—'" size="small" color="secondary" variant="tonal">
                 {{ formatUpgradeDelta(item) }}
               </v-chip>
             </div>
-            <div class="text-caption text-medium-emphasis pt115-wrap mb-1">
+            <div class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
               {{ item.executed ? `已于批次 ${item.executed_run_id || ''} 完成真实迁移入库与 STRM 生成（已锁定防重复执行）` : item.reason }}
             </div>
-            <div v-if="item.executed_target_path || item.target?.target_path || item.manual_target?.target_path" class="text-caption pt115-path-line pt115-wrap">
+            <div v-if="item.executed_target_path || item.target?.target_path || item.manual_target?.target_path" class="pt115-path-text pt115-path-line pt115-wrap">
               <strong>{{ item.decision === 'KEEP_IN_PACKAGE' && !item.executed ? '强迁目标：' : '目标：' }}</strong>{{ item.executed_target_path || item.target?.target_path || item.manual_target?.target_path }}
             </div>
-            <div v-if="item.staging_path && !item.executed" class="text-caption text-warning pt115-wrap">
+            <div v-if="item.staging_path && !item.executed" class="pt115-path-text text-warning pt115-wrap">
               <strong>旧版暂存：</strong>{{ item.staging_path }}
             </div>
           </div>
         </div>
       </v-card>
     </div>
-    <v-card v-else variant="tonal" rounded="lg" class="pa-6 text-center">
-      <v-icon size="32" color="medium-emphasis" icon="mdi-folder-search-outline" class="mb-2" />
-      <p class="text-body-2 text-medium-emphasis mb-0">当前筛选下暂无条目，可切换筛选标签或点击「开始扫描筛选」。</p>
+    <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center">
+      <v-icon size="38" color="medium-emphasis" icon="mdi-folder-search-outline" class="mb-2" />
+      <p class="text-body-1 text-medium-emphasis mb-0">当前筛选下暂无条目，可切换筛选标签或点击「开始扫描筛选」。</p>
     </v-card>
   </v-card>
 

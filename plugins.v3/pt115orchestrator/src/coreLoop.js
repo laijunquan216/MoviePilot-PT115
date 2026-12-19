@@ -35,6 +35,43 @@ export function formatUpgradeDelta(item) {
   return `${cmp.old_label} → ${cmp.new_label}`
 }
 
+const KEEP_CODE_ALIASES = {
+  missing_unmatched: 'missing_unmatched',
+  MISSING_NO_RULE: 'missing_unmatched',
+  duplicate_in_package: 'duplicate_in_package',
+  INTRA_PACKAGE_DUP: 'duplicate_in_package',
+  unrecognized_or_excluded: 'unrecognized_or_excluded',
+  UNRECOGNIZED_OR_ISO: 'unrecognized_or_excluded',
+  not_better_than_library: 'not_better_than_library',
+  NOT_BETTER_THAN_LIB: 'not_better_than_library',
+}
+
+export function resolveKeepReasonCode(row) {
+  if (!row || row.decision !== 'KEEP_IN_PACKAGE') return ''
+  const raw = String(row.keep_reason_code || '').trim()
+  if (raw && KEEP_CODE_ALIASES[raw]) return KEEP_CODE_ALIASES[raw]
+
+  const reason = String(row.reason || '')
+  const name = String(row.name || '')
+  if (row.replaced_by || reason.includes('大包内同作品') || (reason.includes('已被') && reason.includes('替代'))) {
+    return 'duplicate_in_package'
+  }
+  if (
+    reason.includes('蓝光原盘')
+    || reason.toLowerCase().includes('.iso')
+    || name.toLowerCase().endsWith('.iso')
+    || reason.includes('影视身份未确认')
+    || reason.includes('未识别')
+    || (!row.work_key && !reason.includes('完全重复') && !reason.includes('SHA1'))
+  ) {
+    return 'unrecognized_or_excluded'
+  }
+  if (reason.includes('未命中优先级规则组') || reason.includes('未命中规则')) {
+    return row.existing ? 'not_better_than_library' : 'missing_unmatched'
+  }
+  return 'not_better_than_library'
+}
+
 export function filterScreenedItems(items, decision = '') {
   const list = Array.isArray(items) ? items : []
   if (!decision) return list
@@ -43,16 +80,16 @@ export function filterScreenedItems(items, decision = '') {
     return list.filter(row => row.decision === decision && !row.executed)
   }
   if (decision === 'KEEP_MISSING_NO_RULE') {
-    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && row.keep_reason_code === 'MISSING_NO_RULE')
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && resolveKeepReasonCode(row) === 'missing_unmatched')
   }
   if (decision === 'KEEP_INTRA_DUP') {
-    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && row.keep_reason_code === 'INTRA_PACKAGE_DUP')
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && resolveKeepReasonCode(row) === 'duplicate_in_package')
   }
   if (decision === 'KEEP_UNRECOGNIZED') {
-    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && row.keep_reason_code === 'UNRECOGNIZED_OR_ISO')
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && resolveKeepReasonCode(row) === 'unrecognized_or_excluded')
   }
   if (decision === 'KEEP_NOT_BETTER') {
-    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && (!row.keep_reason_code || row.keep_reason_code === 'NOT_BETTER_THAN_LIB'))
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && resolveKeepReasonCode(row) === 'not_better_than_library')
   }
   return list.filter(row => row.decision === decision && !row.executed)
 }

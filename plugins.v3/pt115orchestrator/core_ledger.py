@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS core_library_ledger (
     pri_order INTEGER NOT NULL DEFAULT 0,
     strm_path TEXT NOT NULL DEFAULT '',
     strm_status TEXT NOT NULL DEFAULT 'missing',
+    top_category TEXT NOT NULL DEFAULT '',
     category TEXT NOT NULL DEFAULT '',
     poster_url TEXT NOT NULL DEFAULT '',
     original_name TEXT NOT NULL DEFAULT '',
@@ -146,6 +147,7 @@ CREATE TABLE IF NOT EXISTS core_library_ledger (
 """
 
 _LEDGER_EXTRA_COLUMNS = (
+    ("top_category", "TEXT NOT NULL DEFAULT ''"),
     ("category", "TEXT NOT NULL DEFAULT ''"),
     ("poster_url", "TEXT NOT NULL DEFAULT ''"),
     ("original_name", "TEXT NOT NULL DEFAULT ''"),
@@ -153,7 +155,7 @@ _LEDGER_EXTRA_COLUMNS = (
 
 
 def ensure_ledger_schema(db) -> None:
-    """向后兼容增量迁移 core_library_ledger 新增列（category / poster_url / original_name）。"""
+    """向后兼容增量迁移 core_library_ledger 新增列（top_category / category / poster_url / original_name）。"""
     db.execute(_LEDGER_DDL)
     existing_cols = {row[1] for row in db.execute("PRAGMA table_info(core_library_ledger)").fetchall()}
     for col_name, col_def in _LEDGER_EXTRA_COLUMNS:
@@ -161,22 +163,147 @@ def ensure_ledger_schema(db) -> None:
             db.execute(f"ALTER TABLE core_library_ledger ADD COLUMN {col_name} {col_def}")
 
 
-def infer_category_from_path(cloud_path: str, library_roots: tuple[str, ...]) -> str:
-    """从 115 路径结构推断二级分类（如 /影视资源/电影/华语电影/片名/文件.mkv -> 华语电影）。"""
+_KNOWN_TOP_CATEGORIES = ("电影", "电视剧", "动漫", "综艺", "纪录片", "儿童", "短剧", "演唱会")
+_KNOWN_TOP_SET = frozenset(_KNOWN_TOP_CATEGORIES)
+_SEASON_OR_DISC_RE = re.compile(
+    r"^(?:season\s*\d+|s\d{1,3}|specials?|sp|extras?|featurettes?|bdmv|stream|第[0-9一二三四五六七八九十百]+季)$",
+    re.IGNORECASE,
+)
+_WORK_YEAR_RE = re.compile(
+    r"(?:[\(（\[]\s*(?:19|20)\d{2}\s*[\)）\]]|(?:^|[.\s_-])(?:19|20)\d{2}(?:$|[.\s_-]))"
+)
+_NORM_STRIP_RE = re.compile(r"[\s·•:：\-_,.，。!！?？()（）\[\]【】]+")
+
+
+def looks_like_work_dir(segment: str, title: str = "") -> bool:
+    """判断路径目录段是否为具体作品目录或季目录（严禁误判为二级分类）。"""
+    seg = str(segment or "").strip()
+    if not seg:
+        return True
+    if _SEASON_OR_DISC_RE.fullmatch(seg):
+        return True
+    if _WORK_YEAR_RE.search(seg):
+        return True
+    low = seg.lower()
+    if any(tok in low for tok in ("tmdbid=", "imdbid=", "{tmdb-", "{imdb-")):
+        return True
+    clean_title = str(title or "").strip()
+    if clean_title:
+        norm_seg = _NORM_STRIP_RE.sub("", seg).lower()
+        norm_title = _NORM_STRIP_RE.sub("", clean_title).lower()
+        if norm_seg and norm_title and (
+            norm_seg == norm_title
+            or (len(norm_title) >= 2 and norm_seg.startswith(norm_title))
+        ):
+            return True
+    return False
+
+
+def infer_directory_categories(
+    cloud_path: str,
+    library_roots: tuple[str, ...] | list[str] = (),
+    *,
+    title: str = "",
+) -> tuple[str, str]:
+    """严格按 115 资源库真实目录层级提取 (一级目录名, 二级分类名)。
+
+    - 一级分类：动态取资源库根目录下的一级目录名（如 电影 / 电视剧 / 动漫 / 综艺 / 纪录片）。
+    - 二级分类：仅取位于一级目录与具体作品目录之间的子分类目录（如 电影->华语电影，动漫->日番），
+      严禁把带 (年份) 或等于作品名的目录（如 哈哈哈哈哈(2020)）当成二级分类。
+    """
     cp = PurePosixPath(str(cloud_path or ""))
-    top_folders = {"电影", "电视剧", "动漫", "综艺"}
-    for root in library_roots:
+    sorted_roots = sorted(
+        (str(r).strip() for r in (library_roots or ()) if str(r).strip()),
+        key=len,
+        reverse=True,
+    )
+    for root in sorted_roots:
         rp = PurePosixPath(root)
-        if cp.is_relative_to(rp):
-            rel = [p for p in cp.relative_to(rp).parts if p and p != "/"]
-            # rel 形态: [一级, 二级, 影片目录, 文件] 或 [动漫, 番剧目录, Season 1, 文件]
-            if len(rel) >= 4 and rel[0] in top_folders and not rel[1].lower().startswith("season"):
-                return rel[1]
-            if len(rel) >= 3 and rel[0] in ("动漫", "综艺"):
-                return rel[0]
-            if len(rel) >= 3 and rp.name in top_folders and not rel[0].lower().startswith("season"):
-                return rel[0]
-    return ""
+        if not cp.is_relative_to(rp):
+            continue
+        rel_dirs = [p for p in cp.relative_to(rp).parts[:-1] if p and p != "/"]
+        while rel_dirs and _SEASON_OR_DISC_RE.fullmatch(rel_dirs[-1]):
+            rel_dirs.pop()
+        if rp.name in _KNOWN_TOP_SET and (not rel_dirs or rel_dirs[0] not in _KNOWN_TOP_SET):
+            top_cat = rp.name
+            sub_cat = (
+                rel_dirs[0]
+                if len(rel_dirs) >= 2 and not looks_like_work_dir(rel_dirs[0], title) and rel_dirs[0] != top_cat
+                else ""
+            )
+            return top_cat, sub_cat
+        if not rel_dirs:
+            return (rp.name if rp.name in _KNOWN_TOP_SET else ""), ""
+        top_cat = rel_dirs[0] if not looks_like_work_dir(rel_dirs[0], title) else ""
+        sub_cat = (
+            rel_dirs[1]
+            if top_cat and len(rel_dirs) >= 3 and not looks_like_work_dir(rel_dirs[1], title) and rel_dirs[1] != top_cat
+            else ""
+        )
+        return top_cat, sub_cat
+
+    # 未传入 library_roots 时的路径兜底：定位首个已知一级目录名
+    dir_parts = [p for p in cp.parts[:-1] if p and p != "/"]
+    while dir_parts and _SEASON_OR_DISC_RE.fullmatch(dir_parts[-1]):
+        dir_parts.pop()
+    for idx, seg in enumerate(dir_parts):
+        if seg in _KNOWN_TOP_SET:
+            rem = dir_parts[idx:]
+            sub_cat = (
+                rem[1]
+                if len(rem) >= 3 and not looks_like_work_dir(rem[1], title) and rem[1] != seg
+                else ""
+            )
+            return seg, sub_cat
+    return "", ""
+
+
+def infer_category_from_path(
+    cloud_path: str,
+    library_roots: tuple[str, ...] | list[str],
+    *,
+    title: str = "",
+) -> str:
+    """从 115 路径结构推断二级分类（如 /影视资源/电影/华语电影/片名(2023)/文件.mkv -> 华语电影）。"""
+    return infer_directory_categories(cloud_path, library_roots, title=title)[1]
+
+
+_KEEP_CODE_ALIASES = {
+    "missing_unmatched": "missing_unmatched",
+    "MISSING_NO_RULE": "missing_unmatched",
+    "duplicate_in_package": "duplicate_in_package",
+    "INTRA_PACKAGE_DUP": "duplicate_in_package",
+    "unrecognized_or_excluded": "unrecognized_or_excluded",
+    "UNRECOGNIZED_OR_ISO": "unrecognized_or_excluded",
+    "not_better_than_library": "not_better_than_library",
+    "NOT_BETTER_THAN_LIB": "not_better_than_library",
+}
+
+
+def normalize_keep_reason_code(item: dict) -> str:
+    """归一化留在原大包 4 类原因码，并对旧缓存记录按 reason 文本做精准兜底归类。"""
+    if not isinstance(item, dict) or item.get("decision") != "KEEP_IN_PACKAGE":
+        return ""
+    raw_code = str(item.get("keep_reason_code") or "").strip()
+    if raw_code in _KEEP_CODE_ALIASES:
+        return _KEEP_CODE_ALIASES[raw_code]
+
+    reason = str(item.get("reason") or "")
+    name = str(item.get("name") or "")
+    if item.get("replaced_by") or "大包内同作品" in reason or ("已被" in reason and "替代" in reason):
+        return "duplicate_in_package"
+    if (
+        "蓝光原盘" in reason
+        or ".iso" in reason.lower()
+        or name.lower().endswith(".iso")
+        or "影视身份未确认" in reason
+        or "未识别" in reason
+        or (not item.get("work_key") and "完全重复" not in reason and "SHA1" not in reason)
+    ):
+        return "unrecognized_or_excluded"
+    if "未命中优先级规则组" in reason or "未命中规则" in reason:
+        return "missing_unmatched" if item.get("existing") is None else "not_better_than_library"
+    return "not_better_than_library"
 
 
 def _lookup_transfer_meta(
@@ -457,15 +584,24 @@ def collect_library_ledger_entries(
     cancel_event=None,
     transfer_index: dict | None = None,
     existing_ledger: dict[str, dict] | None = None,
+    incremental: bool = True,
+    stats_out: dict | None = None,
 ) -> tuple[dict[str, dict], int]:
-    """仅执行视频识别、关联 MP 整理历史还原原名/分类/海报、优先级求值与 STRM 检测，不持有数据库锁。"""
+    """执行视频识别（默认增量跳过未变更文件）、关联 MP 整理历史还原原名/分类/海报、优先级求值与 STRM 检测，不持有数据库锁。"""
     stamp = int(time() * 1000) if now is None else int(now)
     best_by_work: dict[str, dict] = {}
     unrecognized = 0
     processed = 0
+    skipped_unchanged = 0
+    newly_recognized = 0
     total_candidates = len(library_files)
     t_index = transfer_index if transfer_index is not None else load_mp_transfer_history_index()
     prev_map = existing_ledger or {}
+    prev_by_path: dict[str, dict] = {
+        str(row.get("cloud_path") or ""): row
+        for row in prev_map.values()
+        if isinstance(row, dict) and row.get("cloud_path")
+    }
 
     for raw in library_files:
         if cancel_event is not None and cancel_event.is_set():
@@ -477,6 +613,102 @@ def collect_library_ledger_entries(
         if not cloud_path or not is_video_file(name):
             continue
         processed += 1
+        size = int(raw.get("size") or 0)
+        sha1 = str(raw.get("sha1") or "").lower()
+        prev_by_p = prev_by_path.get(cloud_path)
+
+        # 增量同步模式：已入库且路径、大小、SHA1 未变且已有 TMDB ID 时跳过 TMDB 重识别，大幅提速
+        if (
+            incremental
+            and prev_by_p is not None
+            and str(prev_by_p.get("tmdb_id") or "").strip()
+            and prev_by_p.get("media_type") in ("movie", "tv")
+            and int(prev_by_p.get("size") or 0) == size
+            and (not sha1 or not str(prev_by_p.get("sha1") or "") or str(prev_by_p.get("sha1") or "").lower() == sha1)
+        ):
+            work_key = str(prev_by_p["work_key"])
+            title = str(prev_by_p.get("title") or name)
+            top_cat, sub_cat = infer_directory_categories(
+                cloud_path, config.u115_library_roots, title=title,
+            )
+            t_meta = _lookup_transfer_meta(
+                t_index,
+                cloud_path=cloud_path,
+                work_key=work_key,
+                media_type=prev_by_p["media_type"],
+                tmdb_id=str(prev_by_p["tmdb_id"]),
+            )
+            original_name = str(prev_by_p.get("original_name") or t_meta.get("original_name") or "").strip()
+            poster_url = str(prev_by_p.get("poster_url") or t_meta.get("poster_url") or "").strip()
+            strm_path = compute_local_strm_path(cloud_path, config.u115_library_roots, config.local_strm_root)
+            strm_status = "present" if (strm_path and Path(strm_path).is_file()) else "missing"
+
+            pri_order = int(prev_by_p.get("pri_order") or 0)
+            rank = int(prev_by_p.get("priority_rank") or 999)
+            label = str(prev_by_p.get("priority_label") or "未命中")
+            if str(prev_by_p.get("rule_group") or "") != config.priority_rule_group:
+                parent_name = PurePosixPath(cloud_path).parent.name
+                rec_stub = {"media_type": prev_by_p["media_type"], "category": sub_cat or top_cat}
+                prio, _ = _evaluate_priority_with_compat(
+                    adapter, name, rule_group=config.priority_rule_group,
+                    size=size, recognition=rec_stub, parent_name=parent_name,
+                )
+                if original_name and original_name != name:
+                    prio_orig, _ = _evaluate_priority_with_compat(
+                        adapter, original_name, rule_group=config.priority_rule_group,
+                        size=size, recognition=rec_stub, parent_name=parent_name,
+                    )
+                    if prio_orig is not None and (
+                        prio is None or int(prio_orig.get("pri_order") or 0) > int(prio.get("pri_order") or 0)
+                    ):
+                        prio = prio_orig
+                pri_order = int(prio["pri_order"]) if prio else 0
+                rank = int(prio["rank"]) if prio else 999
+                label = str(prio["label"]) if prio else "未命中"
+
+            entry = {
+                "work_key": work_key,
+                "media_type": prev_by_p["media_type"],
+                "tmdb_id": str(prev_by_p["tmdb_id"]),
+                "title": title,
+                "year": prev_by_p.get("year"),
+                "season": prev_by_p.get("season"),
+                "episode": prev_by_p.get("episode"),
+                "object_id": str(raw.get("id", raw.get("object_id", raw.get("provider_id", prev_by_p.get("object_id", ""))))),
+                "provider_id": str(raw.get("provider_id") or raw.get("id", prev_by_p.get("provider_id", ""))),
+                "pickcode": str(raw.get("pickcode") or prev_by_p.get("pickcode") or ""),
+                "sha1": sha1 or str(prev_by_p.get("sha1") or "").lower(),
+                "size": size,
+                "cloud_path": cloud_path,
+                "rule_group": config.priority_rule_group,
+                "priority_rank": rank,
+                "priority_label": label,
+                "pri_order": pri_order,
+                "strm_path": strm_path,
+                "strm_status": strm_status,
+                "top_category": top_cat,
+                "category": sub_cat,
+                "poster_url": poster_url,
+                "original_name": original_name,
+                "updated_at": int(prev_by_p.get("updated_at") or stamp),
+            }
+            prev = best_by_work.get(work_key)
+            if prev is None or entry["pri_order"] > prev["pri_order"]:
+                best_by_work[work_key] = entry
+            skipped_unchanged += 1
+            if on_progress is not None:
+                on_progress({
+                    "processed_files": processed,
+                    "total_files": total_candidates,
+                    "recognized": len(best_by_work),
+                    "unrecognized": unrecognized,
+                    "skipped_unchanged": skipped_unchanged,
+                    "newly_recognized": newly_recognized,
+                    "current_path": cloud_path,
+                    "message": f"增量同步 ({processed}/{total_candidates}，已跳过未变更 {skipped_unchanged})：{title}",
+                })
+            continue
+
         rec = adapter.recognize(cloud_path)
         work_key = build_work_key(rec) if rec else None
         if not rec or not work_key:
@@ -487,11 +719,13 @@ def collect_library_ledger_entries(
                     "total_files": total_candidates,
                     "recognized": len(best_by_work),
                     "unrecognized": unrecognized,
+                    "skipped_unchanged": skipped_unchanged,
+                    "newly_recognized": newly_recognized,
                     "current_path": cloud_path,
                     "message": f"正在识别入账本 ({processed}/{total_candidates})：{name}",
                 })
             continue
-        size = int(raw.get("size") or 0)
+        newly_recognized += 1
         parent_name = PurePosixPath(cloud_path).parent.name
         prev_row = prev_map.get(work_key) or {}
         t_meta = _lookup_transfer_meta(
@@ -532,17 +766,20 @@ def collect_library_ledger_entries(
         strm_path = compute_local_strm_path(cloud_path, config.u115_library_roots, config.local_strm_root)
         strm_status = "present" if (strm_path and Path(strm_path).is_file()) else "missing"
 
-        rec_cat = str(rec.get("category") or "").strip("/")
-        if "/" in rec_cat:
-            rec_cat = rec_cat.split("/")[-1]
-        inferred_cat = infer_category_from_path(cloud_path, config.u115_library_roots)
-        category = str(
-            t_meta.get("category")
-            or prev_row.get("category")
-            or inferred_cat
-            or rec_cat
-            or ""
-        ).strip("/")
+        title = str(rec.get("title") or name)
+        # 严格按 115 资源库真实目录层级提取一级分类与二级分类，绝不把作品目录当二级分类
+        top_cat, sub_cat = infer_directory_categories(
+            cloud_path, config.u115_library_roots, title=title,
+        )
+        if not sub_cat:
+            # 仅当路径本身位于根目录浅层且无真实二级目录时，若未命中作品名才参考 TransferHistory / MP 分类
+            for candidate_cat in (t_meta.get("category"),):
+                c = str(candidate_cat or "").strip("/")
+                if "/" in c:
+                    c = c.split("/")[-1]
+                if c and c != top_cat and not looks_like_work_dir(c, title):
+                    sub_cat = c
+                    break
         poster_url = str(
             t_meta.get("poster_url")
             or rec.get("poster_url")
@@ -554,14 +791,14 @@ def collect_library_ledger_entries(
             "work_key": work_key,
             "media_type": rec["media_type"],
             "tmdb_id": str(rec["tmdb_id"]),
-            "title": str(rec.get("title") or name),
+            "title": title,
             "year": rec.get("year"),
             "season": rec.get("season"),
             "episode": rec.get("episode"),
             "object_id": str(raw.get("id", raw.get("object_id", raw.get("provider_id", "")))),
             "provider_id": str(raw.get("provider_id") or raw.get("id", "")),
             "pickcode": str(raw.get("pickcode") or ""),
-            "sha1": str(raw.get("sha1") or "").lower(),
+            "sha1": sha1,
             "size": size,
             "cloud_path": cloud_path,
             "rule_group": config.priority_rule_group,
@@ -570,7 +807,8 @@ def collect_library_ledger_entries(
             "pri_order": pri_order,
             "strm_path": strm_path,
             "strm_status": strm_status,
-            "category": category,
+            "top_category": top_cat,
+            "category": sub_cat,
             "poster_url": poster_url,
             "original_name": original_name,
             "updated_at": stamp,
@@ -584,9 +822,15 @@ def collect_library_ledger_entries(
                 "total_files": total_candidates,
                 "recognized": len(best_by_work),
                 "unrecognized": unrecognized,
+                "skipped_unchanged": skipped_unchanged,
+                "newly_recognized": newly_recognized,
                 "current_path": cloud_path,
                 "message": f"正在识别入账本 ({processed}/{total_candidates})：{entry['title']}",
             })
+    if isinstance(stats_out, dict):
+        stats_out["incremental"] = bool(incremental)
+        stats_out["skipped_unchanged"] = skipped_unchanged
+        stats_out["newly_recognized"] = newly_recognized
     return best_by_work, unrecognized
 
 
@@ -596,9 +840,19 @@ def persist_library_ledger_entries(
     *,
     unrecognized: int,
     rule_group: str,
+    prune_missing: bool = False,
 ) -> dict:
+    pruned = 0
     with store.write() as db:
         ensure_ledger_schema(db)
+        if prune_missing:
+            existing_keys = {
+                row[0] for row in db.execute("SELECT work_key FROM core_library_ledger").fetchall()
+            }
+            stale_keys = existing_keys - set(best_by_work.keys())
+            for wk in stale_keys:
+                db.execute("DELETE FROM core_library_ledger WHERE work_key=?", (wk,))
+            pruned = len(stale_keys)
         for entry in best_by_work.values():
             db.execute(
                 """
@@ -606,8 +860,8 @@ def persist_library_ledger_entries(
                     work_key, media_type, tmdb_id, title, year, season, episode,
                     object_id, provider_id, pickcode, sha1, size, cloud_path,
                     rule_group, priority_rank, priority_label, pri_order,
-                    strm_path, strm_status, category, poster_url, original_name, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    strm_path, strm_status, top_category, category, poster_url, original_name, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(work_key) DO UPDATE SET
                     title=excluded.title, year=excluded.year,
                     object_id=excluded.object_id, provider_id=excluded.provider_id,
@@ -616,7 +870,8 @@ def persist_library_ledger_entries(
                     priority_rank=excluded.priority_rank, priority_label=excluded.priority_label,
                     pri_order=excluded.pri_order, strm_path=excluded.strm_path,
                     strm_status=excluded.strm_status,
-                    category=CASE WHEN excluded.category<>'' THEN excluded.category ELSE core_library_ledger.category END,
+                    top_category=excluded.top_category,
+                    category=excluded.category,
                     poster_url=CASE WHEN excluded.poster_url<>'' THEN excluded.poster_url ELSE core_library_ledger.poster_url END,
                     original_name=CASE WHEN excluded.original_name<>'' THEN excluded.original_name ELSE core_library_ledger.original_name END,
                     updated_at=excluded.updated_at
@@ -628,13 +883,15 @@ def persist_library_ledger_entries(
                     entry["size"], entry["cloud_path"], entry["rule_group"],
                     entry["priority_rank"], entry["priority_label"], entry["pri_order"],
                     entry["strm_path"], entry["strm_status"],
-                    entry.get("category", ""), entry.get("poster_url", ""), entry.get("original_name", ""),
+                    entry.get("top_category", ""), entry.get("category", ""),
+                    entry.get("poster_url", ""), entry.get("original_name", ""),
                     entry["updated_at"],
                 ),
             )
     return {
         "indexed": len(best_by_work),
         "unrecognized": unrecognized,
+        "pruned": pruned,
         "rule_group": rule_group,
         "real_115_writes": 0,
     }
@@ -650,9 +907,12 @@ def sync_library_ledger(
     on_progress: Callable[[dict], None] | None = None,
     cancel_event=None,
     transfer_index: dict | None = None,
+    incremental: bool = True,
+    prune_missing: bool = False,
 ) -> dict:
-    """将 115 资源库已索引文件同步至资源库账本，记录命中优先级档位、原始文件名、分类、海报与本地 STRM 状态。"""
+    """将 115 资源库已索引文件同步至资源库账本，默认增量跳过未变更文件并可清理已删除记录。"""
     existing_by_work, _ = _load_ledger_maps(store)
+    sync_stats: dict = {}
     best_by_work, unrecognized = collect_library_ledger_entries(
         library_files,
         config,
@@ -662,21 +922,31 @@ def sync_library_ledger(
         cancel_event=cancel_event,
         transfer_index=transfer_index,
         existing_ledger=existing_by_work,
+        incremental=incremental,
+        stats_out=sync_stats,
     )
-    return persist_library_ledger_entries(
-        store, best_by_work, unrecognized=unrecognized, rule_group=config.priority_rule_group,
+    res = persist_library_ledger_entries(
+        store,
+        best_by_work,
+        unrecognized=unrecognized,
+        rule_group=config.priority_rule_group,
+        prune_missing=prune_missing,
     )
+    res.update(sync_stats)
+    return res
 
 
 def list_library_ledger(
     store,
     *,
     media_type: str = "",
+    top_category: str = "",
     category: str = "",
     query: str = "",
     page: int = 1,
     page_size: int = 50,
     grouped: bool = False,
+    library_roots: tuple[str, ...] | list[str] = (),
 ) -> dict:
     with store.read() as db:
         exists = db.execute(
@@ -686,10 +956,9 @@ def list_library_ledger(
             return {
                 "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
                 "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped,
+                "top_categories": [], "categories_by_top": {},
                 "categories_by_type": {"movie": [], "tv": []}, "items": [],
             }
-        cols = {row[1] for row in db.execute("PRAGMA table_info(core_library_ledger)").fetchall()}
-        has_cat = "category" in cols
         all_unfiltered = [
             dict(row)
             for row in db.execute(
@@ -697,28 +966,59 @@ def list_library_ledger(
             ).fetchall()
         ]
 
-    # 动态聚合全库各媒体类型下的二级分类列表
-    cats_movie: list[str] = []
-    cats_tv: list[str] = []
+    # 严格按真实目录层级规范化每条记录的 top_category 与 category（彻底清洗作品目录误入二级分类的历史脏值）
+    top_cats_set: set[str] = set()
+    cats_by_top_sets: dict[str, set[str]] = {}
+    cats_movie: set[str] = set()
+    cats_tv: set[str] = set()
     for row in all_unfiltered:
+        row.setdefault("top_category", "")
         row.setdefault("category", "")
         row.setdefault("poster_url", "")
         row.setdefault("original_name", "")
-        cat_val = str(row.get("category") or "").strip("/")
-        if cat_val:
-            if row["media_type"] == "movie" and cat_val not in cats_movie:
-                cats_movie.append(cat_val)
-            elif row["media_type"] == "tv" and cat_val not in cats_tv:
-                cats_tv.append(cat_val)
+        inferred_top, inferred_sub = infer_directory_categories(
+            str(row.get("cloud_path") or ""),
+            library_roots,
+            title=str(row.get("title") or ""),
+        )
+        top_val = str(inferred_top or row.get("top_category") or "").strip("/")
+        if not top_val:
+            top_val = "电影" if row.get("media_type") == "movie" else "电视剧"
+        raw_cat = str(row.get("category") or "").strip("/")
+        # 二级分类严格优先使用真实目录层级；若旧值疑似作品名/带年份或等于一级目录则清零
+        if inferred_top:
+            sub_val = inferred_sub
+        elif raw_cat and raw_cat != top_val and not looks_like_work_dir(raw_cat, str(row.get("title") or "")):
+            sub_val = raw_cat
+        else:
+            sub_val = ""
+        row["top_category"] = top_val
+        row["category"] = sub_val
+
+        top_cats_set.add(top_val)
+        cats_by_top_sets.setdefault(top_val, set())
+        if sub_val:
+            cats_by_top_sets[top_val].add(sub_val)
+            if row["media_type"] == "movie":
+                cats_movie.add(sub_val)
+            elif row["media_type"] == "tv":
+                cats_tv.add(sub_val)
+
+    known_order = {name: idx for idx, name in enumerate(_KNOWN_TOP_CATEGORIES)}
+    top_categories = sorted(top_cats_set, key=lambda name: (known_order.get(name, 999), name))
+    categories_by_top = {k: sorted(cats_by_top_sets.get(k, set())) for k in top_categories}
     categories_by_type = {"movie": sorted(cats_movie), "tv": sorted(cats_tv)}
 
     q_lower = str(query or "").strip().lower()
+    top_filter = str(top_category or "").strip("/")
     cat_filter = str(category or "").strip("/")
     all_rows: list[dict] = []
     for row in all_unfiltered:
         if media_type in ("movie", "tv") and row["media_type"] != media_type:
             continue
-        if cat_filter and has_cat and str(row.get("category") or "").strip("/") != cat_filter:
+        if top_filter and str(row.get("top_category") or "").strip("/") != top_filter:
+            continue
+        if cat_filter and str(row.get("category") or "").strip("/") != cat_filter:
             continue
         if q_lower:
             hay_title = str(row.get("title") or "").lower()
@@ -745,6 +1045,8 @@ def list_library_ledger(
             "page_size": page_size,
             "total_pages": total_pages,
             "grouped": False,
+            "top_categories": top_categories,
+            "categories_by_top": categories_by_top,
             "categories_by_type": categories_by_type,
             "items": [{**r, "total_size": int(r.get("size") or 0)} for r in all_rows[start:start + page_size]],
         }
@@ -786,6 +1088,7 @@ def list_library_ledger(
         else:
             prio_summary = f"P{min(ranks)}–P{max(ranks)}"
         series_size = sum(int(e.get("size") or 0) for e in eps)
+        series_top = next((str(e.get("top_category") or "") for e in eps if e.get("top_category")), "")
         series_cat = next((str(e.get("category") or "") for e in eps if e.get("category")), "")
         series_poster = next((str(e.get("poster_url") or "") for e in eps if e.get("poster_url")), "")
         parent_parts = [PurePosixPath(e["cloud_path"]).parent.parts for e in eps if e.get("cloud_path")]
@@ -806,6 +1109,7 @@ def list_library_ledger(
             "tmdb_id": tid,
             "title": head["title"],
             "year": head["year"],
+            "top_category": series_top,
             "category": series_cat,
             "poster_url": series_poster,
             "is_series_group": True,
@@ -847,6 +1151,8 @@ def list_library_ledger(
         "page_size": page_size,
         "total_pages": total_pages,
         "grouped": True,
+        "top_categories": top_categories,
+        "categories_by_top": categories_by_top,
         "categories_by_type": categories_by_type,
         "items": grouped_items[start:start + page_size],
     }
@@ -913,7 +1219,7 @@ def screen_package_files(
                 "work_key": None,
                 "decision": "KEEP_IN_PACKAGE",
                 "decision_label": "留在原大包",
-                "keep_reason_code": "NOT_BETTER_THAN_LIB",
+                "keep_reason_code": "not_better_than_library",
                 "manual_eligible": False,
                 "reason": "与资源库现有文件完全重复（SHA1 与大小一致），留在原大包",
                 "priority": None,
@@ -940,7 +1246,7 @@ def screen_package_files(
                 "resolution_label": resolution_label(extract_resolution(cloud_path)),
                 "decision": "KEEP_IN_PACKAGE",
                 "decision_label": "留在原大包",
-                "keep_reason_code": "UNRECOGNIZED_OR_ISO",
+                "keep_reason_code": "unrecognized_or_excluded",
                 "manual_eligible": False,
                 "reason": "蓝光原盘 (.iso) 已排除（按规则不入库），留在原大包",
                 "priority": None,
@@ -977,7 +1283,7 @@ def screen_package_files(
                 "work_key": None,
                 "decision": "KEEP_IN_PACKAGE",
                 "decision_label": "留在原大包",
-                "keep_reason_code": "UNRECOGNIZED_OR_ISO",
+                "keep_reason_code": "unrecognized_or_excluded",
                 "manual_eligible": False,
                 "reason": "影视身份未确认，留在原大包",
                 "priority": None,
@@ -1027,7 +1333,7 @@ def screen_package_files(
                 if chinese_compat
                 else "（可能因缺少中文字幕标签、分辨率/编码未达标或触发排除规则）"
             )
-            keep_code = "MISSING_NO_RULE" if existing is None else "NOT_BETTER_THAN_LIB"
+            keep_code = "missing_unmatched" if existing is None else "not_better_than_library"
             results.append({
                 "object_id": oid,
                 "provider_id": provider_id,
@@ -1157,7 +1463,7 @@ def screen_package_files(
             "resolution_label": resolution_label(new_res),
             "decision": decision,
             "decision_label": decision_label,
-            "keep_reason_code": "NOT_BETTER_THAN_LIB" if decision == "KEEP_IN_PACKAGE" else "",
+            "keep_reason_code": "not_better_than_library" if decision == "KEEP_IN_PACKAGE" else "",
             "manual_eligible": decision == "KEEP_IN_PACKAGE",
             "reason": reason,
             "priority": prio,
@@ -1206,7 +1512,7 @@ def screen_package_files(
             member["manual_target"] = member.get("target") or member.get("manual_target")
             member["decision"] = "KEEP_IN_PACKAGE"
             member["decision_label"] = "留在原大包"
-            member["keep_reason_code"] = "INTRA_PACKAGE_DUP"
+            member["keep_reason_code"] = "duplicate_in_package"
             member["manual_eligible"] = True
             member["target"] = None
             member["staging_path"] = ""
@@ -1219,17 +1525,18 @@ def screen_package_files(
 
     counts = {"ADD": 0, "UPGRADE": 0, "KEEP_IN_PACKAGE": 0}
     keep_sub = {
-        "MISSING_NO_RULE": 0,
-        "INTRA_PACKAGE_DUP": 0,
-        "UNRECOGNIZED_OR_ISO": 0,
-        "NOT_BETTER_THAN_LIB": 0,
+        "missing_unmatched": 0,
+        "duplicate_in_package": 0,
+        "unrecognized_or_excluded": 0,
+        "not_better_than_library": 0,
     }
     for row in results:
         dec = row.get("decision")
         if dec in counts:
             counts[dec] += 1
         if dec == "KEEP_IN_PACKAGE":
-            code = row.get("keep_reason_code") or "NOT_BETTER_THAN_LIB"
+            code = normalize_keep_reason_code(row)
+            row["keep_reason_code"] = code
             if code in keep_sub:
                 keep_sub[code] += 1
 
@@ -1242,10 +1549,10 @@ def screen_package_files(
             "add": counts["ADD"],
             "upgrade": counts["UPGRADE"],
             "keep_in_package": counts["KEEP_IN_PACKAGE"],
-            "keep_missing_no_rule": keep_sub["MISSING_NO_RULE"],
-            "keep_intra_dup": keep_sub["INTRA_PACKAGE_DUP"],
-            "keep_unrecognized_or_iso": keep_sub["UNRECOGNIZED_OR_ISO"],
-            "keep_not_better": keep_sub["NOT_BETTER_THAN_LIB"],
+            "keep_missing_no_rule": keep_sub["missing_unmatched"],
+            "keep_intra_dup": keep_sub["duplicate_in_package"],
+            "keep_unrecognized_or_iso": keep_sub["unrecognized_or_excluded"],
+            "keep_not_better": keep_sub["not_better_than_library"],
         },
         "items": results,
     }

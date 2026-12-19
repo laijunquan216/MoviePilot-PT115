@@ -212,7 +212,7 @@ onMounted(loadConfig)
       </div>
       <div class="d-flex flex-wrap ga-2">
         <v-btn
-          size="small"
+          class="pt115-action-btn"
           variant="tonal"
           color="secondary"
           prepend-icon="mdi-import"
@@ -221,7 +221,7 @@ onMounted(loadConfig)
         >
           一键从 115网盘STRM助手 导入
         </v-btn>
-        <v-btn size="small" color="primary" variant="flat" prepend-icon="mdi-content-save-outline" :loading="saving" @click="saveConfig">
+        <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-content-save-outline" :loading="saving" @click="saveConfig">
           保存配置
         </v-btn>
       </div>
@@ -242,8 +242,8 @@ onMounted(loadConfig)
 
     <div class="d-flex flex-column ga-4">
       <v-card variant="tonal" rounded="lg" class="pa-4">
-        <div class="text-subtitle-2 font-weight-bold mb-3 d-flex align-center ga-2">
-          <v-icon size="18" icon="mdi-cloud-outline" />
+        <div class="text-subtitle-1 font-weight-bold mb-3 d-flex align-center ga-2">
+          <v-icon size="20" icon="mdi-cloud-outline" />
           <span>115 存储与目录配置</span>
         </div>
         <div class="d-flex flex-column ga-3">
@@ -323,8 +323,8 @@ onMounted(loadConfig)
       </v-card>
 
       <v-card variant="tonal" rounded="lg" class="pa-4">
-        <div class="text-subtitle-2 font-weight-bold mb-3 d-flex align-center ga-2">
-          <v-icon size="18" icon="mdi-tune-variant" />
+        <div class="text-subtitle-1 font-weight-bold mb-3 d-flex align-center ga-2">
+          <v-icon size="20" icon="mdi-tune-variant" />
           <span>规则组与本地 STRM 输出</span>
         </div>
         <div class="d-flex flex-column ga-3">
