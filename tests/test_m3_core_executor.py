@@ -1,0 +1,166 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from core_loop_fixture import VPS_EQUIVALENT_CORE_CONFIG, evaluate_fixture_rule_group
+from support import load_plugin
+
+plugin, _ = load_plugin()
+core_config = plugin.core_config
+core_mp_adapter = plugin.core_mp_adapter
+core_ledger = plugin.core_ledger
+core_executor = plugin.core_executor
+
+
+def fake_recognize(path: str) -> dict | None:
+    name = Path(path).name
+    if "Alpha" in name:
+        return {"media_type": "movie", "tmdb_id": "1001", "title": "Alpha", "year": 2024, "category": "电影/外语电影"}
+    if "Gamma" in name:
+        return {"media_type": "tv", "tmdb_id": "2001", "title": "Gamma", "year": 2025, "season": 1, "episode": 2, "category": "电视剧/国产剧"}
+    return None
+
+
+class M3CoreExecutorTests(unittest.TestCase):
+    def test_p115_strm_url_formats_match_p115strmhelper(self):
+        u1 = core_executor.build_p115_strm_url("http://127.0.0.1:3000/", "abc12345678901234", "Movie (2024).mkv", url_format="pickcode")
+        self.assertEqual(u1, "http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=abc12345678901234")
+        u2 = core_executor.build_p115_strm_url("http://127.0.0.1:3000", "abc12345678901234", "电影 2024.mkv", url_format="pickname")
+        self.assertIn("?pickcode=abc12345678901234&file_name=", u2)
+        self.assertNotIn(" ", u2)
+
+    def test_full_add_upgrade_scrape_ledger_and_reverse_rollback_across_restart(self):
+        with TemporaryDirectory() as directory:
+            strm_root = Path(directory) / "strm"
+            strm_root.mkdir()
+            cfg = core_config.CoreLoopConfig.load(dict(VPS_EQUIVALENT_CORE_CONFIG, local_strm_root=str(strm_root)))
+            scraped_calls: list[str] = []
+
+            adapter = core_mp_adapter.MPNativeAdapter(
+                recognize_fn=fake_recognize,
+                priority_fn=lambda name, rule_group, size=0, mediainfo=None: evaluate_fixture_rule_group(name, rule_group),
+                scrape_fn=lambda p, rec: (scraped_calls.append(p) or {"scraped": True, "path": p}),
+            )
+
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                old_alpha_path = "/测试媒体库/电影/Alpha (2024)/Alpha.2024.1080p.WEB-DL.CHS.H265.mkv"
+                pkg_alpha_path = "/测试待处理/大包01/Alpha.2024.2160p.REMUX.CHS.HEVC.mkv"
+                pkg_gamma_path = "/测试待处理/大包01/Gamma.S01E02.2160p.WEB-DL.CHS.HEVC.mkv"
+
+                # 1. 初始化账本（Alpha P7 在库）
+                core_ledger.sync_library_ledger(
+                    store,
+                    [{
+                        "id": "lib-1", "provider_id": "plib1", "kind": "file",
+                        "path": old_alpha_path, "size": 5000, "sha1": "a" * 40, "pickcode": "pkoldalpha0000001",
+                    }],
+                    cfg,
+                    adapter,
+                    now=100,
+                )
+
+                # 2. 筛选大包：Alpha -> UPGRADE (P7 -> P1)，Gamma -> ADD (P3)
+                screened = core_ledger.screen_package_files(
+                    store,
+                    [
+                        {"id": "pkg-1", "provider_id": "ppkg1", "kind": "file", "path": pkg_alpha_path, "size": 15000, "sha1": "1" * 40, "pickcode": "pknewalpha0000001"},
+                        {"id": "pkg-2", "provider_id": "ppkg2", "kind": "file", "path": pkg_gamma_path, "size": 4000, "sha1": "2" * 40, "pickcode": "pknewgamma0000002"},
+                    ],
+                    cfg,
+                    adapter,
+                )
+                tasks = [t for t in screened["items"] if t["decision"] in ("ADD", "UPGRADE")]
+                self.assertEqual(len(tasks), 2)
+
+                # 3. 拒绝非 dry_run 真实写入请求（硬安全门禁）
+                with self.assertRaises(PermissionError):
+                    core_executor.execute_core_tasks(store, tasks, cfg, adapter, dry_run=False)
+
+                # 4. 沙箱存储执行完整闭环
+                sandbox = core_executor.SandboxCloudStorage({
+                    old_alpha_path: {"path": old_alpha_path, "pickcode": "pkoldalpha0000001"},
+                    pkg_alpha_path: {"path": pkg_alpha_path, "pickcode": "pknewalpha0000001"},
+                    pkg_gamma_path: {"path": pkg_gamma_path, "pickcode": "pknewgamma0000002"},
+                })
+                res = core_executor.execute_core_tasks(store, tasks, cfg, adapter, storage=sandbox, dry_run=True, now=200)
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["real_115_writes"], 0)
+                self.assertEqual(res["counts"]["done"], 2)
+                self.assertEqual(len(scraped_calls), 2)
+
+                # 验证洗版旧文件移入暂存区（未硬删）、新文件到位、本地 .strm 内容兼容 P115StrmHelper
+                alpha_step = next(s for s in res["steps"] if s["work_key"] == "movie:1001")
+                self.assertTrue(sandbox.exists(alpha_step["staging_path"]))
+                self.assertFalse(sandbox.exists(old_alpha_path))
+                self.assertTrue(sandbox.exists(alpha_step["target_path"]))
+                self.assertTrue(Path(alpha_step["strm_path"]).is_file())
+                self.assertIn("redirect_url?pickcode=pknewalpha0000001", Path(alpha_step["strm_path"]).read_text(encoding="utf-8"))
+
+                # 账本已更新为 Alpha P1 + Gamma P3
+                ledger = {r["work_key"]: r for r in core_ledger.list_library_ledger(store)["items"]}
+                self.assertEqual(ledger["movie:1001"]["priority_label"], "P1")
+                self.assertEqual(ledger["tv:2001:S01E02"]["priority_label"], "P3")
+
+                # 5. 重启 SQLite 后执行一键逆序回滚，确认全量恢复
+                store.stop()
+                store = plugin.Store(db_path)
+                store.start()
+
+                runs = core_executor.list_execution_runs(store)
+                self.assertEqual(len(runs), 1)
+                rb = core_executor.rollback_execution_run(store, res["run_id"], storage=sandbox, now=300)
+                self.assertEqual(rb["status"], "rolled_back")
+                self.assertEqual(rb["real_115_writes"], 0)
+                self.assertTrue(sandbox.exists(old_alpha_path))
+                self.assertTrue(sandbox.exists(pkg_alpha_path))
+                self.assertTrue(sandbox.exists(pkg_gamma_path))
+                self.assertFalse(Path(alpha_step["strm_path"]).exists())
+
+                ledger_after = {r["work_key"]: r for r in core_ledger.list_library_ledger(store)["items"]}
+                self.assertEqual(ledger_after["movie:1001"]["priority_label"], "P7")
+                self.assertNotIn("tv:2001:S01E02", ledger_after)
+            finally:
+                store.stop()
+
+    def test_mid_step_scrape_failure_auto_rolls_back_atomically(self):
+        with TemporaryDirectory() as directory:
+            strm_root = Path(directory) / "strm"
+            strm_root.mkdir()
+            cfg = core_config.CoreLoopConfig.load(dict(VPS_EQUIVALENT_CORE_CONFIG, local_strm_root=str(strm_root)))
+            adapter = core_mp_adapter.MPNativeAdapter(
+                recognize_fn=fake_recognize,
+                priority_fn=lambda name, rule_group, size=0, mediainfo=None: evaluate_fixture_rule_group(name, rule_group),
+                scrape_fn=lambda p, rec: {"scraped": False, "error": "simulated_scrape_error"},
+            )
+            store = plugin.Store(Path(directory) / "pt115.sqlite3")
+            store.start()
+            try:
+                old_alpha = "/测试媒体库/电影/Alpha (2024)/Alpha.2024.1080p.WEB-DL.CHS.H265.mkv"
+                pkg_alpha = "/测试待处理/大包01/Alpha.2024.2160p.REMUX.CHS.HEVC.mkv"
+                core_ledger.sync_library_ledger(
+                    store,
+                    [{"id": "lib-1", "provider_id": "plib1", "kind": "file", "path": old_alpha, "size": 5000, "sha1": "a" * 40, "pickcode": "pkoldalpha0000001"}],
+                    cfg, adapter, now=100,
+                )
+                tasks = core_ledger.screen_package_files(
+                    store,
+                    [{"id": "pkg-1", "provider_id": "ppkg1", "kind": "file", "path": pkg_alpha, "size": 15000, "sha1": "1" * 40, "pickcode": "pknewalpha0000001"}],
+                    cfg, adapter,
+                )["items"]
+                sandbox = core_executor.SandboxCloudStorage({
+                    old_alpha: {"path": old_alpha, "pickcode": "pkoldalpha0000001"},
+                    pkg_alpha: {"path": pkg_alpha, "pickcode": "pknewalpha0000001"},
+                })
+                res = core_executor.execute_core_tasks(store, tasks, cfg, adapter, storage=sandbox, dry_run=True, now=200)
+                self.assertEqual(res["status"], "rolled_back")
+                self.assertEqual(res["counts"]["rolled_back"], 1)
+                self.assertTrue(sandbox.exists(old_alpha))
+                self.assertTrue(sandbox.exists(pkg_alpha))
+                self.assertEqual(list(strm_root.rglob("*.strm")), [])
+                ledger = {r["work_key"]: r for r in core_ledger.list_library_ledger(store)["items"]}
+                self.assertEqual(ledger["movie:1001"]["priority_label"], "P7")
+            finally:
+                store.stop()

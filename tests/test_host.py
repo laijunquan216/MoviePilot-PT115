@@ -37,6 +37,8 @@ class HostContractTests(unittest.TestCase):
             ("/packages/checkpoints", "GET"), ("/packages/checkpoints/dry-run", "POST"),
             ("/core/config", "GET"), ("/core/config", "POST"),
             ("/core/library", "GET"), ("/core/screen", "POST"),
+            ("/core/executions", "GET"), ("/core/execute", "POST"),
+            ("/core/executions/{run_id}/rollback", "POST"),
         })
         for route in routes.values():
             self.assertEqual(route["auth"], "bear")

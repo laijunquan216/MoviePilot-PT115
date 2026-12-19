@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -395,6 +395,7 @@ class PT115Orchestrator(_PluginBase):
             ("/packages/checkpoints", self.read_plan_checkpoints, "PT115 模拟执行检查点与回滚预览"),
             ("/core/config", self.read_core_config, "PT115 V0.6 通用核心配置与 MP 优先级规则组"),
             ("/core/library", self.read_core_library, "PT115 V0.6 115 资源库账本"),
+            ("/core/executions", self.read_core_executions, "PT115 V0.6 执行记录与回滚列表"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
@@ -415,6 +416,8 @@ class PT115Orchestrator(_PluginBase):
             ("/packages/checkpoints/dry-run", self.run_plan_dry_run, "运行内存模拟Dry-Run与逆序回滚演练"),
             ("/core/config", self.write_core_config, "保存 V0.6 通用核心配置"),
             ("/core/screen", self.run_core_screen, "运行 V0.6 大包扫描三态筛选"),
+            ("/core/execute", self.run_core_execute, "运行 V0.6 沙箱 Dry-Run 执行闭环"),
+            ("/core/executions/{run_id}/rollback", self.rollback_core_execution, "逆序回滚 V0.6 执行批次"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
             ("/packages/task", self.package_action, "管理员只读核验和单包扫描"),
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
@@ -651,6 +654,43 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, str(exc)) from exc
         except sqlite3.Error:
             raise HTTPException(503, "PT115 大包筛选暂不可读") from None
+
+    def read_core_executions(self, limit: PageSize = 20) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            return {"items": [], "real_115_writes": 0}
+        try:
+            return {"items": core_executor.list_execution_runs(store, limit=limit), "real_115_writes": 0}
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 执行记录暂不可读") from None
+
+    def run_core_execute(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict) or not isinstance(body.get("tasks"), list):
+            raise HTTPException(422, "执行请求须包含 tasks 列表")
+        store = self._read_store()
+        if not store:
+            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
+        try:
+            cfg = core_config.load_core_config(store)
+            adapter = core_mp_adapter.MPNativeAdapter()
+            return core_executor.execute_core_tasks(store, body["tasks"], cfg, adapter, dry_run=True)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 执行记录暂不可写") from None
+
+    def rollback_core_execution(self, run_id: str) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            raise HTTPException(409, "插件数据库未就绪，请先启用插件")
+        try:
+            return core_executor.rollback_execution_run(store, run_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 回滚记录暂不可写") from None
 
     def package_recognize(self, root_id: int, task: int, body: dict[str, Any], page: Page = 1) -> dict:
         host = self._package_host()
