@@ -199,11 +199,16 @@ onMounted(loadConfig)
 </script>
 
 <template>
-  <v-card variant="outlined" class="pa-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <div>
-        <h2 class="text-h6">通用核心配置（零硬编码）</h2>
-        <p class="text-body-2 text-medium-emphasis mb-0">下拉选择 115 存储实例与优先级规则组，支持目录树点选与一键导入 115网盘STRM助手 配置。</p>
+  <v-card rounded="lg" variant="outlined" class="pa-4">
+    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
+      <div class="d-flex align-center ga-3">
+        <v-avatar color="secondary" variant="tonal" size="40" rounded="lg">
+          <v-icon icon="mdi-cog-outline" />
+        </v-avatar>
+        <div>
+          <h2 class="text-h6 mb-0">通用核心配置（零硬编码）</h2>
+          <p class="text-body-2 text-medium-emphasis mb-0">下拉选择 115 存储实例与优先级规则组，支持目录树点选与一键导入 115网盘STRM助手 配置。</p>
+        </div>
       </div>
       <div class="d-flex flex-wrap ga-2">
         <v-btn
@@ -216,7 +221,7 @@ onMounted(loadConfig)
         >
           一键从 115网盘STRM助手 导入
         </v-btn>
-        <v-btn size="small" color="primary" prepend-icon="mdi-content-save-outline" :loading="saving" @click="saveConfig">
+        <v-btn size="small" color="primary" variant="flat" prepend-icon="mdi-content-save-outline" :loading="saving" @click="saveConfig">
           保存配置
         </v-btn>
       </div>
@@ -227,144 +232,163 @@ onMounted(loadConfig)
       :type="feedback.type"
       variant="tonal"
       density="compact"
+      rounded="lg"
       closable
-      class="mb-3"
+      class="mb-4"
       @click:close="feedback = null"
     >
       {{ feedback.text }}
     </v-alert>
 
-    <div class="d-flex flex-column ga-3">
-      <v-select
-        v-model="form.u115_storage"
-        :items="storageOptions"
-        item-title="title"
-        item-value="value"
-        label="115 存储实例（自动读取 MP 已配置存储）"
-        :hint="storageOptions.length ? '已自动加载 MoviePilot 中的 115 存储实例' : '未检测到 MP 中的 115 存储，请先在 MoviePilot 存储设置中添加 115 网盘'"
-        persistent-hint
-        density="compact"
-        variant="outlined"
-      />
+    <div class="d-flex flex-column ga-4">
+      <v-card variant="tonal" rounded="lg" class="pa-4">
+        <div class="text-subtitle-2 font-weight-bold mb-3 d-flex align-center ga-2">
+          <v-icon size="18" icon="mdi-cloud-outline" />
+          <span>115 存储与目录配置</span>
+        </div>
+        <div class="d-flex flex-column ga-3">
+          <v-select
+            v-model="form.u115_storage"
+            :items="storageOptions"
+            item-title="title"
+            item-value="value"
+            label="115 存储实例（自动读取 MP 已配置存储）"
+            :hint="storageOptions.length ? '已自动加载 MoviePilot 中的 115 存储实例' : '未检测到 MP 中的 115 存储，请先在 MoviePilot 存储设置中添加 115 网盘'"
+            persistent-hint
+            density="compact"
+            variant="outlined"
+          />
 
-      <div class="d-flex align-start ga-2">
-        <v-textarea
-          v-model="form.u115_library_roots_text"
-          label="115 资源库根目录（每行一个绝对路径）"
-          rows="2"
-          density="compact"
-          variant="outlined"
-          hide-details
-          class="flex-grow-1"
-        />
-        <v-btn
-          size="small"
-          variant="tonal"
-          prepend-icon="mdi-folder-search-outline"
-          class="mt-1"
-          @click="openPicker('cloud', 'u115_library_roots_text', '选择 115 资源库根目录（可多次添加）', true)"
-        >
-          浏览 115
-        </v-btn>
-      </div>
+          <div class="d-flex align-start ga-2">
+            <v-textarea
+              v-model="form.u115_library_roots_text"
+              label="115 资源库根目录（每行一个绝对路径）"
+              rows="2"
+              density="compact"
+              variant="outlined"
+              hide-details
+              class="flex-grow-1"
+            />
+            <v-btn
+              size="small"
+              variant="tonal"
+              prepend-icon="mdi-folder-search-outline"
+              class="mt-1"
+              @click="openPicker('cloud', 'u115_library_roots_text', '选择 115 资源库根目录（可多次添加）', true)"
+            >
+              浏览 115
+            </v-btn>
+          </div>
 
-      <div class="d-flex align-start ga-2">
-        <v-textarea
-          v-model="form.u115_package_roots_text"
-          label="待扫描 115 资源大包目录（每行一个绝对路径）"
-          rows="2"
-          density="compact"
-          variant="outlined"
-          hide-details
-          class="flex-grow-1"
-        />
-        <v-btn
-          size="small"
-          variant="tonal"
-          prepend-icon="mdi-folder-search-outline"
-          class="mt-1"
-          @click="openPicker('cloud', 'u115_package_roots_text', '选择待扫描 115 资源大包目录（可多次添加）', true)"
-        >
-          浏览 115
-        </v-btn>
-      </div>
+          <div class="d-flex align-start ga-2">
+            <v-textarea
+              v-model="form.u115_package_roots_text"
+              label="待扫描 115 资源大包目录（每行一个绝对路径）"
+              rows="2"
+              density="compact"
+              variant="outlined"
+              hide-details
+              class="flex-grow-1"
+            />
+            <v-btn
+              size="small"
+              variant="tonal"
+              prepend-icon="mdi-folder-search-outline"
+              class="mt-1"
+              @click="openPicker('cloud', 'u115_package_roots_text', '选择待扫描 115 资源大包目录（可多次添加）', true)"
+            >
+              浏览 115
+            </v-btn>
+          </div>
 
-      <v-text-field
-        v-model="form.local_strm_root"
-        label="本地 STRM 输出根目录（NAS 本地路径）"
-        density="compact"
-        variant="outlined"
-        hide-details
-      >
-        <template #append-inner>
-          <v-btn
-            size="x-small"
-            variant="tonal"
-            prepend-icon="mdi-folder-search-outline"
-            @click.stop="openPicker('local', 'local_strm_root', '选择 NAS 本地 STRM 输出根目录', false)"
+          <v-text-field
+            v-model="form.u115_staging_root"
+            label="洗版旧文件暂存目录（绝不硬删）"
+            density="compact"
+            variant="outlined"
+            hide-details
           >
-            选择目录
-          </v-btn>
-        </template>
-      </v-text-field>
+            <template #append-inner>
+              <v-btn
+                size="x-small"
+                variant="tonal"
+                prepend-icon="mdi-folder-search-outline"
+                @click.stop="openPicker('cloud', 'u115_staging_root', '选择 115 洗版旧文件暂存目录', false)"
+              >
+                浏览 115
+              </v-btn>
+            </template>
+          </v-text-field>
+        </div>
+      </v-card>
 
-      <v-text-field
-        v-model="form.u115_staging_root"
-        label="洗版旧文件暂存目录（绝不硬删）"
-        density="compact"
-        variant="outlined"
-        hide-details
-      >
-        <template #append-inner>
-          <v-btn
-            size="x-small"
-            variant="tonal"
-            prepend-icon="mdi-folder-search-outline"
-            @click.stop="openPicker('cloud', 'u115_staging_root', '选择 115 洗版旧文件暂存目录', false)"
+      <v-card variant="tonal" rounded="lg" class="pa-4">
+        <div class="text-subtitle-2 font-weight-bold mb-3 d-flex align-center ga-2">
+          <v-icon size="18" icon="mdi-tune-variant" />
+          <span>规则组与本地 STRM 输出</span>
+        </div>
+        <div class="d-flex flex-column ga-3">
+          <v-text-field
+            v-model="form.local_strm_root"
+            label="本地 STRM 输出根目录（NAS 本地路径）"
+            density="compact"
+            variant="outlined"
+            hide-details
           >
-            浏览 115
-          </v-btn>
-        </template>
-      </v-text-field>
+            <template #append-inner>
+              <v-btn
+                size="x-small"
+                variant="tonal"
+                prepend-icon="mdi-folder-search-outline"
+                @click.stop="openPicker('local', 'local_strm_root', '选择 NAS 本地 STRM 输出根目录', false)"
+              >
+                选择目录
+              </v-btn>
+            </template>
+          </v-text-field>
 
-      <v-select
-        v-model="form.priority_rule_group"
-        :items="ruleGroups.map(g => g.name)"
-        label="MoviePilot 优先级规则组（动态读取）"
-        density="compact"
-        variant="outlined"
-        hide-details
-      />
+          <v-select
+            v-model="form.priority_rule_group"
+            :items="ruleGroups.map(g => g.name)"
+            label="MoviePilot 优先级规则组（动态读取）"
+            density="compact"
+            variant="outlined"
+            hide-details
+          />
 
-      <v-text-field
-        v-model="form.strm_helper_origin"
-        label="MoviePilot 访问地址（用于生成 .strm 302 播放链接，默认自动探测）"
-        density="compact"
-        variant="outlined"
-        hide-details
-      />
+          <v-text-field
+            v-model="form.strm_helper_origin"
+            label="MoviePilot 访问地址（用于生成 .strm 302 播放链接，默认自动探测）"
+            density="compact"
+            variant="outlined"
+            hide-details
+          />
 
-      <v-select
-        v-model="form.strm_url_format"
-        :items="['pickcode', 'pickname']"
-        label="P115StrmHelper .strm 链接格式"
-        density="compact"
-        variant="outlined"
-        hide-details
-      />
+          <v-select
+            v-model="form.strm_url_format"
+            :items="['pickcode', 'pickname']"
+            label="P115StrmHelper .strm 链接格式"
+            density="compact"
+            variant="outlined"
+            hide-details
+          />
+        </div>
+      </v-card>
 
-      <v-switch
-        v-model="form.real_115_write_enabled"
-        color="warning"
-        label="启用真实 115 执行（默认关闭为安全 Dry-Run 模拟；开启后仅执行所选移动重命名，洗版旧文件移入暂存区绝不硬删）"
-        density="compact"
-        hide-details
-      />
+      <v-card variant="outlined" rounded="lg" class="pa-4">
+        <v-switch
+          v-model="form.real_115_write_enabled"
+          color="error"
+          label="启用真实 115 执行（默认关闭为安全 Dry-Run 模拟；开启后仅执行所选移动重命名，洗版旧文件移入暂存区绝不硬删）"
+          density="compact"
+          hide-details
+        />
+      </v-card>
     </div>
   </v-card>
 
   <v-dialog v-model="picker.open" max-width="640">
-    <v-card>
+    <v-card rounded="lg">
       <v-card-title class="d-flex align-center justify-space-between">
         <span>{{ picker.title }}</span>
         <v-btn icon="mdi-close" size="small" variant="text" @click="picker.open = false" />

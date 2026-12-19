@@ -183,129 +183,141 @@ onUnmounted(stopPolling)
 </script>
 
 <template>
-  <v-card variant="outlined" class="pa-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <div>
-        <h2 class="text-h6">115 资源库清单（账本）</h2>
-        <p class="text-body-2 text-medium-emphasis mb-0">
-          共 {{ totalWorks }} 部作品（电影 {{ totalMovies }} 部，剧集/动漫/综艺 {{ totalEpisodes }} 集），支持按作品折叠汇总与完整分页浏览。
-        </p>
+  <v-card rounded="lg" variant="outlined" class="pa-4">
+    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
+      <div class="d-flex align-center ga-3">
+        <v-avatar color="primary" variant="tonal" size="40" rounded="lg">
+          <v-icon icon="mdi-movie-open-outline" />
+        </v-avatar>
+        <div>
+          <h2 class="text-h6 mb-0">115 资源库清单（账本）</h2>
+          <p class="text-body-2 text-medium-emphasis mb-0">
+            实时同步 115 正式库影视账本，展示命中优先级档位、本地 .strm 状态与剧集分集明细。
+          </p>
+        </div>
       </div>
       <div class="d-flex flex-wrap ga-2">
-        <v-btn size="small" color="primary" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary">
+        <v-btn size="small" color="primary" variant="flat" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary">
           一键扫描 115 资源库入账本
         </v-btn>
-        <v-btn size="small" variant="tonal" :loading="loading" @click="loadLedger(false)">刷新账本</v-btn>
+        <v-btn size="small" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadLedger(false)">刷新账本</v-btn>
       </div>
     </div>
 
-    <div v-if="activeJob && (scanning || activeJob.status === 'running')" class="mb-3">
-      <v-progress-linear indeterminate color="primary" class="mb-2" />
+    <div class="pt115-kpi-grid mb-4">
+      <v-card variant="tonal" color="primary" rounded="lg" class="pa-3">
+        <div class="text-caption">在库作品总数</div>
+        <div class="text-h6 font-weight-bold">{{ totalWorks || total }}</div>
+      </v-card>
+      <v-card variant="tonal" color="info" rounded="lg" class="pa-3">
+        <div class="text-caption">电影</div>
+        <div class="text-h6 font-weight-bold">{{ totalMovies }}</div>
+      </v-card>
+      <v-card variant="tonal" color="secondary" rounded="lg" class="pa-3">
+        <div class="text-caption">剧集 / 动漫 / 综艺分集</div>
+        <div class="text-h6 font-weight-bold">{{ totalEpisodes }}</div>
+      </v-card>
+      <v-card v-if="activeJob && activeJob.status === 'done'" variant="outlined" rounded="lg" class="pa-3">
+        <div class="text-caption text-medium-emphasis">最近扫描统计</div>
+        <div class="text-body-2 font-weight-medium">{{ jobProgress.scanned_dirs || 0 }} 目录 · {{ jobProgress.video_files || 0 }} 视频</div>
+        <div v-if="failedDirs.length" class="text-caption text-warning">未扫目录 {{ failedDirs.length }}</div>
+      </v-card>
+    </div>
+
+    <v-card v-if="activeJob && (scanning || activeJob.status === 'running')" variant="tonal" color="primary" rounded="lg" class="pa-3 mb-3">
+      <v-progress-linear indeterminate color="primary" rounded class="mb-2" />
       <div class="d-flex flex-wrap align-center ga-2 mb-1">
-        <v-chip size="x-small" color="primary" variant="tonal">{{ jobStatusLabel }}</v-chip>
+        <v-chip size="x-small" color="primary" variant="flat">{{ jobStatusLabel }}</v-chip>
         <v-chip size="x-small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
         <v-chip size="x-small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
         <v-chip size="x-small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
       </div>
-      <p class="text-caption text-medium-emphasis mb-0">{{ jobProgress.message || '后台正在递归扫描 115 资源库并识别入账本（每 2 秒刷新进度）…' }}</p>
-    </div>
+      <p class="text-caption mb-0 pt115-wrap">{{ jobProgress.message || '后台正在递归扫描 115 资源库并识别入账本（每 2 秒刷新进度）…' }}</p>
+    </v-card>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
-    <div v-if="activeJob && activeJob.status === 'done'" class="d-flex flex-wrap ga-2 mb-3">
-      <v-chip size="x-small" color="success" variant="tonal">最近任务：{{ jobStatusLabel }}</v-chip>
-      <v-chip size="x-small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
-      <v-chip size="x-small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
-      <v-chip size="x-small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
-      <v-chip v-if="failedDirs.length" size="x-small" color="warning" variant="tonal">未扫目录 {{ failedDirs.length }}</v-chip>
-    </div>
-
-    <div class="d-flex flex-wrap align-center ga-2 mb-3">
-      <v-btn size="x-small" :variant="mediaType === '' ? 'flat' : 'outlined'" @click="mediaType = ''; loadLedger(true)">全部</v-btn>
-      <v-btn size="x-small" :variant="mediaType === 'movie' ? 'flat' : 'outlined'" @click="mediaType = 'movie'; loadLedger(true)">电影</v-btn>
-      <v-btn size="x-small" :variant="mediaType === 'tv' ? 'flat' : 'outlined'" @click="mediaType = 'tv'; loadLedger(true)">剧集 / 动漫 / 综艺</v-btn>
-      <v-btn
-        size="x-small"
-        :variant="grouped ? 'flat' : 'outlined'"
-        color="secondary"
-        @click="grouped = !grouped; loadLedger(true)"
-      >
-        {{ grouped ? '剧集按作品折叠' : '平铺全部剧集' }}
-      </v-btn>
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <div class="d-flex flex-wrap ga-2">
+        <v-btn size="x-small" rounded="pill" :variant="mediaType === '' ? 'flat' : 'outlined'" @click="mediaType = ''; loadLedger(true)">全部</v-btn>
+        <v-btn size="x-small" rounded="pill" :variant="mediaType === 'movie' ? 'flat' : 'outlined'" @click="mediaType = 'movie'; loadLedger(true)">电影</v-btn>
+        <v-btn size="x-small" rounded="pill" :variant="mediaType === 'tv' ? 'flat' : 'outlined'" @click="mediaType = 'tv'; loadLedger(true)">剧集 / 动漫 / 综艺</v-btn>
+        <v-btn
+          size="x-small"
+          rounded="pill"
+          :variant="grouped ? 'flat' : 'outlined'"
+          color="secondary"
+          @click="grouped = !grouped; loadLedger(true)"
+        >
+          {{ grouped ? '剧集按作品折叠' : '平铺全部剧集' }}
+        </v-btn>
+      </div>
       <v-text-field
         v-model="query"
         label="片名 / TMDB ID / 路径"
+        prepend-inner-icon="mdi-magnify"
         density="compact"
         variant="outlined"
         hide-details
-        style="min-width: 200px"
+        style="min-width: 220px; max-width: 320px"
         @keyup.enter="loadLedger(true)"
       />
     </div>
 
-    <v-table v-if="items.length" density="compact">
-      <thead>
-        <tr>
-          <th>作品</th>
-          <th>命中档位</th>
-          <th>STRM 状态</th>
-          <th>云端路径</th>
-        </tr>
-      </thead>
-      <tbody>
-        <template v-for="row in items" :key="row.work_key">
-          <tr>
-            <td>
-              <div class="d-flex align-center ga-1">
-                <v-btn
-                  v-if="row.is_series_group"
-                  size="x-small"
-                  variant="text"
-                  :icon="expandedSeries[row.work_key] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
-                  @click="toggleSeries(row.work_key)"
-                />
-                <div>
-                  <div class="font-weight-medium">
-                    {{ row.title }} <span v-if="row.year">({{ row.year }})</span>
-                    <v-chip v-if="row.is_series_group" size="x-small" color="info" variant="tonal" class="ml-1">
-                      共 {{ row.episode_count }} 集
-                    </v-chip>
-                  </div>
-                  <div class="text-caption text-medium-emphasis">{{ row.work_key }}</div>
-                </div>
-              </div>
-            </td>
-            <td><v-chip size="x-small" variant="tonal">{{ row.priority_label }}</v-chip></td>
-            <td>
-              <v-chip
-                size="x-small"
-                :color="row.strm_status === 'present' ? 'success' : row.strm_status === 'partial' ? 'info' : 'warning'"
-                variant="tonal"
-              >
-                {{ row.is_series_group && row.strm_status === 'partial' ? `部分 (${row.strm_present_count}/${row.episode_count})` : row.strm_status }}
+    <div v-if="items.length" class="d-flex flex-column ga-2">
+      <v-card v-for="row in items" :key="row.work_key" variant="outlined" rounded="lg" class="pa-3">
+        <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-1">
+          <div class="d-flex align-center ga-2" style="min-width: 0">
+            <v-btn
+              v-if="row.is_series_group"
+              size="x-small"
+              variant="tonal"
+              :icon="expandedSeries[row.work_key] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+              @click="toggleSeries(row.work_key)"
+            />
+            <div style="min-width: 0">
+              <span class="text-body-2 font-weight-bold pt115-wrap">
+                {{ row.title }} <span v-if="row.year" class="text-medium-emphasis">({{ row.year }})</span>
+              </span>
+              <v-chip v-if="row.is_series_group" size="x-small" color="info" variant="tonal" class="ml-2">
+                共 {{ row.episode_count }} 集
               </v-chip>
-            </td>
-            <td class="text-caption">{{ row.cloud_path }}</td>
-          </tr>
-          <tr v-if="row.is_series_group && expandedSeries[row.work_key]">
-            <td colspan="4" class="pa-2 bg-surface-variant">
-              <div class="text-caption font-weight-medium mb-1">分集明细（{{ row.episodes?.length || 0 }} 集）：</div>
-              <div class="d-flex flex-column ga-1">
-                <div v-for="ep in (row.episodes || [])" :key="ep.work_key" class="d-flex flex-wrap align-center ga-2 text-caption">
-                  <v-chip size="x-small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
-                  <v-chip size="x-small" variant="tonal">{{ ep.priority_label }}</v-chip>
-                  <v-chip size="x-small" :color="ep.strm_status === 'present' ? 'success' : 'warning'" variant="tonal">{{ ep.strm_status }}</v-chip>
-                  <span class="text-medium-emphasis">{{ ep.cloud_path }}</span>
-                </div>
-              </div>
-            </td>
-          </tr>
-        </template>
-      </tbody>
-    </v-table>
-    <p v-else class="text-body-2 text-medium-emphasis mb-0">资源库账本暂无记录，请点击右上角「一键扫描 115 资源库入账本」。</p>
+            </div>
+          </div>
+          <div class="d-flex flex-wrap align-center ga-2">
+            <v-chip size="x-small" color="secondary" variant="tonal">{{ row.priority_label }}</v-chip>
+            <v-chip
+              size="x-small"
+              :color="row.strm_status === 'present' ? 'success' : row.strm_status === 'partial' ? 'info' : 'warning'"
+              variant="tonal"
+            >
+              STRM: {{ row.is_series_group && row.strm_status === 'partial' ? `部分 (${row.strm_present_count}/${row.episode_count})` : row.strm_status }}
+            </v-chip>
+          </div>
+        </div>
+        <div class="text-caption text-medium-emphasis pt115-wrap">
+          <span class="mr-2">{{ row.work_key }}</span>
+          <span>{{ row.cloud_path }}</span>
+        </div>
+        <div v-if="row.is_series_group && expandedSeries[row.work_key]" class="mt-2 pt-2 border-t">
+          <div class="text-caption font-weight-medium mb-1">分集明细（{{ row.episodes?.length || 0 }} 集）：</div>
+          <div class="d-flex flex-column ga-1">
+            <div v-for="ep in (row.episodes || [])" :key="ep.work_key" class="d-flex flex-wrap align-center ga-2 text-caption">
+              <v-chip size="x-small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
+              <v-chip size="x-small" variant="tonal">{{ ep.priority_label }}</v-chip>
+              <v-chip size="x-small" :color="ep.strm_status === 'present' ? 'success' : 'warning'" variant="tonal">{{ ep.strm_status }}</v-chip>
+              <span class="text-medium-emphasis pt115-wrap">{{ ep.cloud_path }}</span>
+            </div>
+          </div>
+        </div>
+      </v-card>
+    </div>
+    <v-card v-else variant="tonal" rounded="lg" class="pa-6 text-center">
+      <v-icon size="32" color="medium-emphasis" icon="mdi-database-search-outline" class="mb-2" />
+      <p class="text-body-2 text-medium-emphasis mb-0">资源库账本暂无记录，请点击右上角「一键扫描 115 资源库入账本」。</p>
+    </v-card>
 
-    <div v-if="totalPages > 1" class="d-flex flex-wrap align-center justify-space-between ga-2 mt-3">
+    <div v-if="totalPages > 1" class="d-flex flex-wrap align-center justify-space-between ga-2 mt-4">
       <span class="text-caption text-medium-emphasis">第 {{ page }} / {{ totalPages }} 页（当前筛选共 {{ total }} 项）</span>
       <div class="d-flex ga-2">
         <v-btn size="x-small" variant="outlined" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</v-btn>
@@ -314,3 +326,15 @@ onUnmounted(stopPolling)
     </div>
   </v-card>
 </template>
+
+<style scoped>
+.pt115-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+}
+.pt115-wrap {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+</style>

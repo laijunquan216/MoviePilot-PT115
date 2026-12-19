@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.10"
+    plugin_version = "0.7.0"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -720,6 +720,18 @@ class PT115Orchestrator(_PluginBase):
         except sqlite3.Error:
             raise HTTPException(503, "PT115 资源库账本暂不可读") from None
 
+    def _enrich_screen_job(self, store: Store, job: dict[str, Any] | None) -> dict[str, Any] | None:
+        if job and job.get("kind") == "package_screen" and isinstance(job.get("result"), dict):
+            return {**job, "result": core_executor.enrich_screening_with_executions(store, job["result"])}
+        return job
+
+    def _sync_latest_screen_job(self, store: Store) -> None:
+        latest_screen = core_jobs.get_latest_done_job(store, kind="package_screen")
+        if latest_screen and isinstance(latest_screen.get("result"), dict):
+            updated = core_executor.enrich_screening_with_executions(store, latest_screen["result"])
+            if updated is not None:
+                core_jobs.update_job_result(store, latest_screen["job_id"], updated)
+
     def read_latest_core_job(self, kind: Search = "") -> dict[str, Any]:
         clean_kind = kind.strip()
         if clean_kind and clean_kind not in core_jobs.VALID_JOB_KINDS:
@@ -728,8 +740,8 @@ class PT115Orchestrator(_PluginBase):
         if not store:
             return {"job": None, "latest_done_job": None, "real_115_writes": 0}
         try:
-            job = core_jobs.get_latest_job(store, kind=clean_kind)
-            latest_done = core_jobs.get_latest_done_job(store, kind=clean_kind)
+            job = self._enrich_screen_job(store, core_jobs.get_latest_job(store, kind=clean_kind))
+            latest_done = self._enrich_screen_job(store, core_jobs.get_latest_done_job(store, kind=clean_kind))
             return {"job": job, "latest_done_job": latest_done, "real_115_writes": 0}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -742,6 +754,8 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(404, "未找到对应的后台扫描任务")
         try:
             job = core_jobs.get_job(store, job_id)
+            if job is not None:
+                job = self._enrich_screen_job(store, job)
         except sqlite3.Error:
             raise HTTPException(503, "PT115 后台任务状态暂不可读") from None
         if job is None:
@@ -909,6 +923,16 @@ class PT115Orchestrator(_PluginBase):
                 raise HTTPException(403, "真实 115 执行开关未启用，请先在「通用配置」中显式启用")
             dry_run = not (live and cfg.real_115_write_enabled)
             tasks = list(body["tasks"])
+            if not dry_run:
+                with self._writable_store() as store:
+                    by_obj, by_src = core_executor.list_live_executed_map(store)
+                tasks = [
+                    t for t in tasks
+                    if str(t.get("object_id") or "") not in by_obj
+                    and str(t.get("source_path") or "") not in by_src
+                ]
+                if not tasks:
+                    raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
 
             def _runner(report, cancel):
                 mode_label = "真实执行" if not dry_run else "沙箱模拟"
@@ -919,6 +943,8 @@ class PT115Orchestrator(_PluginBase):
                         store, tasks, cfg, adapter, dry_run=dry_run,
                         on_progress=lambda p: report("executing", p),
                     )
+                    if not dry_run:
+                        self._sync_latest_screen_job(store)
                 final_progress = {
                     "processed_files": len(tasks),
                     "total_files": len(tasks),
@@ -955,6 +981,7 @@ class PT115Orchestrator(_PluginBase):
                 report("rolling_back", {"message": f"正在按逆序回滚批次 {run_id}…"})
                 with self._writable_store() as wstore:
                     res = core_executor.rollback_execution_run(wstore, run_id, config=cfg)
+                    self._sync_latest_screen_job(wstore)
                 final_progress = {
                     "recognized": len(res.get("reverted_work_keys") or []),
                     "message": f"批次 {run_id} 已按逆序回滚 {len(res.get('reverted_work_keys') or [])} 项",

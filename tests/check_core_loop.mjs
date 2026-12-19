@@ -43,12 +43,16 @@ assert.equal(formatUpgradeDelta({ upgrade_compare: { old_label: 'P7', new_label:
 assert.equal(formatUpgradeDelta({ priority: { label: 'P3' } }), 'P3')
 
 const rows = [
-  { object_id: '1', decision: 'ADD' },
-  { object_id: '2', decision: 'UPGRADE' },
-  { object_id: '3', decision: 'KEEP_IN_PACKAGE' },
+  { object_id: '1', decision: 'ADD', executed: false },
+  { object_id: '2', decision: 'UPGRADE', executed: false },
+  { object_id: '3', decision: 'KEEP_IN_PACKAGE', executed: false },
+  { object_id: '4', decision: 'ADD', executed: true },
 ]
-assert.equal(filterScreenedItems(rows, '').length, 3)
+assert.equal(filterScreenedItems(rows, '').length, 4)
+assert.equal(filterScreenedItems(rows, 'ADD').length, 1)
 assert.equal(filterScreenedItems(rows, 'UPGRADE').length, 1)
+assert.equal(filterScreenedItems(rows, 'EXECUTED').length, 1)
+assert.equal(filterScreenedItems(rows, 'EXECUTED')[0].object_id, '4')
 
 const cfg = buildCoreConfigPayload({
   u115_storage: 'u115-test',

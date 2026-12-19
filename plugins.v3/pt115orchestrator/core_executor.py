@@ -785,6 +785,91 @@ def rollback_execution_run(
     }
 
 
+def list_live_executed_map(store) -> tuple[dict[str, dict], dict[str, dict]]:
+    """查询全部已完成且未回滚的真实执行步骤，用于大包筛选状态回写与防重复执行。"""
+    by_object: dict[str, dict] = {}
+    by_source: dict[str, dict] = {}
+    with store.read() as db:
+        has_runs = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_execution_runs'"
+        ).fetchone()
+        has_steps = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_execution_steps'"
+        ).fetchone()
+        if not has_runs or not has_steps:
+            return by_object, by_source
+        rows = db.execute(
+            """
+            SELECT s.object_id, s.source_path, s.target_path, s.strm_path,
+                   s.work_key, s.decision, s.updated_at, r.run_id
+            FROM core_execution_steps s
+            JOIN core_execution_runs r ON r.run_id = s.run_id
+            WHERE r.mode = 'live' AND s.status = 'done'
+            ORDER BY s.updated_at DESC, s.id DESC
+            """
+        ).fetchall()
+    for row in rows:
+        info = {
+            "run_id": row["run_id"],
+            "target_path": row["target_path"] or "",
+            "strm_path": row["strm_path"] or "",
+            "work_key": row["work_key"] or "",
+            "executed_at": row["updated_at"],
+        }
+        oid = str(row["object_id"] or "")
+        src = str(row["source_path"] or "")
+        if oid and oid not in by_object:
+            by_object[oid] = info
+        if src and src not in by_source:
+            by_source[src] = info
+    return by_object, by_source
+
+
+def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
+    """将已完成且未回滚的真实执行记录同步标记到大包筛选结果上，防止重复执行。"""
+    if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+        return result
+    by_object, by_source = list_live_executed_map(store)
+    executed_count = 0
+    add_pending = 0
+    upgrade_pending = 0
+    keep_count = 0
+    new_items: list[dict] = []
+    for raw in result["items"]:
+        item = dict(raw)
+        oid = str(item.get("object_id") or "")
+        src = str(item.get("source_path") or "")
+        exec_info = by_object.get(oid) or by_source.get(src)
+        if exec_info is not None:
+            item["executed"] = True
+            item["executed_run_id"] = exec_info["run_id"]
+            item["executed_target_path"] = exec_info["target_path"]
+            item["executed_strm_path"] = exec_info["strm_path"]
+            item["executed_at"] = exec_info["executed_at"]
+            executed_count += 1
+        else:
+            item["executed"] = False
+            item.pop("executed_run_id", None)
+            item.pop("executed_target_path", None)
+            item.pop("executed_strm_path", None)
+            item.pop("executed_at", None)
+            dec = item.get("decision")
+            if dec == "ADD":
+                add_pending += 1
+            elif dec == "UPGRADE":
+                upgrade_pending += 1
+            else:
+                keep_count += 1
+        new_items.append(item)
+    summary = dict(result.get("summary") or {})
+    summary["total"] = len(new_items)
+    summary["executed"] = executed_count
+    summary["add"] = add_pending
+    summary["upgrade"] = upgrade_pending
+    summary["keep_in_package"] = keep_count
+    return {**result, "summary": summary, "items": new_items}
+
+
 def list_execution_runs(store, *, limit: int = 20) -> list[dict]:
     with store.read() as db:
         exists = db.execute(

@@ -170,12 +170,56 @@ def run() -> None:
             return route.fulfill(status=200 if len(replays) == 1 else 409, json={"status": "queued"})
         if url.path == PREFIX + "/core/library":
             return route.fulfill(json={
-                "total": 1,
+                "total": 1, "total_works": 1, "total_movies": 1, "total_episodes": 0, "total_pages": 1,
                 "items": [{
                     "work_key": "movie:155", "tmdb_id": 155, "media_type": "movie", "title": "蝙蝠侠：黑暗骑士",
                     "year": "2008", "priority_label": "P11", "priority_rank": 11,
-                    "cloud_path": "/媒体库/电影/黑暗骑士.mkv", "strm_status": "missing",
+                    "cloud_path": "/媒体库/电影/外语电影/蝙蝠侠：黑暗骑士 (2008)/蝙蝠侠：黑暗骑士 (2008).mkv", "strm_status": "present",
                     "sha1": "a" * 40, "pickcode": "pkdarkknight00001", "size": 4500000000,
+                }],
+            })
+        if url.path == PREFIX + "/core/jobs/latest":
+            kind = parse_qs(url.query).get("kind", [""])[0]
+            if kind == "package_screen":
+                screen_job = {
+                    "job_id": "package_screen-demo01", "kind": "package_screen", "status": "done", "phase": "done",
+                    "progress": {"scanned_dirs": 12, "video_files": 2, "recognized": 2, "message": "筛选完成"},
+                    "result": {
+                        "scan": {"scanned_dirs": 12, "video_files": 2},
+                        "summary": {"total": 2, "add": 1, "upgrade": 0, "executed": 1, "keep_in_package": 0},
+                        "items": [
+                            {
+                                "object_id": "pkg-1", "work_key": "movie:547565", "name": "李茶的姑妈.2018.2160p.WEB-DL.HEVC.AAC.UltraLongReleaseName-DEMO.mp4",
+                                "decision": "ADD", "decision_label": "新增入库", "resolution_label": "4K/2160p",
+                                "priority": {"label": "P3", "pri_order": 98}, "executed": False,
+                                "reason": "资源库缺失且命中 4K/2160p · P3，建议新增入库",
+                                "target": {"target_path": "/影视资源/电影/华语电影/李茶的姑妈 (2018)/李茶的姑妈 (2018) - 2160p.mp4"},
+                            },
+                            {
+                                "object_id": "pkg-2", "work_key": "movie:155", "name": "The.Dark.Knight.2008.2160p.REMUX.CHS.HEVC.mkv",
+                                "decision": "ADD", "decision_label": "新增入库", "resolution_label": "4K/2160p",
+                                "priority": {"label": "P1", "pri_order": 100}, "executed": True,
+                                "executed_run_id": "run-live01",
+                                "executed_target_path": "/影视资源/电影/外语电影/蝙蝠侠：黑暗骑士 (2008)/蝙蝠侠：黑暗骑士 (2008) - 2160p.mkv",
+                                "reason": "资源库缺失且命中 4K/2160p · P1，建议新增入库",
+                                "target": {"target_path": "/影视资源/电影/外语电影/蝙蝠侠：黑暗骑士 (2008)/蝙蝠侠：黑暗骑士 (2008) - 2160p.mkv"},
+                            },
+                        ],
+                    },
+                }
+                return route.fulfill(json={"job": screen_job, "latest_done_job": screen_job})
+            return route.fulfill(json={"job": None, "latest_done_job": None})
+        if url.path == PREFIX + "/core/executions":
+            return route.fulfill(json={
+                "items": [{
+                    "run_id": "run-live01", "mode": "live", "status": "completed",
+                    "done_steps": 1, "failed_steps": 0, "rolled_back_steps": 0,
+                    "steps": [{
+                        "step_order": 1, "work_key": "movie:155", "decision": "ADD", "status": "done",
+                        "target_path": "/影视资源/电影/外语电影/蝙蝠侠：黑暗骑士 (2008)/蝙蝠侠：黑暗骑士 (2008) - 2160p.mkv",
+                        "strm_path": "/网盘/STRM/电影/外语电影/蝙蝠侠：黑暗骑士 (2008)/蝙蝠侠：黑暗骑士 (2008) - 2160p.strm",
+                        "scraped": 1, "error": "",
+                    }],
                 }],
             })
         if url.path == PREFIX + "/core/config":
@@ -265,7 +309,18 @@ def run() -> None:
             expect(page.get_by_role("tab", name="大包扫描与筛选")).to_be_visible()
             expect(page.get_by_role("tab", name="执行记录与回滚")).to_be_visible()
             expect(page.get_by_role("tab", name="通用配置")).to_be_visible()
-            expect(page.get_by_text("蝙蝠侠：黑暗骑士", exact=False)).to_be_visible()
+            expect(page.get_by_text("蝙蝠侠：黑暗骑士", exact=False).first).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            capture(page, "core-library-light")
+            page.get_by_role("tab", name="大包扫描与筛选").click()
+            expect(page.get_by_text("李茶的姑妈.2018", exact=False)).to_be_visible()
+            expect(page.get_by_text("已执行", exact=True).first).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            capture(page, "core-screening-light")
+            page.get_by_role("tab", name="执行记录与回滚").click()
+            expect(page.get_by_text("真实执行", exact=True).first).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            capture(page, "core-executions-light")
             page.get_by_role("tab", name="通用配置").click()
             expect(page.get_by_role("button", name="一键从 115网盘STRM助手 导入")).to_be_visible()
             page.get_by_role("button", name="一键从 115网盘STRM助手 导入").click()
@@ -273,6 +328,8 @@ def run() -> None:
             page.get_by_role("button", name="选择目录").click()
             expect(page.get_by_text("选择 NAS 本地 STRM 输出根目录")).to_be_visible()
             page.get_by_role("button", name="选择当前目录").click()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            capture(page, "core-config-light")
             page.get_by_role("tab", name="辅助/观察").click()
             expect(page.get_by_text("预计 PT 消耗", exact=True)).to_be_visible(timeout=10000)
             expect(page.locator('[title="175,921,860,444,160 B"]').first).to_be_visible()

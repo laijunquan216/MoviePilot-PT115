@@ -13,6 +13,10 @@ const runs = ref([])
 let pollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
 
+const liveRunsCount = computed(() => runs.value.filter(r => r.mode === 'live').length)
+const dryRunsCount = computed(() => runs.value.filter(r => r.mode !== 'live').length)
+const totalDoneSteps = computed(() => runs.value.reduce((acc, r) => acc + Number(r.done_steps || 0), 0))
+
 function stopPolling() {
   if (pollTimer !== null) {
     clearTimeout(pollTimer)
@@ -119,68 +123,100 @@ onUnmounted(stopPolling)
 </script>
 
 <template>
-  <v-card variant="outlined" class="pa-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <div>
-        <h2 class="text-h6">执行记录与一键逆序回滚</h2>
-        <p class="text-body-2 text-medium-emphasis mb-0">区分「沙箱模拟（未动真实文件）」与「真实执行」，后台异步执行与回滚防止 60 秒反代超时。</p>
+  <v-card rounded="lg" variant="outlined" class="pa-4">
+    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
+      <div class="d-flex align-center ga-3">
+        <v-avatar color="info" variant="tonal" size="40" rounded="lg">
+          <v-icon icon="mdi-history" />
+        </v-avatar>
+        <div>
+          <h2 class="text-h6 mb-0">执行记录与一键逆序回滚</h2>
+          <p class="text-body-2 text-medium-emphasis mb-0">区分「沙箱模拟（未动真实文件）」与「真实执行」，回滚彻底清理本地 .strm、刮削文件与空目录。</p>
+        </div>
       </div>
-      <v-btn size="small" variant="tonal" :loading="loading" @click="loadRuns">刷新记录</v-btn>
+      <v-btn size="small" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadRuns">刷新记录</v-btn>
     </div>
 
-    <div v-if="activeJob && activeJob.status === 'running'" class="mb-3">
-      <v-progress-linear indeterminate color="primary" class="mb-1" />
-      <p class="text-caption text-medium-emphasis mb-0">{{ activeJob.progress?.message || '后台任务正在执行中（每 2 秒刷新进度）…' }}</p>
+    <div class="pt115-kpi-grid mb-4">
+      <v-card variant="tonal" rounded="lg" class="pa-3">
+        <div class="text-caption text-medium-emphasis">总批次数</div>
+        <div class="text-h6 font-weight-bold">{{ runs.length }}</div>
+      </v-card>
+      <v-card variant="tonal" color="error" rounded="lg" class="pa-3">
+        <div class="text-caption">真实执行批次</div>
+        <div class="text-h6 font-weight-bold">{{ liveRunsCount }}</div>
+      </v-card>
+      <v-card variant="tonal" color="secondary" rounded="lg" class="pa-3">
+        <div class="text-caption">沙箱模拟批次</div>
+        <div class="text-h6 font-weight-bold">{{ dryRunsCount }}</div>
+      </v-card>
+      <v-card variant="tonal" color="success" rounded="lg" class="pa-3">
+        <div class="text-caption">累计完成步骤</div>
+        <div class="text-h6 font-weight-bold">{{ totalDoneSteps }}</div>
+      </v-card>
     </div>
+
+    <v-card v-if="activeJob && activeJob.status === 'running'" variant="tonal" color="primary" rounded="lg" class="pa-3 mb-3">
+      <v-progress-linear indeterminate color="primary" rounded class="mb-1" />
+      <p class="text-caption mb-0 pt115-wrap">{{ activeJob.progress?.message || '后台任务正在执行中（每 2 秒刷新进度）…' }}</p>
+    </v-card>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
     <div v-if="runs.length" class="d-flex flex-column ga-3">
-      <v-card v-for="run in runs" :key="run.run_id" variant="tonal" class="pa-3">
-        <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
+      <v-card v-for="run in runs" :key="run.run_id" variant="outlined" rounded="lg" class="pa-3">
+        <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
           <div class="d-flex flex-wrap align-center ga-2">
-            <strong>{{ run.run_id }}</strong>
+            <strong class="text-body-2">{{ run.run_id }}</strong>
             <v-chip size="x-small" :color="modeMeta(run.mode).color" variant="flat">{{ modeMeta(run.mode).label }}</v-chip>
             <v-chip size="x-small" :color="statusMeta(run.status).color" variant="tonal">{{ statusMeta(run.status).label }}</v-chip>
-            <span class="text-caption">完成 {{ run.done_steps }} / 失败 {{ run.failed_steps }} / 回滚 {{ run.rolled_back_steps }}</span>
+            <span class="text-caption text-medium-emphasis">完成 {{ run.done_steps }} · 失败 {{ run.failed_steps }} · 回滚 {{ run.rolled_back_steps }}</span>
           </div>
           <v-btn
             v-if="run.done_steps > 0"
             size="x-small"
-            variant="outlined"
+            color="warning"
+            variant="tonal"
+            prepend-icon="mdi-undo-variant"
             :loading="rolling === run.run_id"
             @click="rollbackRun(run.run_id)"
           >
             逆序回滚本批次
           </v-btn>
         </div>
-        <v-table v-if="run.steps?.length" density="compact">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>作品</th>
-              <th>决策</th>
-              <th>状态</th>
-              <th>目标 / 暂存 / STRM</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="step in run.steps" :key="`${run.run_id}-${step.step_order}`">
-              <td>{{ step.step_order }}</td>
-              <td>{{ step.work_key }}</td>
-              <td>{{ step.decision }}</td>
-              <td>{{ step.status }}</td>
-              <td class="text-caption">
-                <div>目标：{{ step.target_path }}</div>
-                <div v-if="step.staging_path">旧版暂存：{{ step.staging_path }}</div>
-                <div v-if="step.strm_path">STRM：{{ step.strm_path }}（刮削={{ step.scraped ? '已触发' : '否' }}）</div>
-                <div v-if="step.error" class="text-error">错误：{{ step.error }}</div>
-              </td>
-            </tr>
-          </tbody>
-        </v-table>
+        <div v-if="run.steps?.length" class="d-flex flex-column ga-2">
+          <v-card v-for="step in run.steps" :key="`${run.run_id}-${step.step_order}`" variant="tonal" rounded="lg" class="pa-2">
+            <div class="d-flex flex-wrap align-center ga-2 mb-1">
+              <v-chip size="x-small" variant="outlined">#{{ step.step_order }}</v-chip>
+              <strong class="text-caption">{{ step.work_key }}</strong>
+              <v-chip size="x-small" :color="step.decision === 'UPGRADE' ? 'info' : 'primary'" variant="tonal">{{ step.decision }}</v-chip>
+              <v-chip size="x-small" :color="step.status === 'done' ? 'success' : step.status === 'rolled_back' ? 'info' : 'error'" variant="tonal">{{ step.status }}</v-chip>
+            </div>
+            <div class="text-caption pt115-wrap"><strong>目标：</strong>{{ step.target_path }}</div>
+            <div v-if="step.staging_path" class="text-caption text-warning pt115-wrap"><strong>旧版暂存：</strong>{{ step.staging_path }}</div>
+            <div v-if="step.strm_path" class="text-caption text-medium-emphasis pt115-wrap">
+              <strong>STRM：</strong>{{ step.strm_path }}（刮削：{{ step.scraped ? '已触发' : '否' }}）
+            </div>
+            <div v-if="step.error" class="text-caption text-error pt115-wrap"><strong>错误：</strong>{{ step.error }}</div>
+          </v-card>
+        </div>
       </v-card>
     </div>
-    <p v-else class="text-body-2 text-medium-emphasis mb-0">暂无执行记录。</p>
+    <v-card v-else variant="tonal" rounded="lg" class="pa-6 text-center">
+      <v-icon size="32" color="medium-emphasis" icon="mdi-history" class="mb-2" />
+      <p class="text-body-2 text-medium-emphasis mb-0">暂无执行记录。</p>
+    </v-card>
   </v-card>
 </template>
+
+<style scoped>
+.pt115-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 10px;
+}
+.pt115-wrap {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+</style>

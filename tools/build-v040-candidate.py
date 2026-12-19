@@ -1,4 +1,4 @@
-"""构建并校验 MoviePilot-PT115 v0.6.10 正式候选包及 SHA256 清单。"""
+"""构建并校验 MoviePilot-PT115 v0.7.0 正式候选包及 SHA256 清单。"""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-EXPECTED_VERSION = "0.6.10"
+EXPECTED_VERSION = "0.7.0"
 FORBIDDEN_PARTS = {"__pycache__", "node_modules", "runtime", ".git"}
 FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".sqlite", ".sqlite3", ".db", ".log"}
 

@@ -1,7 +1,8 @@
 export const DECISION_FILTERS = [
   { value: '', label: '全部状态' },
-  { value: 'ADD', label: '新增入库 (ADD)' },
-  { value: 'UPGRADE', label: '洗版替换 (UPGRADE)' },
+  { value: 'ADD', label: '待新增入库 (ADD)' },
+  { value: 'UPGRADE', label: '待洗版替换 (UPGRADE)' },
+  { value: 'EXECUTED', label: '已执行 (DONE)' },
   { value: 'KEEP_IN_PACKAGE', label: '留在原大包 (KEEP)' },
 ]
 
@@ -21,7 +22,11 @@ export function formatUpgradeDelta(item) {
 export function filterScreenedItems(items, decision = '') {
   const list = Array.isArray(items) ? items : []
   if (!decision) return list
-  return list.filter(row => row.decision === decision)
+  if (decision === 'EXECUTED') return list.filter(row => Boolean(row.executed))
+  if (decision === 'ADD' || decision === 'UPGRADE') {
+    return list.filter(row => row.decision === decision && !row.executed)
+  }
+  return list.filter(row => row.decision === decision && !row.executed)
 }
 
 export function parseMultilinePaths(text) {

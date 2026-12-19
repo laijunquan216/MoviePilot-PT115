@@ -220,6 +220,17 @@ def get_latest_done_job(store, kind: str = "") -> dict[str, Any] | None:
     return _row_to_job(row) if row is not None else None
 
 
+def update_job_result(store, job_id: str, result: dict[str, Any], *, now: int | None = None) -> None:
+    stamp = int(time() * 1000) if now is None else int(now)
+    with store.write() as db:
+        for ddl in _JOBS_DDL:
+            db.execute(ddl)
+        db.execute(
+            "UPDATE core_jobs SET result_json=?, updated_at=? WHERE job_id=?",
+            (json.dumps(result, ensure_ascii=False, default=str), stamp, job_id),
+        )
+
+
 class CoreJobManager:
     """管理后台扫描任务线程，防重复并发，确保插件停用时安全收尾。"""
 

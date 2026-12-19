@@ -305,3 +305,48 @@ class M3CoreExecutorTests(unittest.TestCase):
         self.assertEqual(res["path"], "/lib/movie/Movie (2024).mkv")
         self.assertIn(("POST", "/open/ufile/move", {"file_ids": 101, "to_cid": 12}), fake.calls)
         self.assertIn(("rename", "101", "Movie (2024).mkv"), fake.calls)
+
+    def test_v070_live_execution_writeback_and_duplicate_guard(self):
+        with TemporaryDirectory() as directory:
+            strm_root = Path(directory) / "strm"
+            strm_root.mkdir()
+            cfg_live = core_config.CoreLoopConfig.load(
+                dict(VPS_EQUIVALENT_CORE_CONFIG, local_strm_root=str(strm_root), real_115_write_enabled=True)
+            )
+            adapter = core_mp_adapter.MPNativeAdapter(
+                recognize_fn=fake_recognize,
+                priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                scrape_fn=lambda p, rec: {"scraped": True, "engine": "mock"},
+            )
+            store = plugin.Store(Path(directory) / "pt115.sqlite3")
+            store.start()
+            try:
+                src_path = "/测试待处理/大包01/Alpha.2024.2160p.REMUX.CHS.HEVC.mkv"
+                screened = core_ledger.screen_package_files(
+                    store,
+                    [{"id": "pkg-a", "provider_id": "pa", "kind": "file", "path": src_path, "size": 9000, "sha1": "1" * 40, "pickcode": "pkalpha0001"}],
+                    cfg_live, adapter,
+                )
+
+                class FakeLiveStorage(core_executor.SandboxCloudStorage):
+                    is_real_storage = True
+
+                live_storage = FakeLiveStorage({src_path: {"path": src_path, "pickcode": "pkalpha0001"}})
+                res = core_executor.execute_core_tasks(store, screened["items"], cfg_live, adapter, storage=live_storage, dry_run=False, now=100)
+                self.assertEqual(res["status"], "completed")
+
+                # 回写筛选结果：已执行条目标记 executed=True，summary.executed=1, summary.add=0
+                enriched = core_executor.enrich_screening_with_executions(store, screened)
+                self.assertEqual(enriched["summary"]["executed"], 1)
+                self.assertEqual(enriched["summary"]["add"], 0)
+                self.assertTrue(enriched["items"][0]["executed"])
+                self.assertEqual(enriched["items"][0]["executed_run_id"], res["run_id"])
+
+                # 回滚后自动恢复为未执行，允许重新勾选执行
+                core_executor.rollback_execution_run(store, res["run_id"], storage=live_storage, config=cfg_live, now=200)
+                enriched_after_rb = core_executor.enrich_screening_with_executions(store, screened)
+                self.assertEqual(enriched_after_rb["summary"]["executed"], 0)
+                self.assertEqual(enriched_after_rb["summary"]["add"], 1)
+                self.assertFalse(enriched_after_rb["items"][0]["executed"])
+            finally:
+                store.stop()
