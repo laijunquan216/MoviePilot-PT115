@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node ../../tests/check_feedback.mjs && node ../../tests/check_package_preview.mjs",
+    "test": "node ../../tests/check_feedback.mjs && node ../../tests/check_package_preview.mjs && node ../../tests/check_readonly_plan.mjs",
     "build": "npm test && vite build"
   },
   "dependencies": {

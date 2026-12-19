@@ -33,6 +33,7 @@ class HostContractTests(unittest.TestCase):
             ("/packages/task", "GET"), ("/packages/task", "POST"), ("/packages", "GET"),
             ("/packages/preview", "GET"), ("/packages/recognize", "POST"),
             ("/packages/sealed", "POST"), ("/packages/sealed/report", "GET"), ("/packages/scope", "GET"),
+            ("/packages/readonly-plan", "GET"), ("/packages/readonly-plan/review", "POST"),
         })
         for route in routes.values():
             self.assertEqual(route["auth"], "bear")

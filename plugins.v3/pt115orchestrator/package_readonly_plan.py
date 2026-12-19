@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
+from time import time
 
 from . import package_cross as cross
 from . import package_duplicates as dup
@@ -619,3 +621,203 @@ def convert_readonly_index(
         "summary": summary,
         "items": auditable_items,
     }
+
+
+REVIEW_STATUSES = ("pending", "approved", "needs_revision")
+VALID_ACTIONS = ("add", "episode", "skip", "review", "upgrade", "keep", "coexist")
+VALID_FILE_ROLES = ("video", "ignored_metadata", "attachment", "other")
+
+_REVIEW_DDL = """
+CREATE TABLE IF NOT EXISTS pkg_readonly_reviews (
+    object_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+)
+"""
+
+
+def load_readonly_reviews(db: sqlite3.Connection) -> dict[str, dict]:
+    """从插件 SQLite 读取本地人工复核状态，表未创建时返回空映射。"""
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pkg_readonly_reviews'"
+    ).fetchone()
+    if not exists:
+        return {}
+    return {
+        str(row["object_id"]): {
+            "status": row["status"],
+            "note": row["note"],
+            "updated_at": row["updated_at"],
+        }
+        for row in db.execute(
+            "SELECT object_id, status, note, updated_at FROM pkg_readonly_reviews"
+        ).fetchall()
+    }
+
+
+def save_readonly_review(
+    store,
+    object_id: int | str,
+    status: str,
+    note: str = "",
+    *,
+    now: int | None = None,
+) -> dict:
+    """在插件本地 SQLite 持久化人工复核状态；仅保存审核元数据，不触发任何写入或执行。"""
+    oid = str(object_id).strip()
+    if not oid or len(oid) > 128 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", oid):
+        raise ValueError("无效的对象标识")
+    if status not in REVIEW_STATUSES:
+        raise ValueError("复核状态必须为 pending、approved 或 needs_revision")
+    if not isinstance(note, str) or len(note) > 200 or any(ord(c) < 32 and c not in "\t " for c in note):
+        raise ValueError("复核备注长度不能超过 200 且不得包含控制字符")
+    if re.search(r"(?i)passkey|password|token=|cookie=|bearer\s+", note):
+        raise ValueError("复核备注不得包含凭据或敏感信息")
+    stamp = int(time() * 1000) if now is None else int(now)
+    clean_note = note.strip()
+    with store.write() as db:
+        db.execute(_REVIEW_DDL)
+        db.execute(
+            """
+            INSERT INTO pkg_readonly_reviews(object_id, status, note, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(object_id) DO UPDATE SET
+              status=excluded.status,
+              note=excluded.note,
+              updated_at=excluded.updated_at
+            """,
+            (oid, status, clean_note, stamp),
+        )
+    return {
+        "object_id": oid,
+        "status": status,
+        "note": clean_note,
+        "updated_at": stamp,
+        "allowed": False,
+        "writes": 0,
+    }
+
+
+def _indexed_files_by_role(db: sqlite3.Connection, role: str) -> list[dict]:
+    rows = db.execute(
+        """
+        SELECT o.id, o.provider_id, o.kind, o.original_path, p.path, p.parent_provider_id,
+               p.name, v.size,
+               CASE WHEN v.sha1_source IN ('mp_u115_fileitem','host_u115_open_list','host_u115_open_detail')
+                    AND NOT EXISTS(SELECT 1 FROM cloud_native_checks x WHERE x.revision_id=v.id AND x.outcome='mismatch')
+                    THEN v.sha1 END AS sha1,
+               v.sha1_source, v.pickcode IS NOT NULL AS has_pickcode
+        FROM cloud_objects o
+        JOIN cloud_paths p ON p.object_id=o.id AND p.until IS NULL
+        JOIN cloud_revisions v ON v.id=p.revision_id
+        WHERE o.kind='file' AND EXISTS (
+            SELECT 1 FROM cloud_memberships m JOIN cloud_roots r ON r.id=m.root_id
+            WHERE m.object_id=o.id AND r.active=1 AND r.role=?
+              AND (r.path='/' OR p.path=r.path OR substr(p.path,1,length(r.path)+1)=r.path||'/')
+        )
+        ORDER BY o.id ASC
+        """,
+        (role,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def empty_readonly_plan(page: int = 1, page_size: int = 50) -> dict:
+    return {
+        "schema": "readonly-index-plan:v1",
+        "readonly": True,
+        "writes": 0,
+        "file_content_reads": 0,
+        "indexed_counts": {
+            "total_files": 0, "package_files": 0, "library_files": 0,
+            "video_files": 0, "ignored_metadata_files": 0,
+            "attachment_files": 0, "other_files": 0, "sha1_known": 0,
+        },
+        "summary": {
+            "total_items": 0,
+            "version_actions": {a: 0 for a in VALID_ACTIONS},
+            "exact_duplicates": 0,
+            "suspected_duplicates": 0,
+            "version_coexist": 0,
+            "conflicts": 0,
+            "manual_review": 0,
+            "actual_eligible": 0,
+            "allowed": 0,
+            "execution_forbidden": 0,
+            "preflight_summary": {
+                "total": 0, "allowed": 0, "passed": 0, "manual_review": 0,
+                "actual_eligible": 0, "execution_forbidden": 0,
+                "actions": {}, "execution_statuses": {}, "conflict_counts": {},
+            },
+        },
+        "review_counts": {status: 0 for status in REVIEW_STATUSES},
+        "filters": {"action": "", "file_role": "", "review_status": "", "manual_review_only": False},
+        "page": page,
+        "page_size": page_size,
+        "filtered_total": 0,
+        "items": [],
+    }
+
+
+def query_readonly_plan(
+    db: sqlite3.Connection,
+    *,
+    action: str = "",
+    file_role: str = "",
+    review_status: str = "",
+    manual_review_only: bool = False,
+    page: int = 1,
+    page_size: int = 50,
+) -> dict:
+    """基于本地云端索引 SQLite 产出可筛选、分页且带本地人工复核状态的只读整理计划。"""
+    if action and action not in VALID_ACTIONS:
+        raise ValueError("无效的版本动作筛选")
+    if file_role and file_role not in VALID_FILE_ROLES:
+        raise ValueError("无效的文件角色筛选")
+    if review_status and review_status not in REVIEW_STATUSES:
+        raise ValueError("无效的人工复核状态筛选")
+    if page < 1 or not 1 <= page_size <= 200:
+        raise ValueError("分页参数超出范围")
+
+    pkg_items = _indexed_files_by_role(db, "package")
+    lib_items = _indexed_files_by_role(db, "library")
+    plan = convert_readonly_index(pkg_items, lib_items)
+    reviews = load_readonly_reviews(db)
+
+    review_counts = {status: 0 for status in REVIEW_STATUSES}
+    enriched: list[dict] = []
+    for item in plan["items"]:
+        saved = reviews.get(str(item["object_id"])) or {"status": "pending", "note": "", "updated_at": None}
+        status_val = saved["status"] if saved["status"] in REVIEW_STATUSES else "pending"
+        review_counts[status_val] += 1
+        enriched_item = dict(
+            item,
+            review_status=status_val,
+            review_note=saved["note"],
+            review_updated_at=saved["updated_at"],
+        )
+        enriched.append(enriched_item)
+
+    filtered = [
+        item for item in enriched
+        if (not action or item["version_advice"].get("action") == action)
+        and (not file_role or item["file_role"] == file_role)
+        and (not review_status or item["review_status"] == review_status)
+        and (not manual_review_only or bool(item["manual_review"]))
+    ]
+    start = (page - 1) * page_size
+    plan.update(
+        review_counts=review_counts,
+        filters={
+            "action": action,
+            "file_role": file_role,
+            "review_status": review_status,
+            "manual_review_only": bool(manual_review_only),
+        },
+        page=page,
+        page_size=page_size,
+        filtered_total=len(filtered),
+        items=filtered[start:start + page_size],
+    )
+    return plan
