@@ -1130,3 +1130,160 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertEqual(refreshed["summary"]["keep_not_better"], 1)
             finally:
                 store.stop()
+
+    def test_v083_upgrade_cleans_old_strm_resolution_enhancements_and_manual_probe(self):
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            strm_root = Path(directory) / "strm"
+            strm_root.mkdir()
+            db_path = Path(directory) / "pt115.sqlite3"
+            store = plugin.Store(db_path)
+            store.start()
+            try:
+                cfg = core_config.CoreLoopConfig.load(
+                    dict(
+                        VPS_EQUIVALENT_CORE_CONFIG,
+                        u115_library_roots=["/影视资源"],
+                        local_strm_root=str(strm_root),
+                        real_115_write_enabled=True,
+                    )
+                )
+
+                # 1. 第一层非标文件名容错 + 第二层 115 vdi 兜底 + 4K.HEVC 单文件防 BLU 误排除
+                self.assertEqual(core_ledger.extract_resolution("新龙门客栈.1992.BD1080.国粤双语.中字.mp4"), 1080)
+                self.assertEqual(core_ledger.extract_resolution("电影.2024.HD1080.mp4"), 1080)
+                self.assertEqual(core_ledger.extract_resolution("电影.2024.UHD.mkv"), 2160)
+                self.assertEqual(core_ledger.extract_resolution("电影.2024.2160.mkv"), 2160)
+                self.assertEqual(core_ledger.resolve_file_resolution("无分辨率标注影片.2024.mkv", vdi=4), 2160)
+                self.assertEqual(core_ledger.resolve_file_resolution("无分辨率标注影片.2024.mkv", vdi=3), 1080)
+
+                norm_licha = core_ledger.normalize_release_name_for_priority("李茶的姑妈 2018 4K.HEVC.mp4", resolved_res=2160)
+                self.assertIn("x265", norm_licha)
+                norm_bd1080 = core_ledger.normalize_release_name_for_priority("新龙门客栈.1992.BD1080.mp4", resolved_res=1080)
+                self.assertIn("1080p", norm_bd1080)
+
+                # 2. 真实 UPGRADE 同步清理本地旧版 .strm 与同名前缀 .nfo，并在 rollback 时恢复旧 .strm
+                old_cloud = "/影视资源/电影/华语电影/流浪地球2 (2023)/流浪地球2.2023.1080p.mkv"
+                new_src = "/测试待处理/流浪地球2.2023.2160p.REMUX.CHS.mkv"
+                new_dst = "/影视资源/电影/华语电影/流浪地球2 (2023)/流浪地球2.2023.2160p.REMUX.mkv"
+                old_strm = strm_root / "电影/华语电影/流浪地球2 (2023)/流浪地球2.2023.1080p.strm"
+                old_nfo = strm_root / "电影/华语电影/流浪地球2 (2023)/流浪地球2.2023.1080p.nfo"
+                old_strm.parent.mkdir(parents=True, exist_ok=True)
+                old_strm.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pkold1080", encoding="utf-8")
+                old_nfo.write_text("<movie><title>old</title></movie>", encoding="utf-8")
+
+                class FakeLiveStorage(plugin.core_executor.SandboxCloudStorage):
+                    is_real_storage = True
+
+                live_storage = FakeLiveStorage({
+                    old_cloud: {"path": old_cloud, "pickcode": "pkold1080"},
+                    new_src: {"path": new_src, "pickcode": "pknew4k"},
+                })
+                adapter = core_mp_adapter.MPNativeAdapter(
+                    rule_groups_fn=lambda: VPS_EQUIVALENT_RULE_GROUPS,
+                    recognize_fn=fake_recognize,
+                    priority_fn=lambda name, rule_group, size=0, mediainfo=None, description="": evaluate_fixture_rule_group(f"{name} {description}", rule_group),
+                    scrape_fn=lambda p, rec: {"scraped": True, "engine": "mock"},
+                )
+                upgrade_task = {
+                    "object_id": "upg-1",
+                    "provider_id": "upg-1",
+                    "pickcode": "pknew4k",
+                    "work_key": "movie:1001",
+                    "media_type": "movie",
+                    "tmdb_id": "1001",
+                    "title": "流浪地球2",
+                    "year": 2023,
+                    "decision": "UPGRADE",
+                    "source_path": new_src,
+                    "existing": {"cloud_path": old_cloud, "pickcode": "pkold1080"},
+                    "target": {"target_path": new_dst},
+                    "priority": {"rank": 1, "pri_order": 100, "label": "P1"},
+                }
+                exec_res = plugin.core_executor.execute_core_tasks(
+                    store, [upgrade_task], cfg, adapter, storage=live_storage, dry_run=False, now=100,
+                )
+                self.assertEqual(exec_res["status"], "completed")
+                new_strm = strm_root / "电影/华语电影/流浪地球2 (2023)/流浪地球2.2023.2160p.REMUX.strm"
+                self.assertTrue(new_strm.is_file())
+                self.assertFalse(old_strm.exists())
+                self.assertFalse(old_nfo.exists())
+
+                # 回滚后新 .strm 删除，旧 .strm 完整恢复
+                rb = plugin.core_executor.rollback_execution_run(
+                    store, exec_res["run_id"], storage=live_storage, config=cfg, now=200,
+                )
+                self.assertEqual(rb["reverted_work_keys"], ["movie:1001"])
+                self.assertFalse(new_strm.exists())
+                self.assertTrue(old_strm.is_file())
+                self.assertIn("pkold1080", old_strm.read_text(encoding="utf-8"))
+
+                # 3. 第三层按需手动媒体探测（限速直链 + ffprobe JSON -> 重算优先级并升级为 ADD）
+                unmatched_item = {
+                    "object_id": "probe-1",
+                    "provider_id": "probe-1",
+                    "pickcode": "pkprobe1",
+                    "work_key": "movie:2002",
+                    "media_type": "movie",
+                    "tmdb_id": "2002",
+                    "title": "神秘影片",
+                    "year": 2024,
+                    "name": "神秘影片.2024.WEB-DL.mkv",
+                    "source_path": "/测试待处理/神秘影片.2024.WEB-DL.mkv",
+                    "size": 12_000_000_000,
+                    "decision": "KEEP_IN_PACKAGE",
+                    "keep_reason_code": "missing_unmatched",
+                    "priority": None,
+                    "existing": None,
+                }
+                fake_hdr_payload = {
+                    "streams": [
+                        {
+                            "codec_type": "video",
+                            "codec_name": "hevc",
+                            "width": 3840,
+                            "height": 2160,
+                            "color_transfer": "smpte2084",
+                        },
+                        {
+                            "codec_type": "subtitle",
+                            "tags": {"language": "chi", "title": "简体中文"},
+                        },
+                    ],
+                }
+                probe_res = plugin.core_probe.probe_single_package_item(
+                    store,
+                    unmatched_item,
+                    cfg,
+                    adapter,
+                    stream_url_fn=lambda sid, path, pc: ("http://127.0.0.1/fake.mkv", {"User-Agent": "test"}),
+                    ffprobe_fn=lambda url, hdrs: fake_hdr_payload,
+                    min_interval=0.0,
+                )
+                self.assertEqual(probe_res["probe"]["resolution"], 2160)
+                self.assertTrue(probe_res["probe"]["hdr"])
+                self.assertTrue(probe_res["probe"]["has_chinese_sub"])
+                self.assertEqual(probe_res["item"]["decision"], "ADD")
+                self.assertEqual(probe_res["item"]["priority"]["label"], "P3")
+
+                # 探测出杜比视界时准确识别 dolby_vision=True 并受 !DV 规则组约束
+                fake_dv_payload = {
+                    "streams": [{
+                        "codec_type": "video",
+                        "codec_name": "hevc",
+                        "width": 3840,
+                        "height": 2160,
+                        "side_data_list": [{"side_data_type": "DOVI configuration record"}],
+                    }],
+                }
+                dv_parsed = plugin.core_probe.parse_ffprobe_json(fake_dv_payload)
+                self.assertTrue(dv_parsed["dolby_vision"])
+                self.assertIn("DV", dv_parsed["synthesized_tags"])
+
+                # 未安装 ffprobe 时给出明确中文提示
+                with patch("shutil.which", return_value=None):
+                    with self.assertRaisesRegex(RuntimeError, "未安装 ffprobe"):
+                        plugin.core_probe.check_ffprobe_available()
+            finally:
+                store.stop()

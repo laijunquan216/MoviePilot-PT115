@@ -64,9 +64,16 @@ _EXEC_DDL = (
         error TEXT NOT NULL DEFAULT '',
         old_ledger_json TEXT NOT NULL DEFAULT '',
         new_ledger_json TEXT NOT NULL DEFAULT '',
+        old_strm_path TEXT NOT NULL DEFAULT '',
+        old_strm_content TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL
     )
     """,
+)
+
+_EXEC_STEP_EXTRA_COLUMNS = (
+    ("old_strm_path", "TEXT NOT NULL DEFAULT ''"),
+    ("old_strm_content", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -159,6 +166,64 @@ def cleanup_local_strm_artifacts(strm_path: str, local_strm_root: str = "") -> l
             try:
                 next(cur.iterdir())
                 break  # 目录非空，停止向上清理
+            except StopIteration:
+                try:
+                    cur.rmdir()
+                    removed.append(str(cur))
+                except OSError:
+                    break
+                cur = cur.parent
+            except OSError:
+                break
+    return removed
+
+
+def cleanup_old_version_strm_and_nfo(
+    old_strm_path: str,
+    local_strm_root: str = "",
+    *,
+    keep_dir: str = "",
+) -> list[str]:
+    """洗版替换时删除本地旧版 .strm 及同名前缀 .nfo，若旧目录已空且不同于新版目录则清理空目录。"""
+    if not old_strm_path:
+        return []
+    removed: list[str] = []
+    target = Path(old_strm_path).resolve()
+    root = Path(local_strm_root).resolve() if local_strm_root else None
+    keep = Path(keep_dir).resolve() if keep_dir else None
+    if root is not None and not target.is_relative_to(root):
+        return []
+
+    parent = target.parent
+    stem_lower = target.stem.lower()
+    if target.exists() and target.is_file():
+        target.unlink(missing_ok=True)
+        removed.append(str(target))
+
+    if parent.exists() and parent.is_dir():
+        for child in list(parent.iterdir()):
+            if not child.is_file():
+                continue
+            cname = child.name.lower()
+            if child.suffix.lower() == ".nfo" and (
+                child.stem.lower() == stem_lower
+                or cname.startswith(f"{stem_lower}-")
+                or cname.startswith(f"{stem_lower}.")
+            ):
+                child.unlink(missing_ok=True)
+                removed.append(str(child))
+
+        cur = parent
+        while cur.exists() and cur.is_dir():
+            if root is not None and (cur == root or not cur.is_relative_to(root)):
+                break
+            if keep is not None and (cur == keep or keep.is_relative_to(cur)):
+                break
+            if root is None and cur == cur.parent:
+                break
+            try:
+                next(cur.iterdir())
+                break
             except StopIteration:
                 try:
                     cur.rmdir()
@@ -435,6 +500,12 @@ def _ensure_tables(db) -> None:
     ensure_ledger_schema(db)
     for ddl in _EXEC_DDL:
         db.execute(ddl)
+    existing_step_cols = {
+        row[1] for row in db.execute("PRAGMA table_info(core_execution_steps)").fetchall()
+    }
+    for col_name, col_def in _EXEC_STEP_EXTRA_COLUMNS:
+        if col_name not in existing_step_cols:
+            db.execute(f"ALTER TABLE core_execution_steps ADD COLUMN {col_name} {col_def}")
 
 
 def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
@@ -573,12 +644,23 @@ def execute_core_tasks(
             staged_old = False
             moved_new = False
             wrote_strm = False
+            removed_old_strm = False
             strm_path = ""
+            old_strm_path = ""
+            old_strm_content = ""
             scraped = False
             error_msg = ""
             new_ledger_entry = None
 
             try:
+                # 0. 洗版真实执行前备份旧版 .strm 内容（供失败或事后回滚恢复）
+                if not dry_run and decision == "UPGRADE" and old_cloud_path and config.local_strm_root:
+                    old_strm_path = compute_local_strm_path(
+                        old_cloud_path, config.u115_library_roots, config.local_strm_root,
+                    )
+                    if old_strm_path and Path(old_strm_path).is_file():
+                        old_strm_content = Path(old_strm_path).read_text(encoding="utf-8")
+
                 # 1. 洗版时先将旧文件移入暂存区，绝不硬删
                 if decision == "UPGRADE" and old_cloud_path:
                     storage.move_and_rename(old_cloud_path, staging_path)
@@ -607,7 +689,7 @@ def execute_core_tasks(
                     scraped = False
                     wrote_strm = False
                 else:
-                    # 真实执行：原子写入本地 .strm 并触发 MP 原生二次刮削
+                    # 真实执行：原子写入本地 .strm，洗版时同步清理旧版 .strm 与同名前缀 .nfo
                     if config.local_strm_root and config.strm_helper_origin:
                         strm_url = build_p115_strm_url(
                             config.strm_helper_origin,
@@ -617,6 +699,18 @@ def execute_core_tasks(
                         )
                         write_local_strm(strm_path, config.local_strm_root, strm_url)
                         wrote_strm = True
+                    if (
+                        decision == "UPGRADE"
+                        and old_strm_path
+                        and config.local_strm_root
+                        and (not strm_path or Path(old_strm_path).resolve() != Path(strm_path).resolve())
+                    ):
+                        cleanup_old_version_strm_and_nfo(
+                            old_strm_path,
+                            config.local_strm_root,
+                            keep_dir=str(Path(strm_path).parent) if strm_path else "",
+                        )
+                        removed_old_strm = True
 
                     # 4. 触发 MP 原生二次刮削
                     scrape_res = adapter.scrape_strm(strm_path, {
@@ -676,6 +770,8 @@ def execute_core_tasks(
                 # 任一步骤失败立即逆序回滚本步骤，确保不留脏文件、刮削残留或脏账本
                 if wrote_strm and strm_path:
                     cleanup_local_strm_artifacts(strm_path, config.local_strm_root)
+                if (removed_old_strm or (wrote_strm and old_strm_path and strm_path and Path(old_strm_path).resolve() == Path(strm_path).resolve())) and old_strm_path and old_strm_content and config.local_strm_root:
+                    write_local_strm(old_strm_path, config.local_strm_root, old_strm_content)
                 if moved_new and storage.exists(target_path):
                     storage.move_and_rename(target_path, source_path)
                 if staged_old and staging_path and storage.exists(staging_path):
@@ -694,13 +790,15 @@ def execute_core_tasks(
                     INSERT INTO core_execution_steps(
                         run_id, step_order, object_id, work_key, decision, status,
                         source_path, target_path, staging_path, old_cloud_path,
-                        strm_path, scraped, error, old_ledger_json, new_ledger_json, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        strm_path, scraped, error, old_ledger_json, new_ledger_json,
+                        old_strm_path, old_strm_content, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         run_id, idx, str(task.get("object_id") or ""), work_key, decision, step_status,
                         source_path, target_path, staging_path, old_cloud_path,
-                        strm_path, int(scraped), error_msg, old_ledger_json, new_ledger_json, stamp,
+                        strm_path, int(scraped), error_msg, old_ledger_json, new_ledger_json,
+                        old_strm_path, old_strm_content, stamp,
                     ),
                 )
                 db.execute(
@@ -796,6 +894,13 @@ def rollback_execution_run(
     for step in steps:
         if run["mode"] == "live" and step["strm_path"]:
             cleaned_local.extend(cleanup_local_strm_artifacts(step["strm_path"], local_strm_root))
+        if (
+            run["mode"] == "live"
+            and step.get("old_strm_path")
+            and step.get("old_strm_content")
+            and local_strm_root
+        ):
+            write_local_strm(step["old_strm_path"], local_strm_root, step["old_strm_content"])
         if storage is not None:
             if storage.exists(step["target_path"]):
                 storage.move_and_rename(step["target_path"], step["source_path"])

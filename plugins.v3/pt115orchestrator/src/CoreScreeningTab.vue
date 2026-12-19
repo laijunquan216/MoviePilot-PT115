@@ -9,6 +9,7 @@ const emit = defineEmits(['executed'])
 
 const loading = ref(false)
 const executing = ref(false)
+const probingId = ref('')
 const realWriteEnabled = ref(false)
 const confirmLiveDialog = ref(false)
 const feedback = ref(null)
@@ -295,6 +296,48 @@ async function runExecute(live = false) {
   }
 }
 
+function canManualProbe(row) {
+  if (!row || row.executed || row.decision !== 'KEEP_IN_PACKAGE') return false
+  const code = resolveKeepReasonCode(row)
+  return Boolean(row.work_key && !row.priority && code !== 'unrecognized_or_excluded')
+}
+
+async function probeItem(item) {
+  if (!item?.object_id || probingId.value) return
+  probingId.value = item.object_id
+  feedback.value = null
+  try {
+    const data = await request(props.api.post(`${base.value}/core/screen/probe`, { item }))
+    const updated = data?.item
+    if (updated && result.value && Array.isArray(result.value.items)) {
+      const nextItems = result.value.items.map(row => (row.object_id === updated.object_id ? updated : row))
+      result.value = {
+        ...result.value,
+        items: nextItems,
+        summary: data.summary || result.value.summary,
+      }
+      if ((updated.decision === 'ADD' || updated.decision === 'UPGRADE') && !selectedIds.value.includes(updated.object_id)) {
+        selectedIds.value = [...selectedIds.value, updated.object_id]
+      }
+      const p = data.probe || {}
+      const tags = [
+        p.resolution_label && p.resolution_label !== '未知分辨率' ? p.resolution_label : '',
+        p.codec_tag || '',
+        p.dolby_vision ? '杜比视界' : p.hdr ? 'HDR' : '',
+        p.has_chinese_sub ? '内封中字' : '',
+      ].filter(Boolean).join(' / ')
+      feedback.value = {
+        type: updated.decision === 'ADD' || updated.decision === 'UPGRADE' ? 'success' : 'info',
+        text: `媒体探测完成（${tags || '已读取流信息'}）：「${updated.name}」当前判定为「${decisionMeta(updated).label}」${updated.priority?.label ? `（命中 ${updated.priority.label}）` : ''}。`,
+      }
+    }
+  } catch (error) {
+    feedback.value = { type: 'error', text: failure(error, '探测媒体信息') }
+  } finally {
+    probingId.value = ''
+  }
+}
+
 function openLiveConfirm() {
   if (!realWriteEnabled.value || !selectedTasks.value.length) return
   confirmLiveDialog.value = true
@@ -474,6 +517,22 @@ onUnmounted(stopPolling)
               <v-chip v-if="formatUpgradeDelta(item) !== '—'" size="small" color="secondary" variant="tonal">
                 {{ formatUpgradeDelta(item) }}
               </v-chip>
+              <v-chip v-if="item.probe_info?.dolby_vision" size="small" color="deep-purple" variant="tonal">杜比视界</v-chip>
+              <v-chip v-else-if="item.probe_info?.hdr" size="small" color="amber-darken-2" variant="tonal">HDR</v-chip>
+              <v-chip v-if="item.probe_info?.has_chinese_sub" size="small" color="teal" variant="tonal">内封中字</v-chip>
+              <v-btn
+                v-if="canManualProbe(item)"
+                size="small"
+                variant="tonal"
+                color="info"
+                prepend-icon="mdi-waveform"
+                class="ml-auto"
+                :loading="probingId === item.object_id"
+                :disabled="Boolean(probingId && probingId !== item.object_id)"
+                @click="probeItem(item)"
+              >
+                探测媒体信息
+              </v-btn>
             </div>
             <div class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
               {{ item.executed ? `已于批次 ${item.executed_run_id || ''} 完成真实迁移入库与 STRM 生成（已锁定防重复执行）` : item.reason }}

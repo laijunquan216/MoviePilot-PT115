@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.8.2"
+    plugin_version = "0.8.3"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -428,6 +428,7 @@ class PT115Orchestrator(_PluginBase):
             ("/core/config", self.write_core_config, "保存 V0.6 通用核心配置"),
             ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
             ("/core/screen", self.run_core_screen, "实时递归扫描 115 大包目录并运行三态筛选"),
+            ("/core/screen/probe", self.probe_core_screen_item, "按需手动对单个未命中大包条目执行限速 115 直链与 ffprobe 媒体探测"),
             ("/core/execute", self.run_core_execute, "运行 V0.6 沙箱 Dry-Run 执行闭环"),
             ("/core/executions/{run_id}/rollback", self.rollback_core_execution, "逆序回滚 V0.6 执行批次"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
@@ -937,6 +938,25 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"PT115 大包筛选任务启动失败：{exc}") from exc
+
+    def probe_core_screen_item(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not isinstance(body, dict) or not isinstance(body.get("item"), dict):
+            raise HTTPException(422, "探测请求须包含单个 item 对象")
+        try:
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+                if not cfg.u115_storage:
+                    raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
+                adapter = core_mp_adapter.MPNativeAdapter()
+                return core_probe.probe_single_package_item(store, body["item"], cfg, adapter)
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"PT115 媒体探测执行失败：{exc}") from exc
 
     def read_core_executions(self, limit: PageSize = 20) -> dict[str, Any]:
         store = self._read_store()

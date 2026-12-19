@@ -22,22 +22,79 @@ MAX_LIVE_SCAN_FILES = 200000
 _CHINESE_LANGS = frozenset({"zh", "cn", "zh-cn", "zh-tw", "zh-hk", "yue", "wuu", "cmn"})
 _CHINESE_CATEGORY_HINTS = ("华语", "国产", "大陆", "港台", "中国", "国漫", "综艺")
 _RES_PATTERNS = (
-    (4320, re.compile(r"(?<![0-9])(4320p|8k)(?![a-z0-9])", re.IGNORECASE)),
-    (2160, re.compile(r"(?<![0-9])(2160p|4k|uhd)(?![a-z0-9])", re.IGNORECASE)),
-    (1080, re.compile(r"(?<![0-9])(1080p|1080i|fhd)(?![a-z0-9])", re.IGNORECASE)),
-    (720, re.compile(r"(?<![0-9])(720p)(?![a-z0-9])", re.IGNORECASE)),
-    (576, re.compile(r"(?<![0-9])(576p|576i)(?![a-z0-9])", re.IGNORECASE)),
-    (480, re.compile(r"(?<![0-9])(480p|480i)(?![a-z0-9])", re.IGNORECASE)),
+    (4320, re.compile(r"(?<![0-9])(?:4320p|8k|(?:bd|hd|uhd|web)?4320)(?![a-z0-9])", re.IGNORECASE)),
+    (2160, re.compile(r"(?<![0-9])(?:2160p|4k|uhd|(?:bd|hd|uhd|web)?2160)(?![a-z0-9])", re.IGNORECASE)),
+    (1080, re.compile(r"(?<![0-9])(?:1080p|1080i|fhd|(?:bd|hd|web|bluray)?1080)(?![a-z0-9])", re.IGNORECASE)),
+    (720, re.compile(r"(?<![0-9])(?:720p|(?:bd|hd|web)?720)(?![a-z0-9])", re.IGNORECASE)),
+    (576, re.compile(r"(?<![0-9])(?:576p|576i|(?:bd|hd)?576)(?![a-z0-9])", re.IGNORECASE)),
+    (480, re.compile(r"(?<![0-9])(?:480p|480i|(?:bd|hd)?480)(?![a-z0-9])", re.IGNORECASE)),
 )
+_VDI_RES_MAP = {
+    1: 480,
+    2: 720,
+    3: 1080,
+    4: 2160,
+    5: 2160,
+    480: 480,
+    576: 576,
+    720: 720,
+    1080: 1080,
+    2160: 2160,
+    4320: 4320,
+}
+_SINGLE_VIDEO_EXTS = frozenset({".mp4", ".mkv", ".mov", ".m4v", ".avi", ".wmv", ".flv", ".rmvb", ".ts", ".m2ts"})
+_DISC_MARKER_RE = re.compile(r"\b(?:bdmv|bd25|bd50|bd66|bd100|minibd|complete|full\s*blu)\b", re.IGNORECASE)
 
 
 def extract_resolution(path_or_name: str) -> int:
-    """从文件名或完整路径中提取分辨率等级（4320/2160/1080/720/576/480，未知返回 0）。"""
+    """从文件名或完整路径中提取分辨率等级（兼容 BD1080/HD1080/UHD/2160 等漏写 p 的非标写法）。"""
     text = str(path_or_name or "")
     for level, pattern in _RES_PATTERNS:
         if pattern.search(text):
             return level
     return 0
+
+
+def vdi_to_resolution(vdi) -> int:
+    """将 115 列表接口自带的视频画质字段 vdi 映射为分辨率等级（零额外请求）。"""
+    try:
+        val = int(vdi)
+    except (TypeError, ValueError):
+        return 0
+    return _VDI_RES_MAP.get(val, 0)
+
+
+def resolve_file_resolution(path_or_name: str, vdi=None) -> int:
+    """第一层文件名容错 + 第二层 115 列表 vdi 画质字段兜底。"""
+    return extract_resolution(path_or_name) or vdi_to_resolution(vdi)
+
+
+def normalize_release_name_for_priority(name: str, *, resolved_res: int = 0) -> str:
+    """为 MP 原生优先级求值补齐非标分辨率标准写法并防止单视频 HEVC 文件被 BLU 原盘规则误排除。"""
+    text = str(name or "").strip()
+    if not text:
+        return text
+    tokens: list[str] = []
+    if resolved_res == 2160 and not re.search(r"2160p|4k", text, re.IGNORECASE):
+        tokens.append("2160p")
+    elif resolved_res == 1080 and not re.search(r"1080[pi]", text, re.IGNORECASE):
+        tokens.append("1080p")
+    elif resolved_res == 720 and not re.search(r"720p", text, re.IGNORECASE):
+        tokens.append("720p")
+    elif resolved_res == 4320 and not re.search(r"4320p|8k", text, re.IGNORECASE):
+        tokens.append("4320p")
+
+    # MP 内置 BLU 规则会把同时含 4K/2160p 与 HEVC 且无 x265/WEB-DL/REMUX 的单文件（如「李茶的姑妈 2018 4K.HEVC.mp4」）误判为蓝光原盘；
+    # 对非 .iso 单视频文件补充 x265 标记即可让 BLU.exclude 正确放行，同时不改变编码语义。
+    suffix = PurePosixPath(text).suffix.lower()
+    if (
+        suffix in _SINGLE_VIDEO_EXTS
+        and not _DISC_MARKER_RE.search(text)
+        and re.search(r"(?<![a-z0-9])hevc(?![a-z0-9])", text, re.IGNORECASE)
+        and not re.search(r"(?<![a-z0-9])(?:[xh]\.?265|web-?dl|web-?rip|remux|encode|bdrip|brrip)(?![a-z0-9])", text, re.IGNORECASE)
+    ):
+        tokens.append("x265")
+    return f"{text} {' '.join(tokens)}".strip() if tokens else text
 
 
 def resolution_label(level: int) -> str:
@@ -81,10 +138,13 @@ def _evaluate_priority_with_compat(
     size: int,
     recognition: dict,
     parent_name: str,
+    resolved_res: int = 0,
 ) -> tuple[dict | None, bool]:
-    """调用 MP 原生优先级规则组求值；对华语原声影视自动补充中文字幕匹配能力。"""
+    """调用 MP 原生优先级规则组求值；补齐非标分辨率/单视频 HEVC 兼容，并对华语原声影视自动补充中文字幕匹配能力。"""
+    eff_res = int(resolved_res or 0) or extract_resolution(name)
+    norm_name = normalize_release_name_for_priority(name, resolved_res=eff_res)
     prio = adapter.evaluate_priority(
-        name,
+        norm_name,
         rule_group=rule_group,
         size=size,
         mediainfo=recognition.get("mediainfo"),
@@ -95,9 +155,9 @@ def _evaluate_priority_with_compat(
         return prio, False
 
     augmented_desc = f"{parent_name} 中字 CHS".strip()
-    augmented_name = f"{name} 中字 CHS"
+    augmented_name = f"{norm_name} 中字 CHS"
     prio_zh = adapter.evaluate_priority(
-        name,
+        norm_name,
         rule_group=rule_group,
         size=size,
         mediainfo=recognition.get("mediainfo"),
@@ -541,6 +601,10 @@ def scan_115_roots_live(
                     if is_video_file(row_name):
                         fid = str(getattr(row, "fileid", "") or "")
                         sha1_val = getattr(row, "sha1", None)
+                        extra_meta = getattr(row, "extra", None)
+                        vdi_val = getattr(row, "vdi", None)
+                        if vdi_val is None and isinstance(extra_meta, dict):
+                            vdi_val = extra_meta.get("vdi")
                         videos.append({
                             "id": fid or clean_path,
                             "provider_id": fid,
@@ -550,6 +614,7 @@ def scan_115_roots_live(
                             "size": int(getattr(row, "size", 0) or 0),
                             "sha1": str(sha1_val or "").lower(),
                             "pickcode": str(getattr(row, "pickcode", "") or ""),
+                            "vdi": vdi_val,
                         })
                         stats["video_files"] = len(videos)
             if on_progress is not None:
@@ -1323,9 +1388,9 @@ def screen_package_files(
             continue
         recognized += 1
 
-        # 3. MP 原生优先级规则组求值（传入父目录名，并对华语原声自动补充中文字幕匹配）
+        # 3. MP 原生优先级规则组求值（第一层非标文件名容错 + 第二层 115 列表 vdi 画质兜底 + 华语原声中文字幕兼容）
         parent_name = PurePosixPath(cloud_path).parent.name
-        new_res = extract_resolution(cloud_path)
+        new_res = resolve_file_resolution(cloud_path, raw.get("vdi"))
         lib_root = _pick_library_root(rec["media_type"], config.u115_library_roots)
         existing_cloud_paths = [str(r.get("cloud_path") or "") for r in ledger_by_work.values() if r.get("cloud_path")]
         target_info = adapter.recommend_target(
@@ -1344,6 +1409,7 @@ def screen_package_files(
             size=size,
             recognition=rec,
             parent_name=parent_name,
+            resolved_res=new_res,
         )
         if not prio:
             counts["KEEP_IN_PACKAGE"] += 1
