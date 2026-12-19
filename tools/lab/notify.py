@@ -218,10 +218,36 @@ def pair():
     raise TimeoutError()
 
 
+SECRET_PATTERN = re.compile(
+    r"(?i)passkey|password|cookie=|token=|bearer\s+|ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|"
+    r"BEGIN [A-Z ]*PRIVATE KEY|[0-9]{8,}:[A-Za-z0-9_-]{25,}"
+)
+
+
+def format_milestone(title, body):
+    title = str(title).strip()
+    body = str(body).strip()
+    if not title or len(title) > 120 or not body or len(body) > 1800:
+        raise ValueError("里程碑标题或正文长度无效")
+    if SECRET_PATTERN.search(title) or SECRET_PATTERN.search(body):
+        raise ValueError("里程碑通知禁止包含敏感凭据字样")
+    return f"【{title}】\n{body}"
+
+
 def main(args):
     os.umask(0o077)
     if args == ["pair"]:
         return pair()
+    if len(args) == 3 and args[0] == "milestone":
+        text = format_milestone(args[1], args[2])
+        if not CONFIG.exists():
+            print("Telegram 未配对", file=sys.stderr)
+            return 2
+        info = CONFIG.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError()
+        credentials = json.loads(CONFIG.read_text())
+        return deliver(**credentials, text=text)
     event, stage, *extra = args
     if event in ("working", "start") or (event in ("passed", "pause", "resume") and (stage != "worker" or not extra)):
         return
