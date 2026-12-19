@@ -519,7 +519,9 @@ def admin_report(result: dict, stats: dict) -> dict:
                   manual_review=sum(bool(r["manual_review"]) for r in items))
     # 预检只随版本建议一起公开，避免无版本证据的旧报告产生伪计划。
     if any("version_advice" in row for row in items):
-        report["preflight"] = package_preflight.build(items)
+        preflight = package_preflight.build(items)
+        report["preflight"] = preflight
+        report["preflight_summary"] = package_preflight.summarize(preflight)
     return report
 
 

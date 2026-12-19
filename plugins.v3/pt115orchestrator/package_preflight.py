@@ -4,8 +4,27 @@ from __future__ import annotations
 from copy import deepcopy
 
 
-def build(items: list[dict]) -> dict[str, dict]:
+REASON_LABELS = {
+    "empty_target": "目标路径为空",
+    "target_out_of_scope": "目标路径超出授权范围",
+    "same_batch_target_conflict": "本批次目标路径冲突",
+    "existing_library_or_version_protection": "已有库或版本保护",
+    "existing_library_hit": "命中现有媒体库",
+    "exact_duplicate": "命中完全重复对象",
+    "suspected_duplicate": "疑似重复待核",
+    "version_coexist_review": "多版本共存待人工复核",
+    "version_review_required": "版本决策待人工复核",
+    "identity_unconfirmed": "作品身份待确认",
+    "realtime_source_unverified": "缺失实时源核验",
+    "target_unauthorized": "目标未授权",
+    "write_unauthorized": "无写授权",
+    "actual_eligible_zero": "执行资格为0",
+}
+
+
+def build(items: list[dict], *, allowed_prefixes: tuple[str, ...] = ("/影视资源/",)) -> dict[str, dict]:
     """根据已脱敏模拟结果生成稳定、不可执行的预检计划。"""
+    prefixes = tuple(str(p) for p in allowed_prefixes if p)
     seen: set[str] = set()
     targets: dict[str, list[str]] = {}
     for row in items:
@@ -15,10 +34,12 @@ def build(items: list[dict]) -> dict[str, dict]:
     result = {}
     for row in items:
         oid = str(row.get("object_id", "")); target = row.get("target") or ""
+        advice = row.get("version_advice") or {}
+        advice_action = advice.get("action") or "unknown"
         conflicts = list(row.get("conflicts") or [])
         if not target:
             conflicts.append("empty_target")
-        if target and not target.startswith("/影视资源/"):
+        if target and prefixes and not any(target.startswith(prefix) for prefix in prefixes):
             conflicts.append("target_out_of_scope")
         if target and len(targets.get(target, [])) > 1:
             conflicts.append("same_batch_target_conflict")
@@ -27,6 +48,16 @@ def build(items: list[dict]) -> dict[str, dict]:
         # 兼容封存报告中不同的正式库命中标记，命中即拒绝预检执行。
         if row.get("existing_library") or row.get("library_hit") or row.get("cross_library") in (True, "命中", "hit"):
             conflicts.append("existing_library_hit")
+        if row.get("identity_confirmed") is False:
+            conflicts.append("identity_unconfirmed")
+        if advice_action == "skip":
+            conflicts.append("exact_duplicate")
+        elif advice_action == "coexist":
+            conflicts.append("version_coexist_review")
+        elif advice_action == "review":
+            conflicts.append("version_review_required")
+        if row.get("suspected_duplicate") or advice.get("relation") == "疑似相同":
+            conflicts.append("suspected_duplicate")
         # 三项授权门槛分别留痕，便于管理员判断恢复路径。
         if not row.get("realtime_source_verified", False):
             conflicts.append("realtime_source_unverified")
@@ -37,42 +68,61 @@ def build(items: list[dict]) -> dict[str, dict]:
         if not row.get("actual_eligible", False):
             conflicts.append("actual_eligible_zero")
         # 真实源和目标均未授权，故永远禁止执行。
-        conflicts = sorted(set(str(c) for c in conflicts))
-        reason_labels = {
-            "empty_target": "目标路径为空",
-            "target_out_of_scope": "目标路径超出授权范围",
-            "same_batch_target_conflict": "本批次目标路径冲突",
-            "existing_library_or_version_protection": "已有库或版本保护",
-            "existing_library_hit": "命中现有媒体库",
-            "realtime_source_unverified": "缺失实时源核验",
-            "target_unauthorized": "目标未授权",
-            "write_unauthorized": "无写授权",
-            "actual_eligible_zero": "执行资格为0",
-        }
-        reasons = [reason_labels[c] for c in conflicts if c in reason_labels]
-        if not reasons:
-            reasons.append("存在预检冲突")
+        conflicts = sorted(set(str(c) for c in conflicts if str(c).strip()))
+        reasons = list(dict.fromkeys(REASON_LABELS.get(c, c) for c in conflicts))
         # 预检动作必须来自独立的版本建议，不能混入模拟整理动作。
         # 两者可能同名，也可能分别是 add/skip 与 keep/upgrade。
-        advice = row.get("version_advice") or {}
         actual_eligible = bool(row.get("actual_eligible")) and not conflicts
         # 本函数只生成只读计划，即使实时核验通过也不会放行执行。
         execution_status = ("forbidden_actual_eligible_zero" if not actual_eligible
                             else "forbidden_readonly_preflight")
         conflict_reason = "、".join(reasons)
+        reason = ("P0只读预检禁止执行：" + conflict_reason if conflict_reason
+                  else "P0只读预检禁止执行：仅生成只读计划")
+        manual_review = (
+            bool(row.get("manual_review"))
+            or bool(advice.get("manual_review"))
+            or advice_action in ("review", "coexist", "upgrade")
+            or bool(conflicts)
+        )
         result[oid] = {
-            "action": advice.get("action") or "unknown", "target": target,
-            "manual_review": bool(row.get("manual_review")) or bool(conflicts),
+            "action": advice_action, "target": target,
+            "manual_review": manual_review,
             "actual_eligible": int(actual_eligible), "allowed": False,
             "passed": False, "execution_status": execution_status,
             "conflict_reason": conflict_reason,
-            "reason": "P0只读预检禁止执行：" + conflict_reason,
+            "reason": reason,
             "recovery": "保持源对象不变，修复冲突后重新预检并由授权流程复核",
             "conflicts": conflicts,
             "relation": advice.get("relation", "unknown"),
         }
         seen.add(oid)
     return result
+
+
+def summarize(plan: dict[str, dict]) -> dict:
+    """按逐项预检结果汇总可审计统计，确保禁止执行门禁可核对。"""
+    actions: dict[str, int] = {}
+    statuses: dict[str, int] = {}
+    conflict_counts: dict[str, int] = {}
+    for item in plan.values():
+        action = str(item.get("action") or "unknown")
+        actions[action] = actions.get(action, 0) + 1
+        status = str(item.get("execution_status") or "unknown")
+        statuses[status] = statuses.get(status, 0) + 1
+        for conflict in item.get("conflicts") or ():
+            conflict_counts[conflict] = conflict_counts.get(conflict, 0) + 1
+    return {
+        "total": len(plan),
+        "allowed": sum(1 for item in plan.values() if item.get("allowed")),
+        "passed": sum(1 for item in plan.values() if item.get("passed")),
+        "manual_review": sum(1 for item in plan.values() if item.get("manual_review")),
+        "actual_eligible": sum(int(bool(item.get("actual_eligible"))) for item in plan.values()),
+        "execution_forbidden": sum(1 for item in plan.values() if not item.get("allowed")),
+        "actions": dict(sorted(actions.items())),
+        "execution_statuses": dict(sorted(statuses.items())),
+        "conflict_counts": dict(sorted(conflict_counts.items())),
+    }
 
 
 class MemoryExecutor:
