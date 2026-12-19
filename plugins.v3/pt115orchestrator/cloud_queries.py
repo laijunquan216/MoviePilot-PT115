@@ -3,6 +3,7 @@
 import sqlite3
 
 from .cloud_index import identifier
+from .cloud_verify import pt_candidates_for_revision
 
 
 def query_index(db: sqlite3.Connection, page: int, page_size: int, role: str = "",
@@ -227,6 +228,11 @@ def object_detail(db, object_id):
         FROM cloud_links l JOIN cloud_verifications c ON c.link_id=l.id
         WHERE l.revision_id=? AND (l.kind<>'strm' OR l.checked_at>=?) ORDER BY l.id,c.check_kind
     """, (row["revision_id"], row["since"]))]
+    linkage = pt_candidates_for_revision(db, row["revision_id"])
+    item["pt_candidates"] = linkage["pt_candidates"]
+    item["pickcode_status"] = linkage["pickcode_status"]
+    item["pickcode_changed"] = linkage["pickcode_changed"]
+    item["strm_links"] = linkage["strm_links"]
     return item
 
 

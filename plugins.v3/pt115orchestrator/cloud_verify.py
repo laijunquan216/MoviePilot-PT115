@@ -127,9 +127,119 @@ def verify_locator(strm: str, origin: str, pickcode: str | None) -> Check:
         values = parse_qs(url.query, keep_blank_values=True, max_num_fields=16)
     except ValueError:
         return "fail", "invalid_strm_url"
-    if values.get("pickcode") != [pickcode]:
+    has_pickcode = "pickcode" in values
+    has_pick_code = "pick_code" in values
+    if has_pickcode and has_pick_code:
+        return "fail", "pickcode_ambiguous"
+    param = values.get("pickcode") if has_pickcode else values.get("pick_code")
+    if param != [pickcode]:
         return "fail", "pickcode_mismatch"
     return "pass", "pickcode_matches"
+
+
+def inspect_strm_locator(strm: str, origin: str, pickcode: str | None) -> dict:
+    """结构化检查 STRM 定位信息，不回显原始 URL 或敏感查询参数。"""
+    outcome, reason = verify_locator(strm, origin, pickcode)
+    return {
+        "outcome": outcome,
+        "reason": reason,
+        "origin_matched": outcome == "pass" or reason not in {"unexpected_origin", "invalid_strm_url", "origin_or_pickcode_unavailable"},
+        "redirect_path_matched": outcome == "pass" or reason not in {"unsupported_strm_format", "unexpected_origin", "invalid_strm_url", "origin_or_pickcode_unavailable"},
+        "pickcode_matched": outcome == "pass",
+    }
+
+
+def pt_candidates_for_revision(db: sqlite3.Connection, revision_id: int) -> dict:
+    """只读汇总指定云端修订的 PT 候选、PickCode 与 STRM 定位证据。"""
+    rev = db.execute("""
+        SELECT r.id AS revision_id, r.object_id, o.provider_id, p.path, r.size, r.sha1,
+               r.pickcode IS NOT NULL AS has_pickcode
+        FROM cloud_revisions r
+        JOIN cloud_objects o ON o.id=r.object_id
+        LEFT JOIN cloud_paths p ON p.revision_id=r.id AND p.until IS NULL
+        WHERE r.id=?
+    """, (revision_id,)).fetchone()
+    if rev is None:
+        return {"revision_id": revision_id, "found": False, "pt_candidates": [], "strm_links": [],
+                "pickcode_status": "missing", "pickcode_changed": False, "media_facts": []}
+
+    path = rev["path"]
+    pt_candidates = []
+    if path:
+        rows = db.execute("""
+            SELECT a.id AS attempt_id, a.task_id, a.result AS upload_result, a.mode AS upload_mode,
+                   a.ended_at, f.size AS expected_size, t.downloader, t.info_hash,
+                   (SELECT m.media_id FROM mp_observations m
+                    WHERE m.downloader=t.downloader AND m.info_hash=t.info_hash
+                      AND m.kind='download' AND m.media_source='themoviedb' AND m.media_id IS NOT NULL
+                    ORDER BY m.first_observed DESC, m.record_key DESC LIMIT 1) AS media_id,
+                   (SELECT l.status FROM cloud_links l
+                    WHERE l.revision_id=? AND l.kind='pt_upload' AND l.reference=CAST(a.id AS TEXT)
+                    LIMIT 1) AS link_status
+            FROM upload_attempts a
+            LEFT JOIN task_files f ON (f.task_id,f.file_key,f.revision)=(a.task_id,a.file_key,a.revision)
+            LEFT JOIN torrent_tasks t ON t.id=a.task_id
+            WHERE a.dest=?
+            ORDER BY a.ended_at DESC, a.id DESC LIMIT 16
+        """, (revision_id, path)).fetchall()
+        for row in rows:
+            checks = compare_upload(rev["size"], rev["sha1"], row["expected_size"], None)
+            pt_candidates.append({
+                "attempt_id": row["attempt_id"],
+                "task_id": row["task_id"],
+                "downloader": row["downloader"],
+                "info_hash": row["info_hash"],
+                "media_id": row["media_id"],
+                "upload_result": row["upload_result"],
+                "upload_mode": row["upload_mode"],
+                "size_match": checks["size"][0],
+                "sha1_match": checks["sha1"][0],
+                "link_status": row["link_status"] or "unlinked",
+                # 上传日志成功绝不单独构成可清理资格。
+                "cleanup_eligible": False,
+            })
+
+    strm_links = []
+    pickcode_changed = False
+    for link in db.execute("""
+        SELECT id, reference, status, checked_at FROM cloud_links
+        WHERE revision_id=? AND kind='strm' ORDER BY id DESC
+    """, (revision_id,)).fetchall():
+        checks = {
+            c["check_kind"]: {"outcome": c["outcome"], "reason": c["reason"], "checked_at": c["checked_at"]}
+            for c in db.execute("""
+                SELECT check_kind, outcome, reason, checked_at FROM cloud_verifications
+                WHERE link_id=? ORDER BY check_kind
+            """, (link["id"],)).fetchall()
+        }
+        changed = any(v["reason"] == "pickcode_changed" for v in checks.values())
+        pickcode_changed = pickcode_changed or changed
+        strm_links.append({
+            "reference": link["reference"],
+            "status": link["status"],
+            "checked_at": link["checked_at"],
+            "pickcode_changed": changed,
+            "checks": checks,
+        })
+
+    facts = [
+        dict(row) for row in db.execute("""
+            SELECT field, value, source FROM cloud_media_facts WHERE revision_id=? ORDER BY field
+        """, (revision_id,)).fetchall()
+    ]
+    pickcode_status = ("changed" if pickcode_changed else "present" if rev["has_pickcode"] else "missing")
+    return {
+        "revision_id": revision_id,
+        "found": True,
+        "object_id": rev["object_id"],
+        "provider_id": rev["provider_id"],
+        "has_pickcode": bool(rev["has_pickcode"]),
+        "pickcode_status": pickcode_status,
+        "pickcode_changed": pickcode_changed,
+        "pt_candidates": pt_candidates,
+        "strm_links": strm_links,
+        "media_facts": facts,
+    }
 
 
 def verify_range(status: int, content_range: str, body: bytes, expected_size: int | None) -> Check:
