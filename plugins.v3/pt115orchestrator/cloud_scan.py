@@ -155,6 +155,14 @@ def enqueue(db: sqlite3.Connection, root_id: int, target_id: str | None, mode: s
     return scan
 
 
+def set_scan_paused(db: sqlite3.Connection, scan_id: int, paused: bool, now: int) -> bool:
+    """在事务内切换扫描暂停状态，仅作用于排队或运行中的任务。"""
+    return bool(db.execute(
+        "UPDATE cloud_scans SET paused=?,updated_at=? WHERE id=? AND state IN ('queued','running')",
+        (int(bool(paused)), int(now), int(scan_id)),
+    ).rowcount)
+
+
 def _finish(db: sqlite3.Connection, scan_id: int, now: int, *, package_digest: str | None = None) -> None:
     if db.execute("SELECT 1 FROM cloud_scan_dirs WHERE scan_id=? AND state='queued' LIMIT 1", (scan_id,)).fetchone():
         return

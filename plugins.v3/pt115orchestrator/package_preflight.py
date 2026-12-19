@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+from time import time
 
 
 REASON_LABELS = {
@@ -175,3 +177,121 @@ class MemoryExecutor:
         self.state["done"] = sorted(set(self.state["done"]) & completed)
         self.state["unknown"] = sorted(set(self.state["unknown"]) - completed)
         return deepcopy(self.state)
+
+
+_CHECKPOINT_DDL = """
+CREATE TABLE IF NOT EXISTS pkg_plan_checkpoints (
+    plan_id TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+)
+"""
+
+
+def _default_checkpoint() -> dict:
+    return {"done": [], "failed": [], "log": [], "unknown": []}
+
+
+def load_plan_checkpoint(store, plan_id: str) -> dict:
+    """从插件 SQLite 持久化表回读计划检查点，重启后可精确恢复。"""
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        raise ValueError("无效的计划标识")
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pkg_plan_checkpoints'"
+        ).fetchone()
+        if not exists:
+            return _default_checkpoint()
+        row = db.execute(
+            "SELECT state_json FROM pkg_plan_checkpoints WHERE plan_id=?",
+            (plan_id,),
+        ).fetchone()
+    if row is None:
+        return _default_checkpoint()
+    loaded = json.loads(row[0])
+    state = _default_checkpoint()
+    for key in ("done", "failed", "log", "unknown"):
+        if isinstance(loaded.get(key), list):
+            state[key] = loaded[key]
+    return state
+
+
+def save_plan_checkpoint(store, plan_id: str, state: dict, now: int | None = None) -> None:
+    """在单次 SQLite 事务内原子持久化计划检查点。"""
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        raise ValueError("无效的计划标识")
+    stamp = int(time() * 1000) if now is None else int(now)
+    normalized = {
+        key: list(state.get(key) or [])
+        for key in ("done", "failed", "log", "unknown")
+    }
+    payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+    with store.write() as db:
+        db.execute(_CHECKPOINT_DDL)
+        db.execute(
+            """
+            INSERT INTO pkg_plan_checkpoints(plan_id, state_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(plan_id) DO UPDATE SET
+              state_json=excluded.state_json,
+              updated_at=excluded.updated_at
+            """,
+            (plan_id, payload, stamp),
+        )
+
+
+class PersistentExecutor(MemoryExecutor):
+    """基于 SQLite 事务检查点的可恢复、可逆序回滚执行模拟器（严守 allowed 门禁）。"""
+
+    def __init__(self, store, plan_id: str, *, retries: int = 2, now_fn=None):
+        self.store = store
+        self.plan_id = plan_id
+        self.now_fn = now_fn or (lambda: int(time() * 1000))
+        super().__init__(checkpoint=load_plan_checkpoint(store, plan_id), retries=retries)
+
+    def _persist(self) -> None:
+        save_plan_checkpoint(self.store, self.plan_id, self.state, now=self.now_fn())
+
+    def run(self, plan, apply):
+        for key, item in plan.items():
+            if (key in self.state["done"] or key in self.state["unknown"]
+                    or item.get("conflicts") or not item.get("allowed")):
+                continue
+            for attempt in range(self.retries + 1):
+                try:
+                    apply(key, item)
+                    self.state["done"].append(key)
+                    self.state["log"].append([key, "done"])
+                    self._persist()
+                    break
+                except Exception:
+                    if attempt >= self.retries:
+                        self.state["failed"].append(key)
+                        self.state["log"].append([key, "failed"])
+                        self._persist()
+        return deepcopy(self.state)
+
+    def rollback(self, plan, revert):
+        """按成功逆序回滚并原子落盘，冲突或失败项记入 unknown 防止误删。"""
+        for key in reversed(list(self.state["done"])):
+            item = plan.get(key, {})
+            if item.get("conflicts") or item.get("unknown"):
+                self.state["unknown"].append(key)
+                self.state["log"].append([key, "rollback_unknown"])
+                self._persist()
+                continue
+            try:
+                revert(key, item)
+                self.state["log"].append([key, "rolled_back"])
+            except Exception:
+                self.state["unknown"].append(key)
+                self.state["log"].append([key, "rollback_failed"])
+            self._persist()
+        self.state["done"] = []
+        self._persist()
+        return deepcopy(self.state)
+
+    def reconcile(self, completed):
+        result = super().reconcile(completed)
+        self._persist()
+        return result
