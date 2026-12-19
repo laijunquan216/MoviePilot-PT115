@@ -21,7 +21,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
-from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe, pt_pipeline
+from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe, pt_pipeline, pt_verifier
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -441,6 +441,8 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/config", self.write_pt_config, "保存 PT115 PT自动化配置"),
             ("/pt/tasks/sync", self.sync_pt_tasks, "同步 PT 流水线统一任务状态机"),
             ("/pt/tasks/{pipeline_id}/retry", self.retry_pt_task, "重试失败的 PT 流水线任务"),
+            ("/pt/tasks/{pipeline_id}/verify", self.verify_pt_task, "对单条 PT 流水线任务执行 SHA1/115/STRM/ffprobe 校验"),
+            ("/pt/tasks/verify-pending", self.verify_pending_pt_tasks, "批量校验待核验的 PT 流水线任务并回写账本"),
             ("/packages/recognize", self.package_recognize, "资源包识别、候选选择、纠错与全局查重"),
             ("/packages/task", self.package_action, "管理员只读核验和单包扫描"),
             ("/cloud/scans", self.request_cloud_scan, "提交只读索引扫描"),
@@ -1879,3 +1881,38 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(404, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"重试任务失败：{exc}") from exc
+
+    def verify_pt_task(self, pipeline_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = body if isinstance(body, dict) else {}
+        enable_ffprobe = opts.get("enable_ffprobe", True) is not False
+        sync_ledger = opts.get("sync_ledger", True) is not False
+        try:
+            with self._writable_store() as store:
+                return pt_verifier.verify_pipeline_task(
+                    store,
+                    pipeline_id,
+                    enable_ffprobe=enable_ffprobe,
+                    sync_ledger=sync_ledger,
+                    now=now_ms(),
+                )
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"校验任务失败：{exc}") from exc
+
+    def verify_pending_pt_tasks(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = body if isinstance(body, dict) else {}
+        limit = max(1, min(50, int(opts.get("limit", 10) or 10)))
+        enable_ffprobe = opts.get("enable_ffprobe", True) is not False
+        sync_ledger = opts.get("sync_ledger", True) is not False
+        try:
+            with self._writable_store() as store:
+                return pt_verifier.verify_pending_tasks(
+                    store,
+                    limit=limit,
+                    enable_ffprobe=enable_ffprobe,
+                    sync_ledger=sync_ledger,
+                    now=now_ms(),
+                )
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"批量校验待核验任务失败：{exc}") from exc

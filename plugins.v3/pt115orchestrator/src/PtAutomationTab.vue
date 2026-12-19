@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import PtSitesTab from './PtSitesTab.vue'
+import PtTasksTab from './PtTasksTab.vue'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const subTab = ref('sites')
@@ -16,13 +17,7 @@ const subTab = ref('sites')
     </v-tabs>
 
     <PtSitesTab v-if="subTab === 'sites'" :api="props.api" :plugin-id="pluginId" />
-    <v-card v-else-if="subTab === 'tasks'" variant="outlined" rounded="lg" class="pa-6 text-center">
-      <v-icon icon="mdi-shield-check-outline" size="42" color="primary" class="mb-2" />
-      <div class="text-h6 font-weight-bold">任务与校验（Phase P2 即将上线）</div>
-      <div class="pt115-meta-text text-medium-emphasis mt-1">
-        将展示统一流水线状态机、本地分块 SHA1 与 115 云端校验、STRM 核验、限速 ffprobe 抽检及 115 资源库账本自动回写。
-      </div>
-    </v-card>
+    <PtTasksTab v-else-if="subTab === 'tasks'" :api="props.api" :plugin-id="pluginId" />
     <v-card v-else-if="subTab === 'cleanup'" variant="outlined" rounded="lg" class="pa-6 text-center">
       <v-icon icon="mdi-broom" size="42" color="warning" class="mb-2" />
       <div class="text-h6 font-weight-bold">安全清理（Phase P3 即将上线）</div>
