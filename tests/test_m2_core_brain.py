@@ -1739,3 +1739,50 @@ class M2CoreBrainTests(unittest.TestCase):
                 self.assertEqual(cb_calls["n"], 1)
             finally:
                 store.stop()
+
+    def test_v089_documentary_variety_kids_anime_target_path_never_prefixed_with_tv(self):
+        mp_dirs = [
+            {"library_path": "/media/link/电影", "media_type": "电影", "media_category": "", "library_type_folder": False, "library_category_folder": True},
+            {"library_path": "/media/link/电视剧", "media_type": "电视剧", "media_category": "", "library_type_folder": False, "library_category_folder": True},
+            {"library_path": "/media/link/纪录片", "media_type": "电视剧", "media_category": "纪录片", "library_type_folder": False, "library_category_folder": False},
+            {"library_path": "/media/link/综艺", "media_type": "电视剧", "media_category": "综艺", "library_type_folder": False, "library_category_folder": False},
+            {"library_path": "/media/link/儿童", "media_type": "电视剧", "media_category": "儿童", "library_type_folder": False, "library_category_folder": False},
+            {"library_path": "/media/link/动漫/国漫", "media_type": "电视剧", "media_category": "国漫", "library_type_folder": False, "library_category_folder": False},
+        ]
+        existing = [
+            "/影视资源/电影/华语电影/流浪地球2 (2023)/流浪地球2.mkv",
+            "/影视资源/电视剧/国产剧/难哄 (2025)/Season 1/S01E01.mkv",
+        ]
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("tv", "纪录片", "/影视资源", mp_dirs=mp_dirs, existing_paths=existing),
+            "纪录片",
+        )
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("tv", "综艺", "/影视资源", mp_dirs=mp_dirs, existing_paths=existing),
+            "综艺",
+        )
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("tv", "儿童", "/影视资源", mp_dirs=mp_dirs, existing_paths=existing),
+            "儿童",
+        )
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("tv", "国漫", "/影视资源", mp_dirs=mp_dirs, existing_paths=existing),
+            "动漫/国漫",
+        )
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("tv", "国产剧", "/影视资源", mp_dirs=mp_dirs, existing_paths=existing),
+            "电视剧/国产剧",
+        )
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("movie", "华语电影", "/影视资源", mp_dirs=mp_dirs, existing_paths=existing),
+            "电影/华语电影",
+        )
+        # 即使 MP 目录配置为空，纪录片/综艺/儿童也不得被强行前置 /电视剧/
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("tv", "纪录片", "/影视资源", mp_dirs=[], existing_paths=existing),
+            "纪录片",
+        )
+        self.assertEqual(
+            core_mp_adapter.resolve_media_subpath("tv", "儿童", "/影视资源", mp_dirs=[], existing_paths=existing),
+            "儿童",
+        )
