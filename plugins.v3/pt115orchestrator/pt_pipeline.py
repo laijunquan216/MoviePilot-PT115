@@ -12,7 +12,8 @@ from urllib.parse import urlsplit
 from . import core_config
 from .presentation import VIDEO
 
-VALID_TIMING_POLICIES = ("after_verified", "after_seed", "fast_replenish", "manual_only")
+# 清理策略只保留三种用户可理解的模式。fast_replenish 是旧版本别名，读取时归一化为 after_verified。
+VALID_TIMING_POLICIES = ("after_verified", "after_seed", "manual_only")
 
 _BUILTIN_TRACKER_SITES: dict[str, str] = {
     "hdsky.me": "天空",
@@ -88,7 +89,8 @@ class PtAutomationConfig:
     schedule_enabled: bool = False
     schedule_paused: bool = True
     min_seed_hours: float = 168.0
-    seed_buffer_hours: float = 2.0
+    # 保留旧字段以兼容数据库，清理判定不再额外增加隐藏缓冲时长。
+    seed_buffer_hours: float = 0.0
     min_ratio: float = 0.0
     site_seed_rules: dict[str, dict[str, Any]] = field(default_factory=dict)
     min_free_disk_gb: float = 150.0
@@ -125,6 +127,8 @@ class PtAutomationConfig:
                     site_rules[sname] = entry
 
         timing = str(raw.get("cleanup_timing_policy") or "after_seed").strip()
+        if timing == "fast_replenish":
+            timing = "after_verified"
         if timing not in VALID_TIMING_POLICIES:
             timing = "after_seed"
 
@@ -146,12 +150,13 @@ class PtAutomationConfig:
             cleanup_enabled=bool(raw.get("cleanup_enabled", False)),
             cleanup_dry_run=bool(raw.get("cleanup_dry_run", True)),
             cleanup_timing_policy=timing,
-            auto_cleanup_enabled=bool(raw.get("auto_cleanup_enabled", False)),
+            # 旧版本字段保留用于迁移读取，但后台定时清理已停用，始终按关闭处理。
+            auto_cleanup_enabled=False,
             auto_cleanup_interval_minutes=max(5, min(1440, int(raw.get("auto_cleanup_interval_minutes", 60) or 60))),
             schedule_enabled=bool(raw.get("schedule_enabled", False)),
             schedule_paused=bool(raw.get("schedule_paused", True)),
             min_seed_hours=max(0.0, float(raw.get("min_seed_hours", 168.0) or 0.0)),
-            seed_buffer_hours=max(0.0, float(raw.get("seed_buffer_hours", 2.0) or 0.0)),
+            seed_buffer_hours=max(0.0, float(raw.get("seed_buffer_hours", 0.0) or 0.0)),
             min_ratio=max(0.0, float(raw.get("min_ratio", 0.0) or 0.0)),
             site_seed_rules=site_rules,
             min_free_disk_gb=max(1.0, float(raw.get("min_free_disk_gb", 150.0) or 150.0)),
@@ -174,7 +179,7 @@ class PtAutomationConfig:
     def required_seed_seconds(self, site_name: str) -> int:
         rule = self.site_seed_rules.get(str(site_name or "").strip()) or {}
         hours = float(rule.get("min_seed_hours", self.min_seed_hours))
-        return int(round((hours + self.seed_buffer_hours) * 3600))
+        return int(round(hours * 3600))
 
     def required_ratio(self, site_name: str) -> float:
         rule = self.site_seed_rules.get(str(site_name or "").strip()) or {}
@@ -183,6 +188,8 @@ class PtAutomationConfig:
     def effective_timing_policy(self, site_name: str) -> str:
         rule = self.site_seed_rules.get(str(site_name or "").strip()) or {}
         tp = str(rule.get("cleanup_timing_policy") or self.cleanup_timing_policy or "after_seed").strip()
+        if tp == "fast_replenish":
+            tp = "after_verified"
         return tp if tp in VALID_TIMING_POLICIES else "after_seed"
 
 

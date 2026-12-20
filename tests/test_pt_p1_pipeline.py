@@ -56,7 +56,7 @@ class PhaseP1PipelineTests(unittest.TestCase):
         self.assertFalse(cfg.schedule_enabled)
         self.assertTrue(cfg.schedule_paused)
         self.assertEqual(cfg.min_seed_hours, 168.0)
-        self.assertEqual(cfg.seed_buffer_hours, 2.0)
+        self.assertEqual(cfg.seed_buffer_hours, 0.0)
         self.assertEqual(cfg.min_free_disk_gb, 150.0)
         self.assertEqual(cfg.max_concurrent_downloads, 5)
         self.assertEqual(cfg.max_inflight_tasks, 10)

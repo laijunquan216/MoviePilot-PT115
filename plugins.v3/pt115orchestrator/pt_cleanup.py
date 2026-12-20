@@ -1,9 +1,10 @@
-"""PT 自动化 Phase P3：13 项安全硬门禁评估器、硬链 inode 校验与两阶段受控清理（默认 Dry-Run）。"""
+"""PT 自动化清理安全门禁评估器、硬链 inode 校验与两阶段受控清理（默认 Dry-Run）。"""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
 from time import time
 from typing import Any, Callable
 import uuid
@@ -13,14 +14,13 @@ from . import pt_pipeline
 
 def _effective_site_rule(config: pt_pipeline.PtAutomationConfig, site_name: str) -> tuple[float, float]:
     """返回该站点的最低保种总时长（含缓冲小时）与最低分享率要求。"""
-    base_hours = float(config.min_seed_hours) + float(config.seed_buffer_hours)
+    base_hours = float(config.min_seed_hours)
     base_ratio = float(config.min_ratio)
     rules = config.site_seed_rules or {}
     override = rules.get(site_name) if isinstance(rules, dict) else None
     if isinstance(override, dict):
         if "min_seed_hours" in override:
-            buf = float(override.get("seed_buffer_hours", config.seed_buffer_hours))
-            base_hours = float(override["min_seed_hours"]) + buf
+            base_hours = float(override["min_seed_hours"])
         if "min_ratio" in override:
             base_ratio = float(override["min_ratio"])
     return max(0.0, base_hours), max(0.0, base_ratio)
@@ -60,6 +60,58 @@ def _cross_torrent_shared_paths(db, task_id: int | None, paths: list[str]) -> li
     return shared
 
 
+def _match_mp_transfers(db, task: dict[str, Any], file_rows: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+    """按 Hash、完整路径或无歧义文件名关联 MP 整理记录。
+
+    qB 和 MP 可能使用不同的容器路径映射。文件名兜底只有在候选唯一或记录带有同一
+    info_hash 时才接受，避免同名文件误判为已整理。
+    """
+    rows = [dict(r) for r in db.execute(
+        "SELECT src, dest, info_hash FROM mp_observations WHERE kind='transfer' AND success=1"
+    ).fetchall()]
+    task_hash = str(task.get("info_hash") or "").lower()
+    matched = 0
+    for f in file_rows:
+        src = str(f.get("local_src_path") or "").strip()
+        dest = str(f.get("transfer_dest_path") or "").strip()
+        exact = [r for r in rows if (src and r.get("src") == src) or (dest and r.get("dest") == dest)]
+        candidates = exact
+        if not candidates and task_hash:
+            # MP 事件有时只带 download_hash，路径由不同容器映射生成。先用任务 Hash
+            # 缩小范围，再用文件名消歧，避免同一任务多文件时误配到另一条整理记录。
+            candidates = [r for r in rows if str(r.get("info_hash") or "").lower() == task_hash]
+            if src:
+                name = PurePosixPath(src).name.lower()
+                named = [
+                    r for r in candidates
+                    if name and (
+                        PurePosixPath(str(r.get("src") or "")).name.lower() == name
+                        or PurePosixPath(str(r.get("dest") or "")).name.lower() == name
+                    )
+                ]
+                if named:
+                    candidates = named
+        if not candidates and src:
+            name = PurePosixPath(src).name.lower()
+            candidates = [
+                r for r in rows
+                if name and (
+                    PurePosixPath(str(r.get("src") or "")).name.lower() == name
+                    or PurePosixPath(str(r.get("dest") or "")).name.lower() == name
+                )
+            ]
+        same_hash = [r for r in candidates if task_hash and str(r.get("info_hash") or "").lower() == task_hash]
+        if same_hash:
+            candidates = same_hash
+        if not exact and len(candidates) != 1:
+            candidates = []
+        if candidates:
+            matched += 1
+            if not dest and len(candidates) == 1:
+                f["transfer_dest_path"] = str(candidates[0].get("dest") or "")
+    return bool(file_rows) and matched == len(file_rows), file_rows
+
+
 def evaluate_cleanup_gates(
     store,
     pipeline_id: str,
@@ -68,7 +120,7 @@ def evaluate_cleanup_gates(
     phase: str = "local_temp",
     now: int | None = None,
 ) -> dict[str, Any]:
-    """严格评估 AGENTS.md §8 的全部 13 项清理安全门禁；任意一项未知或失败即阻断清理。"""
+    """严格评估 AGENTS.md §8 的清理安全门禁；任意一项未知或失败即阻断清理。"""
     cfg = config or pt_pipeline.load_pt_config(store)
     stamp = int(time() * 1000) if now is None else int(now)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
@@ -89,47 +141,8 @@ def evaluate_cleanup_gates(
                 (pipeline_id,),
             ).fetchall()
         ]
-        # MP 整理历史有时没有携带 info_hash。先按 Hash 匹配，再按每个文件的源/目标路径回退。
-        tr_ok_row = db.execute(
-            """
-            SELECT 1 FROM mp_observations
-            WHERE kind='transfer' AND success=1 AND (
-                info_hash=?
-                OR src IN (SELECT local_src_path FROM pt_pipeline_files WHERE pipeline_id=? AND local_src_path<>'')
-                OR dest IN (SELECT transfer_dest_path FROM pt_pipeline_files WHERE pipeline_id=? AND transfer_dest_path<>'')
-            ) LIMIT 1
-            """,
-            (task.get("info_hash") or "", pipeline_id, pipeline_id),
-        ).fetchone()
-        # 用 MP 的成功整理目标补齐缺失的 transfer_dest_path，供硬链保护做已知目标核对。
-        for f in file_rows:
-            if str(f.get("transfer_dest_path") or "").strip():
-                continue
-            src = str(f.get("local_src_path") or "").strip()
-            if not src:
-                continue
-            transfer = db.execute(
-                """
-                SELECT dest FROM mp_observations
-                WHERE kind='transfer' AND success=1 AND src=? AND dest IS NOT NULL AND dest<>''
-                ORDER BY COALESCE(occurred_at, first_observed) DESC LIMIT 1
-                """,
-                (src,),
-            ).fetchone()
-            if transfer is not None:
-                f["transfer_dest_path"] = str(transfer["dest"] or "")
-        if tr_ok_row is None:
-            transfer_paths = [
-                p for f in file_rows
-                for p in (str(f.get("local_src_path") or "").strip(), str(f.get("transfer_dest_path") or "").strip())
-                if p
-            ]
-            if transfer_paths:
-                marks = ",".join("?" for _ in transfer_paths)
-                tr_ok_row = db.execute(
-                    f"SELECT 1 FROM mp_observations WHERE kind='transfer' AND success=1 AND (src IN ({marks}) OR dest IN ({marks})) LIMIT 1",
-                    (*transfer_paths, *transfer_paths),
-                ).fetchone()
+        # MP 整理历史有时没有携带 info_hash，且宿主路径映射可能不同，使用受限回退匹配。
+        transfer_ok, file_rows = _match_mp_transfers(db, task, file_rows)
         target_paths = [
             str(f.get("local_src_path") or "") if phase_norm == "seeding_torrent" else str(f.get("transfer_dest_path") or "")
             for f in file_rows
@@ -152,7 +165,7 @@ def evaluate_cleanup_gates(
     # 2. 属于插件明确管理的范围
     g2_ok = bool(task.get("torrent_task_id") and task.get("downloader") and task.get("info_hash"))
     # 3. MP 整理记录存在且成功
-    g3_ok = tr_ok_row is not None
+    g3_ok = transfer_ok
     # 4. 所有需保留媒体文件已上传成功（兼容纯本地核对通过的 local_fast 文件）
     def _is_local_fast_verified(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         return det.get("mode") == "local_fast" and str(f_row.get("verify_status") or "") == "VERIFIED"
@@ -206,12 +219,9 @@ def evaluate_cleanup_gates(
     if phase_norm == "local_temp":
         g11_ok = True
         g11_msg = "仅清理非做种临时副本，不影响做种"
-    elif timing_policy == "fast_replenish":
-        g11_ok = True
-        g11_msg = "快速补库模式：跳过保种时长与分享率门槛（仍保留文件完整性和共享保护）"
     elif timing_policy == "after_verified":
         g11_ok = True
-        g11_msg = "策略：全流程核验就绪即删（无需等待保种时长）"
+        g11_msg = "核验完成即删（无需等待保种时长和分享率）"
     elif timing_policy == "manual_only":
         g11_ok = False
         g11_msg = "策略：该站点设为「仅手动删」，自动/批量清理已保护"
@@ -238,22 +248,6 @@ def evaluate_cleanup_gates(
         else (f"存在跨种子共享路径({len(shared_paths)})" if shared_paths else "检测到外部硬链引用 (st_nlink > 1)")
     )
 
-    # 13. 达到配置的延迟清理时间
-    verified_at = int(task.get("verified_at") or 0)
-    if verified_at <= 0:
-        # 兼容 V0.9.6 以前没有 verified_at 的历史任务，使用最后一次文件核验时间。
-        file_times = [int(f.get("updated_at") or 0) for f in file_rows if str(f.get("verify_status") or "") == "VERIFIED"]
-        if file_times:
-            verified_at = max(file_times)
-    elapsed_min = max(0.0, (stamp - verified_at) / 60000.0) if verified_at > 0 else 0.0
-    req_delay = max(0, int(cfg.delay_cleanup_minutes))
-    if timing_policy == "fast_replenish":
-        g13_ok = True
-        g13_msg = "快速补库模式：核验完成后立即允许清理"
-    else:
-        g13_ok = verified_at > 0 and elapsed_min >= req_delay
-        g13_msg = f"已冷却 {elapsed_min:.1f} 分钟 / 要求 {req_delay} 分钟" if verified_at > 0 else "尚未记录成功核验时间"
-
     gates = [
         {"key": "download_complete", "label": "下载任务已完成", "passed": g1_ok, "detail": f"qB状态: {qb_status}"},
         {"key": "plugin_managed_scope", "label": "属于插件管理范围", "passed": g2_ok, "detail": task.get("downloader") or "缺失"},
@@ -267,7 +261,6 @@ def evaluate_cleanup_gates(
         {"key": "metadata_saved", "label": "NFO与海报元数据已保存", "passed": g10_ok, "detail": "齐全" if g10_ok else "缺少NFO或海报"},
         {"key": "pt_seeding_rule_met", "label": "满足PT站点保种与分享率", "passed": g11_ok, "detail": g11_msg},
         {"key": "no_cross_torrent_shared_files", "label": "不影响其他种子共享文件", "passed": g12_ok, "detail": g12_msg},
-        {"key": "delay_cleanup_elapsed", "label": "达到延迟清理冷却时间", "passed": g13_ok, "detail": g13_msg},
     ]
 
     blocked = [g for g in gates if not g["passed"]]
@@ -299,10 +292,6 @@ def evaluate_cleanup_gates(
             rem_r = max(0.01, round(req_ratio - cur_ratio, 2))
             summary_reason = f"分享率还差 {rem_r:.2f}（当前 {cur_ratio:.2f} / 要求 {req_ratio:.2f}）"
         quick_action = "wait_seed"
-    elif "delay_cleanup_elapsed" in blocked_keys:
-        rem_m = max(1, int(round(req_delay - elapsed_min)))
-        summary_reason = f"刚完成核验，安全冷却还差 {rem_m} 分钟"
-        quick_action = "wait_delay"
     elif "no_cross_torrent_shared_files" in blocked_keys:
         summary_reason = "文件与其他做种任务共享，为防误删已保护"
         quick_action = "none"
@@ -427,8 +416,7 @@ def execute_cleanup(
     - 默认 dry_run=True（纯预览，零文件删除、零删种）。
     - 真实删除仅在以下任一条件满足时放行：
       1) 用户在页面显式勾选具体 pipeline_ids 并在二次确认弹窗确认 (confirmed=True)；
-      2) 后台定时自动清理开关已开启 (allow_auto=True 且 cfg.auto_cleanup_enabled=True)；
-      3) 传统安全双开关已显式开启 (cfg.cleanup_enabled=True 且 cfg.cleanup_dry_run=False)。
+      2) 传统安全双开关已显式开启 (cfg.cleanup_enabled=True 且 cfg.cleanup_dry_run=False)。
     """
     cfg = pt_pipeline.load_pt_config(store)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
@@ -436,9 +424,8 @@ def execute_cleanup(
 
     is_live = (dry_run is False)
     explicit_manual = bool(confirmed and pipeline_ids)
-    explicit_auto = bool(allow_auto and cfg.auto_cleanup_enabled)
     legacy_unlocked = bool(cfg.cleanup_enabled and not cfg.cleanup_dry_run)
-    if is_live and not (explicit_manual or explicit_auto or legacy_unlocked):
+    if is_live and not (explicit_manual or legacy_unlocked):
         raise PermissionError("自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
 
     if pipeline_ids:

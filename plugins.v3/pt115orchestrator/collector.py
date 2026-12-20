@@ -11,7 +11,6 @@ from time import monotonic, time
 from .cloud_scan import CloudWorker
 from .config import Settings
 from .moviepilot import backfill, record, scoped
-from . import pt_cleanup
 from .pt_pipeline import load_pt_config, sync_pipeline_state
 from .qb import poll as poll_qb
 from .store import Store
@@ -38,7 +37,6 @@ class Collector:
         self.thread = Thread(target=self._run, name="PT115-collector", daemon=True)
         self.health = "starting"
         self.cloud: CloudWorker | None = None
-        self._last_auto_cleanup_mono = 0.0
 
     def start(self) -> None:
         self.thread.start()
@@ -197,34 +195,8 @@ class Collector:
             sync_pipeline_state(self.store, now=now)
         except (OSError, sqlite3.Error):
             pass
-        try:
-            pt_cfg = load_pt_config(self.store)
-            if pt_cfg.auto_cleanup_enabled:
-                interval_sec = max(300.0, float(pt_cfg.auto_cleanup_interval_minutes) * 60.0)
-                if monotonic() - self._last_auto_cleanup_mono >= interval_sec:
-                    self._last_auto_cleanup_mono = monotonic()
-                    res = pt_cleanup.execute_cleanup(
-                        self.store, phase="full", dry_run=False, allow_auto=True, now=now,
-                    )
-                    if res.get("cleaned_count", 0) > 0:
-                        self._notify_auto_cleanup(res)
-        except Exception:
-            pass
+        # 清理只由空间清理页面的人工勾选触发。采集器不再后台定时删除文件或种子。
 
-    @staticmethod
-    def _notify_auto_cleanup(res: dict) -> None:
-        try:
-            from app.chain import ChainBase  # type: ignore
-            from app.schemas.types import NotificationType  # type: ignore
-
-            freed_gb = round(int(res.get("freed_bytes") or 0) / (1024 ** 3), 2)
-            ChainBase().post_message(
-                mtype=NotificationType.Plugin,
-                title="PT115 定时自动空间清理完成",
-                text=f"本次自动彻底清理 {res.get('cleaned_count', 0)} 个达标种子，释放本地磁盘空间约 {freed_gb} GB。",
-            )
-        except Exception:
-            pass
         if self.dropped.is_set():
             self.dropped.clear()
             self._gap("mp_events", "event_queue_full", now)

@@ -97,13 +97,13 @@ class PhaseP3CleanupTests(unittest.TestCase):
         t0 = 1796860000000
         pid = self._seed_verified_task("1111" + "a" * 36, src, dest, meta_ok=0, updated_at=t0)
 
-        # 元数据缺失 + 冷却时间未满 -> 阻断
+        # 元数据缺失 -> 阻断。清理不再设置与核验重复的冷却时间。
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="local_temp", now=t0 + 60_000)
         self.assertFalse(ev["eligible"])
-        self.assertEqual(ev["total_gates"], 13)
+        self.assertEqual(ev["total_gates"], 12)
         blocked_keys = {g["key"] for g in ev["gates"] if not g["passed"]}
         self.assertIn("metadata_saved", blocked_keys)
-        self.assertIn("delay_cleanup_elapsed", blocked_keys)
+        self.assertNotIn("delay_cleanup_elapsed", blocked_keys)
 
         # 默认安全模式下强行 live=True 必须拒绝
         with self.assertRaises(PermissionError):
@@ -164,7 +164,7 @@ class PhaseP3CleanupTests(unittest.TestCase):
         runs = pt_cleanup.list_cleanup_runs(self.store)
         self.assertEqual(runs["total"], 3)
 
-    def test_fast_replenish_skips_seed_and_cooldown_but_keeps_other_gates(self):
+    def test_verified_cleanup_skips_seed_and_has_no_cooldown_gate(self):
         src = self.root / "fast_seed.mkv"
         dest = self.root / "fast_dest.mkv"
         src.write_bytes(b"F" * 1024)
@@ -172,13 +172,32 @@ class PhaseP3CleanupTests(unittest.TestCase):
         t0 = 1796860000000
         pid = self._seed_verified_task("4444" + "d" * 36, src, dest, seeding_time_sec=0, ratio=0.0, updated_at=t0)
         pt_pipeline.save_pt_config(self.store, {
-            "cleanup_timing_policy": "fast_replenish",
-            "delay_cleanup_minutes": 10,
+            "cleanup_timing_policy": "after_verified",
         })
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=t0 + 60_000)
         self.assertTrue(ev["eligible"], ev["blocked_reasons"])
-        self.assertIn("快速补库模式", next(g["detail"] for g in ev["gates"] if g["key"] == "pt_seeding_rule_met"))
-        self.assertIn("快速补库模式", next(g["detail"] for g in ev["gates"] if g["key"] == "delay_cleanup_elapsed"))
+        self.assertIn("核验完成即删", next(g["detail"] for g in ev["gates"] if g["key"] == "pt_seeding_rule_met"))
+        self.assertNotIn("delay_cleanup_elapsed", {g["key"] for g in ev["gates"]})
+
+    def test_mp_transfer_path_mapping_uses_hash_and_allows_expected_hardlink(self):
+        src = self.root / "mapped_seed.mkv"
+        dest = self.root / "mapped_library.mkv"
+        src.write_bytes(b"M" * 2048)
+        os.link(src, dest)
+        t0 = 1796860000000
+        info_hash = "5555" + "e" * 36
+        pid = self._seed_verified_task(info_hash, src, dest, updated_at=t0)
+        with self.store.write() as db:
+            # 模拟 qB 与 MP 位于不同容器，事件源路径无法与本地索引直接相等。
+            db.execute(
+                "UPDATE mp_observations SET src=?, info_hash=? WHERE kind='transfer' AND info_hash=?",
+                ("/mp-container/renamed/mapped_seed.mkv", info_hash, info_hash),
+            )
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=t0 + 60_000)
+        self.assertTrue(ev["eligible"], ev["blocked_reasons"])
+        self.assertTrue(next(g["passed"] for g in ev["gates"] if g["key"] == "mp_transfer_success"))
+        self.assertTrue(next(g["passed"] for g in ev["gates"] if g["key"] == "no_cross_torrent_shared_files"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,21 +23,15 @@ const preview = ref({
   blocked_count: 0,
   total_candidates: 0,
   cleanup_timing_policy: 'after_seed',
-  auto_cleanup_enabled: false,
 })
 const runs = ref([])
 const expandedIds = ref(new Set())
 const selectedIds = ref(new Set())
 
-const siteRulesText = ref('{}')
 const cfg = reactive({
   min_seed_hours: 168,
-  seed_buffer_hours: 2,
   min_ratio: 0,
-  delay_cleanup_minutes: 30,
   cleanup_timing_policy: 'after_seed',
-  auto_cleanup_enabled: false,
-  auto_cleanup_interval_minutes: 60,
 })
 
 const eligibleItems = computed(() => (preview.value.items || []).filter(i => i.eligible))
@@ -49,8 +43,7 @@ const selectedTotalBytes = computed(() =>
 
 const timingOptions = [
   { key: 'after_seed', label: '满保种时长与分享率后删（默认）', icon: 'mdi-clock-check-outline' },
-  { key: 'after_verified', label: '全流程核验就绪即删', icon: 'mdi-flash-outline' },
-  { key: 'fast_replenish', label: '快速补库：核验后立即删', icon: 'mdi-lightning-bolt-outline' },
+  { key: 'after_verified', label: '核验完成后立即删', icon: 'mdi-flash-outline' },
   { key: 'manual_only', label: '仅手动删（保护）', icon: 'mdi-hand-back-left-outline' },
 ]
 
@@ -100,13 +93,8 @@ async function loadAll() {
     runs.value = rRes?.items || []
     if (pRes?.config) {
       cfg.min_seed_hours = Number(pRes.config.min_seed_hours ?? 168)
-      cfg.seed_buffer_hours = Number(pRes.config.seed_buffer_hours ?? 2)
       cfg.min_ratio = Number(pRes.config.min_ratio ?? 0)
-      cfg.delay_cleanup_minutes = Number(pRes.config.delay_cleanup_minutes ?? 30)
       cfg.cleanup_timing_policy = String(pRes.config.cleanup_timing_policy || 'after_seed')
-      cfg.auto_cleanup_enabled = Boolean(pRes.config.auto_cleanup_enabled)
-      cfg.auto_cleanup_interval_minutes = Number(pRes.config.auto_cleanup_interval_minutes ?? 60)
-      siteRulesText.value = JSON.stringify(pRes.config.site_seed_rules || {}, null, 2)
     }
     // 清理已失效的勾选项
     const validIds = new Set(eligibleItems.value.map(i => i.pipeline_id))
@@ -122,28 +110,15 @@ async function saveCleanupSettings() {
   savingConfig.value = true
   error.value = ''
   notice.value = ''
-  let parsedRules = {}
-  try {
-    parsedRules = siteRulesText.value.trim() ? JSON.parse(siteRulesText.value) : {}
-  } catch {
-    savingConfig.value = false
-    error.value = '按站点保种规则 JSON 格式有误，请检查括号与引号'
-    return
-  }
   try {
     await api.post(url('/pt/config'), {
       min_seed_hours: cfg.min_seed_hours,
-      seed_buffer_hours: cfg.seed_buffer_hours,
       min_ratio: cfg.min_ratio,
-      delay_cleanup_minutes: cfg.delay_cleanup_minutes,
       cleanup_timing_policy: cfg.cleanup_timing_policy,
-      auto_cleanup_enabled: cfg.auto_cleanup_enabled,
-      auto_cleanup_interval_minutes: cfg.auto_cleanup_interval_minutes,
-      site_seed_rules: parsedRules,
+      // 清理只由页面人工勾选触发。旧版后台定时字段不再写回，避免继续启用旧行为。
+      auto_cleanup_enabled: false,
     }, { feedback: 'silent' })
-    notice.value = cfg.auto_cleanup_enabled
-      ? '保种与后台定时自动清理设置已保存（定时自动清理已开启）'
-      : '保种与空间清理策略已保存'
+    notice.value = '保种与空间清理策略已保存，清理仅在页面人工勾选后执行'
     await loadAll()
   } catch (err) {
     error.value = failure(err, '保存保种与清理设置失败')
@@ -225,8 +200,8 @@ onMounted(loadAll)
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
       <div class="d-flex flex-wrap align-center justify-space-between ga-2">
         <div class="d-flex flex-wrap align-center ga-2">
-          <v-chip :color="cfg.auto_cleanup_enabled ? 'success' : 'secondary'" variant="tonal" prepend-icon="mdi-robot-outline">
-            {{ cfg.auto_cleanup_enabled ? `后台定时自动清理：已开启（每 ${cfg.auto_cleanup_interval_minutes} 分钟）` : '后台定时自动清理：已关闭（手动勾选清理）' }}
+          <v-chip color="secondary" variant="tonal" prepend-icon="mdi-hand-back-left-outline">
+            清理方式：人工勾选后执行
           </v-chip>
           <v-chip size="small" color="primary" variant="outlined">
             策略：{{ selectedTimingOption.label }}
@@ -239,7 +214,7 @@ onMounted(loadAll)
             :prepend-icon="settingsOpen ? 'mdi-chevron-up' : 'mdi-tune'"
             class="pt115-action-btn"
             @click="settingsOpen = !settingsOpen"
-          >{{ settingsOpen ? '收起保种与自动清理设置' : '保种与自动清理设置' }}</v-btn>
+          >{{ settingsOpen ? '收起清理设置' : '清理设置' }}</v-btn>
           <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadAll">刷新</v-btn>
         </div>
       </div>
@@ -260,56 +235,21 @@ onMounted(loadAll)
               @click="cfg.cleanup_timing_policy = opt.key"
             >{{ opt.label }}</v-btn>
           </div>
-          <v-alert
-            v-if="cfg.cleanup_timing_policy === 'fast_replenish'"
-            type="warning"
-            variant="tonal"
-            density="comfortable"
-            class="mb-3"
-          >
-            快速补库会跳过保种时长、分享率和清理冷却时间，核验完成后即可清理本地源文件并移除 qB 种子。上传、MP 整理、云端/STRM 完整性和共享文件保护仍然有效。
+          <v-alert v-if="cfg.cleanup_timing_policy === 'after_seed'" type="info" variant="tonal" density="comfortable" class="mb-3">
+            保种时长和分享率必须同时达标，才允许清理。分享率设为 0 表示不设分享率门槛。
           </v-alert>
-          <v-alert
-            v-else-if="cfg.cleanup_timing_policy === 'after_verified'"
-            type="info"
-            variant="tonal"
-            density="comfortable"
-            class="mb-3"
-          >
-            全流程核验通过后仍会等待下方设置的安全冷却时间，适合日常稳妥清理。
+          <v-alert v-else-if="cfg.cleanup_timing_policy === 'after_verified'" type="warning" variant="tonal" density="comfortable" class="mb-3">
+            核验完成后立即允许清理，仍会保留上传、MP 整理、云端/STRM 完整性、元数据和共享文件保护。
           </v-alert>
           <v-row dense>
             <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.min_seed_hours" type="number" label="最低保种时长（小时）" :disabled="cfg.cleanup_timing_policy === 'fast_replenish' || cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
+              <v-text-field v-model.number="cfg.min_seed_hours" type="number" label="最低保种时长（小时）" :disabled="cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
             </v-col>
             <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" :disabled="cfg.cleanup_timing_policy === 'fast_replenish' || cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
+              <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" :disabled="cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
             </v-col>
-            <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.delay_cleanup_minutes" type="number" label="核验后冷却（分钟）" :disabled="cfg.cleanup_timing_policy === 'fast_replenish'" variant="outlined" density="comfortable" hide-details />
-            </v-col>
-            <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.auto_cleanup_interval_minutes" type="number" label="定时自动清理间隔（分钟）" variant="outlined" density="comfortable" hide-details />
-            </v-col>
-            <v-col cols="12" md="7">
-              <v-textarea
-                v-model="siteRulesText"
-                rows="2"
-                variant="outlined"
-                density="comfortable"
-                label='高级：按站点覆盖规则 JSON（可留空）'
-                hide-details
-              />
-            </v-col>
-            <v-col cols="12" md="5" class="d-flex flex-column justify-space-between">
-              <v-switch
-                v-model="cfg.auto_cleanup_enabled"
-                label="开启后台定时自动清理（达标自动释放空间并推送 TG 通知）"
-                color="success"
-                hide-details
-                density="comfortable"
-              />
-              <div class="d-flex justify-end mt-2">
+            <v-col cols="12" class="d-flex justify-end">
+              <div>
                 <v-btn color="primary" variant="flat" prepend-icon="mdi-content-save" class="pt115-action-btn" :loading="savingConfig" @click="saveCleanupSettings">
                   保存保种与清理设置
                 </v-btn>

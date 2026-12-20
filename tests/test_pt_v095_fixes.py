@@ -144,13 +144,13 @@ class PtV095FixesTests(unittest.TestCase):
         self.assertTrue(meta["poster"])
         self.assertTrue(meta["ok"])
 
-    def test_4_auto_cleanup_config_and_explicit_confirmed_manual_cleanup(self):
+    def test_4_legacy_auto_cleanup_config_is_disabled_and_manual_cleanup(self):
         saved = pt_pipeline.save_pt_config(self.store, {
             "auto_cleanup_enabled": True,
             "auto_cleanup_interval_minutes": 30,
             "cleanup_timing_policy": "after_verified",
         })
-        self.assertTrue(saved.auto_cleanup_enabled)
+        self.assertFalse(saved.auto_cleanup_enabled)
         self.assertEqual(saved.auto_cleanup_interval_minutes, 30)
 
         now = 1796860000000
