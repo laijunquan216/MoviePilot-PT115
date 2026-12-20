@@ -1,6 +1,8 @@
 """PT 自动化 Phase P4：豆瓣/高分片单池、去重与磁盘/并发/队列/PT预算背压调度器。"""
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import shutil
 from time import time
 from typing import Any, Callable
@@ -147,19 +149,90 @@ def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list
     return out
 
 
-def _default_disk_free_gb(store) -> float:
+def _existing_ancestor(path_str: str) -> str:
+    """向上查找存在的目录（若只剩下根目录 '/' 则返回空串，避免误把容器根分区当媒体盘）。"""
+    clean = str(path_str or "").strip()
+    if not clean:
+        return ""
+    p = Path(clean)
+    for cand in (p, *p.parents):
+        s = str(cand)
+        if s == "/":
+            break
+        if cand.exists():
+            return s
+    return ""
+
+
+def _resolve_disk_probe_path(store) -> str:
+    """优先检测 qB 下载目录 / MP 媒体目录 / STRM 目录所在真实存储卷，避免误测容器根分区 /。"""
+    candidates: list[str] = []
+    # 1. qB 种子实际 save_path
+    try:
+        with store.read() as db:
+            rows = db.execute(
+                """
+                SELECT save_path, COUNT(*) AS cnt FROM pt_pipeline_tasks
+                WHERE save_path<>'' GROUP BY save_path ORDER BY cnt DESC LIMIT 5
+                """
+            ).fetchall()
+            for r in rows:
+                candidates.append(str(r["save_path"] or ""))
+    except Exception:
+        pass
+
+    # 2. MP DirectoryHelper 配置的下载目录与媒体库目录
+    try:
+        from app.helper.directory import DirectoryHelper  # type: ignore
+        dirs = DirectoryHelper().get_dirs() or []
+        for d in dirs:
+            for attr in ("download_path", "library_path"):
+                val = getattr(d, attr, None)
+                if val:
+                    candidates.append(str(val))
+    except Exception:
+        pass
+
+    # 3. 插件配置的本地 STRM 目录
     try:
         cfg = core_config.load_core_config(store)
-        probe_path = str(cfg.local_strm_root or "").strip() or "/"
-        if not probe_path or not shutil.os.path.exists(probe_path):  # type: ignore[attr-defined]
-            probe_path = "/"
+        if getattr(cfg, "local_strm_root", ""):
+            candidates.append(str(cfg.local_strm_root))
     except Exception:
-        probe_path = "/"
+        pass
+
+    for raw in candidates:
+        found = _existing_ancestor(raw)
+        if found:
+            return found
+
+    # 4. 常见 NAS 挂载点（仅当与容器根分区不同设备或存在目录时选用）
+    try:
+        root_dev = os.stat("/").st_dev
+    except OSError:
+        root_dev = None
+    for mount in ("/media", "/downloads", "/网盘", "/vol1", "/data"):
+        if os.path.isdir(mount):
+            try:
+                if root_dev is None or os.stat(mount).st_dev != root_dev:
+                    return mount
+            except OSError:
+                continue
+    return "/"
+
+
+def _default_disk_free_info(store) -> tuple[float, str]:
+    probe_path = _resolve_disk_probe_path(store)
     try:
         usage = shutil.disk_usage(probe_path)
-        return round(usage.free / (1024 ** 3), 2)
+        return round(usage.free / (1024 ** 3), 2), probe_path
     except OSError:
-        return 0.0
+        return 0.0, probe_path
+
+
+def _default_disk_free_gb(store) -> float:
+    gb, _ = _default_disk_free_info(store)
+    return gb
 
 
 def import_batch_items(
@@ -261,18 +334,24 @@ def get_backpressure_status(
     stamp = int(time() * 1000) if now is None else int(now)
     month_cutoff = stamp - 30 * 86400 * 1000
 
-    free_gb = float(disk_free_fn()) if disk_free_fn is not None else _default_disk_free_gb(store)
+    if disk_free_fn is not None:
+        free_gb = float(disk_free_fn())
+        disk_monitor_path = "custom"
+    else:
+        free_gb, disk_monitor_path = _default_disk_free_info(store)
     with store.read() as db:
         active_dl = int(
             db.execute(
                 "SELECT COUNT(*) FROM pt_pipeline_tasks WHERE state='DOWNLOADING'"
             ).fetchone()[0]
         )
+        # 在途任务仅计正在下载/整理/上传中的活跃任务，绝不把已完成长时保种的老种子算进在途
         inflight = int(
             db.execute(
                 """
                 SELECT COUNT(*) FROM pt_pipeline_tasks
-                WHERE state IN ('DOWNLOADING', 'DOWNLOADED', 'TRANSFERRED', 'UPLOADING', 'UPLOADED')
+                WHERE state IN ('DOWNLOADING', 'UPLOADING')
+                   OR (state IN ('DOWNLOADED', 'TRANSFERRED') AND seeding_time_sec < 3600)
                 """
             ).fetchone()[0]
         )
@@ -310,6 +389,7 @@ def get_backpressure_status(
         "schedule_enabled": cfg.schedule_enabled,
         "schedule_paused": cfg.schedule_paused,
         "disk_free_gb": free_gb,
+        "disk_monitor_path": disk_monitor_path,
         "min_free_disk_gb": float(cfg.min_free_disk_gb),
         "disk_ok": disk_ok,
         "active_downloads": active_dl,

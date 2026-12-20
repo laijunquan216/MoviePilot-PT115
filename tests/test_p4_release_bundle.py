@@ -20,7 +20,7 @@ def load_builder():
 class P4ReleaseBundleTests(unittest.TestCase):
     def test_version_consistency_and_deterministic_bundle_build(self):
         builder = load_builder()
-        self.assertEqual(builder.verify_version_consistency(ROOT), "0.9.1")
+        self.assertEqual(builder.verify_version_consistency(ROOT), "0.9.2")
         with TemporaryDirectory() as tmp:
             out1 = Path(tmp) / "run1"
             out2 = Path(tmp) / "run2"

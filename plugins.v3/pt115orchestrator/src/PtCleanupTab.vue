@@ -9,7 +9,8 @@ const url = path => `plugin/${props.pluginId}${path}`
 
 const loading = ref(false)
 const running = ref(false)
-const savingSafety = ref(false)
+const savingMode = ref(false)
+const verifyingId = ref('')
 const confirmLiveDialog = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -20,10 +21,9 @@ const preview = ref({ items: [], eligible_count: 0, blocked_count: 0, total_cand
 const runs = ref([])
 const expandedIds = ref(new Set())
 
-const cleanupEnabled = ref(false)
-const cleanupDryRun = ref(true)
-
-const canLiveExecute = computed(() => Boolean(preview.value.cleanup_enabled && !preview.value.cleanup_dry_run))
+const isLiveMode = computed(() => Boolean(preview.value.cleanup_enabled && !preview.value.cleanup_dry_run))
+const eligibleItems = computed(() => (preview.value.items || []).filter(i => i.eligible))
+const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
 
 function fmtBytes(n) {
   const val = Number(n || 0)
@@ -51,31 +51,59 @@ async function loadAll() {
       api.get(url('/pt/cleanup/runs'), { params: { limit: 20 }, feedback: 'silent' }),
     ])
     preview.value = pRes || { items: [], eligible_count: 0, blocked_count: 0, total_candidates: 0 }
-    cleanupEnabled.value = Boolean(preview.value.cleanup_enabled)
-    cleanupDryRun.value = preview.value.cleanup_dry_run !== false
     runs.value = rRes?.items || []
   } catch (err) {
-    error.value = failure(err, '读取清理预检失败')
+    error.value = failure(err, '读取空间清理预检失败')
   } finally {
     loading.value = false
   }
 }
 
-async function saveSafetyMode() {
-  savingSafety.value = true
+async function switchSafetyMode(allowReal) {
+  if (allowReal === isLiveMode.value) return
+  savingMode.value = true
   error.value = ''
   notice.value = ''
   try {
     await api.post(url('/pt/config'), {
-      cleanup_enabled: cleanupEnabled.value,
-      cleanup_dry_run: cleanupDryRun.value,
+      cleanup_enabled: allowReal,
+      cleanup_dry_run: !allowReal,
     }, { feedback: 'silent' })
-    notice.value = canLiveExecute.value ? '已更新清理开关' : '清理安全保护模式已更新'
+    notice.value = allowReal ? '已切换为「允许真实清理」模式，请确认列表后再执行' : '已切换为「仅预览，不真删」安全模式'
     await loadAll()
   } catch (err) {
-    error.value = failure(err, '保存清理保护开关失败')
+    error.value = failure(err, '切换清理模式失败')
   } finally {
-    savingSafety.value = false
+    savingMode.value = false
+  }
+}
+
+async function quickVerify(item) {
+  verifyingId.value = item.pipeline_id
+  error.value = ''
+  notice.value = ''
+  jobMessage.value = `正在核验「${item.title}」的 115 云端与 STRM 完整性…`
+  try {
+    const start = await api.post(
+      url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/verify`),
+      { enable_ffprobe: true, sync_ledger: true, async_mode: true },
+      { feedback: 'silent' },
+    )
+    const job = start?.job_id
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '核验中…' })
+      : { result: start, progress: {} }
+    const res = job?.result || start || {}
+    if (res?.circuit_broken) {
+      error.value = `核验遇到 115 限流保护已暂停：${res.last_error || '请稍后再试'}`
+    } else {
+      notice.value = `「${item.title}」核验完成，已自动刷新可清理状态`
+    }
+    await loadAll()
+  } catch (err) {
+    error.value = failure(err, '快捷核验失败')
+  } finally {
+    verifyingId.value = ''
+    jobMessage.value = ''
   }
 }
 
@@ -84,7 +112,7 @@ async function runCleanup(isDryRun) {
   running.value = true
   error.value = ''
   notice.value = ''
-  jobMessage.value = isDryRun ? '正在后台执行 Dry-Run 模拟演练…' : '正在后台执行受控清理…'
+  jobMessage.value = isDryRun ? '正在演练预览可释放空间（不会删除任何文件）…' : '正在后台执行安全空间清理…'
   try {
     const start = await api.post(url('/pt/cleanup/run'), {
       phase: phase.value,
@@ -95,11 +123,11 @@ async function runCleanup(isDryRun) {
       ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '清理任务执行中…' })
       : { result: start, progress: {} }
     const res = job?.result || start || {}
-    const label = isDryRun ? 'Dry-Run 模拟演练' : '真实清理执行'
-    notice.value = `${label}完成：符合条件 ${res?.eligible_count ?? 0} 项，阻断 ${res?.blocked_count ?? 0} 项，逻辑删除 ${fmtBytes(res?.logical_bytes)}，实际释放磁盘 ${fmtBytes(res?.freed_bytes)}`
+    const label = isDryRun ? '模拟预览' : '真实清理'
+    notice.value = `${label}完成：可清理 ${res?.eligible_count ?? 0} 项，暂不能清理 ${res?.blocked_count ?? 0} 项，预计/实际腾出硬盘空间 ${fmtBytes(res?.freed_bytes)}`
     await loadAll()
   } catch (err) {
-    error.value = failure(err, '执行清理失败')
+    error.value = failure(err, '执行空间清理失败')
   } finally {
     running.value = false
     jobMessage.value = ''
@@ -126,23 +154,37 @@ onMounted(loadAll)
       </div>
     </v-alert>
 
-    <!-- 安全模式保护横幅 -->
+    <!-- 单一清晰模式切换 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
       <div class="d-flex flex-wrap align-center justify-space-between ga-3">
-        <div class="d-flex flex-wrap align-center ga-3">
-          <v-chip :color="canLiveExecute ? 'error' : 'success'" variant="flat" prepend-icon="mdi-shield-lock-outline">
-            {{ canLiveExecute ? '真实删除已解锁（谨慎操作）' : '安全保护中：仅允许 Dry-Run 演练' }}
-          </v-chip>
-          <v-switch v-model="cleanupEnabled" label="启用自动/受控清理" color="warning" hide-details density="compact" />
-          <v-switch v-model="cleanupDryRun" label="强制 Dry-Run 保护" color="primary" hide-details density="compact" />
+        <div class="d-flex flex-wrap align-center ga-2">
+          <strong class="text-body-1">运行模式：</strong>
+          <v-btn
+            :color="!isLiveMode ? 'success' : 'default'"
+            :variant="!isLiveMode ? 'flat' : 'tonal'"
+            rounded="pill"
+            prepend-icon="mdi-shield-check-outline"
+            class="pt115-pill-btn"
+            :loading="savingMode"
+            @click="switchSafetyMode(false)"
+          >仅预览，不真删（推荐）</v-btn>
+          <v-btn
+            :color="isLiveMode ? 'error' : 'default'"
+            :variant="isLiveMode ? 'flat' : 'tonal'"
+            rounded="pill"
+            prepend-icon="mdi-delete-alert-outline"
+            class="pt115-pill-btn"
+            :loading="savingMode"
+            @click="switchSafetyMode(true)"
+          >允许真实清理</v-btn>
         </div>
-        <v-btn color="primary" variant="tonal" class="pt115-action-btn" :loading="savingSafety" @click="saveSafetyMode">
-          保存安全开关
-        </v-btn>
+        <span class="pt115-meta-text text-medium-emphasis">
+          {{ isLiveMode ? '已解锁真实删除，点下方红色按钮并二次确认后生效' : '当前为安全保护状态，绝不会删除任何本地文件或种子' }}
+        </span>
       </div>
     </v-card>
 
-    <!-- 阶段切换与执行按钮 -->
+    <!-- 清理对象切换与执行按钮 -->
     <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
       <div class="d-flex flex-wrap ga-2">
         <v-btn
@@ -151,71 +193,107 @@ onMounted(loadAll)
           rounded="pill"
           class="pt115-pill-btn"
           @click="switchPhase('local_temp')"
-        >阶段 A：清理非做种临时副本</v-btn>
+        >清理本地多余副本（不伤做种）</v-btn>
         <v-btn
           :color="phase === 'seeding_torrent' ? 'warning' : 'default'"
           :variant="phase === 'seeding_torrent' ? 'flat' : 'tonal'"
           rounded="pill"
           class="pt115-pill-btn"
           @click="switchPhase('seeding_torrent')"
-        >阶段 B：保种达标受控删种</v-btn>
+        >清理满保种旧种子（腾空间）</v-btn>
       </div>
       <div class="d-flex flex-wrap ga-2">
-        <v-btn color="primary" variant="flat" prepend-icon="mdi-flask-outline" class="pt115-action-btn" :loading="running" @click="runCleanup(true)">
-          Dry-Run 模拟演练
+        <v-btn color="primary" variant="flat" prepend-icon="mdi-eye-check-outline" class="pt115-action-btn" :loading="running" @click="runCleanup(true)">
+          模拟预览空间
         </v-btn>
         <v-btn
+          v-if="isLiveMode"
           color="error"
           variant="flat"
-          prepend-icon="mdi-delete-alert-outline"
+          prepend-icon="mdi-broom"
           class="pt115-action-btn"
-          :disabled="!canLiveExecute || preview.eligible_count === 0"
+          :disabled="eligibleItems.length === 0"
           :loading="running"
           @click="confirmLiveDialog = true"
-        >真实执行清理 ({{ preview.eligible_count || 0 }})</v-btn>
-        <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadAll">刷新预检</v-btn>
+        >真实清理可安全项 ({{ eligibleItems.length }})</v-btn>
+        <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadAll">刷新</v-btn>
       </div>
     </div>
 
-    <!-- 13 项安全硬门禁逐任务评估 -->
+    <!-- 分组 1：可安全清理 -->
     <v-card variant="outlined" rounded="lg" class="mb-3">
       <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
-        <span class="text-subtitle-1 font-weight-bold">13 项安全硬门禁预检结果</span>
-        <div class="d-flex ga-2">
-          <v-chip size="small" color="success" variant="tonal">通过 {{ preview.eligible_count || 0 }}</v-chip>
-          <v-chip size="small" color="warning" variant="tonal">阻断 {{ preview.blocked_count || 0 }}</v-chip>
-        </div>
+        <span class="text-subtitle-1 font-weight-bold text-success">可安全清理</span>
+        <v-chip size="small" color="success" variant="flat">{{ eligibleItems.length }} 项</v-chip>
       </v-card-title>
       <v-divider />
-      <v-card-text v-if="!(preview.items || []).length" class="text-center py-6 text-medium-emphasis">
-        当前无待清理评估的已上传/已校验任务。
+      <v-card-text v-if="!eligibleItems.length" class="text-center py-5 text-medium-emphasis">
+        当前没有满足全部安全条件、可立刻清理的项目。
       </v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
-        <v-card v-for="item in preview.items" :key="item.pipeline_id" variant="tonal" rounded="lg" class="pa-3">
+        <v-card v-for="item in eligibleItems" :key="item.pipeline_id" variant="tonal" color="success" rounded="lg" class="pa-3">
           <div class="d-flex flex-wrap align-center justify-space-between ga-2">
-            <div class="d-flex flex-wrap align-center ga-2">
-              <v-chip :color="item.eligible ? 'success' : 'error'" size="small" variant="flat">
-                {{ item.eligible ? '13/13 全部通过' : `${item.passed_count}/${item.total_gates} 已阻断` }}
-              </v-chip>
+            <div class="d-flex flex-wrap align-center ga-2" style="min-width: 0;">
+              <v-icon icon="mdi-check-circle" color="success" />
               <strong class="text-body-1 pt-wrap-text">{{ item.title }}</strong>
               <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
             </div>
             <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">
-              13 项门禁详情
+              技术详情
             </v-btn>
           </div>
-          <div v-if="!item.eligible && item.blocked_reasons?.length" class="pt115-meta-text text-error mt-1">
-            阻断项：{{ item.blocked_reasons.slice(0, 4).join('；') }}<span v-if="item.blocked_reasons.length > 4"> 等 {{ item.blocked_reasons.length }} 项</span>
+          <div class="pt115-meta-text mt-1">{{ item.summary_reason }}</div>
+          <v-expand-transition>
+            <div v-if="expandedIds.has(item.pipeline_id)" class="mt-2 pt-2 d-flex flex-wrap ga-2" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .12);">
+              <v-chip v-for="g in item.gates" :key="g.key" size="small" color="success" variant="tonal">
+                ✓ {{ g.label }}：{{ g.detail }}
+              </v-chip>
+            </div>
+          </v-expand-transition>
+        </v-card>
+      </div>
+    </v-card>
+
+    <!-- 分组 2：暂不能清理 -->
+    <v-card variant="outlined" rounded="lg" class="mb-3">
+      <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
+        <span class="text-subtitle-1 font-weight-bold">暂不能清理（安全保护中）</span>
+        <v-chip size="small" color="warning" variant="tonal">{{ blockedItems.length }} 项</v-chip>
+      </v-card-title>
+      <v-divider />
+      <v-card-text v-if="!blockedItems.length" class="text-center py-5 text-medium-emphasis">
+        暂无被安全规则拦截的项目。
+      </v-card-text>
+      <div v-else class="pa-3 d-flex flex-column ga-2">
+        <v-card v-for="item in blockedItems" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3">
+          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+            <div style="min-width: 0; flex: 1;">
+              <div class="d-flex flex-wrap align-center ga-2">
+                <strong class="text-body-1 pt-wrap-text">{{ item.title }}</strong>
+                <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
+              </div>
+              <div class="pt115-meta-text text-warning mt-1">
+                原因：{{ item.summary_reason }}
+              </div>
+            </div>
+            <div class="d-flex flex-wrap align-center ga-2">
+              <v-btn
+                v-if="item.quick_action === 'verify'"
+                size="small"
+                color="primary"
+                variant="flat"
+                prepend-icon="mdi-shield-check-outline"
+                :loading="verifyingId === item.pipeline_id"
+                @click="quickVerify(item)"
+              >去核验</v-btn>
+              <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">
+                技术详情 ({{ item.passed_count }}/{{ item.total_gates }})
+              </v-btn>
+            </div>
           </div>
           <v-expand-transition>
             <div v-if="expandedIds.has(item.pipeline_id)" class="mt-2 pt-2 d-flex flex-wrap ga-2" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .12);">
-              <v-chip
-                v-for="g in item.gates"
-                :key="g.key"
-                size="small"
-                :color="g.passed ? 'success' : 'error'"
-                variant="tonal"
-              >
+              <v-chip v-for="g in item.gates" :key="g.key" size="small" :color="g.passed ? 'success' : 'error'" variant="tonal">
                 {{ g.passed ? '✓' : '✗' }} {{ g.label }}：{{ g.detail }}
               </v-chip>
             </div>
@@ -224,27 +302,26 @@ onMounted(loadAll)
       </div>
     </v-card>
 
-    <!-- 清理审计记录 -->
+    <!-- 清理历史记录 -->
     <v-card variant="outlined" rounded="lg">
-      <v-card-title class="py-3 px-4 text-subtitle-1 font-weight-bold">清理演练与执行审计记录（区分逻辑删除与实际释放）</v-card-title>
+      <v-card-title class="py-3 px-4 text-subtitle-1 font-weight-bold">清理记录</v-card-title>
       <v-divider />
-      <v-card-text v-if="!runs.length" class="text-center py-6 text-medium-emphasis">暂无清理审计记录。</v-card-text>
+      <v-card-text v-if="!runs.length" class="text-center py-5 text-medium-emphasis">暂无清理记录。</v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
         <v-card v-for="r in runs" :key="r.run_id" variant="outlined" rounded="lg" class="pa-3">
           <div class="d-flex flex-wrap align-center justify-space-between ga-2">
             <div class="d-flex flex-wrap align-center ga-2">
               <v-chip size="small" :color="r.mode === 'live' ? 'error' : 'info'" variant="flat">
-                {{ r.mode === 'live' ? '真实执行' : 'Dry-Run 模拟' }}
+                {{ r.mode === 'live' ? '真实清理' : '仅预览' }}
               </v-chip>
               <v-chip size="small" variant="tonal">
-                {{ r.phase === 'seeding_torrent' ? '阶段 B：删种' : '阶段 A：删临时副本' }}
+                {{ r.phase === 'seeding_torrent' ? '清理满保种旧种子' : '清理本地多余副本' }}
               </v-chip>
-              <strong class="text-body-2">{{ r.run_id }}</strong>
             </div>
             <div class="d-flex flex-wrap ga-3 pt115-meta-text">
-              <span>通过 {{ r.eligible_count }} / 阻断 {{ r.blocked_count }}</span>
+              <span>可清 {{ r.eligible_count }} / 暂留 {{ r.blocked_count }}</span>
               <span>逻辑删除 <strong>{{ fmtBytes(r.logical_bytes) }}</strong></span>
-              <span class="text-success">实际释放 <strong>{{ fmtBytes(r.freed_bytes) }}</strong></span>
+              <span class="text-success">实际腾出 <strong>{{ fmtBytes(r.freed_bytes) }}</strong></span>
             </div>
           </div>
         </v-card>
@@ -256,13 +333,12 @@ onMounted(loadAll)
       <v-card rounded="lg">
         <v-card-title class="text-error font-weight-bold">确认执行真实清理？</v-card-title>
         <v-card-text>
-          即将对通过全部 13 项安全门禁的 <strong>{{ preview.eligible_count }}</strong> 个任务执行
-          <strong>{{ phase === 'seeding_torrent' ? '阶段 B（删除 qB 种子与做种文件）' : '阶段 A（删除非做种本地临时副本）' }}</strong>。
-          此操作不可逆，但 115 云端文件与 STRM 均已核验一致且不会受影响。
+          即将清理 <strong>{{ eligibleItems.length }}</strong> 个已通过全部安全检查的项目（<strong>{{ phase === 'seeding_torrent' ? '删除满保种旧种子与本地做种文件' : '删除非做种的本地多余副本' }}</strong>）。
+          115 云端影片与 STRM 文件均已核验一致，不会被删除。
         </v-card-text>
         <v-card-actions class="justify-end">
           <v-btn variant="text" @click="confirmLiveDialog = false">取消</v-btn>
-          <v-btn color="error" variant="flat" @click="runCleanup(false)">确认真实执行</v-btn>
+          <v-btn color="error" variant="flat" @click="runCleanup(false)">确认真实清理</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

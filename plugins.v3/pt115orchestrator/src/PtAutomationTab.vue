@@ -13,9 +13,9 @@ const subTab = ref('sites')
   <div class="pt-automation-wrapper">
     <v-tabs v-model="subTab" color="primary" density="comfortable" class="mb-3" aria-label="PT 自动化子功能">
       <v-tab value="sites" prepend-icon="mdi-chart-bar">站点与流量</v-tab>
-      <v-tab value="tasks" prepend-icon="mdi-playlist-check">任务与校验</v-tab>
-      <v-tab value="cleanup" prepend-icon="mdi-broom">安全清理</v-tab>
-      <v-tab value="schedule" prepend-icon="mdi-calendar-clock">片单调度</v-tab>
+      <v-tab value="tasks" prepend-icon="mdi-progress-check">任务进度</v-tab>
+      <v-tab value="cleanup" prepend-icon="mdi-broom">空间清理</v-tab>
+      <v-tab value="schedule" prepend-icon="mdi-movie-search-outline">自动追片</v-tab>
     </v-tabs>
 
     <PtSitesTab v-if="subTab === 'sites'" :api="props.api" :plugin-id="pluginId" />

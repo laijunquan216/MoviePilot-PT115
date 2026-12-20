@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from time import time
 from typing import Any
 
@@ -602,10 +602,71 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
     }
 
 
+def translate_error_message(raw_error: str, qb_status: str = "", local_paths: list[str] | None = None) -> str:
+    """将 qB/MP/校验底层错误翻译为普通用户一眼看懂的大白话说明。"""
+    err = str(raw_error or "").strip()
+    low = err.lower()
+    if "missingfiles" in low or "missing_files" in low:
+        return "本地文件已不存在（可能已手动移动或删除），如云端已保存可直接清理该种子"
+    if qb_status == "ERROR" or "任务状态异常 (error)" in low:
+        paths = [p for p in (local_paths or []) if p]
+        if paths and all(not Path(p).exists() for p in paths):
+            return "本地文件已不存在（missingFiles），如已上传至 115 可直接在 qB 或空间清理中移除该种子"
+        return "qBittorrent 报告任务异常（常见为本地文件被移动/删除、磁盘权限不足或路径失效），请检查下载目录或清理无效种子"
+    if "媒体整理失败" in err:
+        return "MoviePilot 自动整理未成功，请检查媒体识别或目标目录权限后点重试"
+    if "sha1" in low and ("不匹配" in err or "mismatch" in low):
+        return "本地文件与 115 云端 SHA1 指纹不一致，建议重新上传后再核验"
+    if "403" in low or "429" in low or "风控" in err or "限流" in err:
+        return "115 接口触发限流保护，已自动暂停核验，请稍后再试"
+    if "strm" in low and ("不存在" in err or "未配置" in err):
+        return "本地尚未生成对应的 .strm 文件，请等待 115 助手同步或检查 STRM 目录配置"
+    return err or "处理遇到异常，可展开文件明细查看原因或点击重试"
+
+
+STATE_GROUPS: dict[str, set[str]] = {
+    "in_progress": {"DOWNLOADING", "DOWNLOADED", "TRANSFERRED", "UPLOADING"},
+    "pending_verify": {"UPLOADED"},
+    "done_seeding": {"VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED"},
+    "abnormal": {"FAILED", "BLOCKED"},
+}
+
+
+def _state_to_group(state: str) -> str:
+    st = str(state or "").upper()
+    for g, members in STATE_GROUPS.items():
+        if st in members:
+            return g
+    return "in_progress"
+
+
+def build_progress_steps(state: str) -> list[dict[str, str]]:
+    """生成 4 步直观进度条：下载 -> 传 115 -> 核验完整 -> 可清理。"""
+    st = str(state or "").upper()
+    if st == "DOWNLOADING":
+        statuses = ("active", "pending", "pending", "pending")
+    elif st in ("DOWNLOADED", "TRANSFERRED", "UPLOADING"):
+        statuses = ("done", "active", "pending", "pending")
+    elif st == "UPLOADED":
+        statuses = ("done", "done", "active", "pending")
+    elif st == "VERIFIED":
+        statuses = ("done", "done", "done", "active")
+    elif st in ("LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED"):
+        statuses = ("done", "done", "done", "done")
+    elif st in ("FAILED", "BLOCKED"):
+        statuses = ("error", "pending", "pending", "pending")
+    else:
+        statuses = ("pending", "pending", "pending", "pending")
+    labels = ("下载", "传 115", "核验完整", "可清理")
+    keys = ("download", "upload", "verify", "cleanup")
+    return [{"key": k, "label": l, "status": s} for k, l, s in zip(keys, labels, statuses)]
+
+
 def list_pipeline_tasks(
     store,
     *,
     state: str = "",
+    group: str = "",
     site: str = "",
     query: str = "",
     search: str = "",
@@ -614,10 +675,22 @@ def list_pipeline_tasks(
 ) -> dict[str, Any]:
     with store.read() as db:
         if not _table_exists(db, "pt_pipeline_tasks"):
-            return {"total": 0, "page": page, "page_size": page_size, "total_pages": 0, "items": [], "state_counts": {}, "real_115_writes": 0}
+            return {
+                "total": 0, "page": page, "page_size": page_size, "total_pages": 0,
+                "items": [], "state_counts": {},
+                "group_counts": {"all": 0, "in_progress": 0, "pending_verify": 0, "done_seeding": 0, "abnormal": 0},
+                "real_115_writes": 0,
+            }
         rows = [
             dict(r)
-            for r in db.execute("SELECT * FROM pt_pipeline_tasks ORDER BY updated_at DESC, pipeline_id ASC").fetchall()
+            for r in db.execute(
+                """
+                SELECT pt.*, tt.status AS qb_status
+                FROM pt_pipeline_tasks pt
+                LEFT JOIN torrent_tasks tt ON tt.id = pt.torrent_task_id
+                ORDER BY pt.updated_at DESC, pt.pipeline_id ASC
+                """
+            ).fetchall()
         ]
         files_by_pid: dict[str, list[dict[str, Any]]] = {}
         for f in db.execute("SELECT * FROM pt_pipeline_files ORDER BY id ASC").fetchall():
@@ -629,17 +702,25 @@ def list_pipeline_tasks(
             files_by_pid.setdefault(fd["pipeline_id"], []).append(fd)
 
     state_counts: dict[str, int] = {}
+    group_counts = {"all": len(rows), "in_progress": 0, "pending_verify": 0, "done_seeding": 0, "abnormal": 0}
     for r in rows:
         st = str(r.get("state") or "UNKNOWN")
         state_counts[st] = state_counts.get(st, 0) + 1
+        grp = _state_to_group(st)
+        group_counts[grp] = group_counts.get(grp, 0) + 1
 
     st_filter = str(state or "").strip().upper()
+    grp_filter = str(group or "").strip().lower()
     site_filter = str(site or "").strip()
     q_lower = str(search or query or "").strip().lower()
 
     filtered: list[dict[str, Any]] = []
     for r in rows:
-        if st_filter and str(r.get("state") or "").upper() != st_filter:
+        st = str(r.get("state") or "").upper()
+        grp = _state_to_group(st)
+        if grp_filter and grp_filter != "all" and grp != grp_filter:
+            continue
+        if st_filter and st != st_filter:
             continue
         if site_filter and str(r.get("site_name") or "") != site_filter:
             continue
@@ -647,8 +728,20 @@ def list_pipeline_tasks(
             hay = f"{r.get('title','')} {r.get('info_hash','')} {r.get('tmdb_id','')} {r.get('site_name','')}".lower()
             if q_lower not in hay:
                 continue
-        r["files"] = files_by_pid.get(r["pipeline_id"], [])
+        files = files_by_pid.get(r["pipeline_id"], [])
+        r["files"] = files
         r["seeding_hours"] = round(int(r.get("seeding_time_sec") or 0) / 3600.0, 1)
+        r["friendly_group"] = grp
+        r["progress_steps"] = build_progress_steps(st)
+        local_paths = [str(f.get("local_src_path") or "") for f in files if f.get("local_src_path")]
+        if st in ("FAILED", "BLOCKED") or r.get("last_error"):
+            r["friendly_error"] = translate_error_message(
+                str(r.get("last_error") or ""),
+                str(r.get("qb_status") or ""),
+                local_paths,
+            )
+        else:
+            r["friendly_error"] = ""
         filtered.append(r)
 
     total = len(filtered)
@@ -661,6 +754,7 @@ def list_pipeline_tasks(
         "total_pages": total_pages,
         "items": filtered[start:start + page_size],
         "state_counts": state_counts,
+        "group_counts": group_counts,
         "real_115_writes": 0,
     }
 

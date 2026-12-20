@@ -196,6 +196,41 @@ def evaluate_cleanup_gates(
     ]
 
     blocked = [g for g in gates if not g["passed"]]
+    blocked_keys = {g["key"] for g in blocked}
+    if not blocked:
+        summary_reason = "已通过全部安全检查，可放心清理"
+        quick_action = "clean"
+    elif "download_complete" in blocked_keys:
+        summary_reason = "下载尚未完成或任务状态异常，暂不能清理"
+        quick_action = "none"
+    elif "all_media_uploaded" in blocked_keys:
+        summary_reason = "尚未完成 115 网盘上传，暂不能清理"
+        quick_action = "none"
+    elif blocked_keys & {"cloud_exists_and_size_match", "sha1_match", "strm_matches_cloud", "strm_readable", "ffprobe_passed"}:
+        summary_reason = "尚未核验 115 云端与 STRM 完整性，核验通过后即可清理"
+        quick_action = "verify"
+    elif "pt_seeding_rule_met" in blocked_keys:
+        if seed_hours < req_hours:
+            rem_h = max(0.1, round(req_hours - seed_hours, 1))
+            summary_reason = f"保种还差 {rem_h:.1f} 小时（当前 {seed_hours:.1f}h / 要求 {req_hours:.1f}h）"
+        else:
+            rem_r = max(0.01, round(req_ratio - cur_ratio, 2))
+            summary_reason = f"分享率还差 {rem_r:.2f}（当前 {cur_ratio:.2f} / 要求 {req_ratio:.2f}）"
+        quick_action = "wait_seed"
+    elif "delay_cleanup_elapsed" in blocked_keys:
+        rem_m = max(1, int(round(req_delay - elapsed_min)))
+        summary_reason = f"刚完成核验，安全冷却还差 {rem_m} 分钟"
+        quick_action = "wait_delay"
+    elif "no_cross_torrent_shared_files" in blocked_keys:
+        summary_reason = "文件与其他做种任务共享，为防误删已保护"
+        quick_action = "none"
+    elif "metadata_saved" in blocked_keys:
+        summary_reason = "本地缺少 NFO 或海报元数据，暂不清理"
+        quick_action = "none"
+    else:
+        summary_reason = f"{blocked[0]['label']}（{blocked[0]['detail']}）"
+        quick_action = "none"
+
     return {
         "pipeline_id": pipeline_id,
         "title": task.get("title") or task.get("info_hash"),
@@ -205,6 +240,10 @@ def evaluate_cleanup_gates(
         "eligible": len(blocked) == 0,
         "passed_count": len(gates) - len(blocked),
         "total_gates": len(gates),
+        "summary_reason": summary_reason,
+        "quick_action": quick_action,
+        "seeding_hours": seed_hours,
+        "required_seed_hours": req_hours,
         "blocked_reasons": [f"{g['label']}({g['detail']})" for g in blocked],
         "gates": gates,
         "files": file_rows,

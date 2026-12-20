@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.1"
+    plugin_version = "0.9.2"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1844,6 +1844,7 @@ class PT115Orchestrator(_PluginBase):
     def read_pt_tasks(
         self,
         state: str = "",
+        group: str = "",
         site: str = "",
         search: Search = "",
         page: Page = 1,
@@ -1851,11 +1852,16 @@ class PT115Orchestrator(_PluginBase):
     ) -> dict[str, Any]:
         store = self._read_store()
         if store is None:
-            return {"items": [], "total": 0, "page": page, "page_size": page_size, "state_counts": {}}
+            return {
+                "items": [], "total": 0, "page": page, "page_size": page_size,
+                "state_counts": {},
+                "group_counts": {"all": 0, "in_progress": 0, "pending_verify": 0, "done_seeding": 0, "abnormal": 0},
+            }
         try:
             return pt_pipeline.list_pipeline_tasks(
                 store,
                 state=state,
+                group=group,
                 site=site,
                 search=search,
                 page=page,

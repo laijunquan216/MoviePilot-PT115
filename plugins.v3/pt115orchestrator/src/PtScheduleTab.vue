@@ -28,10 +28,10 @@ const counts = computed(() => queueData.value?.status_counts || {})
 
 const statusMeta = {
   '': ['全部', 'primary'],
-  QUEUED: ['待调度', 'info'],
-  SUBMITTED: ['已提交订阅', 'success'],
-  SKIPPED: ['已去重跳过', 'secondary'],
-  FAILED: ['失败', 'error'],
+  QUEUED: ['排队待下', 'info'],
+  SUBMITTED: ['已提交追片', 'success'],
+  SKIPPED: ['已有已跳过', 'secondary'],
+  FAILED: ['提交失败', 'error'],
 }
 
 async function loadQueue() {
@@ -44,7 +44,7 @@ async function loadQueue() {
     })
     queueData.value = res || { items: [], total: 0, total_pages: 0, status_counts: {}, backpressure: {} }
   } catch (err) {
-    error.value = failure(err, '读取片单调度队列失败')
+    error.value = failure(err, '读取自动追片队列失败')
   } finally {
     loading.value = false
   }
@@ -59,10 +59,10 @@ async function toggleScheduler(enabled, paused) {
       schedule_enabled: enabled,
       schedule_paused: paused,
     }, { feedback: 'silent' })
-    notice.value = res?.schedule_enabled && !res?.schedule_paused ? '片单自动调度已开启运行' : '片单自动调度已暂停'
+    notice.value = res?.schedule_enabled && !res?.schedule_paused ? '自动追片已开启，将按硬盘与队列余量分批提交' : '自动追片已暂停'
     await loadQueue()
   } catch (err) {
-    error.value = failure(err, '切换调度状态失败')
+    error.value = failure(err, '切换自动追片状态失败')
   } finally {
     toggling.value = false
   }
@@ -72,14 +72,14 @@ async function importDouban(source) {
   importing.value = true
   error.value = ''
   notice.value = ''
-  jobMessage.value = '正在后台拉取豆瓣片单并执行 115/MP 双去重…'
+  jobMessage.value = '正在后台拉取豆瓣高分片单并自动排除 115 已有影片…'
   try {
     const start = await api.post(url('/pt/schedule/import'), { source, page: 1, count: 25, async_mode: true }, { feedback: 'silent' })
     const job = start?.job_id
-      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '片单拉取去重中…' })
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '片单导入去重中…' })
       : { result: start, progress: {} }
     const res = job?.result || start || {}
-    notice.value = `片单导入完成：新增入队 ${res?.imported ?? 0}，已在115跳过 ${res?.skipped_in_library ?? 0}，已在MP订阅跳过 ${res?.skipped_subscribed ?? 0}，重复 ${res?.duplicates ?? 0}`
+    notice.value = `片单导入完成：新增排队 ${res?.imported ?? 0} 部，115 已有跳过 ${res?.skipped_in_library ?? 0} 部，已在订阅跳过 ${res?.skipped_subscribed ?? 0} 部`
     await loadQueue()
   } catch (err) {
     error.value = failure(err, '导入豆瓣片单失败')
@@ -92,7 +92,7 @@ async function importDouban(source) {
 async function importManual() {
   const lines = manualText.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
   if (!lines.length) {
-    error.value = '请先输入至少一行 TMDB ID（可选格式：TMDB_ID 或 TMDB_ID,片名,年份）'
+    error.value = '请先输入至少一行 TMDB ID（例如：278,肖申克的救赎,1994）'
     return
   }
   const parsed = lines.map(line => {
@@ -110,11 +110,11 @@ async function importManual() {
   notice.value = ''
   try {
     const res = await api.post(url('/pt/schedule/import'), { source: 'manual', items: parsed }, { feedback: 'silent' })
-    notice.value = `手动导入完成：新增入队 ${res?.imported ?? 0}，已在115跳过 ${res?.skipped_in_library ?? 0}，已在订阅跳过 ${res?.skipped_subscribed ?? 0}`
+    notice.value = `批量加入完成：新增排队 ${res?.imported ?? 0} 部，已有跳过 ${(res?.skipped_in_library ?? 0) + (res?.skipped_subscribed ?? 0)} 部`
     manualText.value = ''
     await loadQueue()
   } catch (err) {
-    error.value = failure(err, '手动批量导入失败')
+    error.value = failure(err, '手动加入片单失败')
   } finally {
     importing.value = false
   }
@@ -124,21 +124,21 @@ async function runTick() {
   ticking.value = true
   error.value = ''
   notice.value = ''
-  jobMessage.value = '正在后台执行背压感知分批订阅调度…'
+  jobMessage.value = '正在检查硬盘与下载余量并提交下一批订阅…'
   try {
     const start = await api.post(url('/pt/schedule/tick'), { async_mode: true }, { feedback: 'silent' })
     const job = start?.job_id
-      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '分批调度执行中…' })
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '分批追片中…' })
       : { result: start, progress: {} }
     const res = job?.result || start || {}
     if (res?.blocked) {
-      notice.value = `调度已拦截：${(res.reasons || []).join('；')}`
+      notice.value = `暂未提交：${(res.reasons || []).join('；')}`
     } else {
-      notice.value = `本轮调度完成：成功提交订阅 ${res?.submitted ?? 0}，跳过 ${res?.skipped ?? 0}，失败 ${res?.failed ?? 0}`
+      notice.value = `本轮追片完成：成功提交订阅 ${res?.submitted ?? 0} 部，已有跳过 ${res?.skipped ?? 0} 部`
     }
     await loadQueue()
   } catch (err) {
-    error.value = failure(err, '触发调度失败')
+    error.value = failure(err, '手动追片失败')
   } finally {
     ticking.value = false
     jobMessage.value = ''
@@ -150,7 +150,7 @@ async function removeItem(id) {
     await api.post(url(`/pt/schedule/queue/${id}/remove`), {}, { feedback: 'silent' })
     await loadQueue()
   } catch (err) {
-    error.value = failure(err, '移除队列条目失败')
+    error.value = failure(err, '移除条目失败')
   }
 }
 
@@ -174,57 +174,59 @@ onMounted(loadQueue)
       </div>
     </v-alert>
 
-    <!-- 四项背压水位 KPI -->
+    <!-- 四项安全水位 KPI -->
     <v-row dense class="mb-3">
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
-          <div class="pt115-kpi-label">本地磁盘剩余保护</div>
+          <div class="pt115-kpi-label">下载盘剩余空间</div>
           <div class="pt115-kpi-value mt-1" :class="bp.disk_ok === false ? 'text-error' : 'text-success'">
             {{ Number(bp.disk_free_gb || 0).toFixed(1) }} GB
           </div>
-          <div class="pt115-meta-text text-medium-emphasis mt-1">阈值 ≥ {{ bp.min_free_disk_gb ?? 150 }} GB</div>
+          <div class="pt115-meta-text text-medium-emphasis mt-1">
+            保护线 ≥ {{ bp.min_free_disk_gb ?? 150 }} GB · 盘符 {{ bp.disk_monitor_path || '/' }}
+          </div>
         </v-card>
       </v-col>
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
-          <div class="pt115-kpi-label">并发下载水位</div>
+          <div class="pt115-kpi-label">正在下载数</div>
           <div class="pt115-kpi-value mt-1" :class="bp.concurrency_ok === false ? 'text-warning' : ''">
             {{ bp.active_downloads ?? 0 }} / {{ bp.max_concurrent_downloads ?? 5 }}
           </div>
-          <div class="pt115-meta-text text-medium-emphasis mt-1">默认最大并发 5</div>
+          <div class="pt115-meta-text text-medium-emphasis mt-1">上限 {{ bp.max_concurrent_downloads ?? 5 }} 个并发</div>
         </v-card>
       </v-col>
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
-          <div class="pt115-kpi-label">在途任务队列上限</div>
+          <div class="pt115-kpi-label">处理中活跃任务</div>
           <div class="pt115-kpi-value mt-1" :class="bp.inflight_ok === false ? 'text-warning' : ''">
             {{ bp.inflight_tasks ?? 0 }} / {{ bp.max_inflight_tasks ?? 10 }}
           </div>
-          <div class="pt115-meta-text text-medium-emphasis mt-1">默认在途上限 10</div>
+          <div class="pt115-meta-text text-medium-emphasis mt-1">仅计下载/整理/上传中（不含老保种）</div>
         </v-card>
       </v-col>
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
-          <div class="pt115-kpi-label">近30天 PT 预算消耗</div>
+          <div class="pt115-kpi-label">近 30 天下载消耗</div>
           <div class="pt115-kpi-value mt-1" :class="bp.budget_ok === false ? 'text-error' : ''">
             {{ Number(bp.monthly_pt_usage_gb || 0).toFixed(1) }} GB
           </div>
           <div class="pt115-meta-text text-medium-emphasis mt-1">
-            {{ bp.pt_monthly_budget_gb > 0 ? `预算上限 ${bp.pt_monthly_budget_gb} GB` : '未设月度上限' }}
+            {{ bp.pt_monthly_budget_gb > 0 ? `月度上限 ${bp.pt_monthly_budget_gb} GB` : '未设月度上限' }}
           </div>
         </v-card>
       </v-col>
     </v-row>
 
-    <!-- 调度总控栏 -->
+    <!-- 总控开关 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
       <div class="d-flex flex-wrap align-center justify-space-between ga-2">
         <div class="d-flex flex-wrap align-center ga-2">
           <v-chip :color="bp.schedule_enabled && !bp.schedule_paused ? 'success' : 'warning'" variant="flat">
-            {{ bp.schedule_enabled && !bp.schedule_paused ? '自动调度运行中' : '默认安全暂停中' }}
+            {{ bp.schedule_enabled && !bp.schedule_paused ? '自动追片运行中' : '自动追片已暂停' }}
           </v-chip>
           <span v-if="bp.block_reasons?.length" class="pt115-meta-text text-error">
-            背压拦截：{{ bp.block_reasons.join('；') }}
+            暂停保护中：{{ bp.block_reasons.join('；') }}
           </span>
         </div>
         <div class="d-flex flex-wrap ga-2">
@@ -236,7 +238,7 @@ onMounted(loadQueue)
             class="pt115-action-btn"
             :loading="toggling"
             @click="toggleScheduler(true, false)"
-          >恢复 / 开启调度</v-btn>
+          >开启自动追片</v-btn>
           <v-btn
             v-else
             color="warning"
@@ -245,24 +247,24 @@ onMounted(loadQueue)
             class="pt115-action-btn"
             :loading="toggling"
             @click="toggleScheduler(true, true)"
-          >一键暂停调度</v-btn>
+          >一键暂停</v-btn>
           <v-btn color="primary" variant="tonal" prepend-icon="mdi-skip-next-circle-outline" class="pt115-action-btn" :loading="ticking" @click="runTick">
-            立即调度一轮
+            立即提交一批
           </v-btn>
           <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadQueue">刷新</v-btn>
         </div>
       </div>
     </v-card>
 
-    <!-- 片单导入面板 -->
+    <!-- 片单导入 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
-      <div class="text-subtitle-1 font-weight-bold mb-2">导入片单池（自动对照 115 资源库账本与 MP 订阅去重）</div>
+      <div class="text-subtitle-1 font-weight-bold mb-2">添加想看的片单（自动跳过 115 已有和已订阅影片）</div>
       <div class="d-flex flex-wrap ga-2 mb-3">
         <v-btn color="primary" variant="tonal" prepend-icon="mdi-movie-star-outline" class="pt115-action-btn" :loading="importing" @click="importDouban('douban_top250')">
-          拉取豆瓣电影 Top250
+          导入豆瓣电影 Top250
         </v-btn>
         <v-btn color="secondary" variant="tonal" prepend-icon="mdi-television-classic" class="pt115-action-btn" :loading="importing" @click="importDouban('douban_tv_hot')">
-          拉取豆瓣热门剧集
+          导入豆瓣热门剧集
         </v-btn>
       </div>
       <v-row dense align="center">
@@ -282,14 +284,12 @@ onMounted(loadQueue)
             rows="2"
             variant="outlined"
             density="comfortable"
-            label="手动批量导入 TMDB ID（每行一条，支持：278,肖申克的救赎,1994）"
+            label="手动添加 TMDB ID（每行一部，如：278,肖申克的救赎,1994）"
             hide-details
           />
         </v-col>
         <v-col cols="12" sm="2">
-          <v-btn block color="primary" variant="flat" class="pt115-action-btn" :loading="importing" @click="importManual">
-            批量入队
-          </v-btn>
+          <v-btn block color="primary" variant="flat" class="pt115-action-btn" :loading="importing" @click="importManual">加入片单</v-btn>
         </v-col>
       </v-row>
     </v-card>
@@ -312,12 +312,12 @@ onMounted(loadQueue)
     </div>
 
     <v-card v-if="!items.length" variant="outlined" rounded="lg" class="pa-8 text-center text-medium-emphasis">
-      当前筛选下暂无片单队列条目。
+      当前分类下暂无片单条目。
     </v-card>
     <div v-else class="d-flex flex-column ga-2">
       <v-card v-for="item in items" :key="item.id" variant="outlined" rounded="lg" class="pa-3">
         <div class="d-flex flex-wrap align-center justify-space-between ga-2">
-          <div class="d-flex flex-wrap align-center ga-2">
+          <div class="d-flex flex-wrap align-center ga-2" style="min-width: 0;">
             <v-chip :color="(statusMeta[item.status] || ['', 'secondary'])[1]" size="small" variant="flat">
               {{ (statusMeta[item.status] || [item.status])[0] }}
             </v-chip>
