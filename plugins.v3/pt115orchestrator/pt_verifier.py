@@ -946,10 +946,10 @@ def verify_pipeline_task(
         db.execute(
             """
             UPDATE pt_pipeline_tasks
-            SET state=?, last_error=?, updated_at=?
+            SET state=?, last_error=?, verified_at=CASE WHEN ?='VERIFIED' THEN ? ELSE verified_at END, updated_at=?
             WHERE pipeline_id=?
             """,
-            (next_task_state, task_error, stamp, pid),
+            (next_task_state, task_error, next_task_state, stamp, stamp, pid),
         )
 
     ledger_synced = 0

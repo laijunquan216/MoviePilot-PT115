@@ -82,14 +82,6 @@ def evaluate_cleanup_gates(
             "SELECT * FROM torrent_tasks WHERE id=?",
             (task.get("torrent_task_id"),),
         ).fetchone() if task.get("torrent_task_id") else None
-        tr_ok_row = db.execute(
-            """
-            SELECT 1 FROM mp_observations
-            WHERE kind='transfer' AND info_hash=? AND success=1
-            LIMIT 1
-            """,
-            (task.get("info_hash") or "",),
-        ).fetchone()
         file_rows = [
             dict(r)
             for r in db.execute(
@@ -97,6 +89,47 @@ def evaluate_cleanup_gates(
                 (pipeline_id,),
             ).fetchall()
         ]
+        # MP 整理历史有时没有携带 info_hash。先按 Hash 匹配，再按每个文件的源/目标路径回退。
+        tr_ok_row = db.execute(
+            """
+            SELECT 1 FROM mp_observations
+            WHERE kind='transfer' AND success=1 AND (
+                info_hash=?
+                OR src IN (SELECT local_src_path FROM pt_pipeline_files WHERE pipeline_id=? AND local_src_path<>'')
+                OR dest IN (SELECT transfer_dest_path FROM pt_pipeline_files WHERE pipeline_id=? AND transfer_dest_path<>'')
+            ) LIMIT 1
+            """,
+            (task.get("info_hash") or "", pipeline_id, pipeline_id),
+        ).fetchone()
+        # 用 MP 的成功整理目标补齐缺失的 transfer_dest_path，供硬链保护做已知目标核对。
+        for f in file_rows:
+            if str(f.get("transfer_dest_path") or "").strip():
+                continue
+            src = str(f.get("local_src_path") or "").strip()
+            if not src:
+                continue
+            transfer = db.execute(
+                """
+                SELECT dest FROM mp_observations
+                WHERE kind='transfer' AND success=1 AND src=? AND dest IS NOT NULL AND dest<>''
+                ORDER BY COALESCE(occurred_at, first_observed) DESC LIMIT 1
+                """,
+                (src,),
+            ).fetchone()
+            if transfer is not None:
+                f["transfer_dest_path"] = str(transfer["dest"] or "")
+        if tr_ok_row is None:
+            transfer_paths = [
+                p for f in file_rows
+                for p in (str(f.get("local_src_path") or "").strip(), str(f.get("transfer_dest_path") or "").strip())
+                if p
+            ]
+            if transfer_paths:
+                marks = ",".join("?" for _ in transfer_paths)
+                tr_ok_row = db.execute(
+                    f"SELECT 1 FROM mp_observations WHERE kind='transfer' AND success=1 AND (src IN ({marks}) OR dest IN ({marks})) LIMIT 1",
+                    (*transfer_paths, *transfer_paths),
+                ).fetchone()
         target_paths = [
             str(f.get("local_src_path") or "") if phase_norm == "seeding_torrent" else str(f.get("transfer_dest_path") or "")
             for f in file_rows
@@ -173,6 +206,9 @@ def evaluate_cleanup_gates(
     if phase_norm == "local_temp":
         g11_ok = True
         g11_msg = "仅清理非做种临时副本，不影响做种"
+    elif timing_policy == "fast_replenish":
+        g11_ok = True
+        g11_msg = "快速补库模式：跳过保种时长与分享率门槛（仍保留文件完整性和共享保护）"
     elif timing_policy == "after_verified":
         g11_ok = True
         g11_msg = "策略：全流程核验就绪即删（无需等待保种时长）"
@@ -203,10 +239,20 @@ def evaluate_cleanup_gates(
     )
 
     # 13. 达到配置的延迟清理时间
-    elapsed_min = max(0.0, (stamp - int(task.get("updated_at") or stamp)) / 60000.0)
+    verified_at = int(task.get("verified_at") or 0)
+    if verified_at <= 0:
+        # 兼容 V0.9.6 以前没有 verified_at 的历史任务，使用最后一次文件核验时间。
+        file_times = [int(f.get("updated_at") or 0) for f in file_rows if str(f.get("verify_status") or "") == "VERIFIED"]
+        if file_times:
+            verified_at = max(file_times)
+    elapsed_min = max(0.0, (stamp - verified_at) / 60000.0) if verified_at > 0 else 0.0
     req_delay = max(0, int(cfg.delay_cleanup_minutes))
-    g13_ok = elapsed_min >= req_delay
-    g13_msg = f"已冷却 {elapsed_min:.1f} 分钟 / 要求 {req_delay} 分钟"
+    if timing_policy == "fast_replenish":
+        g13_ok = True
+        g13_msg = "快速补库模式：核验完成后立即允许清理"
+    else:
+        g13_ok = verified_at > 0 and elapsed_min >= req_delay
+        g13_msg = f"已冷却 {elapsed_min:.1f} 分钟 / 要求 {req_delay} 分钟" if verified_at > 0 else "尚未记录成功核验时间"
 
     gates = [
         {"key": "download_complete", "label": "下载任务已完成", "passed": g1_ok, "detail": f"qB状态: {qb_status}"},

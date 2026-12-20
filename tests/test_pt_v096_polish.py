@@ -8,6 +8,7 @@ from support import load_plugin
 plugin, _ = load_plugin()
 pt_pipeline = plugin.pt_pipeline
 qb = plugin.qb
+core_ledger = plugin.core_ledger
 
 
 class PtV096PolishTests(unittest.TestCase):
@@ -102,6 +103,35 @@ class PtV096PolishTests(unittest.TestCase):
         self.assertEqual(res["group_counts"]["in_progress"], 0)
         self.assertEqual(res["group_counts"]["abnormal"], 0)
         self.assertEqual(res["items"][0]["state"], "TORRENT_CLEANED")
+
+    def test_4_renamed_tv_file_fallback_matches_ledger_by_tmdb_and_episode(self):
+        strm_root = Path(self.tmp.name) / "strm"
+        strm = strm_root / "电视剧/英剧/Punch Drunk Woman/Season 1/Punch Drunk Woman - S01E01.strm"
+        strm.parent.mkdir(parents=True, exist_ok=True)
+        strm.write_text("http://localhost/redirect_url?pickcode=pc1\n", encoding="utf-8")
+        with self.store.write() as db:
+            core_ledger.ensure_ledger_schema(db)
+            db.execute(
+                """
+                INSERT INTO core_library_ledger(
+                    work_key, media_type, tmdb_id, title, season, episode,
+                    object_id, provider_id, cloud_path, strm_path, updated_at
+                ) VALUES ('tv:123:1:1', 'tv', '123', 'Punch Drunk Woman', 1, 1,
+                          'obj1', 'file1', '/影视资源/电视剧/英剧/Punch Drunk Woman/Punch Drunk Woman - S01E01.mkv', ?, ?)
+                """,
+                (str(strm), 1796864410000),
+            )
+            result = pt_pipeline._fallback_uploaded_from_ledger_or_strm(
+                db,
+                work_key='tv:123',
+                fname='Punch-Drunk.Woman.S01E01.1080p.WEB-DL.mkv',
+                tr_dest='/media/整理后/完全不同的文件名.mkv',
+                library_roots=['/影视资源'],
+                strm_root=str(strm_root),
+                tmdb_id='123', media_type='tv', title='Punch Drunk Woman', season=1, episode=1,
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(result["strm_path"], str(strm))
 
 
 if __name__ == "__main__":

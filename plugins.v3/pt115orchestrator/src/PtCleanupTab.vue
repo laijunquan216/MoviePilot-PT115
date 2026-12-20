@@ -50,8 +50,11 @@ const selectedTotalBytes = computed(() =>
 const timingOptions = [
   { key: 'after_seed', label: '满保种时长与分享率后删（默认）', icon: 'mdi-clock-check-outline' },
   { key: 'after_verified', label: '全流程核验就绪即删', icon: 'mdi-flash-outline' },
+  { key: 'fast_replenish', label: '快速补库：核验后立即删', icon: 'mdi-lightning-bolt-outline' },
   { key: 'manual_only', label: '仅手动删（保护）', icon: 'mdi-hand-back-left-outline' },
 ]
+
+const selectedTimingOption = computed(() => timingOptions.find(o => o.key === cfg.cleanup_timing_policy) || timingOptions[0])
 
 function fmtBytes(n) {
   const val = Number(n || 0)
@@ -226,7 +229,7 @@ onMounted(loadAll)
             {{ cfg.auto_cleanup_enabled ? `后台定时自动清理：已开启（每 ${cfg.auto_cleanup_interval_minutes} 分钟）` : '后台定时自动清理：已关闭（手动勾选清理）' }}
           </v-chip>
           <v-chip size="small" color="primary" variant="outlined">
-            策略：{{ (timingOptions.find(o => o.key === cfg.cleanup_timing_policy) || timingOptions[0]).label }}
+            策略：{{ selectedTimingOption.label }}
           </v-chip>
         </div>
         <div class="d-flex flex-wrap ga-2">
@@ -245,7 +248,7 @@ onMounted(loadAll)
       <v-expand-transition>
         <div v-if="settingsOpen" class="mt-3 pt-3" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .12);">
           <div class="d-flex flex-wrap align-center ga-2 mb-3">
-            <strong class="text-body-2">删除时机策略：</strong>
+            <strong class="text-body-2">选择删种方式：</strong>
             <v-btn
               v-for="opt in timingOptions"
               :key="opt.key"
@@ -257,15 +260,33 @@ onMounted(loadAll)
               @click="cfg.cleanup_timing_policy = opt.key"
             >{{ opt.label }}</v-btn>
           </div>
+          <v-alert
+            v-if="cfg.cleanup_timing_policy === 'fast_replenish'"
+            type="warning"
+            variant="tonal"
+            density="comfortable"
+            class="mb-3"
+          >
+            快速补库会跳过保种时长、分享率和清理冷却时间，核验完成后即可清理本地源文件并移除 qB 种子。上传、MP 整理、云端/STRM 完整性和共享文件保护仍然有效。
+          </v-alert>
+          <v-alert
+            v-else-if="cfg.cleanup_timing_policy === 'after_verified'"
+            type="info"
+            variant="tonal"
+            density="comfortable"
+            class="mb-3"
+          >
+            全流程核验通过后仍会等待下方设置的安全冷却时间，适合日常稳妥清理。
+          </v-alert>
           <v-row dense>
             <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.min_seed_hours" type="number" label="全局最低保种时长（小时）" variant="outlined" density="comfortable" hide-details />
+              <v-text-field v-model.number="cfg.min_seed_hours" type="number" label="最低保种时长（小时）" :disabled="cfg.cleanup_timing_policy === 'fast_replenish' || cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
             </v-col>
             <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" variant="outlined" density="comfortable" hide-details />
+              <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" :disabled="cfg.cleanup_timing_policy === 'fast_replenish' || cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
             </v-col>
             <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.delay_cleanup_minutes" type="number" label="安全冷却时间（分钟）" variant="outlined" density="comfortable" hide-details />
+              <v-text-field v-model.number="cfg.delay_cleanup_minutes" type="number" label="核验后冷却（分钟）" :disabled="cfg.cleanup_timing_policy === 'fast_replenish'" variant="outlined" density="comfortable" hide-details />
             </v-col>
             <v-col cols="12" sm="6" md="3">
               <v-text-field v-model.number="cfg.auto_cleanup_interval_minutes" type="number" label="定时自动清理间隔（分钟）" variant="outlined" density="comfortable" hide-details />
@@ -276,7 +297,7 @@ onMounted(loadAll)
                 rows="2"
                 variant="outlined"
                 density="comfortable"
-                label='按站点自定义保种覆盖 JSON（如 {"天空": {"min_seed_hours": 168, "min_ratio": 1.0, "cleanup_timing_policy": "after_seed"}}）'
+                label='高级：按站点覆盖规则 JSON（可留空）'
                 hide-details
               />
             </v-col>

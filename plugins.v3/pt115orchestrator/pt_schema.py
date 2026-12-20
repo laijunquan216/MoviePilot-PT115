@@ -127,3 +127,8 @@ SCHEMA_V31 = (
     """,
     "CREATE INDEX idx_pt_batch_queue_status ON pt_batch_queue(status, priority ASC, id ASC)",
 )
+
+# 记录最近一次成功完整核验时间。该时间与任务同步时间分离，避免每次刷新把清理冷却重置。
+SCHEMA_V32 = (
+    "ALTER TABLE pt_pipeline_tasks ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0",
+)

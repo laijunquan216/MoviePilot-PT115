@@ -164,6 +164,21 @@ class PhaseP3CleanupTests(unittest.TestCase):
         runs = pt_cleanup.list_cleanup_runs(self.store)
         self.assertEqual(runs["total"], 3)
 
+    def test_fast_replenish_skips_seed_and_cooldown_but_keeps_other_gates(self):
+        src = self.root / "fast_seed.mkv"
+        dest = self.root / "fast_dest.mkv"
+        src.write_bytes(b"F" * 1024)
+        dest.write_bytes(b"F" * 1024)
+        t0 = 1796860000000
+        pid = self._seed_verified_task("4444" + "d" * 36, src, dest, seeding_time_sec=0, ratio=0.0, updated_at=t0)
+        pt_pipeline.save_pt_config(self.store, {
+            "cleanup_timing_policy": "fast_replenish",
+            "delay_cleanup_minutes": 10,
+        })
+        ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=t0 + 60_000)
+        self.assertTrue(ev["eligible"], ev["blocked_reasons"])
+        self.assertIn("快速补库模式", next(g["detail"] for g in ev["gates"] if g["key"] == "pt_seeding_rule_met"))
+        self.assertIn("快速补库模式", next(g["detail"] for g in ev["gates"] if g["key"] == "delay_cleanup_elapsed"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path, PurePosixPath
+import re
 from time import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 from . import core_config
 from .presentation import VIDEO
 
-VALID_TIMING_POLICIES = ("after_verified", "after_seed", "manual_only")
+VALID_TIMING_POLICIES = ("after_verified", "after_seed", "fast_replenish", "manual_only")
 
 _BUILTIN_TRACKER_SITES: dict[str, str] = {
     "hdsky.me": "天空",
@@ -380,6 +381,11 @@ def _fallback_uploaded_from_ledger_or_strm(
     tr_dest: str,
     library_roots: list[str],
     strm_root: str,
+    tmdb_id: str = "",
+    media_type: str = "",
+    title: str = "",
+    season: int | None = None,
+    episode: int | None = None,
 ) -> dict[str, Any] | None:
     """p115strmhelper 日志轮转查不到 upload_attempts 时，回退核对 115 账本/云端索引 + 本地 STRM。"""
     sroot = str(strm_root or "").strip().rstrip("/")
@@ -413,6 +419,23 @@ def _fallback_uploaded_from_ledger_or_strm(
             row = db.execute(
                 "SELECT * FROM core_library_ledger WHERE cloud_path LIKE ? LIMIT 1",
                 (f"%/{dest_stem}.%",),
+            ).fetchone()
+        # MP 整理或洗版后文件名可能完全变化，优先使用稳定的 TMDB/季集身份回退。
+        if row is None and tmdb_id:
+            if str(media_type or "").lower() == "tv" and season is not None and episode is not None:
+                row = db.execute(
+                    "SELECT * FROM core_library_ledger WHERE tmdb_id=? AND season=? AND episode=? ORDER BY updated_at DESC LIMIT 1",
+                    (str(tmdb_id), int(season), int(episode)),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT * FROM core_library_ledger WHERE tmdb_id=? ORDER BY updated_at DESC LIMIT 1",
+                    (str(tmdb_id),),
+                ).fetchone()
+        if row is None and title:
+            row = db.execute(
+                "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) ORDER BY updated_at DESC LIMIT 1",
+                (str(title).strip(),),
             ).fetchone()
         if row is not None:
             cpath = str(row["cloud_path"] or "")
@@ -704,6 +727,13 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                         tr_dest=tr_dest,
                         library_roots=library_roots,
                         strm_root=strm_root,
+                        tmdb_id=tmdb_id,
+                        media_type=media_type,
+                        title=title,
+                        season=(int(re.search(r"S(\d{1,2})", fname, re.I).group(1))
+                                if re.search(r"S(\d{1,2})", fname, re.I) else None),
+                        episode=(int(re.search(r"S\d{1,2}E(\d{1,3})", fname, re.I).group(1))
+                                 if re.search(r"S\d{1,2}E(\d{1,3})", fname, re.I) else None),
                     )
                     if fb is not None:
                         upload_status = "SUCCESS"
