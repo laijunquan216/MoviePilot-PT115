@@ -2027,7 +2027,8 @@ class PT115Orchestrator(_PluginBase):
                 with self._writable_store() as store:
                     cfg = pt_pipeline.load_pt_config(store)
                 explicit_manual = bool(confirmed and pids)
-                if not dry_run and not explicit_manual and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
+                explicit_auto = bool(cfg.auto_cleanup_enabled)
+                if not dry_run and not explicit_manual and not explicit_auto and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
                     raise HTTPException(403, "自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
             except HTTPException:
                 raise

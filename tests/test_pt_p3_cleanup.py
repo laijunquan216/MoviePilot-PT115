@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 from support import load_plugin
 
@@ -200,6 +201,30 @@ class PhaseP3CleanupTests(unittest.TestCase):
         self.assertTrue(ev["eligible"], ev["blocked_reasons"])
         self.assertNotIn("mp_transfer_success", {g["key"] for g in ev["gates"]})
         self.assertTrue(ev["eligible"])
+
+    def test_full_cleanup_discovers_hardlink_when_transfer_destination_missing(self):
+        src = self.root / "missing_dest_seed.mkv"
+        library = self.root / "library"
+        library.mkdir()
+        dest = library / "missing_dest_library.mkv"
+        src.write_bytes(b"L" * 4096)
+        os.link(src, dest)
+        info_hash = "6666" + "f" * 36
+        pid = self._seed_verified_task(info_hash, src, dest, updated_at=1796860000000)
+        with self.store.write() as db:
+            db.execute("UPDATE pt_pipeline_files SET transfer_dest_path='' WHERE pipeline_id=?", (pid,))
+        pt_pipeline.save_pt_config(self.store, {"cleanup_enabled": True, "cleanup_dry_run": False, "cleanup_timing_policy": "after_verified"})
+        with mock.patch.object(plugin.core_mp_adapter, "_detect_mp_library_dirs", return_value=[{"library_path": str(library)}]):
+            def fake_delete(*_args):
+                src.unlink(missing_ok=True)
+                return True
+            result = pt_cleanup.execute_cleanup(
+                self.store, phase="full", dry_run=False,
+                qb_deleter=fake_delete, now=1796864000000,
+            )
+        self.assertEqual(result["cleaned_count"], 1)
+        self.assertFalse(src.exists())
+        self.assertFalse(dest.exists())
 
 if __name__ == "__main__":
     unittest.main()

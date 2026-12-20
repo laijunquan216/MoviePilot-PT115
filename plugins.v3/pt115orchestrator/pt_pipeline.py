@@ -150,8 +150,7 @@ class PtAutomationConfig:
             cleanup_enabled=bool(raw.get("cleanup_enabled", False)),
             cleanup_dry_run=bool(raw.get("cleanup_dry_run", True)),
             cleanup_timing_policy=timing,
-            # 旧版本字段保留用于迁移读取，但后台定时清理已停用，始终按关闭处理。
-            auto_cleanup_enabled=False,
+            auto_cleanup_enabled=bool(raw.get("auto_cleanup_enabled", False)),
             auto_cleanup_interval_minutes=max(5, min(1440, int(raw.get("auto_cleanup_interval_minutes", 60) or 60))),
             schedule_enabled=bool(raw.get("schedule_enabled", False)),
             schedule_paused=bool(raw.get("schedule_paused", True)),

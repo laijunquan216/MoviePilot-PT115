@@ -150,7 +150,7 @@ class PtV095FixesTests(unittest.TestCase):
             "auto_cleanup_interval_minutes": 30,
             "cleanup_timing_policy": "after_verified",
         })
-        self.assertFalse(saved.auto_cleanup_enabled)
+        self.assertTrue(saved.auto_cleanup_enabled)
         self.assertEqual(saved.auto_cleanup_interval_minutes, 30)
 
         now = 1796860000000

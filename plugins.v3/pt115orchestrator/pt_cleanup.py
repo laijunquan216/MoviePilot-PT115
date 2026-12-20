@@ -38,6 +38,44 @@ def _inode_info(path_str: str) -> tuple[bool, int, int, int, int]:
         return False, 0, 0, 0, 0
 
 
+def _discover_hardlink_targets(src_path: str, known_dest: str = "") -> list[str]:
+    """按源文件 inode 找出 MP 媒体库中的硬链目标，避免只依赖事件路径。"""
+    source = str(src_path or "").strip()
+    exists, dev, ino, nlink, _size = _inode_info(source)
+    if not exists or nlink <= 1:
+        return []
+    targets: set[str] = set()
+    if known_dest and known_dest != source and _inode_info(known_dest)[0]:
+        targets.add(known_dest)
+    roots: set[Path] = set()
+    for candidate in ("/media/link", "/media"):
+        path = Path(candidate)
+        if path.is_dir():
+            roots.add(path)
+    try:
+        from .core_mp_adapter import _detect_mp_library_dirs
+        for entry in _detect_mp_library_dirs():
+            path = Path(str(entry.get("library_path") or ""))
+            if path.is_dir():
+                roots.add(path)
+    except Exception:
+        pass
+    for root in roots:
+        try:
+            for directory, _dirs, names in os.walk(root, followlinks=False):
+                for name in names:
+                    candidate = os.path.join(directory, name)
+                    if candidate == source or candidate in targets:
+                        continue
+                    try:
+                        st = os.stat(candidate)
+                    except OSError:
+                        continue
+                    if int(st.st_dev) == dev and int(st.st_ino) == ino:
+                        targets.add(candidate)
+        except OSError:
+            continue
+    return sorted(targets)
 def _cross_torrent_shared_paths(db, task_id: int | None, paths: list[str]) -> list[str]:
     """检查目标路径是否同时被其他未删除的种子任务引用。"""
     clean_paths = [p for p in paths if p]
@@ -388,7 +426,8 @@ def execute_cleanup(
     - 默认 dry_run=True（纯预览，零文件删除、零删种）。
     - 真实删除仅在以下任一条件满足时放行：
       1) 用户在页面显式勾选具体 pipeline_ids 并在二次确认弹窗确认 (confirmed=True)；
-      2) 传统安全双开关已显式开启 (cfg.cleanup_enabled=True 且 cfg.cleanup_dry_run=False)。
+      2) 用户开启了达标自动清理 (allow_auto=True 且 cfg.auto_cleanup_enabled=True)；
+      3) 传统安全双开关已显式开启 (cfg.cleanup_enabled=True 且 cfg.cleanup_dry_run=False)。
     """
     cfg = pt_pipeline.load_pt_config(store)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
@@ -396,8 +435,9 @@ def execute_cleanup(
 
     is_live = (dry_run is False)
     explicit_manual = bool(confirmed and pipeline_ids)
+    explicit_auto = bool(allow_auto and cfg.auto_cleanup_enabled)
     legacy_unlocked = bool(cfg.cleanup_enabled and not cfg.cleanup_dry_run)
-    if is_live and not (explicit_manual or legacy_unlocked):
+    if is_live and not (explicit_manual or explicit_auto or legacy_unlocked):
         raise PermissionError("自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
 
     if pipeline_ids:
@@ -478,23 +518,28 @@ def execute_cleanup(
                 src = str(f.get("local_src_path") or "").strip()
                 dest = str(f.get("transfer_dest_path") or "").strip()
                 s_ok, s_dev, s_ino, s_nlink, s_sz = _inode_info(src)
-                d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(dest) if (dest and dest != src) else (False, 0, 0, 0, 0)
+                hardlink_targets = _discover_hardlink_targets(src, dest) if s_ok else []
                 if s_ok:
                     item_logical += s_sz
                     deleted_paths.append(src)
                     seen_inodes[(s_dev, s_ino)] = (seen_inodes.get((s_dev, s_ino), (0, s_sz))[0] + 1, s_sz)
-                if d_ok:
+                for target in hardlink_targets:
+                    d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(target)
+                    if not d_ok or target == src:
+                        continue
                     item_logical += d_sz
-                    deleted_paths.append(dest)
-                    dest_to_unlink.append(dest)
+                    deleted_paths.append(target)
+                    dest_to_unlink.append(target)
                     seen_inodes[(d_dev, d_ino)] = (seen_inodes.get((d_dev, d_ino), (0, d_sz))[0] + 1, d_sz)
                 # 若本次删除数量 >= 该 inode 的 st_nlink，则磁盘空间将被真正释放
                 if s_ok and seen_inodes[(s_dev, s_ino)][0] >= s_nlink:
                     item_freed += s_sz
                     seen_inodes[(s_dev, s_ino)] = (-999, s_sz)
-                if d_ok and (d_dev, d_ino) != (s_dev, s_ino) and seen_inodes[(d_dev, d_ino)][0] >= d_nlink:
-                    item_freed += d_sz
-                    seen_inodes[(d_dev, d_ino)] = (-999, d_sz)
+                for target in hardlink_targets:
+                    d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(target)
+                    if d_ok and (d_dev, d_ino) != (s_dev, s_ino) and seen_inodes[(d_dev, d_ino)][0] >= d_nlink:
+                        item_freed += d_sz
+                        seen_inodes[(d_dev, d_ino)] = (-999, d_sz)
             if is_live:
                 for p in dest_to_unlink:
                     try:

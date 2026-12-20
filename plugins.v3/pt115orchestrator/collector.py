@@ -12,6 +12,7 @@ from .cloud_scan import CloudWorker
 from .config import Settings
 from .moviepilot import backfill, record, scoped
 from . import pt_scheduler
+from . import pt_cleanup
 from .pt_pipeline import load_pt_config, sync_pipeline_state
 from .qb import poll as poll_qb
 from .store import Store
@@ -206,6 +207,14 @@ class Collector:
                     self._last_schedule_mono = current
                     pt_scheduler.run_scheduler_tick(self.store, now=now)
         except (OSError, sqlite3.Error, RuntimeError):
+            self.health = "source_unavailable"
+        try:
+            cleanup_cfg = load_pt_config(self.store)
+            if cleanup_cfg.auto_cleanup_enabled:
+                pt_cleanup.execute_cleanup(
+                    self.store, phase="full", dry_run=False, allow_auto=True, now=now,
+                )
+        except (OSError, sqlite3.Error, RuntimeError, PermissionError):
             self.health = "source_unavailable"
         # 清理只由空间清理页面的人工勾选触发。采集器不再后台定时删除文件或种子。
 

@@ -32,6 +32,7 @@ const cfg = reactive({
   min_seed_hours: 168,
   min_ratio: 0,
   cleanup_timing_policy: 'after_seed',
+  auto_cleanup_enabled: false,
 })
 
 const eligibleItems = computed(() => (preview.value.items || []).filter(i => i.eligible))
@@ -95,6 +96,7 @@ async function loadAll() {
       cfg.min_seed_hours = Number(pRes.config.min_seed_hours ?? 168)
       cfg.min_ratio = Number(pRes.config.min_ratio ?? 0)
       cfg.cleanup_timing_policy = String(pRes.config.cleanup_timing_policy || 'after_seed')
+      cfg.auto_cleanup_enabled = Boolean(pRes.config.auto_cleanup_enabled)
     }
     // 清理已失效的勾选项
     const validIds = new Set(eligibleItems.value.map(i => i.pipeline_id))
@@ -115,10 +117,9 @@ async function saveCleanupSettings() {
       min_seed_hours: cfg.min_seed_hours,
       min_ratio: cfg.min_ratio,
       cleanup_timing_policy: cfg.cleanup_timing_policy,
-      // 清理只由页面人工勾选触发。旧版后台定时字段不再写回，避免继续启用旧行为。
-      auto_cleanup_enabled: false,
+      auto_cleanup_enabled: cfg.auto_cleanup_enabled,
     }, { feedback: 'silent' })
-    notice.value = '保种与空间清理策略已保存，清理仅在页面人工勾选后执行'
+    notice.value = cfg.auto_cleanup_enabled ? '保种与空间清理策略已保存，达标资源将自动清理' : '保种与空间清理策略已保存，清理需页面人工勾选执行'
     await loadAll()
   } catch (err) {
     error.value = failure(err, '保存保种与清理设置失败')
@@ -200,8 +201,8 @@ onMounted(loadAll)
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
       <div class="d-flex flex-wrap align-center justify-space-between ga-2">
         <div class="d-flex flex-wrap align-center ga-2">
-          <v-chip color="secondary" variant="tonal" prepend-icon="mdi-hand-back-left-outline">
-            清理方式：人工勾选后执行
+          <v-chip :color="cfg.auto_cleanup_enabled ? 'success' : 'secondary'" variant="tonal" :prepend-icon="cfg.auto_cleanup_enabled ? 'mdi-robot-outline' : 'mdi-hand-back-left-outline'">
+            {{ cfg.auto_cleanup_enabled ? '清理方式：达标后自动执行' : '清理方式：人工勾选后执行' }}
           </v-chip>
           <v-chip size="small" color="primary" variant="outlined">
             策略：{{ selectedTimingOption.label }}
@@ -248,7 +249,14 @@ onMounted(loadAll)
             <v-col cols="12" sm="6" md="3">
               <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" :disabled="cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
             </v-col>
-            <v-col cols="12" class="d-flex justify-end">
+            <v-col cols="12" class="d-flex flex-wrap align-center justify-space-between ga-3">
+              <v-switch
+                v-model="cfg.auto_cleanup_enabled"
+                label="达标后自动删除种子、下载源文件和已发现的硬链接资源"
+                color="error"
+                hide-details
+                density="comfortable"
+              />
               <div>
                 <v-btn color="primary" variant="flat" prepend-icon="mdi-content-save" class="pt115-action-btn" :loading="savingConfig" @click="saveCleanupSettings">
                   保存保种与清理设置

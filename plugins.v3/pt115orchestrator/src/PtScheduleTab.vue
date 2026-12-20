@@ -161,6 +161,11 @@ function selectStatus(st) {
   loadQueue()
 }
 
+function changePage(next) {
+  page.value = Number(next) || 1
+  loadQueue()
+}
+
 onMounted(loadQueue)
 </script>
 
@@ -334,5 +339,13 @@ onMounted(loadQueue)
         </div>
       </v-card>
     </div>
+    <v-pagination
+      v-if="queueData.total_pages > 1"
+      :model-value="page"
+      :length="queueData.total_pages"
+      :total-visible="7"
+      class="mt-4"
+      @update:model-value="changePage"
+    />
   </div>
 </template>
