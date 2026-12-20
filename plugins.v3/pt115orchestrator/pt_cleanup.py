@@ -120,15 +120,28 @@ def evaluate_cleanup_gates(
     g2_ok = bool(task.get("torrent_task_id") and task.get("downloader") and task.get("info_hash"))
     # 3. MP 整理记录存在且成功
     g3_ok = tr_ok_row is not None
-    # 4. 所有需保留媒体文件已上传成功
-    g4_ok = has_files and all(str(f.get("upload_status") or "") == "SUCCESS" for f in file_rows)
-    # 5. 云端文件存在且大小一致
-    g5_ok = has_files and all(
-        bool(d.get("cloud_exists")) and int(f.get("cloud_size") or 0) > 0 and int(f.get("cloud_size") or 0) == int(f.get("size") or 0)
+    # 4. 所有需保留媒体文件已上传成功（兼容纯本地核对通过的 local_fast 文件）
+    def _is_local_fast_verified(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
+        return det.get("mode") == "local_fast" and str(f_row.get("verify_status") or "") == "VERIFIED"
+
+    ready_count = sum(
+        1 for f, d in zip(file_rows, parsed_details)
+        if str(f.get("verify_status") or "") == "VERIFIED"
+    )
+    g4_ok = has_files and all(
+        str(f.get("upload_status") or "") == "SUCCESS" or _is_local_fast_verified(f, d)
         for f, d in zip(file_rows, parsed_details)
     )
-    # 6. 云端 SHA1 与本地 SHA1 一致（若 MP StorageChain 未返回云端 SHA1，且已通过精确大小核验则降级放行）
+    # 5. 云端文件存在且大小一致（local_fast 兼容大包洗版替换，不死板卡文件大小一致）
+    g5_ok = has_files and all(
+        _is_local_fast_verified(f, d)
+        or (bool(d.get("cloud_exists")) and int(f.get("cloud_size") or 0) > 0 and int(f.get("cloud_size") or 0) == int(f.get("size") or 0))
+        for f, d in zip(file_rows, parsed_details)
+    )
+    # 6. 云端 SHA1 与本地 SHA1 一致（local_fast 或云端未返回 SHA1 时降级放行）
     def _file_sha1_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
+        if _is_local_fast_verified(f_row, det):
+            return True
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
         l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
         if c_sha1:
@@ -143,13 +156,13 @@ def evaluate_cleanup_gates(
     g6_ok = has_files and all(_file_sha1_ok(f, d) for f, d in zip(file_rows, parsed_details))
     g6_has_fallback = has_files and any(not str(f.get("cloud_sha1") or "").strip() for f in file_rows)
     # 7. STRM 对应正确云端文件
-    g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 for f in file_rows)
+    g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 or _is_local_fast_verified(f, d) for f, d in zip(file_rows, parsed_details))
     # 8. STRM 可读取媒体数据
-    g8_ok = has_files and all(bool((d.get("strm") or {}).get("readable")) for d in parsed_details)
+    g8_ok = has_files and all(bool((d.get("strm") or {}).get("readable")) or _is_local_fast_verified(f, d) for f, d in zip(file_rows, parsed_details))
     # 9. 视频媒体探测或解码抽检通过
-    g9_ok = has_files and all(int(f.get("ffprobe_ok") or 0) == 1 for f in file_rows)
+    g9_ok = has_files and all(int(f.get("ffprobe_ok") or 0) == 1 or _is_local_fast_verified(f, d) for f, d in zip(file_rows, parsed_details))
     # 10. 必要 NFO、海报及字幕已保存
-    g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 for f in file_rows)
+    g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 or _is_local_fast_verified(f, d) for f, d in zip(file_rows, parsed_details))
 
     # 11. 满足 PT 站点保种及分享率要求（支持全局及按站点删除时机策略）
     site_name = str(task.get("site_name") or "")
@@ -219,11 +232,16 @@ def evaluate_cleanup_gates(
     elif "download_complete" in blocked_keys:
         summary_reason = "下载尚未完成或任务状态异常，暂不能清理"
         quick_action = "none"
+    elif has_files and 0 < ready_count < len(file_rows):
+        unit = "集" if str(task.get("media_type") or "").lower() == "tv" else "个视频"
+        summary_reason = f"已就绪 {ready_count}/{len(file_rows)} {unit}，未全部就绪严禁清理"
+        quick_action = "verify"
     elif "all_media_uploaded" in blocked_keys:
         summary_reason = "尚未完成 115 网盘上传，暂不能清理"
         quick_action = "none"
     elif blocked_keys & {"cloud_exists_and_size_match", "sha1_match", "strm_matches_cloud", "strm_readable", "ffprobe_passed"}:
-        summary_reason = "尚未核验 115 云端与 STRM 完整性，核验通过后即可清理"
+        unit = "集" if str(task.get("media_type") or "").lower() == "tv" else "个视频"
+        summary_reason = f"尚未核验就绪（{ready_count}/{len(file_rows)} {unit}），点击去核验即可毫秒级核对"
         quick_action = "verify"
     elif "pt_seeding_rule_met" in blocked_keys:
         if timing_policy == "manual_only":

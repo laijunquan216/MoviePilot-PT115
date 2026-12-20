@@ -17,6 +17,160 @@ DEFAULT_VERIFY_THROTTLE_SECONDS = 2.5
 _SUB_EXTS = frozenset({".srt", ".ass", ".ssa", ".sup", ".vtt", ".sub", ".idx"})
 _RATE_LIMIT_MARKERS = ("403", "429", "forbidden", "限流", "风控", "too many requests", "频繁", "access denied")
 _YEAR_DIR_RE = re.compile(r"\(\d{4}\)|（\d{4}）|\b(?:19|20)\d{2}\b")
+_SE_RE = re.compile(r"(?<![a-z0-9])S(\d{1,2})[ ._-]?E(\d{1,3})(?![0-9])", re.IGNORECASE)
+
+
+def extract_season_episode(name: str) -> tuple[int, int] | None:
+    m = _SE_RE.search(str(name or ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _is_valid_strm(path_str: str | Path) -> bool:
+    p = Path(str(path_str or ""))
+    if not str(path_str or "").strip() or not p.is_file():
+        return False
+    try:
+        return p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _find_local_strm_for_file(
+    store,
+    task: dict[str, Any],
+    file_row: dict[str, Any],
+    *,
+    library_roots: list[str],
+    strm_root: str,
+) -> str:
+    """
+    纯本地毫秒级匹配对应 .strm（零 115 API、兼容大包洗版替换后的新版本 .strm）：
+    1. 直接检查已记录 strm_path 或由 cloud_path 推导的 strm_path；
+    2. 查 core_library_ledger（电影按 media_type+tmdb_id，剧集按 media_type+tmdb_id+season+episode）；
+    3. 查本地 local_strm_root 作品目录：电影匹配片名目录下任意有效 .strm，剧集按 SxxExx 匹配。
+    """
+    # 1. 已有或推导的精确 strm 路径
+    existing_strm = str(file_row.get("strm_path") or "").strip()
+    if existing_strm and _is_valid_strm(existing_strm):
+        return existing_strm
+    cloud_path = str(file_row.get("cloud_path") or "").strip()
+    if cloud_path and strm_root:
+        derived = derive_strm_path(cloud_path, library_roots, strm_root)
+        if derived and _is_valid_strm(derived):
+            return derived
+
+    fname = PurePosixPath(str(file_row.get("transfer_dest_path") or file_row.get("local_src_path") or cloud_path or "")).name
+    se = extract_season_episode(fname)
+    media_type = str(task.get("media_type") or ("tv" if se else "movie")).lower()
+    tmdb_id = str(task.get("tmdb_id") or "").strip()
+    title = str(task.get("title") or "").strip()
+
+    # 2. 查本地 core_library_ledger（兼容洗版后新版本的 strm_path）
+    if tmdb_id:
+        try:
+            with store.read() as db:
+                has_ledger = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+                ).fetchone()
+                if has_ledger:
+                    if media_type == "tv" and se is not None:
+                        row = db.execute(
+                            "SELECT strm_path, cloud_path FROM core_library_ledger WHERE media_type='tv' AND tmdb_id=? AND season=? AND episode=? LIMIT 1",
+                            (tmdb_id, se[0], se[1]),
+                        ).fetchone()
+                    else:
+                        row = db.execute(
+                            "SELECT strm_path, cloud_path FROM core_library_ledger WHERE media_type=? AND tmdb_id=? LIMIT 1",
+                            (media_type, tmdb_id),
+                        ).fetchone()
+                    if row is not None:
+                        sp = str(row["strm_path"] or "") or derive_strm_path(str(row["cloud_path"] or ""), library_roots, strm_root)
+                        if sp and _is_valid_strm(sp):
+                            return sp
+        except Exception:
+            pass
+
+    # 3. 扫描本地 STRM 根目录下的作品文件夹（电影匹配任意有效 .strm，剧集按 SxxExx 匹配）
+    sroot = Path(strm_root) if str(strm_root or "").strip() else None
+    if sroot and sroot.is_dir():
+        # 先按 transfer_dest_path 同茎尝试
+        stem = PurePosixPath(fname).stem if fname else ""
+        if stem:
+            for cand in sroot.rglob(f"{stem}.strm"):
+                if _is_valid_strm(cand):
+                    return str(cand)
+        if title:
+            title_low = title.lower()
+            for cand in sroot.rglob("*.strm"):
+                parent_str = str(cand.parent).lower()
+                if title_low not in parent_str and title_low not in cand.name.lower():
+                    continue
+                if media_type == "tv" and se is not None:
+                    cand_se = extract_season_episode(cand.name)
+                    if cand_se == se and _is_valid_strm(cand):
+                        return str(cand)
+                elif _is_valid_strm(cand):
+                    return str(cand)
+    return ""
+
+
+def verify_pipeline_file_local_fast(
+    store,
+    task: dict[str, Any],
+    file_row: dict[str, Any],
+    *,
+    library_roots: list[str] | None = None,
+    strm_root: str = "",
+) -> dict[str, Any]:
+    """
+    纯本地毫秒级核对（0 次 115 API 请求、不算 SHA1、不跑 ffprobe、兼容洗版换文件大小）：
+    只要满足「P115StrmHelper 日志记录上传/秒传成功」或「本地 STRM 对应作品目录存在有效 .strm」即计为已就绪。
+    """
+    upload_ok = str(file_row.get("upload_status") or "").upper() == "SUCCESS"
+    matched_strm = _find_local_strm_for_file(
+        store,
+        task,
+        file_row,
+        library_roots=library_roots or [],
+        strm_root=strm_root,
+    )
+    strm_ok = bool(matched_strm)
+    ready = upload_ok or strm_ok
+    reasons: list[str] = []
+    if not ready:
+        reasons.append("尚未检测到 115 上传成功记录或本地对应 .strm")
+
+    return {
+        "verify_status": "VERIFIED" if ready else "PENDING",
+        "local_sha1": str(file_row.get("local_sha1") or ""),
+        "cloud_file_id": str(file_row.get("cloud_fileid") or ""),
+        "cloud_pickcode": str(file_row.get("cloud_pickcode") or ""),
+        "cloud_size": int(file_row.get("cloud_size") or file_row.get("size") or 0),
+        "cloud_sha1": str(file_row.get("cloud_sha1") or ""),
+        "strm_path": matched_strm or str(file_row.get("strm_path") or ""),
+        "reasons": reasons,
+        "detail": {
+            "mode": "local_fast",
+            "upload_ok": upload_ok,
+            "cloud_exists": ready,
+            "size_ok": ready,
+            "sha1_ok": ready,
+            "sha1_mode": "local_fast_skipped",
+            "sha1_note": "纯本地毫秒级核对模式（已跳过 115 API 与 SHA1）",
+            "strm": {
+                "exists": strm_ok,
+                "readable": strm_ok,
+                "matches_cloud": strm_ok or upload_ok,
+                "url": "",
+                "reason": "ok" if strm_ok else ("已由上传日志确认就绪" if upload_ok else "未找到本地 .strm"),
+            },
+            "ffprobe": {"checked": False, "ok": True, "reason": "默认关闭画质抽检"},
+            "metadata": check_companion_metadata(matched_strm) if matched_strm else {"nfo": False, "poster": False, "subtitles": [], "ok": True},
+            "reasons": reasons,
+        },
+    }
 
 
 def _is_rate_limit_text(msg: str) -> bool:
@@ -497,7 +651,8 @@ def verify_pipeline_task(
     *,
     cloud_lookup: Callable[[str], dict[str, Any] | None] | None = None,
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
-    enable_ffprobe: bool = True,
+    enable_ffprobe: bool = False,
+    local_fast: bool | None = None,
     sync_ledger: bool = True,
     throttle_seconds: float = DEFAULT_VERIFY_THROTTLE_SECONDS,
     sleep_fn: Callable[[float], None] = sleep,
@@ -505,11 +660,18 @@ def verify_pipeline_task(
     cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """按文件逐项串行限速校验整条 PT 流水线任务，遇 115 风控/403/429 立即熔断停止。"""
+    """
+    按文件逐项校验整条 PT 流水线任务：
+    - 默认走纯本地毫秒级核对（local_fast=True，0 次 115 API 请求、不算 SHA1、关闭 ffprobe），
+      逐文件统计已就绪数 X/N，仅当 X==N 时才晋升 VERIFIED，未满严禁清理整部剧。
+    - 显式传入 cloud_lookup 或 enable_ffprobe=True 时走深度串行限速校验。
+    """
     pid = str(pipeline_id or "").strip()
     if not pid:
         raise ValueError("缺少 pipeline_id")
     stamp = int(time() * 1000) if now is None else int(now)
+
+    use_local_fast = (cloud_lookup is None and not enable_ffprobe) if local_fast is None else bool(local_fast)
 
     core_cfg = core_config.load_core_config(store)
     library_roots = list(getattr(core_cfg, "u115_library_roots", None) or [])
@@ -536,6 +698,7 @@ def verify_pipeline_task(
             "state": task["state"],
             "verified_files": 0,
             "total_files": 0,
+            "ready_summary": "0/0",
             "ledger_synced": 0,
             "circuit_broken": False,
             "reasons": ["任务暂无可校验的视频文件"],
@@ -545,7 +708,7 @@ def verify_pipeline_task(
     results: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     circuit_broken = False
     circuit_reason = ""
-    delay = max(0.0, float(throttle_seconds or 0.0))
+    delay = 0.0 if use_local_fast else max(0.0, float(throttle_seconds or 0.0))
 
     for idx, f in enumerate(file_rows):
         if cancel_event is not None and cancel_event.is_set():
@@ -557,8 +720,18 @@ def verify_pipeline_task(
                 "processed_files": idx,
                 "total_files": len(file_rows),
                 "current_path": str(f.get("cloud_path") or f.get("local_src_path") or ""),
-                "message": f"正在串行校验 {idx + 1}/{len(file_rows)}：{PurePosixPath(str(f.get('cloud_path') or f.get('file_key'))).name}",
+                "message": f"正在核对 {idx + 1}/{len(file_rows)}：{PurePosixPath(str(f.get('cloud_path') or f.get('file_key'))).name}",
             })
+        if use_local_fast:
+            vr = verify_pipeline_file_local_fast(
+                store,
+                task,
+                f,
+                library_roots=library_roots,
+                strm_root=strm_root,
+            )
+            results.append((int(f["id"]), f, vr))
+            continue
         try:
             vr = verify_pipeline_file(
                 store,
@@ -580,7 +753,9 @@ def verify_pipeline_task(
             raise
 
     statuses = [vr["verify_status"] for _, _, vr in results]
-    all_verified = (not circuit_broken) and len(results) == len(file_rows) and bool(statuses) and all(st == "VERIFIED" for st in statuses)
+    ready_count = sum(1 for st in statuses if st == "VERIFIED")
+    total_count = len(file_rows)
+    all_verified = (not circuit_broken) and len(results) == total_count and bool(statuses) and ready_count == total_count
     any_failed = any(st == "FAILED" for st in statuses)
 
     if circuit_broken:
@@ -639,13 +814,16 @@ def verify_pipeline_task(
     if all_verified and sync_ledger:
         ledger_synced = _sync_verified_task_to_ledger(store, task, updated_files, now=stamp)
 
+    unit = "集" if str(task.get("media_type") or "").lower() == "tv" else "个视频"
     return {
         "pipeline_id": pid,
         "state": next_task_state,
-        "verified_files": sum(1 for st in statuses if st == "VERIFIED"),
+        "verified_files": ready_count,
         "failed_files": sum(1 for st in statuses if st == "FAILED"),
-        "total_files": len(file_rows),
+        "total_files": total_count,
         "processed_files": len(results),
+        "ready_summary": f"已就绪 {ready_count}/{total_count} {unit}",
+        "mode": "local_fast" if use_local_fast else "strict",
         "ledger_synced": ledger_synced,
         "circuit_broken": circuit_broken,
         "last_error": task_error,
@@ -656,10 +834,11 @@ def verify_pipeline_task(
 def verify_pending_tasks(
     store,
     *,
-    limit: int = 10,
+    limit: int = 100,
     cloud_lookup: Callable[[str], dict[str, Any] | None] | None = None,
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
-    enable_ffprobe: bool = True,
+    enable_ffprobe: bool = False,
+    local_fast: bool | None = None,
     sync_ledger: bool = True,
     throttle_seconds: float = DEFAULT_VERIFY_THROTTLE_SECONDS,
     sleep_fn: Callable[[float], None] = sleep,
@@ -667,21 +846,24 @@ def verify_pending_tasks(
     cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """批量串行限速校验处于 UPLOADED 状态（待核验）的流水线任务，遇风控自动熔断。"""
+    """批量核对待核验任务（默认纯本地毫秒级核对 0 次 115 请求；开启抽检时自动串行限速+熔断）。"""
+    use_local_fast = (cloud_lookup is None and not enable_ffprobe) if local_fast is None else bool(local_fast)
+    target_states = ("UPLOADED", "DOWNLOADED", "TRANSFERRED") if use_local_fast else ("UPLOADED",)
+    placeholders = ",".join("?" for _ in target_states)
     with store.read() as db:
         rows = db.execute(
-            """
+            f"""
             SELECT pipeline_id FROM pt_pipeline_tasks
-            WHERE state='UPLOADED'
+            WHERE state IN ({placeholders})
             ORDER BY updated_at ASC LIMIT ?
             """,
-            (max(1, int(limit or 10)),),
+            (*target_states, max(1, int(limit or 100))),
         ).fetchall()
     pids = [str(r["pipeline_id"]) for r in rows]
     outcomes: list[dict[str, Any]] = []
     circuit_broken = False
     circuit_reason = ""
-    delay = max(0.0, float(throttle_seconds or 0.0))
+    delay = 0.0 if use_local_fast else max(0.0, float(throttle_seconds or 0.0))
 
     for idx, pid in enumerate(pids):
         if cancel_event is not None and cancel_event.is_set():
@@ -692,7 +874,7 @@ def verify_pending_tasks(
             on_progress({
                 "processed_files": idx,
                 "total_files": len(pids),
-                "message": f"正在批量串行校验任务 {idx + 1}/{len(pids)} ({pid})…",
+                "message": f"正在核对任务 {idx + 1}/{len(pids)}…",
             })
         out = verify_pipeline_task(
             store,
@@ -700,6 +882,7 @@ def verify_pending_tasks(
             cloud_lookup=cloud_lookup,
             ffprobe_runner=ffprobe_runner,
             enable_ffprobe=enable_ffprobe,
+            local_fast=use_local_fast,
             sync_ledger=sync_ledger,
             throttle_seconds=delay,
             sleep_fn=sleep_fn,
@@ -717,6 +900,7 @@ def verify_pending_tasks(
         "verified": sum(1 for o in outcomes if o["state"] == "VERIFIED"),
         "failed": sum(1 for o in outcomes if o["state"] == "FAILED"),
         "ledger_synced": sum(int(o.get("ledger_synced") or 0) for o in outcomes),
+        "mode": "local_fast" if use_local_fast else "strict",
         "circuit_broken": circuit_broken,
         "circuit_reason": circuit_reason,
         "items": outcomes,

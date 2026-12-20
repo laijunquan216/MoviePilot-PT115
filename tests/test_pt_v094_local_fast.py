@@ -1,0 +1,192 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+
+from support import load_plugin
+
+
+plugin, _ = load_plugin()
+pt_verifier = plugin.pt_verifier
+pt_cleanup = plugin.pt_cleanup
+pt_pipeline = plugin.pt_pipeline
+core_config = plugin.core_config
+qb = plugin.qb
+moviepilot = plugin.moviepilot
+
+
+class PtV094LocalFastTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.store = plugin.Store(self.root / "pt115.sqlite3")
+        self.store.start()
+        self.addCleanup(self.store.stop)
+
+    def test_1_local_fast_movie_upgraded_strm_zero_115_api_and_cleanup_ready(self):
+        strm_root = self.root / "strm"
+        # 模拟大包洗版替换后的新版 .strm（文件名与原种子完全不同，体积也不同）
+        upgraded_strm = strm_root / "电影/华语电影/流浪地球 (2019)/流浪地球 (2019) - 2160p.H265.strm"
+        upgraded_strm.parent.mkdir(parents=True, exist_ok=True)
+        upgraded_strm.write_text("http://mp/redirect_url?pickcode=upgraded4k\n", encoding="utf-8")
+
+        core_config.save_core_config(self.store, {
+            "u115_library_roots": ["/影视资源"],
+            "local_strm_root": str(strm_root),
+        })
+        now = 1796860000000
+        ih = "a" * 40
+        pid = f"qb-main:{ih}"
+        src = self.root / "The.Wandering.Earth.2019.1080p.mkv"
+        src.write_bytes(b"OLD1080P")
+        with self.store.write() as db:
+            qb.observe(db, "qb-main", ih, {
+                "name": src.name, "state": "uploading",
+                "total_size": 8, "size": 8, "completed": 8, "amount_left": 0,
+            }, (qb.TorrentFile("id:0", src.name, str(src), 8, True, True),), now)
+            tid = db.execute("SELECT id FROM torrent_tasks WHERE info_hash=?", (ih,)).fetchone()[0]
+            moviepilot.record(db, "tr:we", {
+                "kind": "transfer", "history_id": 901, "observed_at": now, "occurred_at": now,
+                "downloader": "qb-main", "info_hash": ih, "src": str(src), "dest": "/media/we.mkv",
+                "success": True, "transfer_mode": "link",
+            }, "event")
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_tasks(
+                    pipeline_id, work_key, media_type, tmdb_id, title, year, downloader, info_hash,
+                    torrent_task_id, site_name, state, created_at, updated_at
+                ) VALUES (?, 'movie:535167', 'movie', '535167', '流浪地球', '2019', 'qb-main', ?, ?, '天空', 'DOWNLOADED', ?, ?)
+                """,
+                (pid, ih, tid, now, now),
+            )
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_files(
+                    pipeline_id, task_id, file_key, local_src_path, size,
+                    upload_status, verify_status, state, updated_at
+                ) VALUES (?, ?, 'id:0', ?, 8, 'PENDING', 'PENDING', 'DOWNLOADED', ?)
+                """,
+                (pid, tid, str(src), now),
+            )
+
+        t0 = time.monotonic()
+        # 默认纯本地毫秒级核对（不传 cloud_lookup，enable_ffprobe 默认 False）
+        res = pt_verifier.verify_pipeline_task(self.store, pid, sync_ledger=False, now=now)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(res["mode"], "local_fast")
+        self.assertEqual(res["state"], "VERIFIED")
+        self.assertEqual(res["verified_files"], 1)
+        self.assertEqual(res["total_files"], 1)
+
+        # 核验就绪后在 after_verified 策略下可直接进入「可安全清理」（不被洗版大小不一致阻断）
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=now + 4_000_000)
+        self.assertTrue(ev["eligible"], ev["blocked_reasons"])
+
+    def test_2_local_fast_tv_partial_episodes_blocks_cleanup_until_full(self):
+        strm_root = self.root / "strm_tv"
+        show_dir = strm_root / "电视剧/国产剧/庆余年 (2019)/Season 1"
+        show_dir.mkdir(parents=True, exist_ok=True)
+        # 仅写入 2 集 STRM（总共 3 集，缺第 3 集）
+        (show_dir / "庆余年 - S01E01.strm").write_text("http://mp/pc1\n", encoding="utf-8")
+        (show_dir / "庆余年 - S01E02.strm").write_text("http://mp/pc2\n", encoding="utf-8")
+
+        core_config.save_core_config(self.store, {
+            "u115_library_roots": ["/影视资源"],
+            "local_strm_root": str(strm_root),
+        })
+        now = 1796860000000
+        ih = "b" * 40
+        pid = f"qb-main:{ih}"
+        with self.store.write() as db:
+            qb.observe(db, "qb-main", ih, {
+                "name": "庆余年", "state": "uploading",
+                "total_size": 300, "size": 300, "completed": 300, "amount_left": 0,
+            }, (
+                qb.TorrentFile("id:0", "S01E01.mkv", "/dl/S01E01.mkv", 100, True, True),
+                qb.TorrentFile("id:1", "S01E02.mkv", "/dl/S01E02.mkv", 100, True, True),
+                qb.TorrentFile("id:2", "S01E03.mkv", "/dl/S01E03.mkv", 100, True, True),
+            ), now)
+            tid = db.execute("SELECT id FROM torrent_tasks WHERE info_hash=?", (ih,)).fetchone()[0]
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_tasks(
+                    pipeline_id, work_key, media_type, tmdb_id, title, year, downloader, info_hash,
+                    torrent_task_id, site_name, state, created_at, updated_at
+                ) VALUES (?, 'tv:95001', 'tv', '95001', '庆余年', '2019', 'qb-main', ?, ?, '天空', 'UPLOADED', ?, ?)
+                """,
+                (pid, ih, tid, now, now),
+            )
+            for idx in range(1, 4):
+                db.execute(
+                    """
+                    INSERT INTO pt_pipeline_files(
+                        pipeline_id, task_id, file_key, local_src_path, size,
+                        upload_status, verify_status, state, updated_at
+                    ) VALUES (?, ?, ?, ?, 100, 'PENDING', 'PENDING', 'DOWNLOADED', ?)
+                    """,
+                    (pid, tid, f"id:{idx - 1}", f"/dl/QingYuNian.S01E0{idx}.mkv", now),
+                )
+
+        # 2/3 集就绪：绝不可判 VERIFIED，清晰报告「已就绪 2/3 集」且严格禁止清理
+        res_partial = pt_verifier.verify_pipeline_task(self.store, pid, sync_ledger=False, now=now)
+        self.assertNotEqual(res_partial["state"], "VERIFIED")
+        self.assertEqual(res_partial["ready_summary"], "已就绪 2/3 集")
+        ev_partial = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=now + 4_000_000)
+        self.assertFalse(ev_partial["eligible"])
+        self.assertIn("2/3", ev_partial["summary_reason"])
+
+        # 补齐第 3 集 STRM 后：3/3 全部就绪，自动流转 VERIFIED
+        (show_dir / "庆余年 - S01E03.strm").write_text("http://mp/pc3\n", encoding="utf-8")
+        res_full = pt_verifier.verify_pipeline_task(self.store, pid, sync_ledger=False, now=now + 1000)
+        self.assertEqual(res_full["state"], "VERIFIED")
+        self.assertEqual(res_full["ready_summary"], "已就绪 3/3 集")
+
+    def test_3_dismiss_never_blocks_on_background_writable_store(self):
+        ep_dir = self.root / "dismiss_ep"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        instance = plugin.PT115Orchestrator()
+        instance.test_data_path = ep_dir
+        self.addCleanup(instance.stop_service)
+
+        now = 1796860000000
+        with instance._writable_store() as store:
+            with store.write() as db:
+                db.execute(
+                    """
+                    INSERT INTO pt_pipeline_tasks(
+                        pipeline_id, work_key, media_type, tmdb_id, title, downloader, info_hash,
+                        site_name, state, last_error, created_at, updated_at
+                    ) VALUES ('pt:qb:locktest', '', 'movie', '', '锁测试异常', 'qb', 'deadbeef', '天空', 'FAILED', 'missingFiles', ?, ?)
+                    """,
+                    (now, now),
+                )
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def long_background_holder():
+            with instance._writable_store():
+                entered.set()
+                release.wait(timeout=2.0)
+
+        t = threading.Thread(target=long_background_holder, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+        try:
+            t0 = time.monotonic()
+            out = instance.dismiss_pt_task("pt:qb:locktest")
+            dt = time.monotonic() - t0
+            self.assertTrue(out["dismissed"])
+            # 绝不等待后台长任务释放 _lifecycle 锁（<0.5s 立即返回，彻底消除 504）
+            self.assertLess(dt, 0.5)
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

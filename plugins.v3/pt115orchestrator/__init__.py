@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.3"
+    plugin_version = "0.9.4"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -665,28 +665,29 @@ class PT115Orchestrator(_PluginBase):
     def _writable_store(self) -> Iterator[Store]:
         with self._lifecycle:
             if self._collector is not None:
-                yield self._collector.store
-                return
-            if self._active_write_store is not None:
+                store = self._collector.store
+                managed = False
+            elif self._active_write_store is not None:
                 self._write_store_depth += 1
-                try:
-                    yield self._active_write_store
-                finally:
+                store = self._active_write_store
+                managed = True
+            else:
+                data_dir = Path(self.get_data_path())
+                data_dir.mkdir(parents=True, exist_ok=True)
+                store = Store(data_dir / "pt115.sqlite3")
+                store.start()
+                self._active_write_store = store
+                self._write_store_depth = 1
+                managed = True
+        try:
+            yield store
+        finally:
+            if managed:
+                with self._lifecycle:
                     self._write_store_depth -= 1
-                return
-            data_dir = Path(self.get_data_path())
-            data_dir.mkdir(parents=True, exist_ok=True)
-            store = Store(data_dir / "pt115.sqlite3")
-            store.start()
-            self._active_write_store = store
-            self._write_store_depth = 1
-            try:
-                yield store
-            finally:
-                self._write_store_depth -= 1
-                if self._write_store_depth == 0:
-                    self._active_write_store = None
-                    store.stop()
+                    if self._write_store_depth == 0:
+                        self._active_write_store = None
+                        store.stop()
 
     def browse_core_local(self, path: Annotated[str, Query(max_length=1024)] = "/") -> dict[str, Any]:
         try:
@@ -1907,9 +1908,10 @@ class PT115Orchestrator(_PluginBase):
 
     def verify_pt_task(self, pipeline_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = body if isinstance(body, dict) else {}
-        enable_ffprobe = opts.get("enable_ffprobe", True) is not False
+        # 默认纯本地毫秒级核对（关闭 ffprobe 与 115 API 调用，零风控、1秒内完成）
+        enable_ffprobe = opts.get("enable_ffprobe", False) is True
         sync_ledger = opts.get("sync_ledger", True) is not False
-        async_mode = opts.get("async_mode") is True
+        async_mode = opts.get("async_mode") is True and enable_ffprobe
         if async_mode:
             def _runner(report, cancel):
                 report("verifying", {"message": f"正在后台串行校验任务 {pipeline_id}…"})
@@ -1949,10 +1951,11 @@ class PT115Orchestrator(_PluginBase):
 
     def verify_pending_pt_tasks(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = body if isinstance(body, dict) else {}
-        limit = max(1, min(50, int(opts.get("limit", 10) or 10)))
-        enable_ffprobe = opts.get("enable_ffprobe", True) is not False
+        limit = max(1, min(200, int(opts.get("limit", 100) or 100)))
+        # 默认纯本地毫秒级核对（关闭 ffprobe 与 115 API 调用，零风控、1秒内完成全部任务）
+        enable_ffprobe = opts.get("enable_ffprobe", False) is True
         sync_ledger = opts.get("sync_ledger", True) is not False
-        async_mode = opts.get("async_mode") is True
+        async_mode = opts.get("async_mode") is True and enable_ffprobe
         if async_mode:
             def _runner(report, cancel):
                 report("verifying", {"message": f"正在后台串行批量校验最多 {limit} 条待核验任务…"})

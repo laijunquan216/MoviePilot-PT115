@@ -1131,6 +1131,8 @@ def list_pipeline_tasks(
                 continue
         files = files_by_pid.get(r["pipeline_id"], [])
         r["files"] = files
+        r["total_files"] = len(files)
+        r["ready_files"] = sum(1 for f in files if str(f.get("verify_status") or "") == "VERIFIED")
         r["seeding_hours"] = round(int(r.get("seeding_time_sec") or 0) / 3600.0, 1)
         r["friendly_group"] = grp
         r["progress_steps"] = build_progress_steps(st)

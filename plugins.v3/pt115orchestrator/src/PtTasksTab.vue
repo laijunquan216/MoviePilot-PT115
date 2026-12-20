@@ -21,7 +21,7 @@ const activeGroup = ref('all')
 const searchText = ref('')
 const page = ref(1)
 const pageSize = 20
-const enableFfprobe = ref(true)
+const enableFfprobe = ref(false)
 const expandedIds = ref(new Set())
 
 const data = ref({
@@ -123,11 +123,11 @@ async function verifyOne(item) {
   verifyingId.value = item.pipeline_id
   error.value = ''
   notice.value = ''
-  jobMessage.value = '正在后台核验本地与 115 云端一致性…'
+  jobMessage.value = enableFfprobe.value ? '正在后台抽检视频画质…' : ''
   try {
     const start = await api.post(
       url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/verify`),
-      { enable_ffprobe: enableFfprobe.value, sync_ledger: true, async_mode: true },
+      { enable_ffprobe: enableFfprobe.value, sync_ledger: true, async_mode: enableFfprobe.value },
       { feedback: 'silent' },
     )
     const job = start?.job_id
@@ -137,7 +137,7 @@ async function verifyOne(item) {
     if (res?.circuit_broken) {
       error.value = `核验遇到 115 限流保护已自动暂停：${res.last_error || '请稍后再试'}`
     } else {
-      notice.value = job?.progress?.message || `「${item.title || item.info_hash}」核验完成（通过 ${res?.verified_files}/${res?.total_files}）`
+      notice.value = job?.progress?.message || `「${item.title || item.info_hash}」核对完成：${res?.ready_summary || `已就绪 ${res?.verified_files}/${res?.total_files}`}`
     }
     await loadTasks()
   } catch (err) {
@@ -152,11 +152,11 @@ async function verifyPending() {
   batchVerifying.value = true
   error.value = ''
   notice.value = ''
-  jobMessage.value = '正在后台依次核验待核验任务…'
+  jobMessage.value = enableFfprobe.value ? '正在后台依次抽检待核验任务…' : ''
   try {
     const start = await api.post(
       url('/pt/tasks/verify-pending'),
-      { limit: 10, enable_ffprobe: enableFfprobe.value, sync_ledger: true, async_mode: true },
+      { limit: 100, enable_ffprobe: enableFfprobe.value, sync_ledger: true, async_mode: enableFfprobe.value },
       { feedback: 'silent' },
     )
     const job = start?.job_id
@@ -166,7 +166,7 @@ async function verifyPending() {
     if (res?.circuit_broken) {
       error.value = `批量核验遇到 115 限流保护已自动暂停：${res.circuit_reason || '请稍后再试'}`
     } else {
-      notice.value = job?.progress?.message || `批量核验完成：通过 ${res?.verified ?? 0} 个，异常 ${res?.failed ?? 0} 个`
+      notice.value = job?.progress?.message || `一键本地核对完成：共检查 ${res?.checked ?? 0} 个，已就绪可清理 ${res?.verified ?? 0} 个`
     }
     await loadTasks()
   } catch (err) {
@@ -241,7 +241,7 @@ onMounted(loadTasks)
           @keyup.enter="page = 1; loadTasks()"
           @click:clear="searchText = ''; page = 1; loadTasks()"
         />
-        <v-switch v-model="enableFfprobe" label="顺带抽检视频画质" color="primary" hide-details density="compact" />
+        <v-switch v-model="enableFfprobe" label="顺带抽检视频画质（默认关·零115请求）" color="primary" hide-details density="compact" />
       </div>
       <div class="d-flex flex-wrap align-center ga-2">
         <v-btn color="primary" variant="flat" prepend-icon="mdi-shield-check" class="pt115-action-btn" :loading="batchVerifying" @click="verifyPending">
@@ -281,6 +281,14 @@ onMounted(loadTasks)
             </v-chip>
             <strong class="text-body-1 pt-wrap-text">{{ item.title || item.info_hash }}</strong>
             <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
+            <v-chip
+              v-if="item.total_files > 0"
+              size="small"
+              :color="item.ready_files === item.total_files ? 'success' : 'warning'"
+              variant="tonal"
+            >
+              已就绪 {{ item.ready_files || 0 }}/{{ item.total_files }} {{ item.media_type === 'tv' ? '集' : '个' }}
+            </v-chip>
           </div>
           <div class="d-flex flex-wrap align-center ga-2">
             <v-btn

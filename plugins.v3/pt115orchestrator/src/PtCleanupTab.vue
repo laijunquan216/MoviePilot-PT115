@@ -114,28 +114,18 @@ async function quickVerify(item) {
   verifyingId.value = item.pipeline_id
   error.value = ''
   notice.value = ''
-  jobMessage.value = `正在核验「${item.title}」的 115 云端与 STRM 完整性…`
   try {
-    const start = await api.post(
+    const res = await api.post(
       url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/verify`),
-      { enable_ffprobe: true, sync_ledger: true, async_mode: true },
+      { enable_ffprobe: false, sync_ledger: true, async_mode: false },
       { feedback: 'silent' },
     )
-    const job = start?.job_id
-      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '核验中…' })
-      : { result: start, progress: {} }
-    const res = job?.result || start || {}
-    if (res?.circuit_broken) {
-      error.value = `核验遇到 115 限流保护已暂停：${res.last_error || '请稍后再试'}`
-    } else {
-      notice.value = `「${item.title}」核验完成，已自动刷新可清理状态`
-    }
+    notice.value = `「${item.title}」本地核对完成：${res?.ready_summary || `已就绪 ${res?.verified_files}/${res?.total_files}`}`
     await loadAll()
   } catch (err) {
     error.value = failure(err, '快捷核验失败')
   } finally {
     verifyingId.value = ''
-    jobMessage.value = ''
   }
 }
 
