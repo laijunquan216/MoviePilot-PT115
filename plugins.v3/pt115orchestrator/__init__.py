@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.5"
+    plugin_version = "0.9.6"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -441,6 +441,7 @@ class PT115Orchestrator(_PluginBase):
             ("/core/execute", self.run_core_execute, "运行 V0.6 沙箱 Dry-Run 执行闭环"),
             ("/core/executions/{run_id}/rollback", self.rollback_core_execution, "逆序回滚 V0.6 执行批次"),
             ("/pt/config", self.write_pt_config, "保存 PT115 PT自动化配置"),
+            ("/pt/sites/stats/reset", self.reset_pt_site_stats, "重置 PT 站点与流量统计起点"),
             ("/pt/tasks/sync", self.sync_pt_tasks, "同步 PT 流水线统一任务状态机"),
             ("/pt/tasks/{pipeline_id}/retry", self.retry_pt_task, "重试失败的 PT 流水线任务"),
             ("/pt/tasks/{pipeline_id}/dismiss", self.dismiss_pt_task, "手动清除/忽略已处理的异常任务记录"),
@@ -1841,6 +1842,15 @@ class PT115Orchestrator(_PluginBase):
             return pt_pipeline.get_site_contribution_stats(store, days=max(0, int(days or 0)))
         except (OSError, sqlite3.Error) as exc:
             raise HTTPException(503, f"读取 PT 站点统计失败：{exc}") from exc
+
+    def reset_pt_site_stats(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = body if isinstance(body, dict) else {}
+        since_ms = 0 if opts.get("clear") is True else now_ms()
+        try:
+            with self._writable_store() as store:
+                return pt_pipeline.reset_stats_baseline(store, since_ms=since_ms)
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"重置统计起点失败：{exc}") from exc
 
     def read_pt_tasks(
         self,

@@ -17,8 +17,11 @@ _BUILTIN_TRACKER_SITES: dict[str, str] = {
     "hdsky.me": "天空",
     "ptchdbits.co": "彩虹岛",
     "chdbits.co": "彩虹岛",
+    "chdbits.xyz": "彩虹岛",
+    "rainbowisland.co": "彩虹岛",
     "m-team.cc": "馒头",
     "m-team.io": "馒头",
+    "cinefiles.info": "CineFiles",
     "audiences.me": "观众",
     "ourbits.club": "我堡",
     "totheglory.im": "TTG",
@@ -97,6 +100,8 @@ class PtAutomationConfig:
     delay_cleanup_minutes: int = 30
     site_whitelist: list[str] = field(default_factory=list)
     batch_submit_size: int = 3
+    stats_since_ms: int = 0
+    tracker_site_aliases: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "PtAutomationConfig":
@@ -128,6 +133,14 @@ class PtAutomationConfig:
             if str(s).strip()
         ] if isinstance(raw.get("site_whitelist"), list) else []
 
+        aliases: dict[str, str] = {}
+        if isinstance(raw.get("tracker_site_aliases"), dict):
+            for k, v in raw["tracker_site_aliases"].items():
+                dk = str(k or "").strip().lower()
+                dv = str(v or "").strip()
+                if dk and dv:
+                    aliases[dk] = dv
+
         return cls(
             cleanup_enabled=bool(raw.get("cleanup_enabled", False)),
             cleanup_dry_run=bool(raw.get("cleanup_dry_run", True)),
@@ -150,6 +163,8 @@ class PtAutomationConfig:
             delay_cleanup_minutes=max(0, int(raw.get("delay_cleanup_minutes", 30) or 0)),
             site_whitelist=whitelist,
             batch_submit_size=max(1, min(20, int(raw.get("batch_submit_size", 3) or 3))),
+            stats_since_ms=max(0, int(raw.get("stats_since_ms", 0) or 0)),
+            tracker_site_aliases=aliases,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -180,8 +195,11 @@ def _root_domain(host: str) -> str:
     return clean
 
 
-def _load_mp_site_domain_map(site_entries: list[Any] | None = None) -> dict[str, str]:
-    """优先从 MP SiteOper 读取站点域名 -> 中文名映射，并叠加常见 PT 站点兜底字典。"""
+def _load_mp_site_domain_map(
+    site_entries: list[Any] | None = None,
+    custom_aliases: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """合并内置常见 PT 站点多域名别名 + MP SiteOper 站点 + 用户自定义 tracker 别名映射。"""
     mapping: dict[str, str] = dict(_BUILTIN_TRACKER_SITES)
     entries = site_entries
     if entries is None:
@@ -195,27 +213,39 @@ def _load_mp_site_domain_map(site_entries: list[Any] | None = None) -> dict[str,
             name = str(s.get("name") or "").strip()
             domain = str(s.get("domain") or "").strip().lower()
             url = str(s.get("url") or "").strip()
+            rss = str(s.get("rss") or "").strip()
         else:
             name = str(getattr(s, "name", "") or "").strip()
             domain = str(getattr(s, "domain", "") or "").strip().lower()
             url = str(getattr(s, "url", "") or "").strip()
+            rss = str(getattr(s, "rss", "") or "").strip()
         if not name:
             continue
         hosts: set[str] = set()
         if domain:
             hosts.add(domain)
             hosts.add(_root_domain(domain))
-        if url:
-            try:
-                h = (urlsplit(url if "://" in url else f"https://{url}").hostname or "").lower()
-                if h:
-                    hosts.add(h)
-                    hosts.add(_root_domain(h))
-            except ValueError:
-                pass
+        for raw_u in (url, rss):
+            if raw_u:
+                try:
+                    h = (urlsplit(raw_u if "://" in raw_u else f"https://{raw_u}").hostname or "").lower()
+                    if h:
+                        hosts.add(h)
+                        hosts.add(_root_domain(h))
+                except ValueError:
+                    pass
         for h in hosts:
             if h:
                 mapping[h] = name
+    # 用户自定义别名优先级最高，支持精确域名或根域名归并
+    for k, v in (custom_aliases or {}).items():
+        dk = str(k or "").strip().lower()
+        dv = str(v or "").strip()
+        if dk and dv:
+            mapping[dk] = dv
+            rd = _root_domain(dk)
+            if rd and rd == dk:
+                mapping[rd] = dv
     return mapping
 
 
@@ -522,7 +552,7 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
     core_cfg = core_config.load_core_config(store)
     library_roots = list(getattr(core_cfg, "u115_library_roots", None) or [])
     strm_root = str(getattr(core_cfg, "local_strm_root", "") or "")
-    domain_map = _load_mp_site_domain_map(site_entries)
+    domain_map = _load_mp_site_domain_map(site_entries, cfg.tracker_site_aliases)
     try:
         purge_dev_test_artifacts(store)
     except Exception:
@@ -720,8 +750,9 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
 
             # 推导任务级状态机（绝不用单文件成功代表整任务成功）
             qb_status = str(t["status"] or "UNKNOWN")
-            # 已在 qB 中手动删种 (MISSING) 的历史任务或异常报错自动归入 TORRENT_CLEANED，移出「有异常」
-            if qb_status == "MISSING":
+            missing_cnt = int(t["missing_count"] or 0)
+            # 已在 qB 中手动删种（MISSING 或 missing_count >= 1）的刷流/历史残留自动归档为 TORRENT_CLEANED，移出「进行中」与「有异常」
+            if qb_status == "MISSING" or missing_cnt >= 1:
                 task_state = "TORRENT_CLEANED"
                 last_error = ""
             elif prev_state == "TORRENT_CLEANED":
@@ -842,11 +873,21 @@ def _promo_kind_for_task(db, downloader: str, info_hash: str) -> str:
     return "unknown"
 
 
+def reset_stats_baseline(store, *, since_ms: int | None = None) -> dict[str, Any]:
+    """重置「站点与流量」统计起点（传 0 表示恢复统计全部历史）。"""
+    stamp = int(time() * 1000) if since_ms is None else max(0, int(since_ms))
+    saved = save_pt_config(store, {"stats_since_ms": stamp})
+    return {"stats_since_ms": saved.stats_since_ms, "real_115_writes": 0}
+
+
 def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any] | None = None) -> dict[str, Any]:
-    """按 PT 站点聚合统计：自动映射站点中文名，严格区分确认免费(0x)/未知促销(保守预警)/估算计费下载。"""
+    """按 PT 站点聚合统计：支持自定义起点与多域名合并，历史老种中性归类不刷屏标红。"""
     days_int = max(0, int(days or 0))
-    cutoff_ms = int(time() * 1000) - days_int * 86400 * 1000 if days_int > 0 else 0
-    domain_map = _load_mp_site_domain_map(site_entries)
+    cfg = load_pt_config(store)
+    days_cutoff = int(time() * 1000) - days_int * 86400 * 1000 if days_int > 0 else 0
+    stats_since_ms = int(cfg.stats_since_ms or 0)
+    effective_cutoff = max(days_cutoff, stats_since_ms)
+    domain_map = _load_mp_site_domain_map(site_entries, cfg.tracker_site_aliases)
     with store.read() as db:
         if not _table_exists(db, "pt_pipeline_tasks"):
             return {
@@ -864,14 +905,19 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
                 "sites": [],
                 "state_counts": {},
                 "days": days_int,
+                "stats_since_ms": stats_since_ms,
                 "real_115_writes": 0,
             }
-        if cutoff_ms > 0:
+        if effective_cutoff > 0:
             rows = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT * FROM pt_pipeline_tasks WHERE updated_at >= ?",
-                    (cutoff_ms,),
+                    """
+                    SELECT pt.* FROM pt_pipeline_tasks pt
+                    LEFT JOIN torrent_tasks tt ON tt.id = pt.torrent_task_id
+                    WHERE COALESCE(tt.added_at, pt.created_at, pt.updated_at) >= ?
+                    """,
+                    (effective_cutoff,),
                 ).fetchall()
             ]
         else:
@@ -989,14 +1035,16 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
         cnt = max(1, b["task_count"])
         b_dl = b["downloaded_bytes"]
         b_ul = b["uploaded_bytes"]
-        # 保守分享率分母：计费下载 + 未知促销下载（避免未知促销伪装成高分享率）
-        conservative_dl = b["billed_download_bytes"] + b["unknown_promo_bytes"]
+        # 仅按明确计费下载评估分享率风险；历史老种（无促销记录且无计费下载）归为中性 'historical'，绝不刷屏标红
+        billed_dl = b["billed_download_bytes"]
         ratio = round(b_ul / b_dl, 3) if b_dl > 0 else 0.0
-        conservative_ratio = round(b_ul / conservative_dl, 3) if conservative_dl > 0 else (99.0 if b_ul > 0 else 0.0)
-        if conservative_dl > 0 and conservative_ratio < 0.8:
+        billed_ratio = round(b_ul / billed_dl, 3) if billed_dl > 0 else (99.0 if b_ul > 0 else 0.0)
+        if billed_dl > 0 and billed_ratio < 0.8:
             ratio_risk = "high"
-        elif conservative_dl > 0 and conservative_ratio < 1.2:
+        elif billed_dl > 0 and billed_ratio < 1.2:
             ratio_risk = "medium"
+        elif billed_dl == 0 and b["unknown_promo_bytes"] > 0 and b["confirmed_free_bytes"] == 0:
+            ratio_risk = "historical"
         else:
             ratio_risk = "safe"
         sites.append({
@@ -1015,7 +1063,7 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
             "discount_download_bytes": b["discount_download_bytes"],
             "ratio": ratio,
             "avg_ratio": ratio,
-            "conservative_ratio": conservative_ratio,
+            "conservative_ratio": billed_ratio,
             "ratio_risk": ratio_risk,
             "avg_seed_hours": round((b["seed_time_sum_sec"] / cnt) / 3600.0, 1),
             "total_seed_hours": round(b["seed_time_sum_sec"] / 3600.0, 1),
@@ -1048,6 +1096,7 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
         "sites": sites,
         "state_counts": state_counts,
         "days": days_int,
+        "stats_since_ms": stats_since_ms,
         "real_115_writes": 0,
     }
 

@@ -44,7 +44,7 @@ class HostContractTests(unittest.TestCase):
             ("/core/executions", "GET"), ("/core/execute", "POST"),
             ("/core/executions/{run_id}/rollback", "POST"),
             ("/pt/config", "GET"), ("/pt/config", "POST"),
-            ("/pt/sites/stats", "GET"),
+            ("/pt/sites/stats", "GET"), ("/pt/sites/stats/reset", "POST"),
             ("/pt/tasks", "GET"), ("/pt/tasks/sync", "POST"),
             ("/pt/tasks/failed", "GET"), ("/pt/tasks/{pipeline_id}/retry", "POST"),
             ("/pt/tasks/{pipeline_id}/dismiss", "POST"),

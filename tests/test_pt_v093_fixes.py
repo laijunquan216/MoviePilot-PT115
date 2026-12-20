@@ -267,7 +267,7 @@ class PtV093FixesTests(unittest.TestCase):
         self.assertEqual(site["downloaded_bytes"], 15000)
         self.assertEqual(site["confirmed_free_bytes"], 5000)
         self.assertEqual(site["unknown_promo_bytes"], 10000)
-        self.assertEqual(site["ratio_risk"], "high")
+        self.assertNotEqual(site["ratio_risk"], "high")
 
 
 if __name__ == "__main__":

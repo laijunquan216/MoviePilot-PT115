@@ -309,14 +309,14 @@ onMounted(loadTasks)
               @click="retryOne(item)"
             >重试</v-btn>
             <v-btn
-              v-if="item.friendly_group === 'abnormal'"
+              v-if="item.state !== 'TORRENT_CLEANED'"
               size="small"
               color="secondary"
               variant="tonal"
               prepend-icon="mdi-eye-off-outline"
               :loading="dismissingId === item.pipeline_id"
               @click="dismissOne(item)"
-            >清除/忽略</v-btn>
+            >忽略/移除</v-btn>
             <v-btn
               size="small"
               variant="text"

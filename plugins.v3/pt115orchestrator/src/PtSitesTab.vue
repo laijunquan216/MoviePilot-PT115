@@ -8,14 +8,16 @@ const url = path => `plugin/${props.pluginId}${path}`
 
 const loading = ref(false)
 const syncing = ref(false)
+const resetting = ref(false)
 const savingConfig = ref(false)
 const error = ref('')
 const notice = ref('')
 const days = ref(0)
 
-const stats = ref({ summary: {}, sites: [] })
+const stats = ref({ summary: {}, sites: [], stats_since_ms: 0 })
 const configOpen = ref(false)
 const siteRulesText = ref('{}')
+const aliasesText = ref('{}')
 const cfg = reactive({
   observe_all_qb_torrents: true,
   count_ordinary_1x: true,
@@ -32,6 +34,15 @@ const cfg = reactive({
 
 const summary = computed(() => stats.value?.summary || {})
 const sites = computed(() => stats.value?.sites || [])
+const statsSinceLabel = computed(() => {
+  const ms = Number(stats.value?.stats_since_ms || 0)
+  if (!ms) return ''
+  try {
+    return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+  } catch {
+    return ''
+  }
+})
 
 function fmtBytes(n) {
   const val = Number(n || 0)
@@ -65,6 +76,7 @@ async function loadAll() {
     if (cRes?.config) {
       Object.assign(cfg, cRes.config)
       siteRulesText.value = JSON.stringify(cRes.config.site_seed_rules || {}, null, 2)
+      aliasesText.value = JSON.stringify(cRes.config.tracker_site_aliases || {}, null, 2)
     }
   } catch (err) {
     error.value = failure(err, '读取 PT 站点与流量数据失败')
@@ -88,11 +100,27 @@ async function syncPipeline() {
   }
 }
 
+async function resetBaseline(clear = false) {
+  resetting.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.post(url('/pt/sites/stats/reset'), { clear }, { feedback: 'silent' })
+    notice.value = clear ? '已恢复统计全部历史数据' : '已重置统计起点，现在起仅统计此后新增的下载与上传流量'
+    await loadAll()
+  } catch (err) {
+    error.value = failure(err, '重置统计起点失败')
+  } finally {
+    resetting.value = false
+  }
+}
+
 async function saveConfig() {
   savingConfig.value = true
   error.value = ''
   notice.value = ''
   let parsedRules = {}
+  let parsedAliases = {}
   try {
     parsedRules = siteRulesText.value.trim() ? JSON.parse(siteRulesText.value) : {}
   } catch {
@@ -101,7 +129,14 @@ async function saveConfig() {
     return
   }
   try {
-    const payload = { ...cfg, site_seed_rules: parsedRules }
+    parsedAliases = aliasesText.value.trim() ? JSON.parse(aliasesText.value) : {}
+  } catch {
+    savingConfig.value = false
+    error.value = 'Tracker 域名合并映射 JSON 格式有误，请检查括号与引号'
+    return
+  }
+  try {
+    const payload = { ...cfg, site_seed_rules: parsedRules, tracker_site_aliases: parsedAliases }
     await api.post(url('/pt/config'), payload, { feedback: 'silent' })
     notice.value = '保种与流量策略已保存'
     await loadAll()
@@ -139,11 +174,18 @@ onMounted(loadAll)
       </div>
       <div class="d-flex flex-wrap align-center ga-2">
         <v-btn color="primary" variant="flat" prepend-icon="mdi-sync" class="pt115-action-btn" :loading="syncing" @click="syncPipeline">同步最新数据</v-btn>
+        <v-btn color="secondary" variant="tonal" prepend-icon="mdi-clock-start" class="pt115-action-btn" :loading="resetting" @click="resetBaseline(false)">重置统计起点</v-btn>
+        <v-btn v-if="statsSinceLabel" variant="text" size="small" :loading="resetting" @click="resetBaseline(true)">恢复全部历史</v-btn>
         <v-btn variant="tonal" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadAll">刷新</v-btn>
         <v-btn variant="outlined" :prepend-icon="configOpen ? 'mdi-chevron-up' : 'mdi-tune'" class="pt115-action-btn" @click="configOpen = !configOpen">
-          {{ configOpen ? '收起保种设置' : '保种与流量设置' }}
+          {{ configOpen ? '收起站点与保种设置' : '站点归并与保种设置' }}
         </v-btn>
       </div>
+    </div>
+    <div v-if="statsSinceLabel" class="mb-2">
+      <v-chip size="small" color="info" variant="tonal" prepend-icon="mdi-calendar-clock">
+        当前统计起点：{{ statsSinceLabel }} 起（仅统计此后新增任务）
+      </v-chip>
     </div>
 
     <!-- KPI 概览卡片 -->
@@ -165,8 +207,8 @@ onMounted(loadAll)
             <span class="text-success">确认免费 {{ fmtBytes(summary.confirmed_free_bytes) }}</span> ·
             <span class="text-warning">计费 {{ fmtBytes(summary.billed_download_bytes) }}</span>
           </div>
-          <div v-if="summary.unknown_promo_bytes > 0" class="pt115-meta-text text-error">
-            未知促销（保守预警）{{ fmtBytes(summary.unknown_promo_bytes) }}
+          <div v-if="summary.unknown_promo_bytes > 0" class="pt115-meta-text text-medium-emphasis">
+            历史老种（无促销记录）{{ fmtBytes(summary.unknown_promo_bytes) }}
           </div>
         </v-card>
       </v-col>
@@ -231,7 +273,17 @@ onMounted(loadAll)
               rows="2"
               variant="outlined"
               density="comfortable"
-              label='按站点单独设保种规则 JSON（如 {"M-Team": {"min_seed_hours": 168, "min_ratio": 1.0}}）'
+              label='按站点单独设保种规则 JSON（如 {"天空": {"min_seed_hours": 168, "min_ratio": 1.0}}）'
+              hide-details
+            />
+          </v-col>
+          <v-col cols="12" md="6">
+            <v-textarea
+              v-model="aliasesText"
+              rows="2"
+              variant="outlined"
+              density="comfortable"
+              label='自定义 Tracker 域名合并映射 JSON（如 {"chdbits.xyz": "彩虹岛", "cinefiles.info": "CineFiles"}）'
               hide-details
             />
           </v-col>
@@ -264,10 +316,10 @@ onMounted(loadAll)
               <v-chip v-if="site.seeding_count" size="small" color="success" variant="tonal">做种中 {{ site.seeding_count }}</v-chip>
               <v-chip
                 size="small"
-                :color="site.ratio_risk === 'high' ? 'error' : (site.ratio_risk === 'medium' ? 'warning' : 'success')"
+                :color="site.ratio_risk === 'high' ? 'error' : (site.ratio_risk === 'medium' ? 'warning' : (site.ratio_risk === 'historical' ? 'secondary' : 'success'))"
                 variant="tonal"
               >
-                {{ site.ratio_risk === 'high' ? '分享率高风险' : (site.ratio_risk === 'medium' ? '分享率需关注' : '分享率健康') }}
+                {{ site.ratio_risk === 'high' ? '分享率偏低' : (site.ratio_risk === 'medium' ? '分享率需关注' : (site.ratio_risk === 'historical' ? '历史老种' : '分享率健康')) }}
               </v-chip>
             </div>
             <div class="d-flex flex-wrap align-center ga-4 pt115-meta-text">
@@ -279,8 +331,8 @@ onMounted(loadAll)
               <span>保种 <strong>{{ fmtHours(site.total_seed_hours) }}</strong></span>
             </div>
           </div>
-          <div v-if="site.unknown_promo_bytes > 0" class="pt115-meta-text text-error mt-1">
-            ⚠ 未知促销流量（保守预警，未计入免费）：{{ fmtBytes(site.unknown_promo_bytes) }}
+          <div v-if="site.unknown_promo_bytes > 0" class="pt115-meta-text text-medium-emphasis mt-1">
+            历史老种流量（入库早于插件统计，无促销记录）：{{ fmtBytes(site.unknown_promo_bytes) }}
           </div>
         </v-card>
       </div>
