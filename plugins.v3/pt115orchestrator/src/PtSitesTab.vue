@@ -159,10 +159,14 @@ onMounted(loadAll)
       </v-col>
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
-          <div class="pt115-kpi-label">累计下载 / 预计消耗</div>
+          <div class="pt115-kpi-label">总下载 / 计费与免费拆解</div>
           <div class="pt115-kpi-value mt-1">{{ fmtBytes(summary.downloaded_bytes) }}</div>
-          <div class="pt115-meta-text text-warning mt-1">
-            计入账户约 {{ fmtBytes(summary.estimated_pt_usage_bytes) }}（Free {{ fmtBytes(summary.free_download_bytes) }}）
+          <div class="pt115-meta-text mt-1">
+            <span class="text-success">确认免费 {{ fmtBytes(summary.confirmed_free_bytes) }}</span> ·
+            <span class="text-warning">计费 {{ fmtBytes(summary.billed_download_bytes) }}</span>
+          </div>
+          <div v-if="summary.unknown_promo_bytes > 0" class="pt115-meta-text text-error">
+            未知促销（保守预警）{{ fmtBytes(summary.unknown_promo_bytes) }}
           </div>
         </v-card>
       </v-col>
@@ -258,18 +262,25 @@ onMounted(loadAll)
               <strong class="text-body-1 pt-wrap-text">{{ site.site_name }}</strong>
               <v-chip size="small" color="info" variant="flat">{{ site.task_count }} 个种子</v-chip>
               <v-chip v-if="site.seeding_count" size="small" color="success" variant="tonal">做种中 {{ site.seeding_count }}</v-chip>
-              <v-chip v-if="site.failed_count" size="small" color="error" variant="tonal">有异常 {{ site.failed_count }}</v-chip>
+              <v-chip
+                size="small"
+                :color="site.ratio_risk === 'high' ? 'error' : (site.ratio_risk === 'medium' ? 'warning' : 'success')"
+                variant="tonal"
+              >
+                {{ site.ratio_risk === 'high' ? '分享率高风险' : (site.ratio_risk === 'medium' ? '分享率需关注' : '分享率健康') }}
+              </v-chip>
             </div>
             <div class="d-flex flex-wrap align-center ga-4 pt115-meta-text">
-              <span>下载 <strong>{{ fmtBytes(site.downloaded_bytes) }}</strong></span>
-              <span class="text-success">上传 <strong>{{ fmtBytes(site.uploaded_bytes) }}</strong></span>
+              <span>总下载 <strong>{{ fmtBytes(site.downloaded_bytes) }}</strong></span>
+              <span class="text-success">确认免费 <strong>{{ fmtBytes(site.confirmed_free_bytes) }}</strong></span>
+              <span class="text-warning">计费下载 <strong>{{ fmtBytes(site.billed_download_bytes) }}</strong></span>
+              <span class="text-success">已上传 <strong>{{ fmtBytes(site.uploaded_bytes) }}</strong></span>
               <span>分享率 <strong>{{ Number(site.avg_ratio || 0).toFixed(2) }}</strong></span>
-              <span>累计保种 <strong>{{ fmtHours(site.total_seed_hours) }}</strong></span>
-              <span class="text-warning">预计消耗 <strong>{{ fmtBytes(site.estimated_pt_usage_bytes) }}</strong></span>
+              <span>保种 <strong>{{ fmtHours(site.total_seed_hours) }}</strong></span>
             </div>
           </div>
-          <div v-if="site.free_download_bytes || site.discount_download_bytes" class="pt115-meta-text text-medium-emphasis mt-1">
-            Free 免费流量 {{ fmtBytes(site.free_download_bytes) }} · 优惠流量 {{ fmtBytes(site.discount_download_bytes) }} · 种子总大小 {{ fmtBytes(site.total_size_bytes) }}
+          <div v-if="site.unknown_promo_bytes > 0" class="pt115-meta-text text-error mt-1">
+            ⚠ 未知促销流量（保守预警，未计入免费）：{{ fmtBytes(site.unknown_promo_bytes) }}
           </div>
         </v-card>
       </div>

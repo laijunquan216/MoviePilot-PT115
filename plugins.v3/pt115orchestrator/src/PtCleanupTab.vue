@@ -10,20 +10,35 @@ const url = path => `plugin/${props.pluginId}${path}`
 const loading = ref(false)
 const running = ref(false)
 const savingMode = ref(false)
+const savingTiming = ref(false)
 const verifyingId = ref('')
 const confirmLiveDialog = ref(false)
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
 
-const phase = ref('local_temp')
-const preview = ref({ items: [], eligible_count: 0, blocked_count: 0, total_candidates: 0, cleanup_enabled: false, cleanup_dry_run: true })
+const preview = ref({
+  items: [],
+  eligible_count: 0,
+  blocked_count: 0,
+  total_candidates: 0,
+  cleanup_enabled: false,
+  cleanup_dry_run: true,
+  cleanup_timing_policy: 'after_seed',
+})
 const runs = ref([])
 const expandedIds = ref(new Set())
 
 const isLiveMode = computed(() => Boolean(preview.value.cleanup_enabled && !preview.value.cleanup_dry_run))
+const timingPolicy = computed(() => preview.value.cleanup_timing_policy || 'after_seed')
 const eligibleItems = computed(() => (preview.value.items || []).filter(i => i.eligible))
 const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
+
+const timingOptions = [
+  { key: 'after_seed', label: '满保种时长与分享率后删（默认）', icon: 'mdi-clock-check-outline' },
+  { key: 'after_verified', label: '全流程核验就绪即删', icon: 'mdi-flash-outline' },
+  { key: 'manual_only', label: '仅手动删（保护）', icon: 'mdi-hand-back-left-outline' },
+]
 
 function fmtBytes(n) {
   const val = Number(n || 0)
@@ -47,7 +62,7 @@ async function loadAll() {
   error.value = ''
   try {
     const [pRes, rRes] = await Promise.all([
-      api.get(url('/pt/cleanup/preview'), { params: { phase: phase.value }, feedback: 'silent' }),
+      api.get(url('/pt/cleanup/preview'), { params: { phase: 'full' }, feedback: 'silent' }),
       api.get(url('/pt/cleanup/runs'), { params: { limit: 20 }, feedback: 'silent' }),
     ])
     preview.value = pRes || { items: [], eligible_count: 0, blocked_count: 0, total_candidates: 0 }
@@ -75,6 +90,23 @@ async function switchSafetyMode(allowReal) {
     error.value = failure(err, '切换清理模式失败')
   } finally {
     savingMode.value = false
+  }
+}
+
+async function switchTimingPolicy(policy) {
+  if (policy === timingPolicy.value) return
+  savingTiming.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.post(url('/pt/config'), { cleanup_timing_policy: policy }, { feedback: 'silent' })
+    const found = timingOptions.find(o => o.key === policy)
+    notice.value = `删除时机策略已切换为：${found?.label || policy}`
+    await loadAll()
+  } catch (err) {
+    error.value = failure(err, '切换删除时机策略失败')
+  } finally {
+    savingTiming.value = false
   }
 }
 
@@ -112,10 +144,10 @@ async function runCleanup(isDryRun) {
   running.value = true
   error.value = ''
   notice.value = ''
-  jobMessage.value = isDryRun ? '正在演练预览可释放空间（不会删除任何文件）…' : '正在后台执行安全空间清理…'
+  jobMessage.value = isDryRun ? '正在模拟预览可真正腾出的硬盘空间（不删任何文件）…' : '正在后台执行彻底空间清理（删除种子 + 源文件 + 硬链）…'
   try {
     const start = await api.post(url('/pt/cleanup/run'), {
-      phase: phase.value,
+      phase: 'full',
       dry_run: isDryRun,
       async_mode: true,
     }, { feedback: 'silent' })
@@ -123,7 +155,7 @@ async function runCleanup(isDryRun) {
       ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '清理任务执行中…' })
       : { result: start, progress: {} }
     const res = job?.result || start || {}
-    const label = isDryRun ? '模拟预览' : '真实清理'
+    const label = isDryRun ? '模拟预览' : '彻底空间清理'
     notice.value = `${label}完成：可清理 ${res?.eligible_count ?? 0} 项，暂不能清理 ${res?.blocked_count ?? 0} 项，预计/实际腾出硬盘空间 ${fmtBytes(res?.freed_bytes)}`
     await loadAll()
   } catch (err) {
@@ -132,12 +164,6 @@ async function runCleanup(isDryRun) {
     running.value = false
     jobMessage.value = ''
   }
-}
-
-function switchPhase(val) {
-  if (phase.value === val) return
-  phase.value = val
-  loadAll()
 }
 
 onMounted(loadAll)
@@ -154,9 +180,9 @@ onMounted(loadAll)
       </div>
     </v-alert>
 
-    <!-- 单一清晰模式切换 -->
+    <!-- 模式切换 + 删除时机策略 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
-      <div class="d-flex flex-wrap align-center justify-space-between ga-3">
+      <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-3">
         <div class="d-flex flex-wrap align-center ga-2">
           <strong class="text-body-1">运行模式：</strong>
           <v-btn
@@ -167,7 +193,7 @@ onMounted(loadAll)
             class="pt115-pill-btn"
             :loading="savingMode"
             @click="switchSafetyMode(false)"
-          >仅预览，不真删（推荐）</v-btn>
+          >仅预览，不真删（默认）</v-btn>
           <v-btn
             :color="isLiveMode ? 'error' : 'default'"
             :variant="isLiveMode ? 'flat' : 'tonal'"
@@ -178,47 +204,44 @@ onMounted(loadAll)
             @click="switchSafetyMode(true)"
           >允许真实清理</v-btn>
         </div>
-        <span class="pt115-meta-text text-medium-emphasis">
-          {{ isLiveMode ? '已解锁真实删除，点下方红色按钮并二次确认后生效' : '当前为安全保护状态，绝不会删除任何本地文件或种子' }}
-        </span>
+        <div class="d-flex flex-wrap ga-2">
+          <v-btn color="primary" variant="flat" prepend-icon="mdi-eye-check-outline" class="pt115-action-btn" :loading="running" @click="runCleanup(true)">
+            模拟预览空间
+          </v-btn>
+          <v-btn
+            v-if="isLiveMode"
+            color="error"
+            variant="flat"
+            prepend-icon="mdi-broom"
+            class="pt115-action-btn"
+            :disabled="eligibleItems.length === 0"
+            :loading="running"
+            @click="confirmLiveDialog = true"
+          >彻底清理可安全项 ({{ eligibleItems.length }})</v-btn>
+          <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadAll">刷新</v-btn>
+        </div>
+      </div>
+
+      <v-divider class="mb-3" />
+
+      <div class="d-flex flex-wrap align-center ga-2">
+        <strong class="text-body-1">删除时机策略：</strong>
+        <v-btn
+          v-for="opt in timingOptions"
+          :key="opt.key"
+          :color="timingPolicy === opt.key ? 'primary' : 'default'"
+          :variant="timingPolicy === opt.key ? 'flat' : 'tonal'"
+          rounded="pill"
+          :prepend-icon="opt.icon"
+          class="pt115-pill-btn"
+          :loading="savingTiming"
+          @click="switchTimingPolicy(opt.key)"
+        >{{ opt.label }}</v-btn>
+      </div>
+      <div class="pt115-meta-text text-medium-emphasis mt-2">
+        单阶段彻底清理：满足条件且不被其他活跃种子共享时，一次性删除 qB 种子 + 下载源文件 + MP 整理硬链，真正腾出物理硬盘空间（115 云端与 STRM 完整保留）。
       </div>
     </v-card>
-
-    <!-- 清理对象切换与执行按钮 -->
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <div class="d-flex flex-wrap ga-2">
-        <v-btn
-          :color="phase === 'local_temp' ? 'primary' : 'default'"
-          :variant="phase === 'local_temp' ? 'flat' : 'tonal'"
-          rounded="pill"
-          class="pt115-pill-btn"
-          @click="switchPhase('local_temp')"
-        >清理本地多余副本（不伤做种）</v-btn>
-        <v-btn
-          :color="phase === 'seeding_torrent' ? 'warning' : 'default'"
-          :variant="phase === 'seeding_torrent' ? 'flat' : 'tonal'"
-          rounded="pill"
-          class="pt115-pill-btn"
-          @click="switchPhase('seeding_torrent')"
-        >清理满保种旧种子（腾空间）</v-btn>
-      </div>
-      <div class="d-flex flex-wrap ga-2">
-        <v-btn color="primary" variant="flat" prepend-icon="mdi-eye-check-outline" class="pt115-action-btn" :loading="running" @click="runCleanup(true)">
-          模拟预览空间
-        </v-btn>
-        <v-btn
-          v-if="isLiveMode"
-          color="error"
-          variant="flat"
-          prepend-icon="mdi-broom"
-          class="pt115-action-btn"
-          :disabled="eligibleItems.length === 0"
-          :loading="running"
-          @click="confirmLiveDialog = true"
-        >真实清理可安全项 ({{ eligibleItems.length }})</v-btn>
-        <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadAll">刷新</v-btn>
-      </div>
-    </div>
 
     <!-- 分组 1：可安全清理 -->
     <v-card variant="outlined" rounded="lg" class="mb-3">
@@ -312,10 +335,7 @@ onMounted(loadAll)
           <div class="d-flex flex-wrap align-center justify-space-between ga-2">
             <div class="d-flex flex-wrap align-center ga-2">
               <v-chip size="small" :color="r.mode === 'live' ? 'error' : 'info'" variant="flat">
-                {{ r.mode === 'live' ? '真实清理' : '仅预览' }}
-              </v-chip>
-              <v-chip size="small" variant="tonal">
-                {{ r.phase === 'seeding_torrent' ? '清理满保种旧种子' : '清理本地多余副本' }}
+                {{ r.mode === 'live' ? '真实彻底清理' : '仅预览' }}
               </v-chip>
             </div>
             <div class="d-flex flex-wrap ga-3 pt115-meta-text">
@@ -331,14 +351,14 @@ onMounted(loadAll)
     <!-- 二次确认对话框 -->
     <v-dialog v-model="confirmLiveDialog" max-width="480">
       <v-card rounded="lg">
-        <v-card-title class="text-error font-weight-bold">确认执行真实清理？</v-card-title>
+        <v-card-title class="text-error font-weight-bold">确认执行彻底空间清理？</v-card-title>
         <v-card-text>
-          即将清理 <strong>{{ eligibleItems.length }}</strong> 个已通过全部安全检查的项目（<strong>{{ phase === 'seeding_torrent' ? '删除满保种旧种子与本地做种文件' : '删除非做种的本地多余副本' }}</strong>）。
+          即将一次性清理 <strong>{{ eligibleItems.length }}</strong> 个已通过全部安全检查的项目（删除 qB 种子 + 本地下载源文件 + MP 整理硬链），真正释放硬盘空间。
           115 云端影片与 STRM 文件均已核验一致，不会被删除。
         </v-card-text>
         <v-card-actions class="justify-end">
           <v-btn variant="text" @click="confirmLiveDialog = false">取消</v-btn>
-          <v-btn color="error" variant="flat" @click="runCleanup(false)">确认真实清理</v-btn>
+          <v-btn color="error" variant="flat" @click="runCleanup(false)">确认彻底清理</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

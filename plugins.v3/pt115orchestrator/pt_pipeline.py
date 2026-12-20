@@ -6,8 +6,54 @@ import json
 from pathlib import Path, PurePosixPath
 from time import time
 from typing import Any
+from urllib.parse import urlsplit
 
+from . import core_config
 from .presentation import VIDEO
+
+VALID_TIMING_POLICIES = ("after_verified", "after_seed", "manual_only")
+
+_BUILTIN_TRACKER_SITES: dict[str, str] = {
+    "hdsky.me": "天空",
+    "ptchdbits.co": "彩虹岛",
+    "chdbits.co": "彩虹岛",
+    "m-team.cc": "馒头",
+    "m-team.io": "馒头",
+    "audiences.me": "观众",
+    "ourbits.club": "我堡",
+    "totheglory.im": "TTG",
+    "hdhome.org": "家园",
+    "springsunday.net": "春天",
+    "pterclub.com": "猫站",
+    "hares.top": "白兔",
+    "ubits.club": "UBits",
+    "leaves.red": "红叶",
+    "agsvpt.com": "末日",
+    "zmpt.cc": "织梦",
+    "hdchina.org": "瓷器",
+    "open.cd": "皇后",
+    "keepfrds.com": "朋友",
+    "pt.keepfrds.com": "朋友",
+    "soulvoice.club": "聆音",
+    "pthome.net": "铂金家",
+    "hddolby.com": "杜比",
+    "beitai.pt": "备胎",
+    "nicept.net": "老师",
+    "btschool.club": "学校",
+    "hdfans.org": "红豆饭",
+    "hdfun.me": "红豆饭",
+    "pttime.org": "时间",
+    "piggo.me": "猪猪",
+    "rousi.zip": "肉丝",
+    "azusa.wiki": "梓喵",
+    "sharkpt.net": "鲨鱼",
+    "carpt.net": "车站",
+    "crabpt.vip": "蟹黄堡",
+    "okpt.net": "OKPT",
+    "dajiao.cyou": "打胶",
+}
+
+_DEV_TEST_PATTERNS = ("%自动化清理测试%", "%pt115-index-fixture-%")
 
 VALID_PIPELINE_STATES = (
     "SUBSCRIBED",
@@ -32,12 +78,13 @@ class PtAutomationConfig:
 
     cleanup_enabled: bool = False
     cleanup_dry_run: bool = True
+    cleanup_timing_policy: str = "after_seed"
     schedule_enabled: bool = False
     schedule_paused: bool = True
     min_seed_hours: float = 168.0
     seed_buffer_hours: float = 2.0
     min_ratio: float = 0.0
-    site_seed_rules: dict[str, dict[str, float]] = field(default_factory=dict)
+    site_seed_rules: dict[str, dict[str, Any]] = field(default_factory=dict)
     min_free_disk_gb: float = 150.0
     max_concurrent_downloads: int = 5
     max_inflight_tasks: int = 10
@@ -52,19 +99,26 @@ class PtAutomationConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "PtAutomationConfig":
         raw = data if isinstance(data, dict) else {}
-        site_rules: dict[str, dict[str, float]] = {}
+        site_rules: dict[str, dict[str, Any]] = {}
         if isinstance(raw.get("site_seed_rules"), dict):
             for site, rule in raw["site_seed_rules"].items():
                 sname = str(site or "").strip()
                 if not sname or not isinstance(rule, dict):
                     continue
-                entry: dict[str, float] = {}
+                entry: dict[str, Any] = {}
                 if rule.get("min_seed_hours") is not None:
                     entry["min_seed_hours"] = max(0.0, float(rule["min_seed_hours"]))
                 if rule.get("min_ratio") is not None:
                     entry["min_ratio"] = max(0.0, float(rule["min_ratio"]))
+                tp = str(rule.get("cleanup_timing_policy") or "").strip()
+                if tp in VALID_TIMING_POLICIES:
+                    entry["cleanup_timing_policy"] = tp
                 if entry:
                     site_rules[sname] = entry
+
+        timing = str(raw.get("cleanup_timing_policy") or "after_seed").strip()
+        if timing not in VALID_TIMING_POLICIES:
+            timing = "after_seed"
 
         whitelist = [
             str(s).strip()
@@ -75,6 +129,7 @@ class PtAutomationConfig:
         return cls(
             cleanup_enabled=bool(raw.get("cleanup_enabled", False)),
             cleanup_dry_run=bool(raw.get("cleanup_dry_run", True)),
+            cleanup_timing_policy=timing,
             schedule_enabled=bool(raw.get("schedule_enabled", False)),
             schedule_paused=bool(raw.get("schedule_paused", True)),
             min_seed_hours=max(0.0, float(raw.get("min_seed_hours", 168.0) or 0.0)),
@@ -104,6 +159,239 @@ class PtAutomationConfig:
     def required_ratio(self, site_name: str) -> float:
         rule = self.site_seed_rules.get(str(site_name or "").strip()) or {}
         return float(rule.get("min_ratio", self.min_ratio))
+
+    def effective_timing_policy(self, site_name: str) -> str:
+        rule = self.site_seed_rules.get(str(site_name or "").strip()) or {}
+        tp = str(rule.get("cleanup_timing_policy") or self.cleanup_timing_policy or "after_seed").strip()
+        return tp if tp in VALID_TIMING_POLICIES else "after_seed"
+
+
+def _root_domain(host: str) -> str:
+    clean = str(host or "").strip().lower().strip(".")
+    if not clean:
+        return ""
+    parts = clean.split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return clean
+
+
+def _load_mp_site_domain_map(site_entries: list[Any] | None = None) -> dict[str, str]:
+    """优先从 MP SiteOper 读取站点域名 -> 中文名映射，并叠加常见 PT 站点兜底字典。"""
+    mapping: dict[str, str] = dict(_BUILTIN_TRACKER_SITES)
+    entries = site_entries
+    if entries is None:
+        try:
+            from app.db.oper.site import SiteOper  # type: ignore
+            entries = SiteOper().list() or []
+        except Exception:
+            entries = []
+    for s in entries or []:
+        if isinstance(s, dict):
+            name = str(s.get("name") or "").strip()
+            domain = str(s.get("domain") or "").strip().lower()
+            url = str(s.get("url") or "").strip()
+        else:
+            name = str(getattr(s, "name", "") or "").strip()
+            domain = str(getattr(s, "domain", "") or "").strip().lower()
+            url = str(getattr(s, "url", "") or "").strip()
+        if not name:
+            continue
+        hosts: set[str] = set()
+        if domain:
+            hosts.add(domain)
+            hosts.add(_root_domain(domain))
+        if url:
+            try:
+                h = (urlsplit(url if "://" in url else f"https://{url}").hostname or "").lower()
+                if h:
+                    hosts.add(h)
+                    hosts.add(_root_domain(h))
+            except ValueError:
+                pass
+        for h in hosts:
+            if h:
+                mapping[h] = name
+    return mapping
+
+
+def resolve_site_display_name(
+    site_name: str,
+    tracker_host: str = "",
+    domain_map: dict[str, str] | None = None,
+) -> str:
+    """将 tracker.hdsky.me / tracker.ptchdbits.co 等域名规范映射为站点中文名并合并统计。"""
+    dmap = domain_map if domain_map is not None else _load_mp_site_domain_map()
+    for raw in (site_name, tracker_host):
+        val = str(raw or "").strip()
+        if not val or val == "未知站点":
+            continue
+        low = val.lower()
+        if low in dmap:
+            return dmap[low]
+        rd = _root_domain(low)
+        if rd and rd in dmap:
+            return dmap[rd]
+        # 若原值不是域名（不含点号），直接作为中文/自定义站点名返回
+        if "." not in val:
+            return val
+    clean_site = str(site_name or "").strip()
+    clean_host = str(tracker_host or "").strip()
+    return clean_site or clean_host or "未知站点"
+
+
+def purge_dev_test_artifacts(store) -> dict[str, int]:
+    """清理残留的开发测试夹具数据（/自动化清理测试、/pt115-index-fixture-*）。"""
+    removed = {"pt_pipeline_tasks": 0, "cloud_objects": 0, "cloud_roots": 0, "torrent_tasks": 0}
+    with store.write() as db:
+        for pat in _DEV_TEST_PATTERNS:
+            if _table_exists(db, "pt_pipeline_tasks"):
+                cur = db.execute(
+                    """
+                    DELETE FROM pt_pipeline_tasks
+                    WHERE title LIKE ? OR save_path LIKE ? OR pipeline_id IN (
+                        SELECT pipeline_id FROM pt_pipeline_files
+                        WHERE local_src_path LIKE ? OR transfer_dest_path LIKE ? OR cloud_path LIKE ?
+                    )
+                    """,
+                    (pat, pat, pat, pat, pat),
+                )
+                removed["pt_pipeline_tasks"] += max(0, cur.rowcount)
+            if _table_exists(db, "cloud_roots"):
+                root_ids = [
+                    r[0] for r in db.execute("SELECT id FROM cloud_roots WHERE path LIKE ?", (pat,)).fetchall()
+                ]
+                for rid in root_ids:
+                    if _table_exists(db, "cloud_memberships"):
+                        db.execute("DELETE FROM cloud_memberships WHERE root_id=?", (rid,))
+                    if _table_exists(db, "cloud_scans"):
+                        db.execute("DELETE FROM cloud_scans WHERE root_id=?", (rid,))
+                    cur = db.execute("DELETE FROM cloud_roots WHERE id=?", (rid,))
+                    removed["cloud_roots"] += max(0, cur.rowcount)
+            if _table_exists(db, "cloud_objects"):
+                obj_ids = [
+                    r[0] for r in db.execute("SELECT id FROM cloud_objects WHERE original_path LIKE ?", (pat,)).fetchall()
+                ]
+                for oid in obj_ids:
+                    if _table_exists(db, "cloud_memberships"):
+                        db.execute("DELETE FROM cloud_memberships WHERE object_id=?", (oid,))
+                    if _table_exists(db, "cloud_paths"):
+                        db.execute("DELETE FROM cloud_paths WHERE object_id=?", (oid,))
+                    if _table_exists(db, "cloud_revisions"):
+                        db.execute("DELETE FROM cloud_revisions WHERE object_id=?", (oid,))
+                    cur = db.execute("DELETE FROM cloud_objects WHERE id=?", (oid,))
+                    removed["cloud_objects"] += max(0, cur.rowcount)
+            if _table_exists(db, "torrent_tasks"):
+                # 仅删除无关联引用的测试夹具种子
+                cur = db.execute(
+                    """
+                    DELETE FROM torrent_tasks
+                    WHERE (title LIKE ? OR save_path LIKE ?)
+                      AND id NOT IN (SELECT task_id FROM download_samples)
+                      AND id NOT IN (SELECT task_id FROM task_files)
+                    """,
+                    (pat, pat),
+                )
+                removed["torrent_tasks"] += max(0, cur.rowcount)
+    return removed
+
+
+def _fallback_uploaded_from_ledger_or_strm(
+    db,
+    *,
+    work_key: str,
+    fname: str,
+    tr_dest: str,
+    library_roots: list[str],
+    strm_root: str,
+) -> dict[str, Any] | None:
+    """p115strmhelper 日志轮转查不到 upload_attempts 时，回退核对 115 账本/云端索引 + 本地 STRM。"""
+    sroot = str(strm_root or "").strip().rstrip("/")
+    stem = PurePosixPath(fname).stem if fname else ""
+    dest_stem = PurePosixPath(tr_dest).stem if tr_dest else ""
+
+    def _derive_strm(cpath: str) -> str:
+        if not cpath or not sroot:
+            return ""
+        for lr in library_roots or []:
+            root = str(lr or "").strip().rstrip("/")
+            if root and (cpath == root or cpath.startswith(root + "/")):
+                rel = cpath[len(root):].lstrip("/")
+                return f"{sroot}/{PurePosixPath(rel).with_suffix('.strm').as_posix()}"
+        return ""
+
+    # 1. 查 core_library_ledger（按 work_key 或原始文件名/云端文件名匹配）
+    if _table_exists(db, "core_library_ledger"):
+        row = None
+        if work_key:
+            row = db.execute(
+                "SELECT * FROM core_library_ledger WHERE work_key=? LIMIT 1",
+                (work_key,),
+            ).fetchone()
+        if row is None and fname:
+            row = db.execute(
+                "SELECT * FROM core_library_ledger WHERE original_name=? OR cloud_path LIKE ? LIMIT 1",
+                (fname, f"%/{fname}"),
+            ).fetchone()
+        if row is None and dest_stem:
+            row = db.execute(
+                "SELECT * FROM core_library_ledger WHERE cloud_path LIKE ? LIMIT 1",
+                (f"%/{dest_stem}.%",),
+            ).fetchone()
+        if row is not None:
+            cpath = str(row["cloud_path"] or "")
+            spath = str(row["strm_path"] or "") or _derive_strm(cpath)
+            if cpath and spath and Path(spath).is_file():
+                return {
+                    "cloud_path": cpath,
+                    "strm_path": spath,
+                    "cloud_pickcode": str(row["pickcode"] or ""),
+                    "cloud_size": int(row["size"] or 0),
+                    "cloud_sha1": str(row["sha1"] or "").lower(),
+                }
+
+    # 2. 查 cloud_paths + cloud_revisions（按文件名匹配）+ 核验本地 STRM 存在
+    if _table_exists(db, "cloud_paths") and _table_exists(db, "cloud_revisions"):
+        for target_name in dict.fromkeys(x for x in (PurePosixPath(tr_dest).name if tr_dest else "", fname) if x):
+            row = db.execute(
+                """
+                SELECT cp.path, cr.pickcode, cr.size, cr.sha1
+                FROM cloud_paths cp
+                JOIN cloud_revisions cr ON cr.id = cp.revision_id
+                WHERE cp.until IS NULL AND cp.path LIKE ?
+                ORDER BY cr.observed_at DESC LIMIT 1
+                """,
+                (f"%/{target_name}",),
+            ).fetchone()
+            if row is not None:
+                cpath = str(row["path"] or "")
+                spath = _derive_strm(cpath)
+                if cpath and spath and Path(spath).is_file():
+                    return {
+                        "cloud_path": cpath,
+                        "strm_path": spath,
+                        "cloud_pickcode": str(row["pickcode"] or ""),
+                        "cloud_size": int(row["size"] or 0),
+                        "cloud_sha1": str(row["sha1"] or "").lower(),
+                    }
+
+    # 3. 兜底：若本地 STRM 根目录下直接存在同茎 .strm，结合 library_roots 反推云端路径
+    if sroot and Path(sroot).is_dir() and (dest_stem or stem):
+        for candidate_stem in dict.fromkeys(x for x in (dest_stem, stem) if x):
+            matches = list(Path(sroot).rglob(f"{candidate_stem}.strm"))[:1]
+            if matches:
+                sp = matches[0]
+                rel = sp.relative_to(Path(sroot)).with_suffix(PurePosixPath(tr_dest or fname).suffix or ".mkv").as_posix()
+                lroot = str(library_roots[0]).rstrip("/") if library_roots else ""
+                cpath = f"{lroot}/{rel}" if lroot else f"/{rel}"
+                return {
+                    "cloud_path": cpath,
+                    "strm_path": str(sp),
+                    "cloud_pickcode": "",
+                    "cloud_size": 0,
+                    "cloud_sha1": "",
+                }
+    return None
 
 
 def _table_exists(db, name: str) -> bool:
@@ -181,10 +469,16 @@ def _compute_estimated_pt(db, task_id: int, downloader: str, info_hash: str, dow
     return 0
 
 
-def sync_pipeline_state(store, *, now: int | None = None) -> dict[str, Any]:
+def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any] | None = None) -> dict[str, Any]:
     """将 mp_observations + torrent_tasks + task_files + upload_attempts 同步汇聚至统一状态机表。"""
     stamp = int(time() * 1000) if now is None else int(now)
     cfg = load_pt_config(store)
+    core_cfg = core_config.load_core_config(store)
+    library_roots = list(getattr(core_cfg, "u115_library_roots", None) or [])
+    strm_root = str(getattr(core_cfg, "local_strm_root", "") or "")
+    domain_map = _load_mp_site_domain_map(site_entries)
+    purge_dev_test_artifacts(store)
+
     synced_tasks = 0
     synced_files = 0
 
@@ -241,12 +535,13 @@ def sync_pipeline_state(store, *, now: int | None = None) -> dict[str, Any]:
                 or info_hash[:12]
             )
             year = str((dl_obs["year"] if dl_obs and dl_obs["year"] else None) or (tr_obs["year"] if tr_obs and tr_obs["year"] else None) or "")
-            site_name = str(
+            tracker_host = str(t["tracker_host"] or "")
+            raw_site_name = str(
                 (dl_obs["site_name"] if dl_obs and dl_obs["site_name"] else None)
-                or t["tracker_host"]
+                or tracker_host
                 or "未知站点"
             )
-            tracker_host = str(t["tracker_host"] or "")
+            site_name = resolve_site_display_name(raw_site_name, tracker_host, domain_map)
             transfer_mode = str((tr_obs["transfer_mode"] if tr_obs and tr_obs["transfer_mode"] else "") or "")
             save_path = str(t["save_path"] or "")
             work_key = _derive_work_key(media_type, tmdb_id)
@@ -316,6 +611,28 @@ def sync_pipeline_state(store, *, now: int | None = None) -> dict[str, Any]:
 
                 upload_status = str(attempt["result"]) if attempt else ("PENDING" if f["complete"] else "WAITING")
                 cloud_path = str(attempt["dest"] or "") if attempt else ""
+                fb_strm = ""
+                fb_pc = ""
+                fb_csize = 0
+                fb_csha1 = ""
+
+                # 修复老片因 p115strmhelper 日志轮转查不到 upload_attempts：回退核对 115 账本/云端索引 + 本地 STRM
+                if upload_status != "SUCCESS" and f["complete"]:
+                    fb = _fallback_uploaded_from_ledger_or_strm(
+                        db,
+                        work_key=work_key,
+                        fname=fname,
+                        tr_dest=tr_dest,
+                        library_roots=library_roots,
+                        strm_root=strm_root,
+                    )
+                    if fb is not None:
+                        upload_status = "SUCCESS"
+                        cloud_path = fb["cloud_path"]
+                        fb_strm = fb["strm_path"]
+                        fb_pc = fb["cloud_pickcode"]
+                        fb_csize = fb["cloud_size"]
+                        fb_csha1 = fb["cloud_sha1"]
 
                 old_pf = db.execute(
                     "SELECT * FROM pt_pipeline_files WHERE pipeline_id=? AND file_key=?",
@@ -348,13 +665,19 @@ def sync_pipeline_state(store, *, now: int | None = None) -> dict[str, Any]:
                 video_file_states.append(f_state)
                 pending_file_rows.append((
                     pipeline_id, task_id, fkey, local_src, tr_dest,
-                    cloud_path, f_size, upload_status, verify_status, f_state, stamp,
+                    cloud_path, fb_strm, fb_pc, fb_csize, fb_csha1,
+                    f_size, upload_status, verify_status, f_state, stamp,
                 ))
 
             # 推导任务级状态机（绝不用单文件成功代表整任务成功）
             qb_status = str(t["status"] or "UNKNOWN")
-            if prev_state == "TORRENT_CLEANED" and qb_status == "MISSING":
+            # 已在 qB 中手动删种 (MISSING) 的历史任务或异常报错自动归入 TORRENT_CLEANED，移出「有异常」
+            if qb_status == "MISSING":
                 task_state = "TORRENT_CLEANED"
+                last_error = ""
+            elif prev_state == "TORRENT_CLEANED":
+                task_state = "TORRENT_CLEANED"
+                last_error = ""
             elif qb_status == "ERROR":
                 task_state = "FAILED"
                 last_error = "qBittorrent 任务状态异常 (ERROR)"
@@ -422,13 +745,18 @@ def sync_pipeline_state(store, *, now: int | None = None) -> dict[str, Any]:
                     """
                     INSERT INTO pt_pipeline_files(
                         pipeline_id, task_id, file_key, local_src_path, transfer_dest_path,
-                        cloud_path, size, upload_status, verify_status, state, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                        cloud_path, strm_path, cloud_pickcode, cloud_size, cloud_sha1,
+                        size, upload_status, verify_status, state, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(pipeline_id, file_key) DO UPDATE SET
                         task_id=excluded.task_id,
                         local_src_path=CASE WHEN excluded.local_src_path<>'' THEN excluded.local_src_path ELSE pt_pipeline_files.local_src_path END,
                         transfer_dest_path=CASE WHEN excluded.transfer_dest_path<>'' THEN excluded.transfer_dest_path ELSE pt_pipeline_files.transfer_dest_path END,
                         cloud_path=CASE WHEN excluded.cloud_path<>'' THEN excluded.cloud_path ELSE pt_pipeline_files.cloud_path END,
+                        strm_path=CASE WHEN excluded.strm_path<>'' THEN excluded.strm_path ELSE pt_pipeline_files.strm_path END,
+                        cloud_pickcode=CASE WHEN excluded.cloud_pickcode<>'' THEN excluded.cloud_pickcode ELSE pt_pipeline_files.cloud_pickcode END,
+                        cloud_size=CASE WHEN excluded.cloud_size>0 THEN excluded.cloud_size ELSE pt_pipeline_files.cloud_size END,
+                        cloud_sha1=CASE WHEN excluded.cloud_sha1<>'' THEN excluded.cloud_sha1 ELSE pt_pipeline_files.cloud_sha1 END,
                         size=CASE WHEN excluded.size>0 THEN excluded.size ELSE pt_pipeline_files.size END,
                         upload_status=excluded.upload_status,
                         state=excluded.state,
@@ -442,10 +770,34 @@ def sync_pipeline_state(store, *, now: int | None = None) -> dict[str, Any]:
     return {"synced_tasks": synced_tasks, "synced_files": synced_files, "real_115_writes": 0}
 
 
-def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
-    """按 PT 站点聚合任务数、下载量、上传量、分享率、预计消耗、平均保种时长及本地空间释放统计。"""
+def _promo_kind_for_task(db, downloader: str, info_hash: str) -> str:
+    """判定种子促销来源：'confirmed_free'(明确0x) / 'known_billed'(明确计费倍率) / 'unknown'(无促销记录)。"""
+    row = db.execute(
+        """
+        SELECT multiplier_ppm, raw_volume_factor FROM mp_observations
+        WHERE kind='download' AND downloader=? AND info_hash=?
+        ORDER BY first_observed DESC LIMIT 1
+        """,
+        (downloader, info_hash),
+    ).fetchone()
+    if row is None:
+        return "unknown"
+    m_ppm = row["multiplier_ppm"]
+    raw_f = row["raw_volume_factor"]
+    if m_ppm == 0 or (m_ppm is None and raw_f is not None and float(raw_f) == 0.0):
+        return "confirmed_free"
+    if m_ppm is not None and int(m_ppm) > 0:
+        return "known_billed"
+    if raw_f is not None and float(raw_f) > 0.0:
+        return "known_billed"
+    return "unknown"
+
+
+def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any] | None = None) -> dict[str, Any]:
+    """按 PT 站点聚合统计：自动映射站点中文名，严格区分确认免费(0x)/未知促销(保守预警)/估算计费下载。"""
     days_int = max(0, int(days or 0))
     cutoff_ms = int(time() * 1000) - days_int * 86400 * 1000 if days_int > 0 else 0
+    domain_map = _load_mp_site_domain_map(site_entries)
     with store.read() as db:
         if not _table_exists(db, "pt_pipeline_tasks"):
             return {
@@ -454,9 +806,11 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
                     "verified_count": 0, "failed_count": 0, "local_cleaned_count": 0,
                     "torrent_cleaned_count": 0, "total_size_bytes": 0,
                     "downloaded_bytes": 0, "uploaded_bytes": 0, "overall_ratio": 0.0,
-                    "estimated_pt_usage_bytes": 0, "free_download_bytes": 0,
-                    "discount_download_bytes": 0, "logical_cleanup_bytes": 0,
-                    "actual_freed_bytes": 0, "cleanup_run_count": 0,
+                    "estimated_pt_usage_bytes": 0, "billed_download_bytes": 0,
+                    "confirmed_free_bytes": 0, "free_download_bytes": 0,
+                    "unknown_promo_bytes": 0, "discount_download_bytes": 0,
+                    "logical_cleanup_bytes": 0, "actual_freed_bytes": 0,
+                    "cleanup_run_count": 0,
                 },
                 "sites": [],
                 "state_counts": {},
@@ -473,6 +827,10 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
             ]
         else:
             rows = [dict(r) for r in db.execute("SELECT * FROM pt_pipeline_tasks").fetchall()]
+        promo_by_pid = {
+            str(r["pipeline_id"]): _promo_kind_for_task(db, str(r.get("downloader") or ""), str(r.get("info_hash") or ""))
+            for r in rows
+        }
         cleanup_totals = db.execute(
             """
             SELECT COUNT(*) AS run_cnt,
@@ -487,8 +845,9 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
     total_size = 0
     total_dl = 0
     total_ul = 0
-    total_est = 0
-    total_free = 0
+    total_billed = 0
+    total_confirmed_free = 0
+    total_unknown_promo = 0
     total_discount = 0
     seeding_cnt = 0
     verified_cnt = 0
@@ -504,14 +863,31 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
         ul = int(r.get("uploaded_bytes") or 0)
         est = int(r.get("estimated_pt_bytes") or 0)
         seed_sec = int(r.get("seeding_time_sec") or 0)
-        free_b = dl if (dl > 0 and est == 0) else 0
-        discount_b = dl if (0 < est < dl) else 0
+        promo_kind = promo_by_pid.get(str(r["pipeline_id"]), "unknown")
+
+        if promo_kind == "confirmed_free":
+            confirmed_free_b = dl
+            unknown_promo_b = 0
+            billed_b = 0
+            discount_b = 0
+        elif promo_kind == "known_billed":
+            confirmed_free_b = 0
+            unknown_promo_b = 0
+            billed_b = est
+            discount_b = dl if (0 < est < dl) else 0
+        else:
+            # 无促销记录时严禁误计为免费，归入「未知促销(保守预警)」
+            confirmed_free_b = 0
+            unknown_promo_b = dl
+            billed_b = est
+            discount_b = 0
 
         total_size += sz
         total_dl += dl
         total_ul += ul
-        total_est += est
-        total_free += free_b
+        total_billed += billed_b
+        total_confirmed_free += confirmed_free_b
+        total_unknown_promo += unknown_promo_b
         total_discount += discount_b
         if st in ("SEEDING", "LOCAL_CLEANED", "VERIFIED", "UPLOADED", "TRANSFERRED", "DOWNLOADED") and seed_sec > 0:
             seeding_cnt += 1
@@ -524,7 +900,11 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
         if st in ("FAILED", "BLOCKED"):
             failed_cnt += 1
 
-        sname = str(r.get("site_name") or r.get("tracker_host") or "未知站点")
+        sname = resolve_site_display_name(
+            str(r.get("site_name") or ""),
+            str(r.get("tracker_host") or ""),
+            domain_map,
+        )
         bucket = by_site.setdefault(sname, {
             "site_name": sname,
             "task_count": 0,
@@ -534,7 +914,9 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
             "downloaded_bytes": 0,
             "uploaded_bytes": 0,
             "estimated_pt_usage_bytes": 0,
-            "free_download_bytes": 0,
+            "billed_download_bytes": 0,
+            "confirmed_free_bytes": 0,
+            "unknown_promo_bytes": 0,
             "discount_download_bytes": 0,
             "seed_time_sum_sec": 0,
         })
@@ -546,8 +928,10 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
         bucket["total_size_bytes"] += sz
         bucket["downloaded_bytes"] += dl
         bucket["uploaded_bytes"] += ul
-        bucket["estimated_pt_usage_bytes"] += est
-        bucket["free_download_bytes"] += free_b
+        bucket["estimated_pt_usage_bytes"] += billed_b
+        bucket["billed_download_bytes"] += billed_b
+        bucket["confirmed_free_bytes"] += confirmed_free_b
+        bucket["unknown_promo_bytes"] += unknown_promo_b
         bucket["discount_download_bytes"] += discount_b
         bucket["seed_time_sum_sec"] += seed_sec
 
@@ -556,7 +940,16 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
         cnt = max(1, b["task_count"])
         b_dl = b["downloaded_bytes"]
         b_ul = b["uploaded_bytes"]
+        # 保守分享率分母：计费下载 + 未知促销下载（避免未知促销伪装成高分享率）
+        conservative_dl = b["billed_download_bytes"] + b["unknown_promo_bytes"]
         ratio = round(b_ul / b_dl, 3) if b_dl > 0 else 0.0
+        conservative_ratio = round(b_ul / conservative_dl, 3) if conservative_dl > 0 else (99.0 if b_ul > 0 else 0.0)
+        if conservative_dl > 0 and conservative_ratio < 0.8:
+            ratio_risk = "high"
+        elif conservative_dl > 0 and conservative_ratio < 1.2:
+            ratio_risk = "medium"
+        else:
+            ratio_risk = "safe"
         sites.append({
             "site_name": b["site_name"],
             "task_count": b["task_count"],
@@ -565,11 +958,16 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
             "total_size_bytes": b["total_size_bytes"],
             "downloaded_bytes": b_dl,
             "uploaded_bytes": b_ul,
-            "estimated_pt_usage_bytes": b["estimated_pt_usage_bytes"],
-            "free_download_bytes": b["free_download_bytes"],
+            "estimated_pt_usage_bytes": b["billed_download_bytes"],
+            "billed_download_bytes": b["billed_download_bytes"],
+            "confirmed_free_bytes": b["confirmed_free_bytes"],
+            "free_download_bytes": b["confirmed_free_bytes"],
+            "unknown_promo_bytes": b["unknown_promo_bytes"],
             "discount_download_bytes": b["discount_download_bytes"],
             "ratio": ratio,
             "avg_ratio": ratio,
+            "conservative_ratio": conservative_ratio,
+            "ratio_risk": ratio_risk,
             "avg_seed_hours": round((b["seed_time_sum_sec"] / cnt) / 3600.0, 1),
             "total_seed_hours": round(b["seed_time_sum_sec"] / 3600.0, 1),
         })
@@ -588,8 +986,11 @@ def get_site_contribution_stats(store, *, days: int = 0) -> dict[str, Any]:
             "downloaded_bytes": total_dl,
             "uploaded_bytes": total_ul,
             "overall_ratio": round(total_ul / total_dl, 3) if total_dl > 0 else 0.0,
-            "estimated_pt_usage_bytes": total_est,
-            "free_download_bytes": total_free,
+            "estimated_pt_usage_bytes": total_billed,
+            "billed_download_bytes": total_billed,
+            "confirmed_free_bytes": total_confirmed_free,
+            "free_download_bytes": total_confirmed_free,
+            "unknown_promo_bytes": total_unknown_promo,
             "discount_download_bytes": total_discount,
             "logical_cleanup_bytes": int(cleanup_totals["logical_b"] or 0) if cleanup_totals else 0,
             "actual_freed_bytes": int(cleanup_totals["freed_b"] or 0) if cleanup_totals else 0,
@@ -802,3 +1203,25 @@ def retry_pipeline_task(store, pipeline_id: str, *, now: int | None = None) -> d
         )
         updated = dict(db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone())
     return {"task": updated, "real_115_writes": 0}
+
+
+def dismiss_pipeline_task(store, pipeline_id: str, *, now: int | None = None) -> dict[str, Any]:
+    """手动忽略/清除已处理或不再关心的异常任务记录，将其移出「有异常」列表。"""
+    pid = str(pipeline_id or "").strip()
+    if not pid:
+        raise ValueError("缺少 pipeline_id")
+    stamp = int(time() * 1000) if now is None else int(now)
+    with store.write() as db:
+        row = db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()
+        if row is None:
+            raise ValueError(f"未找到任务: {pid}")
+        db.execute(
+            """
+            UPDATE pt_pipeline_tasks
+            SET state='TORRENT_CLEANED', last_error='', updated_at=?
+            WHERE pipeline_id=?
+            """,
+            (stamp, pid),
+        )
+        updated = dict(db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone())
+    return {"task": updated, "dismissed": True, "real_115_writes": 0}

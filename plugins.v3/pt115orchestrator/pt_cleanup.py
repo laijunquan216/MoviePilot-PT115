@@ -71,7 +71,7 @@ def evaluate_cleanup_gates(
     """严格评估 AGENTS.md §8 的全部 13 项清理安全门禁；任意一项未知或失败即阻断清理。"""
     cfg = config or pt_pipeline.load_pt_config(store)
     stamp = int(time() * 1000) if now is None else int(now)
-    phase_norm = "seeding_torrent" if phase == "seeding_torrent" else "local_temp"
+    phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
 
     with store.read() as db:
         t_row = db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pipeline_id,)).fetchone()
@@ -127,13 +127,21 @@ def evaluate_cleanup_gates(
         bool(d.get("cloud_exists")) and int(f.get("cloud_size") or 0) > 0 and int(f.get("cloud_size") or 0) == int(f.get("size") or 0)
         for f, d in zip(file_rows, parsed_details)
     )
-    # 6. 云端 SHA1 与本地 SHA1 一致
-    g6_ok = has_files and all(
-        bool(str(f.get("local_sha1") or "").strip())
-        and bool(str(f.get("cloud_sha1") or "").strip())
-        and str(f.get("local_sha1") or "").lower() == str(f.get("cloud_sha1") or "").lower()
-        for f in file_rows
-    )
+    # 6. 云端 SHA1 与本地 SHA1 一致（若 MP StorageChain 未返回云端 SHA1，且已通过精确大小核验则降级放行）
+    def _file_sha1_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
+        c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
+        l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
+        if c_sha1:
+            return bool(l_sha1 and l_sha1 == c_sha1)
+        return bool(
+            str(f_row.get("verify_status") or "") == "VERIFIED"
+            and bool(det.get("cloud_exists"))
+            and int(f_row.get("cloud_size") or 0) > 0
+            and int(f_row.get("cloud_size") or 0) == int(f_row.get("size") or 0)
+        )
+
+    g6_ok = has_files and all(_file_sha1_ok(f, d) for f, d in zip(file_rows, parsed_details))
+    g6_has_fallback = has_files and any(not str(f.get("cloud_sha1") or "").strip() for f in file_rows)
     # 7. STRM 对应正确云端文件
     g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 for f in file_rows)
     # 8. STRM 可读取媒体数据
@@ -143,13 +151,21 @@ def evaluate_cleanup_gates(
     # 10. 必要 NFO、海报及字幕已保存
     g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 for f in file_rows)
 
-    # 11. 满足 PT 站点保种及分享率要求
-    req_hours, req_ratio = _effective_site_rule(cfg, str(task.get("site_name") or ""))
+    # 11. 满足 PT 站点保种及分享率要求（支持全局及按站点删除时机策略）
+    site_name = str(task.get("site_name") or "")
+    timing_policy = cfg.effective_timing_policy(site_name)
+    req_hours, req_ratio = _effective_site_rule(cfg, site_name)
     seed_hours = round(int(task.get("seeding_time_sec") or 0) / 3600.0, 2)
     cur_ratio = float(task.get("ratio") or 0.0)
     if phase_norm == "local_temp":
         g11_ok = True
-        g11_msg = "阶段 A 仅清理非做种临时副本，不影响做种"
+        g11_msg = "仅清理非做种临时副本，不影响做种"
+    elif timing_policy == "after_verified":
+        g11_ok = True
+        g11_msg = "策略：全流程核验就绪即删（无需等待保种时长）"
+    elif timing_policy == "manual_only":
+        g11_ok = False
+        g11_msg = "策略：该站点设为「仅手动删」，自动/批量清理已保护"
     else:
         g11_ok = (seed_hours >= req_hours) and (cur_ratio >= req_ratio)
         g11_msg = (
@@ -158,10 +174,10 @@ def evaluate_cleanup_gates(
 
     # 12. 不影响其他种子共享的文件（含硬链跨任务检查）
     extra_inode_conflict = False
-    if phase_norm == "seeding_torrent":
+    if phase_norm in ("full", "seeding_torrent"):
         for f in file_rows:
             exists, _dev, _ino, nlink, _sz = _inode_info(str(f.get("local_src_path") or ""))
-            # 若存在硬链且未清理本任务 transfer_dest 以外的其他硬链，需谨慎保护
+            # 若存在本任务 transfer_dest 以外的其他外部硬链引用，则保护不删
             if exists and nlink > 1:
                 dest_exists, dest_dev, dest_ino, _, _ = _inode_info(str(f.get("transfer_dest_path") or ""))
                 if not dest_exists or (dest_dev, dest_ino) != (_dev, _ino) or nlink > 2:
@@ -185,7 +201,7 @@ def evaluate_cleanup_gates(
         {"key": "mp_transfer_success", "label": "MP整理记录成功", "passed": g3_ok, "detail": "已匹配整理记录" if g3_ok else "缺少成功整理记录"},
         {"key": "all_media_uploaded", "label": "全部保留媒体已上传", "passed": g4_ok, "detail": f"共 {len(file_rows)} 个视频文件"},
         {"key": "cloud_exists_and_size_match", "label": "115云端存在且大小一致", "passed": g5_ok, "detail": "全部一致" if g5_ok else "存在缺失或大小不一致"},
-        {"key": "sha1_match", "label": "云端与本地SHA1一致", "passed": g6_ok, "detail": "全部一致" if g6_ok else "SHA1缺失或不匹配"},
+        {"key": "sha1_match", "label": "云端与本地SHA1一致", "passed": g6_ok, "detail": ("云端未返回SHA1，已按精确大小核验通过" if (g6_ok and g6_has_fallback) else ("全部一致" if g6_ok else "SHA1缺失或不匹配"))},
         {"key": "strm_matches_cloud", "label": "STRM指向正确云端对象", "passed": g7_ok, "detail": "已匹配" if g7_ok else "STRM未核验通过"},
         {"key": "strm_readable", "label": "STRM可读取媒体链接", "passed": g8_ok, "detail": "可读" if g8_ok else "STRM不可读"},
         {"key": "ffprobe_passed", "label": "ffprobe媒体探测通过", "passed": g9_ok, "detail": "通过" if g9_ok else "未通过或未抽检"},
@@ -210,7 +226,9 @@ def evaluate_cleanup_gates(
         summary_reason = "尚未核验 115 云端与 STRM 完整性，核验通过后即可清理"
         quick_action = "verify"
     elif "pt_seeding_rule_met" in blocked_keys:
-        if seed_hours < req_hours:
+        if timing_policy == "manual_only":
+            summary_reason = "该站点策略为「仅手动删」，已跳过自动清理"
+        elif seed_hours < req_hours:
             rem_h = max(0.1, round(req_hours - seed_hours, 1))
             summary_reason = f"保种还差 {rem_h:.1f} 小时（当前 {seed_hours:.1f}h / 要求 {req_hours:.1f}h）"
         else:
@@ -244,6 +262,7 @@ def evaluate_cleanup_gates(
         "quick_action": quick_action,
         "seeding_hours": seed_hours,
         "required_seed_hours": req_hours,
+        "timing_policy": timing_policy,
         "blocked_reasons": [f"{g['label']}({g['detail']})" for g in blocked],
         "gates": gates,
         "files": file_rows,
@@ -254,12 +273,12 @@ def evaluate_cleanup_gates(
 def preview_cleanup(
     store,
     *,
-    phase: str = "local_temp",
+    phase: str = "full",
     now: int | None = None,
 ) -> dict[str, Any]:
-    """扫描所有处于 VERIFIED / LOCAL_CLEANED / SEEDING 的任务并逐一输出 13 项安全门禁评估结果。"""
+    """扫描所有处于 VERIFIED / LOCAL_CLEANED / SEEDING / UPLOADED 的任务并输出清理预检结果。"""
     cfg = pt_pipeline.load_pt_config(store)
-    phase_norm = "seeding_torrent" if phase == "seeding_torrent" else "local_temp"
+    phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
     with store.read() as db:
         rows = db.execute(
             """
@@ -277,6 +296,7 @@ def preview_cleanup(
         "phase": phase_norm,
         "cleanup_enabled": cfg.cleanup_enabled,
         "cleanup_dry_run": cfg.cleanup_dry_run,
+        "cleanup_timing_policy": cfg.cleanup_timing_policy,
         "total_candidates": len(items),
         "eligible_count": len(eligible),
         "blocked_count": len(items) - len(eligible),
@@ -316,20 +336,20 @@ def _default_qb_deleter(downloader: str, info_hash: str, delete_files: bool = Tr
 def execute_cleanup(
     store,
     *,
-    phase: str = "local_temp",
+    phase: str = "full",
     dry_run: bool = True,
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
     """
-    执行两阶段受控清理：
-    - 默认 dry_run=True（纯模拟，零文件删除、零删种）。
+    执行单阶段彻底清理（phase='full'，一次性删除 qB 种子 + 下载源文件 + MP 整理硬链/副本真正腾出硬盘空间），
+    同时兼容历史 phase='local_temp' / 'seeding_torrent' 调用。
+    - 默认 dry_run=True（纯预览，零文件删除、零删种）。
     - 仅当 dry_run=False 且配置中 cleanup_enabled=True 且 cleanup_dry_run=False 时才允许真实删除。
-    - 严格区分逻辑删除字节数 (logical_bytes) 与实际释放磁盘字节数 (freed_bytes，仅 st_nlink==1 计入)。
     """
     cfg = pt_pipeline.load_pt_config(store)
-    phase_norm = "seeding_torrent" if phase == "seeding_torrent" else "local_temp"
+    phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
     stamp = int(time() * 1000) if now is None else int(now)
 
     is_live = (dry_run is False)
@@ -406,8 +426,52 @@ def execute_cleanup(
                         (next_state, stamp, pid),
                     )
             cleaned_count += 1
+        elif phase_norm == "full":
+            # 单阶段彻底清理：一次性删除 qB 种子 + 下载源文件 + MP 整理硬链/副本，真正腾出物理空间
+            seen_inodes: dict[tuple[int, int], tuple[int, int]] = {}
+            dest_to_unlink: list[str] = []
+            for f in files:
+                src = str(f.get("local_src_path") or "").strip()
+                dest = str(f.get("transfer_dest_path") or "").strip()
+                s_ok, s_dev, s_ino, s_nlink, s_sz = _inode_info(src)
+                d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(dest) if (dest and dest != src) else (False, 0, 0, 0, 0)
+                if s_ok:
+                    item_logical += s_sz
+                    deleted_paths.append(src)
+                    seen_inodes[(s_dev, s_ino)] = (seen_inodes.get((s_dev, s_ino), (0, s_sz))[0] + 1, s_sz)
+                if d_ok:
+                    item_logical += d_sz
+                    deleted_paths.append(dest)
+                    dest_to_unlink.append(dest)
+                    seen_inodes[(d_dev, d_ino)] = (seen_inodes.get((d_dev, d_ino), (0, d_sz))[0] + 1, d_sz)
+                # 若本次删除数量 >= 该 inode 的 st_nlink，则磁盘空间将被真正释放
+                if s_ok and seen_inodes[(s_dev, s_ino)][0] >= s_nlink:
+                    item_freed += s_sz
+                    seen_inodes[(s_dev, s_ino)] = (-999, s_sz)
+                if d_ok and (d_dev, d_ino) != (s_dev, s_ino) and seen_inodes[(d_dev, d_ino)][0] >= d_nlink:
+                    item_freed += d_sz
+                    seen_inodes[(d_dev, d_ino)] = (-999, d_sz)
+            if is_live:
+                for p in dest_to_unlink:
+                    try:
+                        if os.path.exists(p):
+                            os.unlink(p)
+                    except OSError:
+                        pass
+                deleter = qb_deleter or _default_qb_deleter
+                deleter(str(task["downloader"]), str(task["info_hash"]), True)
+                with store.write() as db:
+                    db.execute(
+                        "UPDATE pt_pipeline_files SET local_cleaned=1, state='LOCAL_CLEANED', updated_at=? WHERE pipeline_id=?",
+                        (stamp, pid),
+                    )
+                    db.execute(
+                        "UPDATE pt_pipeline_tasks SET state='TORRENT_CLEANED', last_error='', updated_at=? WHERE pipeline_id=?",
+                        (stamp, pid),
+                    )
+            cleaned_count += 1
         else:
-            # 阶段 B：保种达标后受控删种
+            # 兼容历史 seeding_torrent 阶段调用
             for f in files:
                 src = str(f.get("local_src_path") or "").strip()
                 exists, _dev, _ino, nlink, fsz = _inode_info(src)

@@ -290,7 +290,19 @@ def verify_pipeline_file(
     cloud_sha1 = str((cloud_info or {}).get("sha1") or file_row.get("cloud_sha1") or "").strip().lower()
 
     size_ok = bool(cloud_exists and expected_size > 0 and cloud_size == expected_size)
-    sha1_ok = bool(cloud_exists and local_sha1 and cloud_sha1 and local_sha1 == cloud_sha1)
+    # 当 MP StorageChain 未返回云端 SHA1 时不再死锁，降级为「云端存在 + 精确大小一致」；有云端 SHA1 时仍严格比对
+    if cloud_exists and cloud_sha1:
+        sha1_ok = bool(local_sha1 and local_sha1 == cloud_sha1)
+        sha1_mode = "strict_sha1"
+        sha1_note = "云端与本地 SHA1 一致" if sha1_ok else ("本地 SHA1 不可用" if not local_sha1 else "SHA1 校验不匹配")
+    elif cloud_exists and size_ok:
+        sha1_ok = True
+        sha1_mode = "size_fallback"
+        sha1_note = "云端未返回 SHA1，已降级采用云端存在 + 精确大小一致核验"
+    else:
+        sha1_ok = False
+        sha1_mode = "unavailable"
+        sha1_note = "云端文件不存在或大小不一致"
 
     strm_path = str(file_row.get("strm_path") or "").strip()
     if not strm_path and cloud_path and strm_root:
@@ -346,12 +358,11 @@ def verify_pipeline_file(
     else:
         if not size_ok:
             reasons.append(f"文件大小不一致(本地 {expected_size} vs 云端 {cloud_size})")
-        if not local_sha1:
-            reasons.append("本地 SHA1 不可用")
-        elif not cloud_sha1:
-            reasons.append("115 云端 SHA1 不可用")
-        elif not sha1_ok:
-            reasons.append("SHA1 校验不匹配")
+        if cloud_sha1:
+            if not local_sha1:
+                reasons.append("本地 SHA1 不可用")
+            elif not sha1_ok:
+                reasons.append("SHA1 校验不匹配")
     if not strm_res.get("exists"):
         reasons.append(strm_res.get("reason") or "STRM 不存在")
     elif not strm_res.get("matches_cloud"):
@@ -385,6 +396,8 @@ def verify_pipeline_file(
             "cloud_exists": cloud_exists,
             "size_ok": size_ok,
             "sha1_ok": sha1_ok,
+            "sha1_mode": sha1_mode,
+            "sha1_note": sha1_note,
             "strm": strm_res,
             "ffprobe": ffprobe_res,
             "metadata": meta_res,

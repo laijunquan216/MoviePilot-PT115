@@ -201,10 +201,8 @@ onBeforeUnmount(() => {
         <v-tab value="dashboard" prepend-icon="mdi-view-dashboard-outline">总览</v-tab>
         <v-tab value="downloads" prepend-icon="mdi-download-outline">下载管理</v-tab>
         <v-tab value="logs" prepend-icon="mdi-text-box-search-outline">日志诊断</v-tab>
-        <v-tab value="cloud" prepend-icon="mdi-cloud-outline">115 资源索引</v-tab>
       </v-tabs>
-      <CloudIndex v-if="observeTab === 'cloud'" :api="props.api" :plugin-id="pluginId" embedded />
-      <LogEvidence v-else-if="observeTab === 'logs'" :api="props.api" :plugin-id="pluginId" :timezone="timezone" />
+      <LogEvidence v-if="observeTab === 'logs'" :api="props.api" :plugin-id="pluginId" :timezone="timezone" />
       <template v-else>
       <v-alert v-if="status?.configuration_error || status?.collector === 'source_unavailable' || status?.collector === 'storage_unavailable'"
                type="warning" variant="tonal" density="comfortable">

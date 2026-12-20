@@ -12,6 +12,7 @@ const syncing = ref(false)
 const batchVerifying = ref(false)
 const verifyingId = ref('')
 const retryingId = ref('')
+const dismissingId = ref('')
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
@@ -191,6 +192,21 @@ async function retryOne(item) {
   }
 }
 
+async function dismissOne(item) {
+  dismissingId.value = item.pipeline_id
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.post(url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/dismiss`), {}, { feedback: 'silent' })
+    notice.value = `已忽略并移出异常列表：「${item.title || item.info_hash}」`
+    await loadTasks()
+  } catch (err) {
+    error.value = failure(err, '清除异常失败')
+  } finally {
+    dismissingId.value = ''
+  }
+}
+
 function selectGroup(key) {
   activeGroup.value = key
   page.value = 1
@@ -284,6 +300,15 @@ onMounted(loadTasks)
               :loading="retryingId === item.pipeline_id"
               @click="retryOne(item)"
             >重试</v-btn>
+            <v-btn
+              v-if="item.friendly_group === 'abnormal'"
+              size="small"
+              color="secondary"
+              variant="tonal"
+              prepend-icon="mdi-eye-off-outline"
+              :loading="dismissingId === item.pipeline_id"
+              @click="dismissOne(item)"
+            >清除/忽略</v-btn>
             <v-btn
               size="small"
               variant="text"
