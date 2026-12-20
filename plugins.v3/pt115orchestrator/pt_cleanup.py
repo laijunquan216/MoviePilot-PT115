@@ -254,13 +254,23 @@ def _default_qb_deleter(downloader: str, info_hash: str, delete_files: bool = Tr
     import qbittorrentapi  # type: ignore
 
     cfg = DownloaderHelper().get_config(downloader)
-    if not cfg:
-        raise RuntimeError(f"未找到下载器配置: {downloader}")
-    host = cfg.config.get("host") or ""
-    username = cfg.config.get("username") or ""
-    password = cfg.config.get("password") or ""
-    client = qbittorrentapi.Client(host=host, username=username, password=password)
-    client.torrents_delete(delete_files=delete_files, torrent_hashes=info_hash)
+    if not cfg or not getattr(cfg, "config", None):
+        raise RuntimeError(f"未找到可用下载器配置: {downloader}")
+    settings = cfg.config or {}
+    host = str(settings.get("host") or "").strip()
+    if not host:
+        raise RuntimeError(f"下载器 {downloader} 缺少连接地址")
+    try:
+        client = qbittorrentapi.Client(
+            host=host,
+            port=settings.get("port"),
+            username=settings.get("username") or "",
+            password=settings.get("password") or "",
+            REQUESTS_ARGS={"timeout": (3, 10), "allow_redirects": False},
+        )
+        client.torrents_delete(delete_files=delete_files, torrent_hashes=info_hash)
+    except Exception as exc:
+        raise RuntimeError(f"qBittorrent 删种连接失败 ({downloader}): {type(exc).__name__}") from exc
     return True
 
 

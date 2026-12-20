@@ -238,9 +238,10 @@ class Store:
 
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         uri = f"{self.path.absolute().as_uri()}?mode={'ro' if read_only else 'rw'}"
-        db = sqlite3.connect(uri, uri=True, timeout=1.0, isolation_level=None)
+        db = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
         try:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=5000")
             db.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             db.close()

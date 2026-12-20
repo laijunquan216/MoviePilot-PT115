@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.0"
+    plugin_version = "0.9.1"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1894,6 +1894,30 @@ class PT115Orchestrator(_PluginBase):
         opts = body if isinstance(body, dict) else {}
         enable_ffprobe = opts.get("enable_ffprobe", True) is not False
         sync_ledger = opts.get("sync_ledger", True) is not False
+        async_mode = opts.get("async_mode") is True
+        if async_mode:
+            def _runner(report, cancel):
+                report("verifying", {"message": f"正在后台串行校验任务 {pipeline_id}…"})
+                with self._writable_store() as store:
+                    res = pt_verifier.verify_pipeline_task(
+                        store,
+                        pipeline_id,
+                        enable_ffprobe=enable_ffprobe,
+                        sync_ledger=sync_ledger,
+                        on_progress=lambda p: report("verifying", p),
+                        cancel_event=cancel,
+                        now=now_ms(),
+                    )
+                msg = (
+                    f"校验已触发 115 风控熔断：{res.get('last_error')}"
+                    if res.get("circuit_broken")
+                    else f"校验完成：状态 {res.get('state')}（通过 {res.get('verified_files')}/{res.get('total_files')}，回写账本 {res.get('ledger_synced', 0)} 项）"
+                )
+                return res, {"processed_files": res.get("processed_files", 0), "total_files": res.get("total_files", 0), "message": msg}
+            try:
+                return self._core_jobs.submit("pt_verify", _runner)
+            except (StoreError, sqlite3.Error, OSError) as exc:
+                raise HTTPException(503, f"提交后台校验任务失败：{exc}") from exc
         try:
             with self._writable_store() as store:
                 return pt_verifier.verify_pipeline_task(
@@ -1913,6 +1937,30 @@ class PT115Orchestrator(_PluginBase):
         limit = max(1, min(50, int(opts.get("limit", 10) or 10)))
         enable_ffprobe = opts.get("enable_ffprobe", True) is not False
         sync_ledger = opts.get("sync_ledger", True) is not False
+        async_mode = opts.get("async_mode") is True
+        if async_mode:
+            def _runner(report, cancel):
+                report("verifying", {"message": f"正在后台串行批量校验最多 {limit} 条待核验任务…"})
+                with self._writable_store() as store:
+                    res = pt_verifier.verify_pending_tasks(
+                        store,
+                        limit=limit,
+                        enable_ffprobe=enable_ffprobe,
+                        sync_ledger=sync_ledger,
+                        on_progress=lambda p: report("verifying", p),
+                        cancel_event=cancel,
+                        now=now_ms(),
+                    )
+                msg = (
+                    f"批量校验遇 115 风控已自动熔断：{res.get('circuit_reason')}"
+                    if res.get("circuit_broken")
+                    else f"批量校验完成：检查 {res.get('checked', 0)}，通过 {res.get('verified', 0)}，失败 {res.get('failed', 0)}，回写账本 {res.get('ledger_synced', 0)}"
+                )
+                return res, {"processed_files": res.get("checked", 0), "total_files": res.get("checked", 0), "message": msg}
+            try:
+                return self._core_jobs.submit("pt_verify", _runner)
+            except (StoreError, sqlite3.Error, OSError) as exc:
+                raise HTTPException(503, f"提交后台批量校验失败：{exc}") from exc
         try:
             with self._writable_store() as store:
                 return pt_verifier.verify_pending_tasks(
@@ -1942,6 +1990,32 @@ class PT115Orchestrator(_PluginBase):
         phase = str(opts.get("phase") or "local_temp")
         dry_run = opts.get("dry_run", True) is not False
         pids = opts.get("pipeline_ids") if isinstance(opts.get("pipeline_ids"), list) else None
+        async_mode = opts.get("async_mode") is True
+        if async_mode:
+            # 先快速校验权限开关，避免无效提交
+            try:
+                with self._writable_store() as store:
+                    cfg = pt_pipeline.load_pt_config(store)
+                if not dry_run and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
+                    raise HTTPException(403, "自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
+            except HTTPException:
+                raise
+            except (StoreError, sqlite3.Error, OSError) as exc:
+                raise HTTPException(503, f"读取清理配置失败：{exc}") from exc
+
+            def _runner(report, _cancel):
+                mode_lbl = "Dry-Run 模拟演练" if dry_run else "真实受控清理"
+                report("cleaning", {"message": f"正在后台执行 {mode_lbl} ({phase})…"})
+                with self._writable_store() as store:
+                    res = pt_cleanup.execute_cleanup(
+                        store, phase=phase, dry_run=dry_run, pipeline_ids=pids, now=now_ms(),
+                    )
+                msg = f"{mode_lbl}完成：通过 {res.get('eligible_count', 0)}，阻断 {res.get('blocked_count', 0)}，逻辑删除 {res.get('logical_bytes', 0)}B，实际释放 {res.get('freed_bytes', 0)}B"
+                return res, {"processed_files": res.get("cleaned_count", 0), "total_files": res.get("eligible_count", 0), "message": msg}
+            try:
+                return self._core_jobs.submit("pt_cleanup", _runner)
+            except (StoreError, sqlite3.Error, OSError) as exc:
+                raise HTTPException(503, f"提交后台清理任务失败：{exc}") from exc
         try:
             with self._writable_store() as store:
                 return pt_cleanup.execute_cleanup(
@@ -1955,7 +2029,7 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(403, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        except (StoreError, sqlite3.Error, OSError) as exc:
+        except (StoreError, sqlite3.Error, OSError, RuntimeError) as exc:
             raise HTTPException(503, f"执行清理失败：{exc}") from exc
 
     def read_pt_cleanup_runs(self, limit: PageSize = 30) -> dict[str, Any]:
@@ -1982,6 +2056,20 @@ class PT115Orchestrator(_PluginBase):
         items = opts.get("items") if isinstance(opts.get("items"), list) else None
         page = max(1, int(opts.get("page", 1) or 1))
         count = max(1, min(100, int(opts.get("count", 25) or 25)))
+        async_mode = opts.get("async_mode") is True
+        if async_mode:
+            def _runner(report, _cancel):
+                report("importing", {"message": f"正在后台拉取并去重片单 ({source})…"})
+                with self._writable_store() as store:
+                    res = pt_scheduler.import_batch_items(
+                        store, source=source, items=items, page=page, count=count, now=now_ms(),
+                    )
+                msg = f"片单导入完成：新增入队 {res.get('imported', 0)}，已在115跳过 {res.get('skipped_in_library', 0)}，已在MP订阅跳过 {res.get('skipped_subscribed', 0)}"
+                return res, {"processed_files": res.get("total_received", 0), "total_files": res.get("total_received", 0), "message": msg}
+            try:
+                return self._core_jobs.submit("pt_import", _runner)
+            except (StoreError, sqlite3.Error, OSError) as exc:
+                raise HTTPException(503, f"提交后台导入任务失败：{exc}") from exc
         try:
             with self._writable_store() as store:
                 return pt_scheduler.import_batch_items(
@@ -1990,7 +2078,24 @@ class PT115Orchestrator(_PluginBase):
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"导入片单失败：{exc}") from exc
 
-    def run_pt_schedule_tick(self) -> dict[str, Any]:
+    def run_pt_schedule_tick(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = body if isinstance(body, dict) else {}
+        async_mode = opts.get("async_mode") is True
+        if async_mode:
+            def _runner(report, _cancel):
+                report("scheduling", {"message": "正在后台执行背压感知分批订阅调度…"})
+                with self._writable_store() as store:
+                    res = pt_scheduler.run_scheduler_tick(store, now=now_ms())
+                msg = (
+                    f"调度已拦截：{'；'.join(res.get('reasons') or [])}"
+                    if res.get("blocked")
+                    else f"本轮调度完成：成功提交订阅 {res.get('submitted', 0)}，跳过 {res.get('skipped', 0)}，失败 {res.get('failed', 0)}"
+                )
+                return res, {"processed_files": res.get("submitted", 0), "total_files": res.get("submitted", 0), "message": msg}
+            try:
+                return self._core_jobs.submit("pt_schedule", _runner)
+            except (StoreError, sqlite3.Error, OSError) as exc:
+                raise HTTPException(503, f"提交后台调度任务失败：{exc}") from exc
         try:
             with self._writable_store() as store:
                 return pt_scheduler.run_scheduler_tick(store, now=now_ms())

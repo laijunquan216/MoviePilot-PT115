@@ -43,8 +43,10 @@
 }
 .pt115-workspace .pt115-kpi-label { font-size: 0.875rem; font-weight: 500; opacity: .86; }
 .pt115-workspace .pt115-kpi-value { font-size: 1.6rem; line-height: 1.25; font-weight: 700; }
-.pt115-workspace .pt115-meta-text { font-size: 0.875rem; line-height: 1.5; }
-.pt115-workspace .pt115-path-text { font-size: 0.84rem; line-height: 1.48; }
+.pt115-workspace .pt115-meta-text { font-size: 0.875rem; line-height: 1.5; word-break: break-word; overflow-wrap: anywhere; }
+.pt115-workspace .pt115-path-text { font-size: 0.84rem; line-height: 1.48; word-break: break-word; overflow-wrap: anywhere; }
+.pt115-workspace .pt-wrap-text { min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
+.pt115-workspace .pt-card-root { min-width: 0; overflow-x: hidden; }
 .pt115-workspace .pt115-checkbox { width: 18px; height: 18px; cursor: pointer; accent-color: rgb(var(--v-theme-primary)); }
 .pt115-workspace .v-card--variant-outlined { border-color: rgba(var(--v-theme-on-surface), .16); }
 .pt115-workspace .v-pagination__item--is-active .v-btn { background: rgb(var(--v-theme-primary)); color: rgb(var(--v-theme-on-primary)); }

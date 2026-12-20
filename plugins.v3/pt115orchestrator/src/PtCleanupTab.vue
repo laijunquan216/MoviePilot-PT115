@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { apiFor, failure } from './feedback.js'
+import { pollPtJob } from './ptJobPoll.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const api = apiFor(props)
@@ -12,6 +13,7 @@ const savingSafety = ref(false)
 const confirmLiveDialog = ref(false)
 const error = ref('')
 const notice = ref('')
+const jobMessage = ref('')
 
 const phase = ref('local_temp')
 const preview = ref({ items: [], eligible_count: 0, blocked_count: 0, total_candidates: 0, cleanup_enabled: false, cleanup_dry_run: true })
@@ -82,11 +84,17 @@ async function runCleanup(isDryRun) {
   running.value = true
   error.value = ''
   notice.value = ''
+  jobMessage.value = isDryRun ? '正在后台执行 Dry-Run 模拟演练…' : '正在后台执行受控清理…'
   try {
-    const res = await api.post(url('/pt/cleanup/run'), {
+    const start = await api.post(url('/pt/cleanup/run'), {
       phase: phase.value,
       dry_run: isDryRun,
+      async_mode: true,
     }, { feedback: 'silent' })
+    const job = start?.job_id
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '清理任务执行中…' })
+      : { result: start, progress: {} }
+    const res = job?.result || start || {}
     const label = isDryRun ? 'Dry-Run 模拟演练' : '真实清理执行'
     notice.value = `${label}完成：符合条件 ${res?.eligible_count ?? 0} 项，阻断 ${res?.blocked_count ?? 0} 项，逻辑删除 ${fmtBytes(res?.logical_bytes)}，实际释放磁盘 ${fmtBytes(res?.freed_bytes)}`
     await loadAll()
@@ -94,6 +102,7 @@ async function runCleanup(isDryRun) {
     error.value = failure(err, '执行清理失败')
   } finally {
     running.value = false
+    jobMessage.value = ''
   }
 }
 
@@ -107,9 +116,15 @@ onMounted(loadAll)
 </script>
 
 <template>
-  <div class="pt-cleanup-root">
+  <div class="pt-cleanup-root pt-card-root">
     <v-alert v-if="error" type="error" variant="tonal" closable class="mb-3" @click:close="error = ''">{{ error }}</v-alert>
     <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-3" @click:close="notice = ''">{{ notice }}</v-alert>
+    <v-alert v-if="jobMessage" type="info" variant="tonal" class="mb-3">
+      <div class="d-flex align-center ga-2">
+        <v-progress-circular indeterminate size="18" width="2" color="primary" />
+        <span class="pt-wrap-text">{{ jobMessage }}</span>
+      </div>
+    </v-alert>
 
     <!-- 安全模式保护横幅 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
@@ -182,7 +197,7 @@ onMounted(loadAll)
               <v-chip :color="item.eligible ? 'success' : 'error'" size="small" variant="flat">
                 {{ item.eligible ? '13/13 全部通过' : `${item.passed_count}/${item.total_gates} 已阻断` }}
               </v-chip>
-              <strong class="text-body-1">{{ item.title }}</strong>
+              <strong class="text-body-1 pt-wrap-text">{{ item.title }}</strong>
               <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
             </div>
             <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">

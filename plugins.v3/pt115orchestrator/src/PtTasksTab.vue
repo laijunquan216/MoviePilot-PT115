@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { apiFor, failure } from './feedback.js'
+import { pollPtJob } from './ptJobPoll.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const api = apiFor(props)
@@ -13,6 +14,7 @@ const verifyingId = ref('')
 const retryingId = ref('')
 const error = ref('')
 const notice = ref('')
+const jobMessage = ref('')
 
 const stateFilter = ref('')
 const searchText = ref('')
@@ -97,18 +99,28 @@ async function verifyOne(item) {
   verifyingId.value = item.pipeline_id
   error.value = ''
   notice.value = ''
+  jobMessage.value = '正在提交后台串行校验任务…'
   try {
-    const res = await api.post(
+    const start = await api.post(
       url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/verify`),
-      { enable_ffprobe: enableFfprobe.value, sync_ledger: true },
+      { enable_ffprobe: enableFfprobe.value, sync_ledger: true, async_mode: true },
       { feedback: 'silent' },
     )
-    notice.value = `「${item.title || item.info_hash}」校验完成：状态 ${res?.state}（通过 ${res?.verified_files}/${res?.total_files}，回写账本 ${res?.ledger_synced ?? 0} 项）`
+    const job = start?.job_id
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '校验进行中…' })
+      : { result: start, progress: {} }
+    const res = job?.result || start || {}
+    if (res?.circuit_broken) {
+      error.value = `校验遇 115 风控已自动熔断：${res.last_error || '请稍后重试'}`
+    } else {
+      notice.value = job?.progress?.message || `「${item.title || item.info_hash}」校验完成：状态 ${res?.state}（通过 ${res?.verified_files}/${res?.total_files}，回写账本 ${res?.ledger_synced ?? 0} 项）`
+    }
     await loadTasks()
   } catch (err) {
     error.value = failure(err, '校验任务失败')
   } finally {
     verifyingId.value = ''
+    jobMessage.value = ''
   }
 }
 
@@ -116,18 +128,28 @@ async function verifyPending() {
   batchVerifying.value = true
   error.value = ''
   notice.value = ''
+  jobMessage.value = '正在提交后台批量串行校验任务…'
   try {
-    const res = await api.post(
+    const start = await api.post(
       url('/pt/tasks/verify-pending'),
-      { limit: 10, enable_ffprobe: enableFfprobe.value, sync_ledger: true },
+      { limit: 10, enable_ffprobe: enableFfprobe.value, sync_ledger: true, async_mode: true },
       { feedback: 'silent' },
     )
-    notice.value = `批量校验完成：检查 ${res?.checked ?? 0} 项，通过 ${res?.verified ?? 0} 项，失败 ${res?.failed ?? 0} 项，回写账本 ${res?.ledger_synced ?? 0} 项`
+    const job = start?.job_id
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '批量校验进行中…' })
+      : { result: start, progress: {} }
+    const res = job?.result || start || {}
+    if (res?.circuit_broken) {
+      error.value = `批量校验遇 115 风控已自动熔断：${res.circuit_reason || '请稍后重试'}`
+    } else {
+      notice.value = job?.progress?.message || `批量校验完成：检查 ${res?.checked ?? 0} 项，通过 ${res?.verified ?? 0} 项，失败 ${res?.failed ?? 0} 项，回写账本 ${res?.ledger_synced ?? 0} 项`
+    }
     await loadTasks()
   } catch (err) {
     error.value = failure(err, '批量校验失败')
   } finally {
     batchVerifying.value = false
+    jobMessage.value = ''
   }
 }
 
@@ -156,9 +178,15 @@ onMounted(loadTasks)
 </script>
 
 <template>
-  <div class="pt-tasks-root">
+  <div class="pt-tasks-root pt-card-root">
     <v-alert v-if="error" type="error" variant="tonal" closable class="mb-3" @click:close="error = ''">{{ error }}</v-alert>
     <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-3" @click:close="notice = ''">{{ notice }}</v-alert>
+    <v-alert v-if="jobMessage" type="info" variant="tonal" class="mb-3">
+      <div class="d-flex align-center ga-2">
+        <v-progress-circular indeterminate size="18" width="2" color="primary" />
+        <span class="pt-wrap-text">{{ jobMessage }}</span>
+      </div>
+    </v-alert>
 
     <!-- 顶部操作栏 -->
     <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
@@ -217,7 +245,7 @@ onMounted(loadTasks)
             <v-chip :color="(stateLabels[item.state] || ['', 'secondary'])[1]" size="small" variant="flat">
               {{ (stateLabels[item.state] || [item.state])[0] }}
             </v-chip>
-            <strong class="text-body-1">{{ item.title || item.info_hash }}</strong>
+            <strong class="text-body-1 pt-wrap-text">{{ item.title || item.info_hash }}</strong>
             <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
             <v-chip v-if="item.transfer_mode" size="small" color="info" variant="tonal">{{ item.transfer_mode }}</v-chip>
           </div>

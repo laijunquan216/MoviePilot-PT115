@@ -87,14 +87,20 @@ def _float_metric(value: object) -> float | None:
 
 
 def _tracker_host(value: object) -> str | None:
-    """仅提取 tracker 主机名，严禁持久化 passkey 或完整 URL。"""
+    """仅提取 tracker 纯主机名，100% 剥离 passkey/token/userinfo/path/query/fragment。"""
     if not isinstance(value, str) or not value.strip():
         return None
-    raw = value.strip()
+    raw = value.strip().splitlines()[0].strip()
+    # 先剥离任何 query/fragment，防止畸形 URL 在 urlsplit 阶段残留敏感串
+    raw = raw.split("?", 1)[0].split("#", 1)[0].strip()
+    if not raw:
+        return None
     try:
         parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
         host = (parsed.hostname or "").strip().lower()
-        return host[:255] if host else None
+        if not host or any(ch in host for ch in ("@", "/", "?", "#", "=", "&", " ", "\t")):
+            return None
+        return host[:255]
     except ValueError:
         return None
 

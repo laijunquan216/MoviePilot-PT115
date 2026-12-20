@@ -142,7 +142,7 @@ onMounted(loadAll)
 </script>
 
 <template>
-  <div class="pt-sites-root">
+  <div class="pt-sites-root pt-card-root">
     <v-alert v-if="error" type="error" variant="tonal" closable class="mb-3" @click:close="error = ''">
       {{ error }}
     </v-alert>
@@ -362,7 +362,7 @@ onMounted(loadAll)
             <div>
               <div class="d-flex flex-wrap align-center ga-2">
                 <v-chip size="small" color="error" variant="flat">{{ item.state }}</v-chip>
-                <strong class="text-body-1">{{ item.title || item.info_hash }}</strong>
+                <strong class="text-body-1 pt-wrap-text">{{ item.title || item.info_hash }}</strong>
                 <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
                 <v-chip v-if="item.retry_count" size="small" color="warning" variant="tonal">已重试 {{ item.retry_count }} 次</v-chip>
               </div>

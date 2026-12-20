@@ -29,32 +29,59 @@ def _ledger_has_work(db, media_type: str, tmdb_id: str) -> bool:
 
 
 def _default_subscribe_checker(media_type: str, tmdb_id: str) -> bool:
+    """兼容 MP 3.3.0/3.3.2 V3 SubscribeOper(media_source, media_id) 与历史签名。"""
+    clean_id = str(tmdb_id or "").strip()
+    if not clean_id:
+        return False
+    source = "douban" if clean_id.startswith("douban:") else "themoviedb"
+    ident = clean_id.split(":", 1)[1] if clean_id.startswith("douban:") else clean_id
     try:
         from app.db.oper.subscribe import SubscribeOper  # type: ignore
         oper = SubscribeOper()
         mtype = "电视剧" if media_type == "tv" else "电影"
-        if hasattr(oper, "list_by_media_identity"):
-            found = oper.list_by_media_identity(tmdbid=int(tmdb_id), mtype=mtype)
-            return bool(found)
         if hasattr(oper, "exists"):
-            return bool(oper.exists(tmdbid=int(tmdb_id), mtype=mtype))
+            try:
+                return bool(oper.exists(media_source=source, media_id=ident, mtype=mtype))
+            except TypeError:
+                pass
+        if hasattr(oper, "list_by_media_identity"):
+            try:
+                return bool(oper.list_by_media_identity(media_source=source, media_id=ident))
+            except TypeError:
+                pass
     except Exception:
         pass
     return False
 
 
 def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
+    """兼容 MP 3.3.0/3.3.2 V3 SubscribeChain.add(media_source, media_id) 真实签名。"""
     try:
         from app.chain.subscribe import SubscribeChain  # type: ignore
-        from app.schemas.types import MediaType  # type: ignore
+        from app.schemas.types import MediaSource, MediaType  # type: ignore
 
         mtype = MediaType.TV if item.get("media_type") == "tv" else MediaType.MOVIE
+        raw_id = str(item.get("tmdb_id") or "").strip()
+        douban_id = str(item.get("douban_id") or "").strip()
+        if raw_id.startswith("douban:"):
+            media_source = MediaSource.Douban
+            media_id = raw_id.split(":", 1)[1]
+        elif raw_id.isdigit():
+            media_source = MediaSource.TheMovieDb
+            media_id = raw_id
+        elif douban_id:
+            media_source = MediaSource.Douban
+            media_id = douban_id
+        else:
+            media_source = None
+            media_id = None
+
         sub_id, msg = SubscribeChain().add(
             title=str(item.get("title") or ""),
             year=str(item.get("year") or ""),
             mtype=mtype,
-            tmdbid=int(item["tmdb_id"]) if str(item.get("tmdb_id") or "").isdigit() else None,
-            doubanid=str(item.get("douban_id") or "") or None,
+            media_source=media_source,
+            media_id=media_id,
             exist_ok=True,
         )
         return (int(sub_id) if sub_id else None), str(msg or "")
@@ -78,18 +105,29 @@ def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list
     except Exception:
         raw_items = []
 
+    if not raw_items and source == "douban_top250":
+        try:
+            from app.chain.douban import DoubanChain  # type: ignore
+            dc = DoubanChain()
+            if hasattr(dc, "movie_top250"):
+                raw_items = dc.movie_top250(page=page, count=count) or []
+        except Exception:
+            raw_items = []
+
     out: list[dict[str, Any]] = []
     for entry in raw_items:
         if isinstance(entry, dict):
-            tmdb = str(entry.get("tmdb_id") or entry.get("tmdbid") or "").strip()
-            douban = str(entry.get("douban_id") or entry.get("doubanid") or entry.get("id") or "").strip()
+            msrc = str(entry.get("media_source") or entry.get("source") or "").lower()
+            mid = str(entry.get("media_id") or "").strip()
+            tmdb = str(entry.get("tmdb_id") or entry.get("tmdbid") or (mid if "tmdb" in msrc or "themoviedb" in msrc else "")).strip()
+            douban = str(entry.get("douban_id") or entry.get("doubanid") or (mid if "douban" in msrc else "") or entry.get("id") or "").strip()
             title = str(entry.get("title") or entry.get("name") or "").strip()
             year = entry.get("year")
             rating = entry.get("vote_average") or entry.get("rating")
             mtype = _normalize_media_type(str(entry.get("type") or entry.get("media_type") or ("tv" if "tv" in source else "movie")))
         else:
             tmdb = str(getattr(entry, "tmdb_id", "") or "").strip()
-            douban = str(getattr(entry, "douban_id", "") or "").strip()
+            douban = str(getattr(entry, "douban_id", "") or getattr(entry, "media_id", "") or "").strip()
             title = str(getattr(entry, "title", "") or "").strip()
             year = getattr(entry, "year", None)
             rating = getattr(entry, "vote_average", None)

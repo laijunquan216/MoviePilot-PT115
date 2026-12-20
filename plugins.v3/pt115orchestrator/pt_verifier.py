@@ -4,15 +4,50 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
-from time import time
+import re
+from time import sleep, time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
-from . import core_config, core_ledger, core_probe
+from . import core_config, core_executor, core_ledger, core_mp_adapter, core_probe
 from .cloud_provider import configured_storages
 
 SHA1_CHUNK_BYTES = 4 * 1024 * 1024
+DEFAULT_VERIFY_THROTTLE_SECONDS = 2.5
 _SUB_EXTS = frozenset({".srt", ".ass", ".ssa", ".sup", ".vtt", ".sub", ".idx"})
+_RATE_LIMIT_MARKERS = ("403", "429", "forbidden", "限流", "风控", "too many requests", "频繁", "access denied")
+_YEAR_DIR_RE = re.compile(r"\(\d{4}\)|（\d{4}）|\b(?:19|20)\d{2}\b")
+
+
+def _is_rate_limit_text(msg: str) -> bool:
+    low = str(msg or "").lower()
+    return any(m in low for m in _RATE_LIMIT_MARKERS)
+
+
+def _derive_categories_from_cloud_path(cloud_path: str, library_roots: list[str], title: str = "") -> tuple[str, str]:
+    """严格按真实目录层级推导 (top_category, category)，绝不把带年份的作品目录误当二级分类。"""
+    cpath = str(cloud_path or "").strip()
+    if not cpath:
+        return "", ""
+    rel = ""
+    for lr in library_roots or []:
+        root = str(lr or "").strip().rstrip("/")
+        if root and (cpath == root or cpath.startswith(root + "/")):
+            rel = cpath[len(root):].lstrip("/")
+            break
+    if not rel:
+        rel = cpath.lstrip("/")
+    parts = [p for p in PurePosixPath(rel).parts[:-1] if p and p != "/"]
+    if not parts:
+        return "", ""
+    top_cat = parts[0]
+    sub_cat = ""
+    if len(parts) >= 3:
+        candidate = parts[1]
+        clean_title = str(title or "").strip().lower()
+        if not _YEAR_DIR_RE.search(candidate) and (not clean_title or candidate.lower() != clean_title):
+            sub_cat = candidate
+    return top_cat, sub_cat
 
 
 def compute_file_sha1(path: str | Path, *, chunk_size: int = SHA1_CHUNK_BYTES) -> str | None:
@@ -133,8 +168,8 @@ def check_companion_metadata(strm_path: str | Path) -> dict[str, Any]:
     }
 
 
-def _default_cloud_lookup(store, cloud_path: str) -> dict[str, Any] | None:
-    """优先查 SQLite cloud_objects 索引，再回退 MP StorageChain.get_file_item_strict。"""
+def _default_cloud_lookup(store, cloud_path: str, *, storage_id: str = "") -> dict[str, Any] | None:
+    """优先查 SQLite cloud_objects 索引，再回退 MP StorageChain（兼容 storage-UUID 与 u115）。"""
     cpath = str(cloud_path or "").strip()
     if not cpath:
         return None
@@ -162,13 +197,20 @@ def _default_cloud_lookup(store, cloud_path: str) -> dict[str, Any] | None:
     except Exception:
         pass
 
-    # 2. 回退 MP StorageChain 实时只读查询
+    # 2. 回退 MP StorageChain 实时只读查询（优先解析 core_config.u115_storage 的真实 storage-UUID）
     try:
-        storages = configured_storages()
-        sid = str(storages[0]["id"]) if storages else "u115"
+        sid = core_ledger._resolve_u115_storage_id(storage_id) if storage_id else ""
+        if not sid:
+            storages = configured_storages()
+            sid = str(storages[0]["id"]) if storages else "u115"
         from app.chain.storage import StorageChain  # type: ignore
 
-        item = StorageChain().get_file_item_strict(sid, Path(cpath))
+        sc = StorageChain()
+        item = None
+        if hasattr(sc, "get_file_item_strict"):
+            item = sc.get_file_item_strict(sid, Path(cpath))
+        elif hasattr(sc, "get_file_item"):
+            item = sc.get_file_item(sid, Path(cpath))
         if item is None:
             return {"exists": False, "file_id": "", "pickcode": "", "size": 0, "sha1": "", "path": cpath}
         return {
@@ -179,14 +221,28 @@ def _default_cloud_lookup(store, cloud_path: str) -> dict[str, Any] | None:
             "sha1": str(getattr(item, "sha1", "") or "").lower(),
             "path": str(getattr(item, "path", cpath) or cpath),
         }
-    except Exception:
+    except Exception as exc:
+        if _is_rate_limit_text(str(exc)):
+            raise RuntimeError(f"115 触发风控/限流已熔断: {exc}") from exc
         return None
 
 
-def _default_ffprobe_runner(url: str) -> dict[str, Any]:
-    raw = core_probe.run_ffprobe_on_url(url)
-    parsed = core_probe.parse_ffprobe_json(raw)
-    return {"ok": bool(parsed.get("resolution") or parsed.get("video_codec")), "parsed": parsed}
+def _default_ffprobe_runner(url: str, *, fallback_302_url: str = "") -> dict[str, Any]:
+    headers = {"User-Agent": core_probe.DEFAULT_PROBE_USER_AGENT}
+    candidates = [u for u in (url, fallback_302_url) if u]
+    last_err = ""
+    for target in candidates:
+        try:
+            raw = core_probe.run_ffprobe_on_url(target, headers=headers)
+            parsed = core_probe.parse_ffprobe_json(raw)
+            if parsed.get("resolution") or parsed.get("video_codec"):
+                return {"ok": True, "parsed": parsed}
+            last_err = "ffprobe 未解析出视频流"
+        except Exception as exc:
+            last_err = str(exc)
+            if _is_rate_limit_text(last_err):
+                raise RuntimeError(f"115 直链探测触发风控/限流已熔断: {last_err}") from exc
+    return {"ok": False, "parsed": {}, "reason": last_err or "ffprobe 探测失败"}
 
 
 def verify_pipeline_file(
@@ -195,6 +251,8 @@ def verify_pipeline_file(
     *,
     library_roots: list[str] | None = None,
     strm_root: str = "",
+    storage_id: str = "",
+    p115_helper_url: str = "",
     cloud_lookup: Callable[[str], dict[str, Any] | None] | None = None,
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
     enable_ffprobe: bool = True,
@@ -223,10 +281,10 @@ def verify_pipeline_file(
         if cloud_lookup is not None:
             cloud_info = cloud_lookup(cloud_path)
         else:
-            cloud_info = _default_cloud_lookup(store, cloud_path)
+            cloud_info = _default_cloud_lookup(store, cloud_path, storage_id=storage_id)
 
     cloud_exists = bool(cloud_info and cloud_info.get("exists"))
-    cloud_file_id = str((cloud_info or {}).get("file_id") or file_row.get("cloud_file_id") or "")
+    cloud_file_id = str((cloud_info or {}).get("file_id") or file_row.get("cloud_fileid") or file_row.get("cloud_file_id") or "")
     cloud_pickcode = str((cloud_info or {}).get("pickcode") or file_row.get("cloud_pickcode") or "")
     cloud_size = int((cloud_info or {}).get("size") or file_row.get("cloud_size") or 0)
     cloud_sha1 = str((cloud_info or {}).get("sha1") or file_row.get("cloud_sha1") or "").strip().lower()
@@ -250,16 +308,30 @@ def verify_pipeline_file(
     if not enable_ffprobe:
         ffprobe_res = {"checked": False, "ok": True, "reason": "已跳过 ffprobe 抽检"}
     elif strm_res.get("readable") and strm_res.get("url"):
-        runner = ffprobe_runner or _default_ffprobe_runner
+        fallback_302 = ""
+        if cloud_pickcode and p115_helper_url:
+            try:
+                fallback_302 = core_executor.build_p115_strm_url(p115_helper_url, cloud_pickcode, PurePosixPath(cloud_path or "video.mkv").name)
+            except Exception:
+                fallback_302 = ""
         try:
-            probe_out = runner(strm_res["url"])
+            if ffprobe_runner is not None:
+                probe_out = ffprobe_runner(strm_res["url"])
+            else:
+                probe_out = _default_ffprobe_runner(strm_res["url"], fallback_302_url=fallback_302)
             ffprobe_res = {
                 "checked": True,
                 "ok": bool(probe_out.get("ok")),
                 "parsed": probe_out.get("parsed") or {},
                 "reason": "ok" if probe_out.get("ok") else str(probe_out.get("reason") or "媒体流探测未通过"),
             }
+            if not ffprobe_res["ok"] and _is_rate_limit_text(ffprobe_res["reason"]):
+                raise RuntimeError(f"115 直链探测触发风控/限流已熔断: {ffprobe_res['reason']}")
+        except RuntimeError:
+            raise
         except Exception as exc:
+            if _is_rate_limit_text(str(exc)):
+                raise RuntimeError(f"115 直链探测触发风控/限流已熔断: {exc}") from exc
             ffprobe_res = {"checked": True, "ok": False, "reason": f"ffprobe 探测异常: {exc}"}
     else:
         ffprobe_res = {"checked": False, "ok": False, "reason": "STRM 不可读，无法执行 ffprobe"}
@@ -328,12 +400,17 @@ def _sync_verified_task_to_ledger(
     *,
     now: int,
 ) -> int:
-    """校验通过后自动写入 core_library_ledger，防止大包重复筛选同一作品。"""
+    """校验通过后自动写入 core_library_ledger，完整填充分类/原始名/档位，绝不污染资源库清单。"""
     work_key = str(task.get("work_key") or "").strip()
     media_type = str(task.get("media_type") or "").strip()
     tmdb_id = str(task.get("tmdb_id") or "").strip()
     if not work_key or not tmdb_id:
         return 0
+
+    core_cfg = core_config.load_core_config(store)
+    library_roots = list(getattr(core_cfg, "u115_library_roots", None) or [])
+    rule_group = str(getattr(core_cfg, "priority_rule_group", "") or getattr(core_cfg, "rule_group", "") or "")
+    adapter = core_mp_adapter.MPNativeAdapter()
 
     best_by_work: dict[str, dict[str, Any]] = {}
     for idx, f in enumerate(verified_files):
@@ -341,6 +418,28 @@ def _sync_verified_task_to_ledger(
         if not cloud_path:
             continue
         wk = work_key if len(verified_files) == 1 else f"{work_key}:f{idx + 1}"
+        orig_name = PurePosixPath(str(f.get("local_src_path") or cloud_path)).name
+        top_cat, sub_cat = _derive_categories_from_cloud_path(cloud_path, library_roots, str(task.get("title") or ""))
+
+        prio_rank = 0
+        prio_label = "未命中"
+        pri_order = 0
+        if rule_group:
+            try:
+                ev = core_ledger._evaluate_priority_with_compat(
+                    adapter,
+                    orig_name or PurePosixPath(cloud_path).name,
+                    rule_group,
+                    media_type=media_type or "movie",
+                    category=sub_cat or top_cat,
+                )
+                if isinstance(ev, dict):
+                    prio_rank = int(ev.get("rank") or 0)
+                    prio_label = str(ev.get("label") or "未命中")
+                    pri_order = int(ev.get("pri_order") or 0)
+            except Exception:
+                pass
+
         best_by_work[wk] = {
             "work_key": wk,
             "media_type": media_type or "movie",
@@ -349,22 +448,22 @@ def _sync_verified_task_to_ledger(
             "year": str(task.get("year") or ""),
             "season": None,
             "episode": None,
-            "object_id": str(f.get("cloud_file_id") or ""),
-            "provider_id": str(f.get("cloud_file_id") or ""),
+            "object_id": str(f.get("cloud_file_id") or f.get("cloud_fileid") or ""),
+            "provider_id": str(f.get("cloud_file_id") or f.get("cloud_fileid") or ""),
             "pickcode": str(f.get("cloud_pickcode") or ""),
             "sha1": str(f.get("cloud_sha1") or f.get("local_sha1") or ""),
             "size": int(f.get("cloud_size") or f.get("size") or 0),
             "cloud_path": cloud_path,
-            "rule_group": "",
-            "priority_rank": 0,
-            "priority_label": "PT已校验入库",
-            "pri_order": 0,
+            "rule_group": rule_group,
+            "priority_rank": prio_rank,
+            "priority_label": prio_label,
+            "pri_order": pri_order,
             "strm_path": str(f.get("strm_path") or ""),
             "strm_status": "valid" if f.get("strm_path") else "missing",
-            "top_category": "",
-            "category": "",
+            "top_category": top_cat,
+            "category": sub_cat,
             "poster_url": "",
-            "original_name": PurePosixPath(str(f.get("local_src_path") or cloud_path)).name,
+            "original_name": orig_name,
             "updated_at": now,
         }
     if not best_by_work:
@@ -373,7 +472,7 @@ def _sync_verified_task_to_ledger(
         store,
         best_by_work,
         unrecognized=0,
-        rule_group="",
+        rule_group=rule_group,
         prune_missing=False,
     )
     return len(best_by_work)
@@ -387,9 +486,13 @@ def verify_pipeline_task(
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
     enable_ffprobe: bool = True,
     sync_ledger: bool = True,
+    throttle_seconds: float = DEFAULT_VERIFY_THROTTLE_SECONDS,
+    sleep_fn: Callable[[float], None] = sleep,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """按文件逐项校验整条 PT 流水线任务，仅当全部保留视频文件通过时才晋升为 VERIFIED。"""
+    """按文件逐项串行限速校验整条 PT 流水线任务，遇 115 风控/403/429 立即熔断停止。"""
     pid = str(pipeline_id or "").strip()
     if not pid:
         raise ValueError("缺少 pipeline_id")
@@ -398,6 +501,8 @@ def verify_pipeline_task(
     core_cfg = core_config.load_core_config(store)
     library_roots = list(getattr(core_cfg, "u115_library_roots", None) or [])
     strm_root = str(core_cfg.local_strm_root or "")
+    storage_id = str(getattr(core_cfg, "u115_storage", "") or "")
+    p115_helper_url = str(getattr(core_cfg, "p115_helper_url", "") or "")
 
     with store.read() as db:
         task_row = db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()
@@ -419,28 +524,56 @@ def verify_pipeline_task(
             "verified_files": 0,
             "total_files": 0,
             "ledger_synced": 0,
+            "circuit_broken": False,
             "reasons": ["任务暂无可校验的视频文件"],
             "real_115_writes": 0,
         }
 
     results: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
-    for f in file_rows:
-        vr = verify_pipeline_file(
-            store,
-            f,
-            library_roots=library_roots,
-            strm_root=strm_root,
-            cloud_lookup=cloud_lookup,
-            ffprobe_runner=ffprobe_runner,
-            enable_ffprobe=enable_ffprobe,
-        )
-        results.append((int(f["id"]), f, vr))
+    circuit_broken = False
+    circuit_reason = ""
+    delay = max(0.0, float(throttle_seconds or 0.0))
+
+    for idx, f in enumerate(file_rows):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        if idx > 0 and delay > 0:
+            sleep_fn(delay)
+        if on_progress is not None:
+            on_progress({
+                "processed_files": idx,
+                "total_files": len(file_rows),
+                "current_path": str(f.get("cloud_path") or f.get("local_src_path") or ""),
+                "message": f"正在串行校验 {idx + 1}/{len(file_rows)}：{PurePosixPath(str(f.get('cloud_path') or f.get('file_key'))).name}",
+            })
+        try:
+            vr = verify_pipeline_file(
+                store,
+                f,
+                library_roots=library_roots,
+                strm_root=strm_root,
+                storage_id=storage_id,
+                p115_helper_url=p115_helper_url,
+                cloud_lookup=cloud_lookup,
+                ffprobe_runner=ffprobe_runner,
+                enable_ffprobe=enable_ffprobe,
+            )
+            results.append((int(f["id"]), f, vr))
+        except RuntimeError as exc:
+            if _is_rate_limit_text(str(exc)):
+                circuit_broken = True
+                circuit_reason = str(exc)
+                break
+            raise
 
     statuses = [vr["verify_status"] for _, _, vr in results]
-    all_verified = bool(statuses) and all(st == "VERIFIED" for st in statuses)
+    all_verified = (not circuit_broken) and len(results) == len(file_rows) and bool(statuses) and all(st == "VERIFIED" for st in statuses)
     any_failed = any(st == "FAILED" for st in statuses)
 
-    if all_verified:
+    if circuit_broken:
+        next_task_state = str(task["state"])
+        task_error = circuit_reason
+    elif all_verified:
         next_task_state = "VERIFIED"
         task_error = ""
     elif any_failed:
@@ -498,8 +631,10 @@ def verify_pipeline_task(
         "state": next_task_state,
         "verified_files": sum(1 for st in statuses if st == "VERIFIED"),
         "failed_files": sum(1 for st in statuses if st == "FAILED"),
-        "total_files": len(results),
+        "total_files": len(file_rows),
+        "processed_files": len(results),
         "ledger_synced": ledger_synced,
+        "circuit_broken": circuit_broken,
         "last_error": task_error,
         "real_115_writes": 0,
     }
@@ -513,9 +648,13 @@ def verify_pending_tasks(
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
     enable_ffprobe: bool = True,
     sync_ledger: bool = True,
+    throttle_seconds: float = DEFAULT_VERIFY_THROTTLE_SECONDS,
+    sleep_fn: Callable[[float], None] = sleep,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """批量校验处于 UPLOADED 状态（待核验）的流水线任务。"""
+    """批量串行限速校验处于 UPLOADED 状态（待核验）的流水线任务，遇风控自动熔断。"""
     with store.read() as db:
         rows = db.execute(
             """
@@ -526,23 +665,47 @@ def verify_pending_tasks(
             (max(1, int(limit or 10)),),
         ).fetchall()
     pids = [str(r["pipeline_id"]) for r in rows]
-    outcomes = [
-        verify_pipeline_task(
+    outcomes: list[dict[str, Any]] = []
+    circuit_broken = False
+    circuit_reason = ""
+    delay = max(0.0, float(throttle_seconds or 0.0))
+
+    for idx, pid in enumerate(pids):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        if idx > 0 and delay > 0:
+            sleep_fn(delay)
+        if on_progress is not None:
+            on_progress({
+                "processed_files": idx,
+                "total_files": len(pids),
+                "message": f"正在批量串行校验任务 {idx + 1}/{len(pids)} ({pid})…",
+            })
+        out = verify_pipeline_task(
             store,
             pid,
             cloud_lookup=cloud_lookup,
             ffprobe_runner=ffprobe_runner,
             enable_ffprobe=enable_ffprobe,
             sync_ledger=sync_ledger,
+            throttle_seconds=delay,
+            sleep_fn=sleep_fn,
+            cancel_event=cancel_event,
             now=now,
         )
-        for pid in pids
-    ]
+        outcomes.append(out)
+        if out.get("circuit_broken"):
+            circuit_broken = True
+            circuit_reason = str(out.get("last_error") or "115 触发风控/限流已自动熔断")
+            break
+
     return {
         "checked": len(outcomes),
         "verified": sum(1 for o in outcomes if o["state"] == "VERIFIED"),
         "failed": sum(1 for o in outcomes if o["state"] == "FAILED"),
         "ledger_synced": sum(int(o.get("ledger_synced") or 0) for o in outcomes),
+        "circuit_broken": circuit_broken,
+        "circuit_reason": circuit_reason,
         "items": outcomes,
         "real_115_writes": 0,
     }

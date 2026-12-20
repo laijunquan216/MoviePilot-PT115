@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { apiFor, failure } from './feedback.js'
+import { pollPtJob } from './ptJobPoll.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const api = apiFor(props)
@@ -12,6 +13,7 @@ const ticking = ref(false)
 const toggling = ref(false)
 const error = ref('')
 const notice = ref('')
+const jobMessage = ref('')
 
 const statusFilter = ref('')
 const page = ref(1)
@@ -70,14 +72,20 @@ async function importDouban(source) {
   importing.value = true
   error.value = ''
   notice.value = ''
+  jobMessage.value = '正在后台拉取豆瓣片单并执行 115/MP 双去重…'
   try {
-    const res = await api.post(url('/pt/schedule/import'), { source, page: 1, count: 25 }, { feedback: 'silent' })
+    const start = await api.post(url('/pt/schedule/import'), { source, page: 1, count: 25, async_mode: true }, { feedback: 'silent' })
+    const job = start?.job_id
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '片单拉取去重中…' })
+      : { result: start, progress: {} }
+    const res = job?.result || start || {}
     notice.value = `片单导入完成：新增入队 ${res?.imported ?? 0}，已在115跳过 ${res?.skipped_in_library ?? 0}，已在MP订阅跳过 ${res?.skipped_subscribed ?? 0}，重复 ${res?.duplicates ?? 0}`
     await loadQueue()
   } catch (err) {
     error.value = failure(err, '导入豆瓣片单失败')
   } finally {
     importing.value = false
+    jobMessage.value = ''
   }
 }
 
@@ -116,8 +124,13 @@ async function runTick() {
   ticking.value = true
   error.value = ''
   notice.value = ''
+  jobMessage.value = '正在后台执行背压感知分批订阅调度…'
   try {
-    const res = await api.post(url('/pt/schedule/tick'), {}, { feedback: 'silent' })
+    const start = await api.post(url('/pt/schedule/tick'), { async_mode: true }, { feedback: 'silent' })
+    const job = start?.job_id
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '分批调度执行中…' })
+      : { result: start, progress: {} }
+    const res = job?.result || start || {}
     if (res?.blocked) {
       notice.value = `调度已拦截：${(res.reasons || []).join('；')}`
     } else {
@@ -128,6 +141,7 @@ async function runTick() {
     error.value = failure(err, '触发调度失败')
   } finally {
     ticking.value = false
+    jobMessage.value = ''
   }
 }
 
@@ -150,9 +164,15 @@ onMounted(loadQueue)
 </script>
 
 <template>
-  <div class="pt-schedule-root">
+  <div class="pt-schedule-root pt-card-root">
     <v-alert v-if="error" type="error" variant="tonal" closable class="mb-3" @click:close="error = ''">{{ error }}</v-alert>
     <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-3" @click:close="notice = ''">{{ notice }}</v-alert>
+    <v-alert v-if="jobMessage" type="info" variant="tonal" class="mb-3">
+      <div class="d-flex align-center ga-2">
+        <v-progress-circular indeterminate size="18" width="2" color="primary" />
+        <span class="pt-wrap-text">{{ jobMessage }}</span>
+      </div>
+    </v-alert>
 
     <!-- 四项背压水位 KPI -->
     <v-row dense class="mb-3">
@@ -301,7 +321,7 @@ onMounted(loadQueue)
             <v-chip :color="(statusMeta[item.status] || ['', 'secondary'])[1]" size="small" variant="flat">
               {{ (statusMeta[item.status] || [item.status])[0] }}
             </v-chip>
-            <strong class="text-body-1">{{ item.title }}</strong>
+            <strong class="text-body-1 pt-wrap-text">{{ item.title }}</strong>
             <v-chip v-if="item.year" size="small" variant="tonal">{{ item.year }}</v-chip>
             <v-chip size="small" variant="outlined">{{ item.media_type === 'tv' ? '剧集' : '电影' }} · TMDB {{ item.tmdb_id }}</v-chip>
             <v-chip v-if="item.rating" size="small" color="amber" variant="tonal">★ {{ item.rating }}</v-chip>
