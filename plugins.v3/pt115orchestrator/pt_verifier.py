@@ -15,6 +15,46 @@ from .cloud_provider import configured_storages
 SHA1_CHUNK_BYTES = 4 * 1024 * 1024
 DEFAULT_VERIFY_THROTTLE_SECONDS = 2.5
 _SUB_EXTS = frozenset({".srt", ".ass", ".ssa", ".sup", ".vtt", ".sub", ".idx"})
+_IMG_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+_ARTWORK_KEYS = ("poster", "fanart", "backdrop", "folder")
+_TITLE_NOISE_RE = re.compile(
+    r"(?:S\d{1,2}E\d{1,3}|(?:19|20)\d{2}|2160p|1080p|720p|4K|UHD|BluRay|WEB[- .]?DL|WEBRip|REMUX|H\.?26[45]|HEVC|x26[45]|HDR\d*|DV|DoVi|AAC|DDP|DTS|Atmos).*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_title_key(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _TITLE_NOISE_RE.sub("", raw)
+    cleaned = re.sub(r"[\[\]()（）【】._\-]+", " ", cleaned).strip()
+    return re.sub(r"\s+", " ", cleaned).lower()
+
+
+def _build_strm_index(strm_root: str) -> list[dict[str, Any]]:
+    """一次性遍历本地 STRM 根目录构建轻量内存索引，避免 30 集剧集重复扫盘。"""
+    sroot = Path(strm_root) if str(strm_root or "").strip() else None
+    if not sroot or not sroot.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        for cand in sroot.rglob("*.strm"):
+            if not _is_valid_strm(cand):
+                continue
+            parent = cand.parent
+            grand = parent.parent if parent.parent != sroot else parent
+            entries.append({
+                "path": str(cand),
+                "stem_low": cand.stem.lower(),
+                "name_low": cand.name.lower(),
+                "parent_low": str(parent).lower(),
+                "grand_low": str(grand).lower(),
+                "se": extract_season_episode(cand.name),
+            })
+    except OSError:
+        pass
+    return entries
 _RATE_LIMIT_MARKERS = ("403", "429", "forbidden", "限流", "风控", "too many requests", "频繁", "access denied")
 _YEAR_DIR_RE = re.compile(r"\(\d{4}\)|（\d{4}）|\b(?:19|20)\d{2}\b")
 _SE_RE = re.compile(r"(?<![a-z0-9])S(\d{1,2})[ ._-]?E(\d{1,3})(?![0-9])", re.IGNORECASE)
@@ -44,14 +84,15 @@ def _find_local_strm_for_file(
     *,
     library_roots: list[str],
     strm_root: str,
+    strm_index: list[dict[str, Any]] | None = None,
+    transfer_index: dict[str, Any] | None = None,
 ) -> str:
     """
-    纯本地毫秒级匹配对应 .strm（零 115 API、兼容大包洗版替换后的新版本 .strm）：
-    1. 直接检查已记录 strm_path 或由 cloud_path 推导的 strm_path；
-    2. 查 core_library_ledger（电影按 media_type+tmdb_id，剧集按 media_type+tmdb_id+season+episode）；
-    3. 查本地 local_strm_root 作品目录：电影匹配片名目录下任意有效 .strm，剧集按 SxxExx 匹配。
+    纯本地毫秒级匹配对应 .strm（零 115 API、兼容二级分类目录与洗版重命名差异）：
+    1. 直接检查已有 strm_path / cloud_path 推导 / MP TransferHistory 整理目标；
+    2. 查 core_library_ledger（按 tmdb_id+SxxExx、片名+SxxExx、原始文件名多路匹配）；
+    3. 查本地 /网盘/STRM 目录内存索引（兼容电影片名目录任意有效 .strm 与剧集 SxxExx 匹配）。
     """
-    # 1. 已有或推导的精确 strm 路径
     existing_strm = str(file_row.get("strm_path") or "").strip()
     if existing_strm and _is_valid_strm(existing_strm):
         return existing_strm
@@ -61,20 +102,79 @@ def _find_local_strm_for_file(
         if derived and _is_valid_strm(derived):
             return derived
 
-    fname = PurePosixPath(str(file_row.get("transfer_dest_path") or file_row.get("local_src_path") or cloud_path or "")).name
-    se = extract_season_episode(fname)
+    local_src = str(file_row.get("local_src_path") or "").strip()
+    tr_dest = str(file_row.get("transfer_dest_path") or "").strip()
+    src_name = PurePosixPath(local_src).name if local_src else ""
+    dest_name = PurePosixPath(tr_dest).name if tr_dest else ""
+    fname = dest_name or src_name or (PurePosixPath(cloud_path).name if cloud_path else "")
+    se = extract_season_episode(fname) or extract_season_episode(src_name)
     media_type = str(task.get("media_type") or ("tv" if se else "movie")).lower()
     tmdb_id = str(task.get("tmdb_id") or "").strip()
     title = str(task.get("title") or "").strip()
 
-    # 2. 查本地 core_library_ledger（兼容洗版后新版本的 strm_path）
-    if tmdb_id:
-        try:
-            with store.read() as db:
-                has_ledger = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+    # 1. 尝试从本地 mp_observations 或 MP TransferHistory 补全整理后目标路径、中文片名与 TMDB ID
+    candidate_titles: list[str] = []
+    if title:
+        candidate_titles.append(title)
+    if tr_dest and strm_root:
+        d_derived = derive_strm_path(tr_dest, library_roots, strm_root)
+        if d_derived and _is_valid_strm(d_derived):
+            return d_derived
+
+    try:
+        with store.read() as db:
+            tr_row = None
+            if local_src:
+                tr_row = db.execute(
+                    "SELECT dest, title, media_id, media_type FROM mp_observations WHERE kind='transfer' AND src=? ORDER BY first_observed DESC LIMIT 1",
+                    (local_src,),
                 ).fetchone()
-                if has_ledger:
+            if tr_row is None and task.get("info_hash"):
+                tr_row = db.execute(
+                    "SELECT dest, title, media_id, media_type FROM mp_observations WHERE kind='transfer' AND info_hash=? ORDER BY first_observed DESC LIMIT 1",
+                    (str(task.get("info_hash") or ""),),
+                ).fetchone()
+            if tr_row is not None:
+                if tr_row["title"]:
+                    candidate_titles.append(str(tr_row["title"]))
+                if not tmdb_id and tr_row["media_id"]:
+                    tmdb_id = str(tr_row["media_id"])
+                if tr_row["dest"] and strm_root:
+                    obs_strm = derive_strm_path(str(tr_row["dest"]), library_roots, strm_root)
+                    if obs_strm and _is_valid_strm(obs_strm):
+                        return obs_strm
+    except Exception:
+        pass
+
+    # 若注入或可加载 MP TransferHistory 索引，按源文件名反查中文片名与 tmdb_id
+    if transfer_index is not None:
+        by_src = transfer_index.get("by_src_name") or {}
+        hit = by_src.get(src_name.lower()) or by_src.get(dest_name.lower())
+        if isinstance(hit, dict):
+            if hit.get("title"):
+                candidate_titles.append(str(hit["title"]))
+            if not tmdb_id and hit.get("tmdbid"):
+                tmdb_id = str(hit["tmdbid"])
+            if hit.get("dest") and strm_root:
+                h_strm = derive_strm_path(str(hit["dest"]), library_roots, strm_root)
+                if h_strm and _is_valid_strm(h_strm):
+                    return h_strm
+
+    # 从文件名本身提取候选片名（如《逐玉》S01E07 / 支离破碎.2022）
+    for raw_n in (src_name, dest_name, title):
+        nk = _normalize_title_key(PurePosixPath(raw_n).stem if "." in raw_n else raw_n)
+        if nk and nk not in [c.lower() for c in candidate_titles]:
+            candidate_titles.append(nk)
+
+    # 2. 查本地 core_library_ledger（按 tmdb_id / 片名 / 原始文件名多路匹配，兼容洗版后新版本）
+    try:
+        with store.read() as db:
+            has_ledger = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+            ).fetchone()
+            if has_ledger:
+                row = None
+                if tmdb_id:
                     if media_type == "tv" and se is not None:
                         row = db.execute(
                             "SELECT strm_path, cloud_path FROM core_library_ledger WHERE media_type='tv' AND tmdb_id=? AND season=? AND episode=? LIMIT 1",
@@ -85,34 +185,55 @@ def _find_local_strm_for_file(
                             "SELECT strm_path, cloud_path FROM core_library_ledger WHERE media_type=? AND tmdb_id=? LIMIT 1",
                             (media_type, tmdb_id),
                         ).fetchone()
-                    if row is not None:
-                        sp = str(row["strm_path"] or "") or derive_strm_path(str(row["cloud_path"] or ""), library_roots, strm_root)
-                        if sp and _is_valid_strm(sp):
-                            return sp
-        except Exception:
-            pass
+                if row is None and src_name:
+                    row = db.execute(
+                        "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(original_name)=LOWER(?) LIMIT 1",
+                        (src_name,),
+                    ).fetchone()
+                if row is None:
+                    for ct in candidate_titles:
+                        if not ct or len(ct) < 2:
+                            continue
+                        if media_type == "tv" and se is not None:
+                            row = db.execute(
+                                "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND season=? AND episode=? LIMIT 1",
+                                (ct, se[0], se[1]),
+                            ).fetchone()
+                        else:
+                            row = db.execute(
+                                "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(title)=LOWER(?) LIMIT 1",
+                                (ct,),
+                            ).fetchone()
+                        if row is not None:
+                            break
+                if row is not None:
+                    sp = str(row["strm_path"] or "") or derive_strm_path(str(row["cloud_path"] or ""), library_roots, strm_root)
+                    if sp and _is_valid_strm(sp):
+                        return sp
+    except Exception:
+        pass
 
-    # 3. 扫描本地 STRM 根目录下的作品文件夹（电影匹配任意有效 .strm，剧集按 SxxExx 匹配）
-    sroot = Path(strm_root) if str(strm_root or "").strip() else None
-    if sroot and sroot.is_dir():
-        # 先按 transfer_dest_path 同茎尝试
-        stem = PurePosixPath(fname).stem if fname else ""
-        if stem:
-            for cand in sroot.rglob(f"{stem}.strm"):
-                if _is_valid_strm(cand):
-                    return str(cand)
-        if title:
-            title_low = title.lower()
-            for cand in sroot.rglob("*.strm"):
-                parent_str = str(cand.parent).lower()
-                if title_low not in parent_str and title_low not in cand.name.lower():
-                    continue
-                if media_type == "tv" and se is not None:
-                    cand_se = extract_season_episode(cand.name)
-                    if cand_se == se and _is_valid_strm(cand):
-                        return str(cand)
-                elif _is_valid_strm(cand):
-                    return str(cand)
+    # 3. 查本地 STRM 根目录内存索引（兼容任意二级分类目录与洗版重命名差异）
+    entries = strm_index if strm_index is not None else _build_strm_index(strm_root)
+    if not entries:
+        return ""
+
+    stem_low = PurePosixPath(fname).stem.lower() if fname else ""
+    if stem_low:
+        for e in entries:
+            if e["stem_low"] == stem_low:
+                return e["path"]
+
+    norm_keys = [k for k in (_normalize_title_key(c) for c in candidate_titles) if len(k) >= 2]
+    for nk in norm_keys:
+        for e in entries:
+            if nk not in e["parent_low"] and nk not in e["grand_low"] and nk not in e["name_low"]:
+                continue
+            if media_type == "tv" and se is not None:
+                if e["se"] == se:
+                    return e["path"]
+            else:
+                return e["path"]
     return ""
 
 
@@ -123,6 +244,8 @@ def verify_pipeline_file_local_fast(
     *,
     library_roots: list[str] | None = None,
     strm_root: str = "",
+    strm_index: list[dict[str, Any]] | None = None,
+    transfer_index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     纯本地毫秒级核对（0 次 115 API 请求、不算 SHA1、不跑 ffprobe、兼容洗版换文件大小）：
@@ -135,6 +258,8 @@ def verify_pipeline_file_local_fast(
         file_row,
         library_roots=library_roots or [],
         strm_root=strm_root,
+        strm_index=strm_index,
+        transfer_index=transfer_index,
     )
     strm_ok = bool(matched_strm)
     ready = upload_ok or strm_ok
@@ -292,28 +417,34 @@ def verify_strm_file(
 
 
 def check_companion_metadata(strm_path: str | Path) -> dict[str, Any]:
-    """核查 .strm 同目录是否已保存必要 NFO、海报与字幕元数据。"""
+    """核查 .strm 所在目录是否存在任意 .nfo 及 poster/fanart/backdrop 海报（兼容洗版后新文件名）。"""
     sp = Path(str(strm_path or ""))
     if not str(strm_path or "").strip() or not sp.parent.is_dir():
         return {"nfo": False, "poster": False, "subtitles": [], "ok": False}
     parent = sp.parent
-    stem = sp.stem
-    nfo = any(
-        (parent / name).is_file()
-        for name in (f"{stem}.nfo", "movie.nfo", "tvshow.nfo")
-    )
-    poster = any(
-        (parent / name).is_file()
-        for name in ("poster.jpg", "poster.png", "folder.jpg", f"{stem}-poster.jpg", f"{stem}-poster.png")
-    )
+    dirs_to_check = [parent]
+    # 剧集 Season X 子目录允许向上查一层剧集根目录的 tvshow.nfo / poster.jpg
+    if re.match(r"^(?:season|第)\s*\d+", parent.name, re.IGNORECASE) and parent.parent.is_dir():
+        dirs_to_check.append(parent.parent)
+
+    nfo = False
+    poster = False
     subs: list[str] = []
-    try:
-        for child in parent.iterdir():
-            if child.is_file() and child.suffix.lower() in _SUB_EXTS:
-                if child.name.startswith(stem) or len(subs) < 10:
+    for d in dirs_to_check:
+        try:
+            for child in d.iterdir():
+                if not child.is_file():
+                    continue
+                suf = child.suffix.lower()
+                low_name = child.name.lower()
+                if suf == ".nfo":
+                    nfo = True
+                elif suf in _IMG_EXTS and any(k in low_name for k in _ARTWORK_KEYS):
+                    poster = True
+                elif suf in _SUB_EXTS and len(subs) < 10:
                     subs.append(child.name)
-    except OSError:
-        pass
+        except OSError:
+            continue
     return {
         "nfo": nfo,
         "poster": poster,
@@ -709,6 +840,15 @@ def verify_pipeline_task(
     circuit_broken = False
     circuit_reason = ""
     delay = 0.0 if use_local_fast else max(0.0, float(throttle_seconds or 0.0))
+    cached_strm_index = _build_strm_index(strm_root) if use_local_fast else None
+    cached_transfer_index = None
+    if use_local_fast:
+        try:
+            raw_th = core_mp_adapter.load_mp_transfer_history_index()
+            if isinstance(raw_th, dict):
+                cached_transfer_index = raw_th
+        except Exception:
+            cached_transfer_index = None
 
     for idx, f in enumerate(file_rows):
         if cancel_event is not None and cancel_event.is_set():
@@ -729,6 +869,8 @@ def verify_pipeline_task(
                 f,
                 library_roots=library_roots,
                 strm_root=strm_root,
+                strm_index=cached_strm_index,
+                transfer_index=cached_transfer_index,
             )
             results.append((int(f["id"]), f, vr))
             continue

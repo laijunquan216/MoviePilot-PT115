@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiFor, failure } from './feedback.js'
 import { pollPtJob } from './ptJobPoll.js'
 
@@ -9,10 +9,10 @@ const url = path => `plugin/${props.pluginId}${path}`
 
 const loading = ref(false)
 const running = ref(false)
-const savingMode = ref(false)
-const savingTiming = ref(false)
+const savingConfig = ref(false)
 const verifyingId = ref('')
 const confirmLiveDialog = ref(false)
+const settingsOpen = ref(false)
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
@@ -22,17 +22,30 @@ const preview = ref({
   eligible_count: 0,
   blocked_count: 0,
   total_candidates: 0,
-  cleanup_enabled: false,
-  cleanup_dry_run: true,
   cleanup_timing_policy: 'after_seed',
+  auto_cleanup_enabled: false,
 })
 const runs = ref([])
 const expandedIds = ref(new Set())
+const selectedIds = ref(new Set())
 
-const isLiveMode = computed(() => Boolean(preview.value.cleanup_enabled && !preview.value.cleanup_dry_run))
-const timingPolicy = computed(() => preview.value.cleanup_timing_policy || 'after_seed')
+const siteRulesText = ref('{}')
+const cfg = reactive({
+  min_seed_hours: 168,
+  seed_buffer_hours: 2,
+  min_ratio: 0,
+  delay_cleanup_minutes: 30,
+  cleanup_timing_policy: 'after_seed',
+  auto_cleanup_enabled: false,
+  auto_cleanup_interval_minutes: 60,
+})
+
 const eligibleItems = computed(() => (preview.value.items || []).filter(i => i.eligible))
 const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
+const selectedEligibleItems = computed(() => eligibleItems.value.filter(i => selectedIds.value.has(i.pipeline_id)))
+const selectedTotalBytes = computed(() =>
+  selectedEligibleItems.value.reduce((acc, item) => acc + Number(item.estimated_freed_bytes || 0), 0),
+)
 
 const timingOptions = [
   { key: 'after_seed', label: '满保种时长与分享率后删（默认）', icon: 'mdi-clock-check-outline' },
@@ -57,6 +70,21 @@ function toggleExpand(pid) {
   expandedIds.value = next
 }
 
+function toggleSelect(pid) {
+  const next = new Set(selectedIds.value)
+  if (next.has(pid)) next.delete(pid)
+  else next.add(pid)
+  selectedIds.value = next
+}
+
+function selectAllEligible() {
+  selectedIds.value = new Set(eligibleItems.value.map(i => i.pipeline_id))
+}
+
+function clearSelection() {
+  selectedIds.value = new Set()
+}
+
 async function loadAll() {
   loading.value = true
   error.value = ''
@@ -67,6 +95,19 @@ async function loadAll() {
     ])
     preview.value = pRes || { items: [], eligible_count: 0, blocked_count: 0, total_candidates: 0 }
     runs.value = rRes?.items || []
+    if (pRes?.config) {
+      cfg.min_seed_hours = Number(pRes.config.min_seed_hours ?? 168)
+      cfg.seed_buffer_hours = Number(pRes.config.seed_buffer_hours ?? 2)
+      cfg.min_ratio = Number(pRes.config.min_ratio ?? 0)
+      cfg.delay_cleanup_minutes = Number(pRes.config.delay_cleanup_minutes ?? 30)
+      cfg.cleanup_timing_policy = String(pRes.config.cleanup_timing_policy || 'after_seed')
+      cfg.auto_cleanup_enabled = Boolean(pRes.config.auto_cleanup_enabled)
+      cfg.auto_cleanup_interval_minutes = Number(pRes.config.auto_cleanup_interval_minutes ?? 60)
+      siteRulesText.value = JSON.stringify(pRes.config.site_seed_rules || {}, null, 2)
+    }
+    // 清理已失效的勾选项
+    const validIds = new Set(eligibleItems.value.map(i => i.pipeline_id))
+    selectedIds.value = new Set([...selectedIds.value].filter(id => validIds.has(id)))
   } catch (err) {
     error.value = failure(err, '读取空间清理预检失败')
   } finally {
@@ -74,39 +115,37 @@ async function loadAll() {
   }
 }
 
-async function switchSafetyMode(allowReal) {
-  if (allowReal === isLiveMode.value) return
-  savingMode.value = true
+async function saveCleanupSettings() {
+  savingConfig.value = true
   error.value = ''
   notice.value = ''
+  let parsedRules = {}
+  try {
+    parsedRules = siteRulesText.value.trim() ? JSON.parse(siteRulesText.value) : {}
+  } catch {
+    savingConfig.value = false
+    error.value = '按站点保种规则 JSON 格式有误，请检查括号与引号'
+    return
+  }
   try {
     await api.post(url('/pt/config'), {
-      cleanup_enabled: allowReal,
-      cleanup_dry_run: !allowReal,
+      min_seed_hours: cfg.min_seed_hours,
+      seed_buffer_hours: cfg.seed_buffer_hours,
+      min_ratio: cfg.min_ratio,
+      delay_cleanup_minutes: cfg.delay_cleanup_minutes,
+      cleanup_timing_policy: cfg.cleanup_timing_policy,
+      auto_cleanup_enabled: cfg.auto_cleanup_enabled,
+      auto_cleanup_interval_minutes: cfg.auto_cleanup_interval_minutes,
+      site_seed_rules: parsedRules,
     }, { feedback: 'silent' })
-    notice.value = allowReal ? '已切换为「允许真实清理」模式，请确认列表后再执行' : '已切换为「仅预览，不真删」安全模式'
+    notice.value = cfg.auto_cleanup_enabled
+      ? '保种与后台定时自动清理设置已保存（定时自动清理已开启）'
+      : '保种与空间清理策略已保存'
     await loadAll()
   } catch (err) {
-    error.value = failure(err, '切换清理模式失败')
+    error.value = failure(err, '保存保种与清理设置失败')
   } finally {
-    savingMode.value = false
-  }
-}
-
-async function switchTimingPolicy(policy) {
-  if (policy === timingPolicy.value) return
-  savingTiming.value = true
-  error.value = ''
-  notice.value = ''
-  try {
-    await api.post(url('/pt/config'), { cleanup_timing_policy: policy }, { feedback: 'silent' })
-    const found = timingOptions.find(o => o.key === policy)
-    notice.value = `删除时机策略已切换为：${found?.label || policy}`
-    await loadAll()
-  } catch (err) {
-    error.value = failure(err, '切换删除时机策略失败')
-  } finally {
-    savingTiming.value = false
+    savingConfig.value = false
   }
 }
 
@@ -134,19 +173,28 @@ async function runCleanup(isDryRun) {
   running.value = true
   error.value = ''
   notice.value = ''
-  jobMessage.value = isDryRun ? '正在模拟预览可真正腾出的硬盘空间（不删任何文件）…' : '正在后台执行彻底空间清理（删除种子 + 源文件 + 硬链）…'
+  const targetIds = selectedEligibleItems.value.map(i => i.pipeline_id)
+  jobMessage.value = isDryRun ? '正在模拟预览可真正腾出的硬盘空间（不删任何文件）…' : `正在彻底清理已选 ${targetIds.length} 项（删除种子 + 源文件 + 硬链）…`
   try {
-    const start = await api.post(url('/pt/cleanup/run'), {
+    const payload = {
       phase: 'full',
       dry_run: isDryRun,
+      confirmed: !isDryRun,
       async_mode: true,
-    }, { feedback: 'silent' })
+    }
+    if (targetIds.length > 0) {
+      payload.pipeline_ids = targetIds
+    }
+    const start = await api.post(url('/pt/cleanup/run'), payload, { feedback: 'silent' })
     const job = start?.job_id
       ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '清理任务执行中…' })
       : { result: start, progress: {} }
     const res = job?.result || start || {}
     const label = isDryRun ? '模拟预览' : '彻底空间清理'
-    notice.value = `${label}完成：可清理 ${res?.eligible_count ?? 0} 项，暂不能清理 ${res?.blocked_count ?? 0} 项，预计/实际腾出硬盘空间 ${fmtBytes(res?.freed_bytes)}`
+    notice.value = `${label}完成：处理 ${res?.cleaned_count ?? 0} 项，预计/实际腾出硬盘空间 ${fmtBytes(res?.freed_bytes)}`
+    if (!isDryRun) {
+      clearSelection()
+    }
     await loadAll()
   } catch (err) {
     error.value = failure(err, '执行空间清理失败')
@@ -170,74 +218,114 @@ onMounted(loadAll)
       </div>
     </v-alert>
 
-    <!-- 模式切换 + 删除时机策略 -->
+    <!-- 顶部概览与保种/自动清理设置入口 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
-      <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-3">
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2">
         <div class="d-flex flex-wrap align-center ga-2">
-          <strong class="text-body-1">运行模式：</strong>
-          <v-btn
-            :color="!isLiveMode ? 'success' : 'default'"
-            :variant="!isLiveMode ? 'flat' : 'tonal'"
-            rounded="pill"
-            prepend-icon="mdi-shield-check-outline"
-            class="pt115-pill-btn"
-            :loading="savingMode"
-            @click="switchSafetyMode(false)"
-          >仅预览，不真删（默认）</v-btn>
-          <v-btn
-            :color="isLiveMode ? 'error' : 'default'"
-            :variant="isLiveMode ? 'flat' : 'tonal'"
-            rounded="pill"
-            prepend-icon="mdi-delete-alert-outline"
-            class="pt115-pill-btn"
-            :loading="savingMode"
-            @click="switchSafetyMode(true)"
-          >允许真实清理</v-btn>
+          <v-chip :color="cfg.auto_cleanup_enabled ? 'success' : 'secondary'" variant="tonal" prepend-icon="mdi-robot-outline">
+            {{ cfg.auto_cleanup_enabled ? `后台定时自动清理：已开启（每 ${cfg.auto_cleanup_interval_minutes} 分钟）` : '后台定时自动清理：已关闭（手动勾选清理）' }}
+          </v-chip>
+          <v-chip size="small" color="primary" variant="outlined">
+            策略：{{ (timingOptions.find(o => o.key === cfg.cleanup_timing_policy) || timingOptions[0]).label }}
+          </v-chip>
         </div>
         <div class="d-flex flex-wrap ga-2">
-          <v-btn color="primary" variant="flat" prepend-icon="mdi-eye-check-outline" class="pt115-action-btn" :loading="running" @click="runCleanup(true)">
-            模拟预览空间
-          </v-btn>
           <v-btn
-            v-if="isLiveMode"
-            color="error"
-            variant="flat"
-            prepend-icon="mdi-broom"
+            variant="tonal"
+            color="primary"
+            :prepend-icon="settingsOpen ? 'mdi-chevron-up' : 'mdi-tune'"
             class="pt115-action-btn"
-            :disabled="eligibleItems.length === 0"
-            :loading="running"
-            @click="confirmLiveDialog = true"
-          >彻底清理可安全项 ({{ eligibleItems.length }})</v-btn>
+            @click="settingsOpen = !settingsOpen"
+          >{{ settingsOpen ? '收起保种与自动清理设置' : '保种与自动清理设置' }}</v-btn>
           <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadAll">刷新</v-btn>
         </div>
       </div>
 
-      <v-divider class="mb-3" />
-
-      <div class="d-flex flex-wrap align-center ga-2">
-        <strong class="text-body-1">删除时机策略：</strong>
-        <v-btn
-          v-for="opt in timingOptions"
-          :key="opt.key"
-          :color="timingPolicy === opt.key ? 'primary' : 'default'"
-          :variant="timingPolicy === opt.key ? 'flat' : 'tonal'"
-          rounded="pill"
-          :prepend-icon="opt.icon"
-          class="pt115-pill-btn"
-          :loading="savingTiming"
-          @click="switchTimingPolicy(opt.key)"
-        >{{ opt.label }}</v-btn>
-      </div>
-      <div class="pt115-meta-text text-medium-emphasis mt-2">
-        单阶段彻底清理：满足条件且不被其他活跃种子共享时，一次性删除 qB 种子 + 下载源文件 + MP 整理硬链，真正腾出物理硬盘空间（115 云端与 STRM 完整保留）。
-      </div>
+      <!-- 内置保种与自动清理设置表单 -->
+      <v-expand-transition>
+        <div v-if="settingsOpen" class="mt-3 pt-3" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .12);">
+          <div class="d-flex flex-wrap align-center ga-2 mb-3">
+            <strong class="text-body-2">删除时机策略：</strong>
+            <v-btn
+              v-for="opt in timingOptions"
+              :key="opt.key"
+              :color="cfg.cleanup_timing_policy === opt.key ? 'primary' : 'default'"
+              :variant="cfg.cleanup_timing_policy === opt.key ? 'flat' : 'tonal'"
+              rounded="pill"
+              :prepend-icon="opt.icon"
+              class="pt115-pill-btn"
+              @click="cfg.cleanup_timing_policy = opt.key"
+            >{{ opt.label }}</v-btn>
+          </div>
+          <v-row dense>
+            <v-col cols="12" sm="6" md="3">
+              <v-text-field v-model.number="cfg.min_seed_hours" type="number" label="全局最低保种时长（小时）" variant="outlined" density="comfortable" hide-details />
+            </v-col>
+            <v-col cols="12" sm="6" md="3">
+              <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" variant="outlined" density="comfortable" hide-details />
+            </v-col>
+            <v-col cols="12" sm="6" md="3">
+              <v-text-field v-model.number="cfg.delay_cleanup_minutes" type="number" label="安全冷却时间（分钟）" variant="outlined" density="comfortable" hide-details />
+            </v-col>
+            <v-col cols="12" sm="6" md="3">
+              <v-text-field v-model.number="cfg.auto_cleanup_interval_minutes" type="number" label="定时自动清理间隔（分钟）" variant="outlined" density="comfortable" hide-details />
+            </v-col>
+            <v-col cols="12" md="7">
+              <v-textarea
+                v-model="siteRulesText"
+                rows="2"
+                variant="outlined"
+                density="comfortable"
+                label='按站点自定义保种覆盖 JSON（如 {"天空": {"min_seed_hours": 168, "min_ratio": 1.0, "cleanup_timing_policy": "after_seed"}}）'
+                hide-details
+              />
+            </v-col>
+            <v-col cols="12" md="5" class="d-flex flex-column justify-space-between">
+              <v-switch
+                v-model="cfg.auto_cleanup_enabled"
+                label="开启后台定时自动清理（达标自动释放空间并推送 TG 通知）"
+                color="success"
+                hide-details
+                density="comfortable"
+              />
+              <div class="d-flex justify-end mt-2">
+                <v-btn color="primary" variant="flat" prepend-icon="mdi-content-save" class="pt115-action-btn" :loading="savingConfig" @click="saveCleanupSettings">
+                  保存保种与清理设置
+                </v-btn>
+              </div>
+            </v-col>
+          </v-row>
+        </div>
+      </v-expand-transition>
     </v-card>
 
-    <!-- 分组 1：可安全清理 -->
+    <!-- 分组 1：可安全清理（勾选 + 模拟预览 + 立即彻底清理已选） -->
     <v-card variant="outlined" rounded="lg" class="mb-3">
-      <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
-        <span class="text-subtitle-1 font-weight-bold text-success">可安全清理</span>
-        <v-chip size="small" color="success" variant="flat">{{ eligibleItems.length }} 项</v-chip>
+      <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
+        <div class="d-flex align-center ga-2">
+          <span class="text-subtitle-1 font-weight-bold text-success">可安全清理</span>
+          <v-chip size="small" color="success" variant="flat">{{ eligibleItems.length }} 项</v-chip>
+          <span v-if="selectedEligibleItems.length" class="pt115-meta-text text-medium-emphasis">
+            已选 {{ selectedEligibleItems.length }} 项 · 预计腾出 <strong>{{ fmtBytes(selectedTotalBytes) }}</strong>
+          </span>
+        </div>
+        <div class="d-flex flex-wrap ga-2">
+          <v-btn size="small" variant="tonal" class="pt115-pill-btn" :disabled="!eligibleItems.length" @click="selectAllEligible">全选</v-btn>
+          <v-btn size="small" variant="tonal" class="pt115-pill-btn" :disabled="!selectedEligibleItems.length" @click="clearSelection">取消全选</v-btn>
+          <v-btn size="small" color="primary" variant="tonal" prepend-icon="mdi-eye-check-outline" class="pt115-action-btn" :disabled="!eligibleItems.length" :loading="running" @click="runCleanup(true)">
+            模拟预览
+          </v-btn>
+          <v-btn
+            size="small"
+            color="error"
+            variant="flat"
+            prepend-icon="mdi-broom"
+            class="pt115-action-btn"
+            :disabled="!selectedEligibleItems.length"
+            :loading="running"
+            @click="confirmLiveDialog = true"
+          >立即彻底清理已选 ({{ selectedEligibleItems.length }})</v-btn>
+        </div>
       </v-card-title>
       <v-divider />
       <v-card-text v-if="!eligibleItems.length" class="text-center py-5 text-medium-emphasis">
@@ -246,16 +334,26 @@ onMounted(loadAll)
       <div v-else class="pa-3 d-flex flex-column ga-2">
         <v-card v-for="item in eligibleItems" :key="item.pipeline_id" variant="tonal" color="success" rounded="lg" class="pa-3">
           <div class="d-flex flex-wrap align-center justify-space-between ga-2">
-            <div class="d-flex flex-wrap align-center ga-2" style="min-width: 0;">
-              <v-icon icon="mdi-check-circle" color="success" />
-              <strong class="text-body-1 pt-wrap-text">{{ item.title }}</strong>
-              <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
+            <div class="d-flex align-center ga-3" style="min-width: 0; flex: 1;">
+              <input
+                type="checkbox"
+                class="pt115-checkbox"
+                :checked="selectedIds.has(item.pipeline_id)"
+                @change="toggleSelect(item.pipeline_id)"
+              />
+              <div style="min-width: 0;">
+                <div class="d-flex flex-wrap align-center ga-2">
+                  <strong class="text-body-1 pt-wrap-text">{{ item.title }}</strong>
+                  <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
+                  <v-chip size="small" color="info" variant="flat">预计腾出 {{ fmtBytes(item.estimated_freed_bytes) }}</v-chip>
+                </div>
+                <div class="pt115-meta-text mt-1">{{ item.summary_reason }}</div>
+              </div>
             </div>
             <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">
               技术详情
             </v-btn>
           </div>
-          <div class="pt115-meta-text mt-1">{{ item.summary_reason }}</div>
           <v-expand-transition>
             <div v-if="expandedIds.has(item.pipeline_id)" class="mt-2 pt-2 d-flex flex-wrap ga-2" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .12);">
               <v-chip v-for="g in item.gates" :key="g.key" size="small" color="success" variant="tonal">
@@ -325,11 +423,11 @@ onMounted(loadAll)
           <div class="d-flex flex-wrap align-center justify-space-between ga-2">
             <div class="d-flex flex-wrap align-center ga-2">
               <v-chip size="small" :color="r.mode === 'live' ? 'error' : 'info'" variant="flat">
-                {{ r.mode === 'live' ? '真实彻底清理' : '仅预览' }}
+                {{ r.mode === 'live' ? '彻底清理' : '模拟预览' }}
               </v-chip>
             </div>
             <div class="d-flex flex-wrap ga-3 pt115-meta-text">
-              <span>可清 {{ r.eligible_count }} / 暂留 {{ r.blocked_count }}</span>
+              <span>处理 {{ r.cleaned_count }} / 暂留 {{ r.blocked_count }}</span>
               <span>逻辑删除 <strong>{{ fmtBytes(r.logical_bytes) }}</strong></span>
               <span class="text-success">实际腾出 <strong>{{ fmtBytes(r.freed_bytes) }}</strong></span>
             </div>
@@ -338,13 +436,25 @@ onMounted(loadAll)
       </div>
     </v-card>
 
-    <!-- 二次确认对话框 -->
-    <v-dialog v-model="confirmLiveDialog" max-width="480">
+    <!-- 二次确认弹窗：展示将删除的片名与预计释放空间 -->
+    <v-dialog v-model="confirmLiveDialog" max-width="540">
       <v-card rounded="lg">
-        <v-card-title class="text-error font-weight-bold">确认执行彻底空间清理？</v-card-title>
+        <v-card-title class="text-error font-weight-bold">确认立即彻底清理已选 {{ selectedEligibleItems.length }} 项？</v-card-title>
         <v-card-text>
-          即将一次性清理 <strong>{{ eligibleItems.length }}</strong> 个已通过全部安全检查的项目（删除 qB 种子 + 本地下载源文件 + MP 整理硬链），真正释放硬盘空间。
-          115 云端影片与 STRM 文件均已核验一致，不会被删除。
+          <div class="mb-2">
+            预计释放本地硬盘空间：<strong class="text-success">{{ fmtBytes(selectedTotalBytes) }}</strong>
+          </div>
+          <div class="pt115-meta-text text-medium-emphasis mb-2">
+            将一次性删除以下种子的 qB 任务、下载源文件及 MP 整理硬链（115 云端影片与 STRM 均已核验就绪，绝不会受影响）：
+          </div>
+          <v-list density="compact" class="rounded-lg" style="max-height: 220px; overflow-y: auto; border: 1px solid rgba(var(--v-theme-on-surface), .12);">
+            <v-list-item v-for="it in selectedEligibleItems" :key="it.pipeline_id">
+              <v-list-item-title class="pt-wrap-text">{{ it.title }}</v-list-item-title>
+              <template #append>
+                <span class="pt115-meta-text text-medium-emphasis">{{ fmtBytes(it.estimated_freed_bytes) }}</span>
+              </template>
+            </v-list-item>
+          </v-list>
         </v-card-text>
         <v-card-actions class="justify-end">
           <v-btn variant="text" @click="confirmLiveDialog = false">取消</v-btn>

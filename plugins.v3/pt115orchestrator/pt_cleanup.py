@@ -267,6 +267,16 @@ def evaluate_cleanup_gates(
         summary_reason = f"{blocked[0]['label']}（{blocked[0]['detail']}）"
         quick_action = "none"
 
+    est_freed = 0
+    for f in file_rows:
+        s_ok, _d, _i, _n, s_sz = _inode_info(str(f.get("local_src_path") or ""))
+        if s_ok:
+            est_freed += s_sz
+        else:
+            est_freed += int(f.get("size") or 0)
+    if est_freed == 0:
+        est_freed = int(task.get("total_bytes") or 0)
+
     return {
         "pipeline_id": pipeline_id,
         "title": task.get("title") or task.get("info_hash"),
@@ -281,6 +291,7 @@ def evaluate_cleanup_gates(
         "seeding_hours": seed_hours,
         "required_seed_hours": req_hours,
         "timing_policy": timing_policy,
+        "estimated_freed_bytes": est_freed,
         "blocked_reasons": [f"{g['label']}({g['detail']})" for g in blocked],
         "gates": gates,
         "files": file_rows,
@@ -315,6 +326,8 @@ def preview_cleanup(
         "cleanup_enabled": cfg.cleanup_enabled,
         "cleanup_dry_run": cfg.cleanup_dry_run,
         "cleanup_timing_policy": cfg.cleanup_timing_policy,
+        "auto_cleanup_enabled": cfg.auto_cleanup_enabled,
+        "config": cfg.to_dict(),
         "total_candidates": len(items),
         "eligible_count": len(eligible),
         "blocked_count": len(items) - len(eligible),
@@ -356,6 +369,8 @@ def execute_cleanup(
     *,
     phase: str = "full",
     dry_run: bool = True,
+    confirmed: bool = False,
+    allow_auto: bool = False,
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
     now: int | None = None,
@@ -364,14 +379,20 @@ def execute_cleanup(
     执行单阶段彻底清理（phase='full'，一次性删除 qB 种子 + 下载源文件 + MP 整理硬链/副本真正腾出硬盘空间），
     同时兼容历史 phase='local_temp' / 'seeding_torrent' 调用。
     - 默认 dry_run=True（纯预览，零文件删除、零删种）。
-    - 仅当 dry_run=False 且配置中 cleanup_enabled=True 且 cleanup_dry_run=False 时才允许真实删除。
+    - 真实删除仅在以下任一条件满足时放行：
+      1) 用户在页面显式勾选具体 pipeline_ids 并在二次确认弹窗确认 (confirmed=True)；
+      2) 后台定时自动清理开关已开启 (allow_auto=True 且 cfg.auto_cleanup_enabled=True)；
+      3) 传统安全双开关已显式开启 (cfg.cleanup_enabled=True 且 cfg.cleanup_dry_run=False)。
     """
     cfg = pt_pipeline.load_pt_config(store)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
     stamp = int(time() * 1000) if now is None else int(now)
 
     is_live = (dry_run is False)
-    if is_live and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
+    explicit_manual = bool(confirmed and pipeline_ids)
+    explicit_auto = bool(allow_auto and cfg.auto_cleanup_enabled)
+    legacy_unlocked = bool(cfg.cleanup_enabled and not cfg.cleanup_dry_run)
+    if is_live and not (explicit_manual or explicit_auto or legacy_unlocked):
         raise PermissionError("自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
 
     if pipeline_ids:

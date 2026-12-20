@@ -79,6 +79,8 @@ class PtAutomationConfig:
     cleanup_enabled: bool = False
     cleanup_dry_run: bool = True
     cleanup_timing_policy: str = "after_seed"
+    auto_cleanup_enabled: bool = False
+    auto_cleanup_interval_minutes: int = 60
     schedule_enabled: bool = False
     schedule_paused: bool = True
     min_seed_hours: float = 168.0
@@ -130,6 +132,8 @@ class PtAutomationConfig:
             cleanup_enabled=bool(raw.get("cleanup_enabled", False)),
             cleanup_dry_run=bool(raw.get("cleanup_dry_run", True)),
             cleanup_timing_policy=timing,
+            auto_cleanup_enabled=bool(raw.get("auto_cleanup_enabled", False)),
+            auto_cleanup_interval_minutes=max(5, min(1440, int(raw.get("auto_cleanup_interval_minutes", 60) or 60))),
             schedule_enabled=bool(raw.get("schedule_enabled", False)),
             schedule_paused=bool(raw.get("schedule_paused", True)),
             min_seed_hours=max(0.0, float(raw.get("min_seed_hours", 168.0) or 0.0)),
@@ -241,58 +245,100 @@ def resolve_site_display_name(
 
 
 def purge_dev_test_artifacts(store) -> dict[str, int]:
-    """清理残留的开发测试夹具数据（/自动化清理测试、/pt115-index-fixture-*）。"""
+    """清理残留的开发测试夹具数据（/自动化清理测试、/pt115-index-fixture-*），严格遵守外键顺序永不抛 503。"""
     removed = {"pt_pipeline_tasks": 0, "cloud_objects": 0, "cloud_roots": 0, "torrent_tasks": 0}
     with store.write() as db:
         for pat in _DEV_TEST_PATTERNS:
             if _table_exists(db, "pt_pipeline_tasks"):
-                cur = db.execute(
-                    """
-                    DELETE FROM pt_pipeline_tasks
-                    WHERE title LIKE ? OR save_path LIKE ? OR pipeline_id IN (
-                        SELECT pipeline_id FROM pt_pipeline_files
-                        WHERE local_src_path LIKE ? OR transfer_dest_path LIKE ? OR cloud_path LIKE ?
-                    )
-                    """,
-                    (pat, pat, pat, pat, pat),
-                )
-                removed["pt_pipeline_tasks"] += max(0, cur.rowcount)
+                pids = [
+                    str(r[0]) for r in db.execute(
+                        """
+                        SELECT pipeline_id FROM pt_pipeline_tasks
+                        WHERE title LIKE ? OR save_path LIKE ? OR pipeline_id IN (
+                            SELECT pipeline_id FROM pt_pipeline_files
+                            WHERE local_src_path LIKE ? OR transfer_dest_path LIKE ? OR cloud_path LIKE ?
+                        )
+                        """,
+                        (pat, pat, pat, pat, pat),
+                    ).fetchall()
+                ]
+                for pid in pids:
+                    if _table_exists(db, "pt_pipeline_files"):
+                        db.execute("DELETE FROM pt_pipeline_files WHERE pipeline_id=?", (pid,))
+                    cur = db.execute("DELETE FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,))
+                    removed["pt_pipeline_tasks"] += max(0, cur.rowcount)
+
             if _table_exists(db, "cloud_roots"):
                 root_ids = [
                     r[0] for r in db.execute("SELECT id FROM cloud_roots WHERE path LIKE ?", (pat,)).fetchall()
                 ]
                 for rid in root_ids:
-                    if _table_exists(db, "cloud_memberships"):
-                        db.execute("DELETE FROM cloud_memberships WHERE root_id=?", (rid,))
-                    if _table_exists(db, "cloud_scans"):
-                        db.execute("DELETE FROM cloud_scans WHERE root_id=?", (rid,))
-                    cur = db.execute("DELETE FROM cloud_roots WHERE id=?", (rid,))
-                    removed["cloud_roots"] += max(0, cur.rowcount)
+                    db.execute("SAVEPOINT sp_purge_root")
+                    try:
+                        if _table_exists(db, "cloud_scans"):
+                            scan_ids = [r[0] for r in db.execute("SELECT id FROM cloud_scans WHERE root_id=?", (rid,)).fetchall()]
+                            for sid in scan_ids:
+                                for child in ("cloud_scan_pages", "cloud_scan_dirs"):
+                                    if _table_exists(db, child):
+                                        db.execute(f"DELETE FROM {child} WHERE scan_id=?", (sid,))
+                                db.execute("DELETE FROM cloud_scans WHERE id=?", (sid,))
+                        if _table_exists(db, "cloud_memberships"):
+                            db.execute("DELETE FROM cloud_memberships WHERE root_id=?", (rid,))
+                        cur = db.execute("DELETE FROM cloud_roots WHERE id=?", (rid,))
+                        removed["cloud_roots"] += max(0, cur.rowcount)
+                        db.execute("RELEASE SAVEPOINT sp_purge_root")
+                    except Exception:
+                        db.execute("ROLLBACK TO SAVEPOINT sp_purge_root")
+                        db.execute("RELEASE SAVEPOINT sp_purge_root")
+
             if _table_exists(db, "cloud_objects"):
                 obj_ids = [
                     r[0] for r in db.execute("SELECT id FROM cloud_objects WHERE original_path LIKE ?", (pat,)).fetchall()
                 ]
                 for oid in obj_ids:
-                    if _table_exists(db, "cloud_memberships"):
-                        db.execute("DELETE FROM cloud_memberships WHERE object_id=?", (oid,))
-                    if _table_exists(db, "cloud_paths"):
-                        db.execute("DELETE FROM cloud_paths WHERE object_id=?", (oid,))
-                    if _table_exists(db, "cloud_revisions"):
-                        db.execute("DELETE FROM cloud_revisions WHERE object_id=?", (oid,))
-                    cur = db.execute("DELETE FROM cloud_objects WHERE id=?", (oid,))
-                    removed["cloud_objects"] += max(0, cur.rowcount)
+                    db.execute("SAVEPOINT sp_purge_obj")
+                    try:
+                        rev_ids = (
+                            [r[0] for r in db.execute("SELECT id FROM cloud_revisions WHERE object_id=?", (oid,)).fetchall()]
+                            if _table_exists(db, "cloud_revisions") else []
+                        )
+                        for rev_id in rev_ids:
+                            if _table_exists(db, "cloud_links"):
+                                link_ids = [r[0] for r in db.execute("SELECT id FROM cloud_links WHERE revision_id=?", (rev_id,)).fetchall()]
+                                for lid in link_ids:
+                                    if _table_exists(db, "cloud_verifications"):
+                                        db.execute("DELETE FROM cloud_verifications WHERE link_id=?", (lid,))
+                                db.execute("DELETE FROM cloud_links WHERE revision_id=?", (rev_id,))
+                            for rev_child in ("cloud_strm_probes", "cloud_native_details"):
+                                if _table_exists(db, rev_child):
+                                    db.execute(f"DELETE FROM {rev_child} WHERE revision_id=?", (rev_id,))
+                        for obj_child in ("cloud_memberships", "cloud_paths", "cloud_revisions"):
+                            if _table_exists(db, obj_child):
+                                db.execute(f"DELETE FROM {obj_child} WHERE object_id=?", (oid,))
+                        cur = db.execute("DELETE FROM cloud_objects WHERE id=?", (oid,))
+                        removed["cloud_objects"] += max(0, cur.rowcount)
+                        db.execute("RELEASE SAVEPOINT sp_purge_obj")
+                    except Exception:
+                        db.execute("ROLLBACK TO SAVEPOINT sp_purge_obj")
+                        db.execute("RELEASE SAVEPOINT sp_purge_obj")
+
             if _table_exists(db, "torrent_tasks"):
-                # 仅删除无关联引用的测试夹具种子
-                cur = db.execute(
-                    """
-                    DELETE FROM torrent_tasks
-                    WHERE (title LIKE ? OR save_path LIKE ?)
-                      AND id NOT IN (SELECT task_id FROM download_samples)
-                      AND id NOT IN (SELECT task_id FROM task_files)
-                    """,
-                    (pat, pat),
-                )
-                removed["torrent_tasks"] += max(0, cur.rowcount)
+                db.execute("SAVEPOINT sp_purge_tt")
+                try:
+                    cur = db.execute(
+                        """
+                        DELETE FROM torrent_tasks
+                        WHERE (title LIKE ? OR save_path LIKE ?)
+                          AND id NOT IN (SELECT task_id FROM download_samples)
+                          AND id NOT IN (SELECT task_id FROM task_files)
+                        """,
+                        (pat, pat),
+                    )
+                    removed["torrent_tasks"] += max(0, cur.rowcount)
+                    db.execute("RELEASE SAVEPOINT sp_purge_tt")
+                except Exception:
+                    db.execute("ROLLBACK TO SAVEPOINT sp_purge_tt")
+                    db.execute("RELEASE SAVEPOINT sp_purge_tt")
     return removed
 
 
@@ -477,7 +523,10 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
     library_roots = list(getattr(core_cfg, "u115_library_roots", None) or [])
     strm_root = str(getattr(core_cfg, "local_strm_root", "") or "")
     domain_map = _load_mp_site_domain_map(site_entries)
-    purge_dev_test_artifacts(store)
+    try:
+        purge_dev_test_artifacts(store)
+    except Exception:
+        pass
 
     synced_tasks = 0
     synced_files = 0

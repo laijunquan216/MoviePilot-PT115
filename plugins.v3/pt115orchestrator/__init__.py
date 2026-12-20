@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.4"
+    plugin_version = "0.9.5"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -2008,6 +2008,7 @@ class PT115Orchestrator(_PluginBase):
         opts = body if isinstance(body, dict) else {}
         phase = str(opts.get("phase") or "full")
         dry_run = opts.get("dry_run", True) is not False
+        confirmed = opts.get("confirmed") is True
         pids = opts.get("pipeline_ids") if isinstance(opts.get("pipeline_ids"), list) else None
         async_mode = opts.get("async_mode") is True
         if async_mode:
@@ -2015,7 +2016,8 @@ class PT115Orchestrator(_PluginBase):
             try:
                 with self._writable_store() as store:
                     cfg = pt_pipeline.load_pt_config(store)
-                if not dry_run and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
+                explicit_manual = bool(confirmed and pids)
+                if not dry_run and not explicit_manual and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
                     raise HTTPException(403, "自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
             except HTTPException:
                 raise
@@ -2023,11 +2025,11 @@ class PT115Orchestrator(_PluginBase):
                 raise HTTPException(503, f"读取清理配置失败：{exc}") from exc
 
             def _runner(report, _cancel):
-                mode_lbl = "Dry-Run 模拟演练" if dry_run else "真实受控清理"
+                mode_lbl = "Dry-Run 模拟演练" if dry_run else "真实彻底清理"
                 report("cleaning", {"message": f"正在后台执行 {mode_lbl} ({phase})…"})
                 with self._writable_store() as store:
                     res = pt_cleanup.execute_cleanup(
-                        store, phase=phase, dry_run=dry_run, pipeline_ids=pids, now=now_ms(),
+                        store, phase=phase, dry_run=dry_run, confirmed=confirmed, pipeline_ids=pids, now=now_ms(),
                     )
                 msg = f"{mode_lbl}完成：通过 {res.get('eligible_count', 0)}，阻断 {res.get('blocked_count', 0)}，逻辑删除 {res.get('logical_bytes', 0)}B，实际释放 {res.get('freed_bytes', 0)}B"
                 return res, {"processed_files": res.get("cleaned_count", 0), "total_files": res.get("eligible_count", 0), "message": msg}
@@ -2041,6 +2043,7 @@ class PT115Orchestrator(_PluginBase):
                     store,
                     phase=phase,
                     dry_run=dry_run,
+                    confirmed=confirmed,
                     pipeline_ids=pids,
                     now=now_ms(),
                 )
