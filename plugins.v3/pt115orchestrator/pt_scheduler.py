@@ -94,30 +94,41 @@ def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
 def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list[dict[str, Any]]:
     """复用 MoviePilot 原生 RecommendChain / DoubanChain 拉取豆瓣 Top250 或高分片单。"""
     raw_items: list[Any] = []
-    try:
-        from app.chain.recommend import RecommendChain  # type: ignore
-
-        rc = RecommendChain()
-        if source == "douban_top250" and hasattr(rc, "douban_movie_top250"):
-            raw_items = rc.douban_movie_top250(page=page, count=count) or []
-        elif source == "douban_tv_hot" and hasattr(rc, "douban_tv_weekly_chinese"):
-            raw_items = rc.douban_tv_weekly_chinese(page=page, count=count) or []
-        elif hasattr(rc, "douban_movie_hot"):
-            raw_items = rc.douban_movie_hot(page=page, count=count) or []
-    except Exception:
-        raw_items = []
-
-    if not raw_items and source == "douban_top250":
+    # 豆瓣接口通常单页最多返回 25 条。原先调用方也固定传 25，导致 Top250 永远只进队列一页。
+    # 这里按页拉取并合并，最多保留请求的数量，避免依赖接口是否接受 count=250。
+    page_size = 25
+    requested = max(1, min(250, int(count or page_size)))
+    pages = max(1, (requested + page_size - 1) // page_size)
+    for current_page in range(max(1, int(page or 1)), max(1, int(page or 1)) + pages):
+        page_items: list[Any] = []
         try:
-            from app.chain.douban import DoubanChain  # type: ignore
-            dc = DoubanChain()
-            if hasattr(dc, "movie_top250"):
-                raw_items = dc.movie_top250(page=page, count=count) or []
+            from app.chain.recommend import RecommendChain  # type: ignore
+
+            rc = RecommendChain()
+            if source == "douban_top250" and hasattr(rc, "douban_movie_top250"):
+                page_items = rc.douban_movie_top250(page=current_page, count=page_size) or []
+            elif source == "douban_tv_hot" and hasattr(rc, "douban_tv_weekly_chinese"):
+                page_items = rc.douban_tv_weekly_chinese(page=current_page, count=page_size) or []
+            elif hasattr(rc, "douban_movie_hot"):
+                page_items = rc.douban_movie_hot(page=current_page, count=page_size) or []
         except Exception:
-            raw_items = []
+            page_items = []
+
+        if not page_items and source == "douban_top250":
+            try:
+                from app.chain.douban import DoubanChain  # type: ignore
+                dc = DoubanChain()
+                if hasattr(dc, "movie_top250"):
+                    page_items = dc.movie_top250(page=current_page, count=page_size) or []
+            except Exception:
+                page_items = []
+        raw_items.extend(page_items)
+        if len(raw_items) >= requested:
+            break
 
     out: list[dict[str, Any]] = []
-    for entry in raw_items:
+    seen: set[str] = set()
+    for entry in raw_items[:requested]:
         if isinstance(entry, dict):
             msrc = str(entry.get("media_source") or entry.get("source") or "").lower()
             mid = str(entry.get("media_id") or "").strip()
@@ -137,6 +148,9 @@ def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list
         ident = tmdb or (f"douban:{douban}" if douban else "")
         if not ident or not title:
             continue
+        if ident in seen:
+            continue
+        seen.add(ident)
         out.append({
             "source": source,
             "media_type": mtype,

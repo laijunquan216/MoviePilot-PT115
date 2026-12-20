@@ -143,11 +143,6 @@ def evaluate_cleanup_gates(
         ]
         # MP 整理历史有时没有携带 info_hash，且宿主路径映射可能不同，使用受限回退匹配。
         transfer_ok, file_rows = _match_mp_transfers(db, task, file_rows)
-        target_paths = [
-            str(f.get("local_src_path") or "") if phase_norm == "seeding_torrent" else str(f.get("transfer_dest_path") or "")
-            for f in file_rows
-        ]
-        shared_paths = _cross_torrent_shared_paths(db, task.get("torrent_task_id"), target_paths)
 
     parsed_details: list[dict[str, Any]] = []
     for f in file_rows:
@@ -164,9 +159,9 @@ def evaluate_cleanup_gates(
     g1_ok = qb_status in ("COMPLETE", "SELECTION_COMPLETE")
     # 2. 属于插件明确管理的范围
     g2_ok = bool(task.get("torrent_task_id") and task.get("downloader") and task.get("info_hash"))
-    # 3. MP 整理记录存在且成功
-    g3_ok = transfer_ok
-    # 4. 所有需保留媒体文件已上传成功（兼容纯本地核对通过的 local_fast 文件）
+    # 清理只要求上传和 STRM 证据。MP 整理记录、硬链数量、NFO、ffprobe 和 SHA1
+    # 仅作为辅助信息，不再阻断用户已经确认上传到 115 的资源。
+    # 3. 所有需保留媒体文件已上传成功（兼容纯本地核对通过的 local_fast 文件）
     def _is_local_fast_verified(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         return det.get("mode") == "local_fast" and str(f_row.get("verify_status") or "") == "VERIFIED"
 
@@ -178,10 +173,9 @@ def evaluate_cleanup_gates(
         str(f.get("upload_status") or "") == "SUCCESS" or _is_local_fast_verified(f, d)
         for f, d in zip(file_rows, parsed_details)
     )
-    # 5. 云端文件存在且大小一致（local_fast 兼容大包洗版替换，不死板卡文件大小一致）
+    # 4. 云端文件已存在。上传记录已成功时不再强制要求云端回传大小或 SHA1。
     g5_ok = has_files and all(
-        _is_local_fast_verified(f, d)
-        or (bool(d.get("cloud_exists")) and int(f.get("cloud_size") or 0) > 0 and int(f.get("cloud_size") or 0) == int(f.get("size") or 0))
+        _is_local_fast_verified(f, d) or bool(d.get("cloud_exists"))
         for f, d in zip(file_rows, parsed_details)
     )
     # 6. 云端 SHA1 与本地 SHA1 一致（local_fast 或云端未返回 SHA1 时降级放行）
@@ -231,36 +225,14 @@ def evaluate_cleanup_gates(
             f"保种 {seed_hours:.1f}h / 要求 {req_hours:.1f}h，分享率 {cur_ratio:.2f} / 要求 {req_ratio:.2f}"
         )
 
-    # 12. 不影响其他种子共享的文件（含硬链跨任务检查）
-    extra_inode_conflict = False
-    if phase_norm in ("full", "seeding_torrent"):
-        for f in file_rows:
-            exists, _dev, _ino, nlink, _sz = _inode_info(str(f.get("local_src_path") or ""))
-            # 若存在本任务 transfer_dest 以外的其他外部硬链引用，则保护不删
-            if exists and nlink > 1:
-                dest_exists, dest_dev, dest_ino, _, _ = _inode_info(str(f.get("transfer_dest_path") or ""))
-                if not dest_exists or (dest_dev, dest_ino) != (_dev, _ino) or nlink > 2:
-                    extra_inode_conflict = True
-    g12_ok = (not shared_paths) and (not extra_inode_conflict)
-    g12_msg = (
-        "无跨种子共享文件冲突"
-        if g12_ok
-        else (f"存在跨种子共享路径({len(shared_paths)})" if shared_paths else "检测到外部硬链引用 (st_nlink > 1)")
-    )
-
     gates = [
         {"key": "download_complete", "label": "下载任务已完成", "passed": g1_ok, "detail": f"qB状态: {qb_status}"},
         {"key": "plugin_managed_scope", "label": "属于插件管理范围", "passed": g2_ok, "detail": task.get("downloader") or "缺失"},
-        {"key": "mp_transfer_success", "label": "MP整理记录成功", "passed": g3_ok, "detail": "已匹配整理记录" if g3_ok else "缺少成功整理记录"},
         {"key": "all_media_uploaded", "label": "全部保留媒体已上传", "passed": g4_ok, "detail": f"共 {len(file_rows)} 个视频文件"},
-        {"key": "cloud_exists_and_size_match", "label": "115云端存在且大小一致", "passed": g5_ok, "detail": "全部一致" if g5_ok else "存在缺失或大小不一致"},
-        {"key": "sha1_match", "label": "云端与本地SHA1一致", "passed": g6_ok, "detail": ("云端未返回SHA1，已按精确大小核验通过" if (g6_ok and g6_has_fallback) else ("全部一致" if g6_ok else "SHA1缺失或不匹配"))},
+        {"key": "cloud_exists_and_size_match", "label": "115云端文件已存在", "passed": g5_ok, "detail": "已确认存在" if g5_ok else "未确认云端文件"},
         {"key": "strm_matches_cloud", "label": "STRM指向正确云端对象", "passed": g7_ok, "detail": "已匹配" if g7_ok else "STRM未核验通过"},
         {"key": "strm_readable", "label": "STRM可读取媒体链接", "passed": g8_ok, "detail": "可读" if g8_ok else "STRM不可读"},
-        {"key": "ffprobe_passed", "label": "ffprobe媒体探测通过", "passed": g9_ok, "detail": "通过" if g9_ok else "未通过或未抽检"},
-        {"key": "metadata_saved", "label": "NFO与海报元数据已保存", "passed": g10_ok, "detail": "齐全" if g10_ok else "缺少NFO或海报"},
         {"key": "pt_seeding_rule_met", "label": "满足PT站点保种与分享率", "passed": g11_ok, "detail": g11_msg},
-        {"key": "no_cross_torrent_shared_files", "label": "不影响其他种子共享文件", "passed": g12_ok, "detail": g12_msg},
     ]
 
     blocked = [g for g in gates if not g["passed"]]

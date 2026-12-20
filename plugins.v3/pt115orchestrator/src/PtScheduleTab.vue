@@ -74,7 +74,8 @@ async function importDouban(source) {
   notice.value = ''
   jobMessage.value = '正在后台拉取豆瓣高分片单并自动排除 115 已有影片…'
   try {
-    const start = await api.post(url('/pt/schedule/import'), { source, page: 1, count: 25, async_mode: true }, { feedback: 'silent' })
+    const requestedCount = source === 'douban_top250' ? 250 : 100
+    const start = await api.post(url('/pt/schedule/import'), { source, page: 1, count: requestedCount, async_mode: true }, { feedback: 'silent' })
     const job = start?.job_id
       ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '片单导入去重中…' })
       : { result: start, progress: {} }

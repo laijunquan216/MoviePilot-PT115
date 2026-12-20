@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.8"
+    plugin_version = "0.9.9"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -2087,7 +2087,7 @@ class PT115Orchestrator(_PluginBase):
         source = str(opts.get("source") or "manual")
         items = opts.get("items") if isinstance(opts.get("items"), list) else None
         page = max(1, int(opts.get("page", 1) or 1))
-        count = max(1, min(100, int(opts.get("count", 25) or 25)))
+        count = max(1, min(250, int(opts.get("count", 25) or 25)))
         async_mode = opts.get("async_mode") is True
         if async_mode:
             def _runner(report, _cancel):

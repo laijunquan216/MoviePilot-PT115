@@ -11,6 +11,7 @@ from time import monotonic, time
 from .cloud_scan import CloudWorker
 from .config import Settings
 from .moviepilot import backfill, record, scoped
+from . import pt_scheduler
 from .pt_pipeline import load_pt_config, sync_pipeline_state
 from .qb import poll as poll_qb
 from .store import Store
@@ -37,6 +38,7 @@ class Collector:
         self.thread = Thread(target=self._run, name="PT115-collector", daemon=True)
         self.health = "starting"
         self.cloud: CloudWorker | None = None
+        self._last_schedule_mono = 0.0
 
     def start(self) -> None:
         self.thread.start()
@@ -195,6 +197,16 @@ class Collector:
             sync_pipeline_state(self.store, now=now)
         except (OSError, sqlite3.Error):
             pass
+        # 片单调度在用户明确开启后按采集轮次分批提交，默认关闭。每轮受磁盘、并发和预算背压保护。
+        try:
+            schedule_cfg = load_pt_config(self.store)
+            if schedule_cfg.schedule_enabled and not schedule_cfg.schedule_paused:
+                current = monotonic()
+                if current - self._last_schedule_mono >= 60.0:
+                    self._last_schedule_mono = current
+                    pt_scheduler.run_scheduler_tick(self.store, now=now)
+        except (OSError, sqlite3.Error, RuntimeError):
+            self.health = "source_unavailable"
         # 清理只由空间清理页面的人工勾选触发。采集器不再后台定时删除文件或种子。
 
         if self.dropped.is_set():

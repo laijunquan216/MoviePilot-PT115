@@ -96,13 +96,15 @@ class PhaseP3CleanupTests(unittest.TestCase):
         dest.write_bytes(b"A" * 4096)
         t0 = 1796860000000
         pid = self._seed_verified_task("1111" + "a" * 36, src, dest, meta_ok=0, updated_at=t0)
+        with self.store.write() as db:
+            db.execute("UPDATE pt_pipeline_files SET upload_status='PENDING' WHERE pipeline_id=?", (pid,))
 
         # 元数据缺失 -> 阻断。清理不再设置与核验重复的冷却时间。
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="local_temp", now=t0 + 60_000)
         self.assertFalse(ev["eligible"])
-        self.assertEqual(ev["total_gates"], 12)
+        self.assertEqual(ev["total_gates"], 7)
         blocked_keys = {g["key"] for g in ev["gates"] if not g["passed"]}
-        self.assertIn("metadata_saved", blocked_keys)
+        self.assertIn("all_media_uploaded", blocked_keys)
         self.assertNotIn("delay_cleanup_elapsed", blocked_keys)
 
         # 默认安全模式下强行 live=True 必须拒绝
@@ -196,8 +198,8 @@ class PhaseP3CleanupTests(unittest.TestCase):
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=t0 + 60_000)
         self.assertTrue(ev["eligible"], ev["blocked_reasons"])
-        self.assertTrue(next(g["passed"] for g in ev["gates"] if g["key"] == "mp_transfer_success"))
-        self.assertTrue(next(g["passed"] for g in ev["gates"] if g["key"] == "no_cross_torrent_shared_files"))
+        self.assertNotIn("mp_transfer_success", {g["key"] for g in ev["gates"]})
+        self.assertTrue(ev["eligible"])
 
 if __name__ == "__main__":
     unittest.main()
