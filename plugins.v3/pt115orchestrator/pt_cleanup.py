@@ -76,6 +76,66 @@ def _discover_hardlink_targets(src_path: str, known_dest: str = "") -> list[str]
         except OSError:
             continue
     return sorted(targets)
+
+
+_MEDIA_SUFFIXES = {
+    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".webm",
+    ".ts", ".m2ts", ".mts", ".iso", ".rmvb", ".mpg", ".mpeg",
+}
+
+
+def _remove_scraped_folders(
+    folder_paths: set[str], *, dry_run: bool, ignored_files: set[str] | None = None,
+) -> tuple[list[str], int, int]:
+    """删除已清空媒体文件后的刮削目录及其伴随文件。
+
+    只处理硬链目标所在的目录。若目录中仍有媒体文件，则保留整个目录，避免误删
+    同目录的其他影片或剧集。目录中剩余的 NFO、海报、背景图、字幕和 JSON 等
+    刮削附件会和目录一起清理。
+    """
+    deleted: list[str] = []
+    logical = 0
+    freed = 0
+    for raw in sorted(folder_paths, key=lambda p: (len(Path(p).parts), p), reverse=True):
+        folder = Path(raw)
+        if not folder.is_dir() or folder.name in {"", ".", ".."}:
+            continue
+        try:
+            ignored = {str(Path(p)) for p in (ignored_files or set())}
+            entries = [p for p in folder.rglob("*") if p.is_file() and str(p) not in ignored]
+        except OSError:
+            continue
+        # 目录中还有未被本次任务删除的媒体时，只保留它们和目录本身。
+        if any(p.suffix.lower() in _MEDIA_SUFFIXES for p in entries):
+            continue
+        for path in entries:
+            try:
+                size = int(path.stat().st_size)
+            except OSError:
+                size = 0
+            logical += size
+            freed += size
+            deleted.append(str(path))
+            if not dry_run:
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+        if not dry_run:
+            try:
+                for directory in sorted((p for p in folder.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
+                    try:
+                        directory.rmdir()
+                    except OSError:
+                        pass
+                folder.rmdir()
+            except OSError:
+                # 目录可能含有并发写入的新文件，文件级清理仍然有效。
+                pass
+        deleted.append(str(folder))
+    return deleted, logical, freed
+
+
 def _cross_torrent_shared_paths(db, task_id: int | None, paths: list[str]) -> list[str]:
     """检查目标路径是否同时被其他未删除的种子任务引用。"""
     clean_paths = [p for p in paths if p]
@@ -435,7 +495,11 @@ def execute_cleanup(
 
     is_live = (dry_run is False)
     explicit_manual = bool(confirmed and pipeline_ids)
-    explicit_auto = bool(allow_auto and cfg.auto_cleanup_enabled)
+    explicit_auto = bool(
+        allow_auto
+        and cfg.auto_cleanup_enabled
+        and cfg.cleanup_timing_policy == "after_seed"
+    )
     legacy_unlocked = bool(cfg.cleanup_enabled and not cfg.cleanup_dry_run)
     if is_live and not (explicit_manual or explicit_auto or legacy_unlocked):
         raise PermissionError("自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
@@ -514,6 +578,7 @@ def execute_cleanup(
             # 单阶段彻底清理：一次性删除 qB 种子 + 下载源文件 + MP 整理硬链/副本，真正腾出物理空间
             seen_inodes: dict[tuple[int, int], tuple[int, int]] = {}
             dest_to_unlink: list[str] = []
+            scraped_folders: set[str] = set()
             for f in files:
                 src = str(f.get("local_src_path") or "").strip()
                 dest = str(f.get("transfer_dest_path") or "").strip()
@@ -530,6 +595,7 @@ def execute_cleanup(
                     item_logical += d_sz
                     deleted_paths.append(target)
                     dest_to_unlink.append(target)
+                    scraped_folders.add(str(Path(target).parent))
                     seen_inodes[(d_dev, d_ino)] = (seen_inodes.get((d_dev, d_ino), (0, d_sz))[0] + 1, d_sz)
                 # 若本次删除数量 >= 该 inode 的 st_nlink，则磁盘空间将被真正释放
                 if s_ok and seen_inodes[(s_dev, s_ino)][0] >= s_nlink:
@@ -547,6 +613,12 @@ def execute_cleanup(
                             os.unlink(p)
                     except OSError:
                         pass
+                folder_paths, folder_logical, folder_freed = _remove_scraped_folders(
+                    scraped_folders, dry_run=False,
+                )
+                deleted_paths.extend(folder_paths)
+                item_logical += folder_logical
+                item_freed += folder_freed
                 deleter = qb_deleter or _default_qb_deleter
                 deleter(str(task["downloader"]), str(task["info_hash"]), True)
                 with store.write() as db:
@@ -558,6 +630,13 @@ def execute_cleanup(
                         "UPDATE pt_pipeline_tasks SET state='TORRENT_CLEANED', last_error='', updated_at=? WHERE pipeline_id=?",
                         (stamp, pid),
                     )
+            else:
+                folder_paths, folder_logical, folder_freed = _remove_scraped_folders(
+                    scraped_folders, dry_run=True, ignored_files=set(dest_to_unlink),
+                )
+                deleted_paths.extend(folder_paths)
+                item_logical += folder_logical
+                item_freed += folder_freed
             cleaned_count += 1
         else:
             # 兼容历史 seeding_torrent 阶段调用

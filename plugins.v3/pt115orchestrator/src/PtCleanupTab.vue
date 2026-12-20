@@ -26,6 +26,7 @@ const preview = ref({
 })
 const runs = ref([])
 const expandedIds = ref(new Set())
+const expandedRunIds = ref(new Set())
 const selectedIds = ref(new Set())
 
 const cfg = reactive({
@@ -67,6 +68,18 @@ function toggleExpand(pid) {
   expandedIds.value = next
 }
 
+function toggleRunExpand(runId) {
+  const next = new Set(expandedRunIds.value)
+  if (next.has(runId)) next.delete(runId)
+  else next.add(runId)
+  expandedRunIds.value = next
+}
+
+function selectTimingPolicy(policy) {
+  cfg.cleanup_timing_policy = policy
+  if (policy !== 'after_seed') cfg.auto_cleanup_enabled = false
+}
+
 function toggleSelect(pid) {
   const next = new Set(selectedIds.value)
   if (next.has(pid)) next.delete(pid)
@@ -97,6 +110,7 @@ async function loadAll() {
       cfg.min_ratio = Number(pRes.config.min_ratio ?? 0)
       cfg.cleanup_timing_policy = String(pRes.config.cleanup_timing_policy || 'after_seed')
       cfg.auto_cleanup_enabled = Boolean(pRes.config.auto_cleanup_enabled)
+      if (cfg.cleanup_timing_policy !== 'after_seed') cfg.auto_cleanup_enabled = false
     }
     // 清理已失效的勾选项
     const validIds = new Set(eligibleItems.value.map(i => i.pipeline_id))
@@ -117,9 +131,11 @@ async function saveCleanupSettings() {
       min_seed_hours: cfg.min_seed_hours,
       min_ratio: cfg.min_ratio,
       cleanup_timing_policy: cfg.cleanup_timing_policy,
-      auto_cleanup_enabled: cfg.auto_cleanup_enabled,
+      auto_cleanup_enabled: cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled,
     }, { feedback: 'silent' })
-    notice.value = cfg.auto_cleanup_enabled ? '保种与空间清理策略已保存，达标资源将自动清理' : '保种与空间清理策略已保存，清理需页面人工勾选执行'
+    notice.value = cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled
+      ? '保种与空间清理策略已保存，达标资源将自动清理'
+      : '保种与空间清理策略已保存，清理需页面人工勾选执行'
     await loadAll()
   } catch (err) {
     error.value = failure(err, '保存保种与清理设置失败')
@@ -233,7 +249,7 @@ onMounted(loadAll)
               rounded="pill"
               :prepend-icon="opt.icon"
               class="pt115-pill-btn"
-              @click="cfg.cleanup_timing_policy = opt.key"
+              @click="selectTimingPolicy(opt.key)"
             >{{ opt.label }}</v-btn>
           </div>
           <v-alert v-if="cfg.cleanup_timing_policy === 'after_seed'" type="info" variant="tonal" density="comfortable" class="mb-3">
@@ -251,6 +267,7 @@ onMounted(loadAll)
             </v-col>
             <v-col cols="12" class="d-flex flex-wrap align-center justify-space-between ga-3">
               <v-switch
+                v-if="cfg.cleanup_timing_policy === 'after_seed'"
                 v-model="cfg.auto_cleanup_enabled"
                 label="达标后自动删除种子、下载源文件和已发现的硬链接资源"
                 color="error"
@@ -389,7 +406,7 @@ onMounted(loadAll)
       <v-card-text v-if="!runs.length" class="text-center py-5 text-medium-emphasis">暂无清理记录。</v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
         <v-card v-for="r in runs" :key="r.run_id" variant="outlined" rounded="lg" class="pa-3">
-          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+          <div class="d-flex flex-wrap align-center justify-space-between ga-2" role="button" tabindex="0" @click="toggleRunExpand(r.run_id)" @keydown.enter="toggleRunExpand(r.run_id)">
             <div class="d-flex flex-wrap align-center ga-2">
               <v-chip size="small" :color="r.mode === 'live' ? 'error' : 'info'" variant="flat">
                 {{ r.mode === 'live' ? '彻底清理' : '模拟预览' }}
@@ -399,8 +416,27 @@ onMounted(loadAll)
               <span>处理 {{ r.cleaned_count }} / 暂留 {{ r.blocked_count }}</span>
               <span>逻辑删除 <strong>{{ fmtBytes(r.logical_bytes) }}</strong></span>
               <span class="text-success">实际腾出 <strong>{{ fmtBytes(r.freed_bytes) }}</strong></span>
+              <v-icon size="18">{{ expandedRunIds.has(r.run_id) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}</v-icon>
             </div>
           </div>
+          <v-expand-transition>
+            <div v-if="expandedRunIds.has(r.run_id)" class="mt-3 pt-3" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .12);">
+              <div v-if="!(r.details || []).length" class="text-medium-emphasis">没有可展示的明细。</div>
+              <div v-for="detail in (r.details || [])" :key="`${r.run_id}-${detail.pipeline_id}`" class="py-2">
+                <div class="d-flex flex-wrap align-center ga-2">
+                  <strong class="pt-wrap-text">{{ detail.title || detail.pipeline_id }}</strong>
+                  <v-chip size="x-small" :color="detail.action === 'blocked' ? 'warning' : 'success'" variant="tonal">
+                    {{ detail.action === 'blocked' ? '暂留' : (detail.action === 'dry_run_eligible' ? '模拟可清理' : '已清理') }}
+                  </v-chip>
+                  <span class="pt115-meta-text">逻辑 {{ fmtBytes(detail.logical_bytes) }} · 实际 {{ fmtBytes(detail.freed_bytes) }}</span>
+                </div>
+                <div v-if="detail.reasons?.length" class="pt115-meta-text text-warning mt-1">{{ detail.reasons.join('；') }}</div>
+                <div v-if="detail.paths?.length" class="pt115-meta-text text-medium-emphasis mt-1 pt-cleanup-paths">
+                  <div v-for="path in detail.paths" :key="path">{{ path }}</div>
+                </div>
+              </div>
+            </div>
+          </v-expand-transition>
         </v-card>
       </div>
     </v-card>

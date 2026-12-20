@@ -226,5 +226,35 @@ class PhaseP3CleanupTests(unittest.TestCase):
         self.assertFalse(src.exists())
         self.assertFalse(dest.exists())
 
+    def test_full_cleanup_removes_scraped_folder_after_hardlink(self):
+        src = self.root / "harry_seed.mkv"
+        library = self.root / "library" / "哈利·波特与死亡圣器（上） (2010)"
+        library.mkdir(parents=True)
+        dest = library / "哈利·波特与死亡圣器（上） - 1080p.mkv"
+        src.write_bytes(b"H" * 4096)
+        os.link(src, dest)
+        for name in ("movie.nfo", "poster.jpg", "fanart.jpg", "backdrop.png", "movie.strm"):
+            (library / name).write_bytes(b"metadata")
+        pid = self._seed_verified_task("7777" + "a" * 36, src, dest, updated_at=1796860000000)
+        pt_pipeline.save_pt_config(self.store, {
+            "cleanup_enabled": True, "cleanup_dry_run": False,
+            "cleanup_timing_policy": "after_verified",
+        })
+
+        def fake_delete(*_args):
+            src.unlink(missing_ok=True)
+            return True
+
+        result = pt_cleanup.execute_cleanup(
+            self.store, phase="full", dry_run=False,
+            pipeline_ids=[pid], qb_deleter=fake_delete, now=1796864000000,
+        )
+        self.assertEqual(result["cleaned_count"], 1)
+        self.assertFalse(src.exists())
+        self.assertFalse(library.exists())
+        detail = result["items"][0]
+        self.assertIn(str(library / "poster.jpg"), detail["paths"])
+        self.assertIn(str(library), detail["paths"])
+
 if __name__ == "__main__":
     unittest.main()

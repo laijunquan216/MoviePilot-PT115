@@ -210,7 +210,7 @@ class Collector:
             self.health = "source_unavailable"
         try:
             cleanup_cfg = load_pt_config(self.store)
-            if cleanup_cfg.auto_cleanup_enabled:
+            if cleanup_cfg.auto_cleanup_enabled and cleanup_cfg.cleanup_timing_policy == "after_seed":
                 pt_cleanup.execute_cleanup(
                     self.store, phase="full", dry_run=False, allow_auto=True, now=now,
                 )
