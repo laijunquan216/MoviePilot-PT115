@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -187,14 +188,19 @@ class PtV093FixesTests(unittest.TestCase):
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path, transfer_dest_path,
-                    cloud_path, size, cloud_size, upload_status, verify_status, verify_detail_json,
+                    cloud_path, size, local_sha1, cloud_sha1, cloud_size, upload_status, verify_status, verify_detail_json,
                     strm_ok, ffprobe_ok, meta_ok, state, updated_at
-                ) VALUES (?, ?, 'id:0', ?, ?, '/影视资源/电影/a.mkv', 8192, 8192, 'SUCCESS', 'VERIFIED', ?, 1, 1, 1, 'VERIFIED', ?)
+                ) VALUES (?, ?, 'id:0', ?, ?, '/影视资源/电影/a.mkv', 8192, ?, ?, 8192, 'SUCCESS', 'VERIFIED', ?, 1, 1, 1, 'VERIFIED', ?)
                 """,
-                (pid, tid, str(src), str(dest), json.dumps(detail), now),
+                (
+                    pid, tid, str(src), str(dest),
+                    hashlib.sha1(b"Z" * 8192).hexdigest(),
+                    hashlib.sha1(b"Z" * 8192).hexdigest(),
+                    json.dumps(detail), now,
+                ),
             )
 
-        # 策略设为 after_verified（全流程核验就绪即删）+ 允许真实清理 -> 即使保种仅 60 秒且云端无 SHA1，也能单阶段彻底释放 8192B
+        # 策略设为 after_verified（全流程核验就绪即删）+ 允许真实清理，完整云端证据齐全后单阶段释放 8192B
         pt_pipeline.save_pt_config(self.store, {
             "cleanup_enabled": True, "cleanup_dry_run": False, "cleanup_timing_policy": "after_verified",
         })

@@ -25,7 +25,7 @@ class PtV094LocalFastTests(unittest.TestCase):
         self.store.start()
         self.addCleanup(self.store.stop)
 
-    def test_1_local_fast_movie_upgraded_strm_zero_115_api_and_cleanup_ready(self):
+    def test_1_local_fast_movie_requires_cloud_evidence_before_cleanup(self):
         strm_root = self.root / "strm"
         # 模拟大包洗版替换后的新版 .strm（文件名与原种子完全不同，体积也不同）
         upgraded_strm = strm_root / "电影/华语电影/流浪地球 (2019)/流浪地球 (2019) - 2160p.H265.strm"
@@ -81,10 +81,14 @@ class PtV094LocalFastTests(unittest.TestCase):
         self.assertEqual(res["verified_files"], 1)
         self.assertEqual(res["total_files"], 1)
 
-        # 核验就绪后在 after_verified 策略下可直接进入「可安全清理」（不被洗版大小不一致阻断）
+        # local_fast 只完成本地快速观察，缺少云端证据时不得进入完整清理。
+        with self.store.write() as db:
+            db.execute("UPDATE pt_pipeline_files SET upload_status='SUCCESS' WHERE pipeline_id=?", (pid,))
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=now + 4_000_000)
-        self.assertTrue(ev["eligible"], ev["blocked_reasons"])
+        self.assertFalse(ev["eligible"], ev["blocked_reasons"])
+        blocked = {gate["key"] for gate in ev["gates"] if not gate["passed"]}
+        self.assertIn("cloud_exists_and_size_match", blocked)
 
     def test_2_local_fast_tv_partial_episodes_blocks_cleanup_until_full(self):
         strm_root = self.root / "strm_tv"

@@ -1,5 +1,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock, Thread
+import time
 import unittest
 
 from support import load_plugin
@@ -103,6 +105,80 @@ class PhaseP4SchedulerTests(unittest.TestCase):
         first_id = q["items"][0]["id"]
         rm = pt_scheduler.remove_batch_item(self.store, first_id)
         self.assertTrue(rm["removed"])
+
+    def test_subscription_checker_error_blocks_without_submitting(self):
+        pt_scheduler.toggle_scheduler(self.store, enabled=True, paused=False)
+        pt_scheduler.import_batch_items(
+            self.store,
+            items=[{"media_type": "movie", "tmdb_id": "278", "title": "肖申克的救赎"}],
+            subscribe_checker=lambda _m, _i: False,
+        )
+        added = []
+
+        def broken_checker(_media_type, _media_id):
+            raise RuntimeError("MoviePilot unavailable")
+
+        result = pt_scheduler.run_scheduler_tick(
+            self.store,
+            disk_free_fn=lambda: 500.0,
+            subscribe_checker=broken_checker,
+            subscribe_adder=lambda item: added.append(item) or (1, "created"),
+        )
+        self.assertTrue(result["blocked"])
+        self.assertEqual(added, [])
+        queue = pt_scheduler.list_batch_queue(self.store)["items"]
+        self.assertEqual(queue[0]["status"], "QUEUED")
+
+    def test_media_identity_parser_accepts_only_supported_forms(self):
+        self.assertEqual(pt_scheduler._parse_media_identity("278"), ("themoviedb", "278"))
+        self.assertEqual(pt_scheduler._parse_media_identity("tmdb:278"), ("themoviedb", "278"))
+        self.assertEqual(pt_scheduler._parse_media_identity("douban:12345"), ("douban", "12345"))
+        self.assertIsNone(pt_scheduler._parse_media_identity("tmdb:abc"))
+        self.assertIsNone(pt_scheduler._parse_media_identity("imdb:tt123"))
+        self.assertIsNone(pt_scheduler._parse_media_identity(""))
+
+    def test_concurrent_ticks_claim_one_queue_item(self):
+        pt_scheduler.toggle_scheduler(self.store, enabled=True, paused=False)
+        pt_scheduler.import_batch_items(
+            self.store,
+            items=[{"media_type": "movie", "tmdb_id": "999", "title": "并发测试"}],
+            subscribe_checker=lambda _m, _i: False,
+        )
+        added = []
+        added_lock = Lock()
+
+        def checker(_media_type, _media_id):
+            time.sleep(0.05)
+            return False
+
+        def adder(_item):
+            with added_lock:
+                added.append(1)
+            time.sleep(0.05)
+            return (100, "created")
+
+        results = []
+        errors = []
+
+        def run():
+            try:
+                results.append(pt_scheduler.run_scheduler_tick(
+                    self.store,
+                    disk_free_fn=lambda: 500.0,
+                    subscribe_checker=checker,
+                    subscribe_adder=adder,
+                ))
+            except Exception as exc:  # pragma: no cover - diagnostic for a failed race test
+                errors.append(exc)
+
+        threads = [Thread(target=run), Thread(target=run)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(added), 1)
+        self.assertEqual(sum(r["submitted"] for r in results), 1)
 
 
 if __name__ == "__main__":

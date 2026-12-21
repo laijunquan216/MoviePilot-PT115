@@ -259,48 +259,45 @@ def evaluate_cleanup_gates(
     g2_ok = bool(task.get("torrent_task_id") and task.get("downloader") and task.get("info_hash"))
     # 清理只要求上传和 STRM 证据。MP 整理记录、硬链数量、NFO、ffprobe 和 SHA1
     # 仅作为辅助信息，不再阻断用户已经确认上传到 115 的资源。
-    # 3. 所有需保留媒体文件已上传成功（兼容纯本地核对通过的 local_fast 文件）
-    def _is_local_fast_verified(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
-        return det.get("mode") == "local_fast" and str(f_row.get("verify_status") or "") == "VERIFIED"
-
     ready_count = sum(
         1 for f, d in zip(file_rows, parsed_details)
         if str(f.get("verify_status") or "") == "VERIFIED"
     )
+    # 3. 所有需保留媒体文件已上传成功。local_fast 不能替代上传状态或云端证据。
     g4_ok = has_files and all(
-        str(f.get("upload_status") or "") == "SUCCESS" or _is_local_fast_verified(f, d)
-        for f, d in zip(file_rows, parsed_details)
+        str(f.get("upload_status") or "") == "SUCCESS" for f in file_rows
     )
-    # 4. 云端文件已存在。上传记录已成功时不再强制要求云端回传大小或 SHA1。
+    # 4. 云端文件存在且大小一致。上传记录不能替代云端证据。
     g5_ok = has_files and all(
-        _is_local_fast_verified(f, d) or bool(d.get("cloud_exists"))
+        d.get("mode") != "local_fast"
+        and
+        bool(d.get("cloud_exists"))
+        and bool(d.get("size_ok"))
+        and int(f.get("cloud_size") or 0) > 0
+        and int(f.get("cloud_size") or 0) == int(f.get("size") or 0)
         for f, d in zip(file_rows, parsed_details)
     )
-    # 6. 云端 SHA1 与本地 SHA1 一致（local_fast 或云端未返回 SHA1 时降级放行）
+    # 6. 云端 SHA1 与本地 SHA1 一致。缺少任一指纹时阻断完整清理。
     def _file_sha1_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
-        if _is_local_fast_verified(f_row, det):
-            return True
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
         l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
-        if c_sha1:
-            return bool(l_sha1 and l_sha1 == c_sha1)
         return bool(
-            str(f_row.get("verify_status") or "") == "VERIFIED"
-            and bool(det.get("cloud_exists"))
-            and int(f_row.get("cloud_size") or 0) > 0
-            and int(f_row.get("cloud_size") or 0) == int(f_row.get("size") or 0)
+            det.get("mode") != "local_fast"
+            and c_sha1
+            and l_sha1
+            and l_sha1 == c_sha1
+            and bool(det.get("sha1_ok"))
         )
 
     g6_ok = has_files and all(_file_sha1_ok(f, d) for f, d in zip(file_rows, parsed_details))
-    g6_has_fallback = has_files and any(not str(f.get("cloud_sha1") or "").strip() for f in file_rows)
     # 7. STRM 对应正确云端文件
-    g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 or _is_local_fast_verified(f, d) for f, d in zip(file_rows, parsed_details))
+    g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 for f in file_rows)
     # 8. STRM 可读取媒体数据
-    g8_ok = has_files and all(bool((d.get("strm") or {}).get("readable")) or _is_local_fast_verified(f, d) for f, d in zip(file_rows, parsed_details))
+    g8_ok = has_files and all(bool((d.get("strm") or {}).get("readable")) for d in parsed_details)
     # 9. 视频媒体探测或解码抽检通过
-    g9_ok = has_files and all(int(f.get("ffprobe_ok") or 0) == 1 or _is_local_fast_verified(f, d) for f, d in zip(file_rows, parsed_details))
+    g9_ok = has_files and all(int(f.get("ffprobe_ok") or 0) == 1 for f in file_rows)
     # 10. 必要 NFO、海报及字幕已保存
-    g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 or _is_local_fast_verified(f, d) for f, d in zip(file_rows, parsed_details))
+    g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 for f in file_rows)
 
     # 11. 满足 PT 站点保种及分享率要求（支持全局及按站点删除时机策略）
     site_name = str(task.get("site_name") or "")
@@ -328,6 +325,7 @@ def evaluate_cleanup_gates(
         {"key": "plugin_managed_scope", "label": "属于插件管理范围", "passed": g2_ok, "detail": task.get("downloader") or "缺失"},
         {"key": "all_media_uploaded", "label": "全部保留媒体已上传", "passed": g4_ok, "detail": f"共 {len(file_rows)} 个视频文件"},
         {"key": "cloud_exists_and_size_match", "label": "115云端文件已存在", "passed": g5_ok, "detail": "已确认存在" if g5_ok else "未确认云端文件"},
+        {"key": "sha1_match", "label": "云端与本地 SHA1 一致", "passed": g6_ok, "detail": "已确认一致" if g6_ok else "缺少一致的本地和云端 SHA1"},
         {"key": "strm_matches_cloud", "label": "STRM指向正确云端对象", "passed": g7_ok, "detail": "已匹配" if g7_ok else "STRM未核验通过"},
         {"key": "strm_readable", "label": "STRM可读取媒体链接", "passed": g8_ok, "detail": "可读" if g8_ok else "STRM不可读"},
         {"key": "pt_seeding_rule_met", "label": "满足PT站点保种与分享率", "passed": g11_ok, "detail": g11_msg},

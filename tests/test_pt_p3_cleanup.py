@@ -103,7 +103,7 @@ class PhaseP3CleanupTests(unittest.TestCase):
         # 元数据缺失 -> 阻断。清理不再设置与核验重复的冷却时间。
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="local_temp", now=t0 + 60_000)
         self.assertFalse(ev["eligible"])
-        self.assertEqual(ev["total_gates"], 7)
+        self.assertEqual(ev["total_gates"], 8)
         blocked_keys = {g["key"] for g in ev["gates"] if not g["passed"]}
         self.assertIn("all_media_uploaded", blocked_keys)
         self.assertNotIn("delay_cleanup_elapsed", blocked_keys)
@@ -189,6 +189,36 @@ class PhaseP3CleanupTests(unittest.TestCase):
         )
         self.assertEqual(result["cleaned_count"], 1)
         self.assertEqual(len(deleted), 1)
+
+    def test_local_fast_without_cloud_evidence_blocks_full_cleanup(self):
+        src = self.root / "local_fast_seed.mkv"
+        dest = self.root / "local_fast_dest.mkv"
+        src.write_bytes(b"L" * 1024)
+        dest.write_bytes(b"L" * 1024)
+        t0 = 1796860000000
+        pid = self._seed_verified_task("7777" + "a" * 36, src, dest, updated_at=t0)
+        with self.store.write() as db:
+            db.execute(
+                """
+                UPDATE pt_pipeline_files
+                SET cloud_path='', cloud_size=0, cloud_sha1='',
+                    verify_detail_json=?, upload_status='SUCCESS', verify_status='VERIFIED'
+                WHERE pipeline_id=?
+                """,
+                (json.dumps({
+                    "mode": "local_fast",
+                    "upload_ok": True,
+                    "cloud_exists": False,
+                    "size_ok": False,
+                    "sha1_ok": False,
+                    "strm": {"exists": True, "readable": True, "matches_cloud": False},
+                }), pid),
+            )
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=t0 + 60_000)
+        self.assertFalse(result["eligible"])
+        blocked = {gate["key"] for gate in result["gates"] if not gate["passed"]}
+        self.assertIn("cloud_exists_and_size_match", blocked)
 
     def test_mp_transfer_path_mapping_uses_hash_and_allows_expected_hardlink(self):
         src = self.root / "mapped_seed.mkv"

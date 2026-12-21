@@ -132,3 +132,10 @@ SCHEMA_V31 = (
 SCHEMA_V32 = (
     "ALTER TABLE pt_pipeline_tasks ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0",
 )
+
+# 调度队列原子认领与短租约，防止后台周期和手动调度重复提交同一项目。
+SCHEMA_V33 = (
+    "ALTER TABLE pt_batch_queue ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE pt_batch_queue ADD COLUMN claim_until INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE pt_batch_queue ADD COLUMN claim_error TEXT NOT NULL DEFAULT ''",
+)

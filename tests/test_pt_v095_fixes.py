@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -181,10 +183,24 @@ class PtV095FixesTests(unittest.TestCase):
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path, size,
-                    upload_status, verify_status, verify_detail_json, state, updated_at
-                ) VALUES (?, ?, 'id:0', ?, 4096, 'SUCCESS', 'VERIFIED', '{"mode":"local_fast"}', 'VERIFIED', ?)
+                    cloud_path, cloud_size, local_sha1, cloud_sha1,
+                    upload_status, verify_status, verify_detail_json, strm_ok, state, updated_at
+                ) VALUES (?, ?, 'id:0', ?, 4096, '/cloud/confirmed_seed.mkv', 4096, ?, ?,
+                          'SUCCESS', 'VERIFIED', ?, 1, 'VERIFIED', ?)
                 """,
-                (pid, tid, str(src), now),
+                (
+                    pid, tid, str(src),
+                    hashlib.sha1(b"X" * 4096).hexdigest(),
+                    hashlib.sha1(b"X" * 4096).hexdigest(),
+                    json.dumps({
+                        "mode": "deep",
+                        "cloud_exists": True,
+                        "size_ok": True,
+                        "sha1_ok": True,
+                        "strm": {"readable": True, "matches_cloud": True},
+                    }),
+                    now,
+                ),
             )
 
         prev = pt_cleanup.preview_cleanup(self.store, phase="full", now=now + 4_000_000)

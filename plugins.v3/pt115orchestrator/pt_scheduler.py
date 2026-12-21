@@ -3,11 +3,43 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 from time import time
 from typing import Any, Callable
+import uuid
 
 from . import core_config, pt_pipeline
+
+
+class SubscriptionCheckUnavailable(RuntimeError):
+    """MoviePilot 订阅去重查询不可用，必须阻断提交而不能按未订阅处理。"""
+
+
+def _parse_media_identity(raw_tmdb_id: str, douban_id: str = "") -> tuple[str, str] | None:
+    """解析并规范化受支持的 TMDB/Douban 媒体身份。"""
+    raw = str(raw_tmdb_id or "").strip()
+    if raw:
+        match = re.fullmatch(r"(?:tmdb:)?(\d+)", raw, flags=re.IGNORECASE)
+        if match:
+            return "themoviedb", str(int(match.group(1)))
+        match = re.fullmatch(r"douban:(\d+)", raw, flags=re.IGNORECASE)
+        if match:
+            return "douban", str(int(match.group(1)))
+        return None
+    raw_douban = str(douban_id or "").strip()
+    match = re.fullmatch(r"(?:douban:)?(\d+)", raw_douban, flags=re.IGNORECASE)
+    if match:
+        return "douban", str(int(match.group(1)))
+    return None
+
+
+def _canonical_media_id(raw_tmdb_id: str, douban_id: str = "") -> str | None:
+    parsed = _parse_media_identity(raw_tmdb_id, douban_id)
+    if parsed is None:
+        return None
+    source, media_id = parsed
+    return media_id if source == "themoviedb" else f"douban:{media_id}"
 
 
 def _normalize_media_type(raw: str) -> str:
@@ -32,11 +64,10 @@ def _ledger_has_work(db, media_type: str, tmdb_id: str) -> bool:
 
 def _default_subscribe_checker(media_type: str, tmdb_id: str) -> bool:
     """兼容 MP 3.3.0/3.3.2 V3 SubscribeOper(media_source, media_id) 与历史签名。"""
-    clean_id = str(tmdb_id or "").strip()
-    if not clean_id:
-        return False
-    source = "douban" if clean_id.startswith("douban:") else "themoviedb"
-    ident = clean_id.split(":", 1)[1] if clean_id.startswith("douban:") else clean_id
+    parsed = _parse_media_identity(tmdb_id)
+    if parsed is None:
+        raise ValueError("无法解析媒体 ID，拒绝调用 MoviePilot 订阅查询")
+    source, ident = parsed
     try:
         from app.db.oper.subscribe import SubscribeOper  # type: ignore
         oper = SubscribeOper()
@@ -51,8 +82,10 @@ def _default_subscribe_checker(media_type: str, tmdb_id: str) -> bool:
                 return bool(oper.list_by_media_identity(media_source=source, media_id=ident))
             except TypeError:
                 pass
-    except Exception:
-        pass
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise SubscriptionCheckUnavailable(str(exc) or exc.__class__.__name__) from exc
     return False
 
 
@@ -65,18 +98,14 @@ def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
         mtype = MediaType.TV if item.get("media_type") == "tv" else MediaType.MOVIE
         raw_id = str(item.get("tmdb_id") or "").strip()
         douban_id = str(item.get("douban_id") or "").strip()
-        if raw_id.startswith("douban:"):
+        parsed = _parse_media_identity(raw_id, douban_id)
+        if parsed is None:
+            return None, "无法解析媒体 ID，已阻止提交 MoviePilot 订阅"
+        source, media_id = parsed
+        if source == "douban":
             media_source = MediaSource.Douban
-            media_id = raw_id.split(":", 1)[1]
-        elif raw_id.isdigit():
-            media_source = MediaSource.TheMovieDb
-            media_id = raw_id
-        elif douban_id:
-            media_source = MediaSource.Douban
-            media_id = douban_id
         else:
-            media_source = None
-            media_id = None
+            media_source = MediaSource.TheMovieDb
 
         sub_id, msg = SubscribeChain().add(
             title=str(item.get("title") or ""),
@@ -280,8 +309,9 @@ def import_batch_items(
             if not isinstance(item, dict):
                 continue
             mtype = _normalize_media_type(str(item.get("media_type") or item.get("type") or "movie"))
-            tmdb_id = str(item.get("tmdb_id") or item.get("tmdbid") or "").strip()
             douban_id = str(item.get("douban_id") or "").strip()
+            raw_tmdb_id = str(item.get("tmdb_id") or item.get("tmdbid") or "").strip()
+            tmdb_id = _canonical_media_id(raw_tmdb_id, douban_id) or ""
             title = str(item.get("title") or "").strip() or f"TMDB-{tmdb_id}"
             if not tmdb_id:
                 continue
@@ -472,6 +502,17 @@ def run_scheduler_tick(
             "reasons": ["无可用调度配额"], "backpressure": bp, "items": [], "real_115_writes": 0,
         }
 
+    # 只恢复已经过期的短租约。恢复后仍必须重新执行去重检查。
+    with store.write() as db:
+        db.execute(
+            """
+            UPDATE pt_batch_queue
+            SET status='QUEUED', claim_token='', claim_until=0, claim_error='', updated_at=?
+            WHERE status='CLAIMED' AND claim_until>0 AND claim_until<=?
+            """,
+            (stamp, stamp),
+        )
+
     with store.read() as db:
         candidates = [
             dict(r)
@@ -496,14 +537,69 @@ def run_scheduler_tick(
     for item in candidates:
         if submitted >= slots:
             break
+        claim_token = uuid.uuid4().hex
+        claim_until = stamp + 5 * 60 * 1000
+        with store.write() as db:
+            claimed = db.execute(
+                """
+                UPDATE pt_batch_queue
+                SET status='CLAIMED', claim_token=?, claim_until=?, claim_error='', updated_at=?
+                WHERE id=? AND status='QUEUED'
+                """,
+                (claim_token, claim_until, stamp, item["id"]),
+            ).rowcount
+        if claimed != 1:
+            continue
         with store.read() as db:
             in_lib = _ledger_has_work(db, item["media_type"], item["tmdb_id"])
-        if in_lib or checker(item["media_type"], item["tmdb_id"]):
+        try:
+            subscribed = checker(item["media_type"], item["tmdb_id"])
+        except ValueError as exc:
+            with store.write() as db:
+                db.execute(
+                    """
+                    UPDATE pt_batch_queue
+                    SET status='FAILED', skip_reason=?, claim_token='', claim_until=0,
+                        claim_error=?, updated_at=?
+                    WHERE id=? AND claim_token=?
+                    """,
+                    (str(exc)[:300], str(exc)[:300], stamp, item["id"], claim_token),
+                )
+            failed += 1
+            results.append({"id": item["id"], "title": item["title"], "status": "FAILED", "reason": str(exc)})
+            continue
+        except Exception as exc:
+            with store.write() as db:
+                db.execute(
+                    """
+                    UPDATE pt_batch_queue
+                    SET status='QUEUED', claim_token='', claim_until=0,
+                        claim_error=?, updated_at=?
+                    WHERE id=? AND claim_token=?
+                    """,
+                    (f"MoviePilot 去重查询失败: {type(exc).__name__}", stamp, item["id"], claim_token),
+                )
+            return {
+                "submitted": submitted,
+                "skipped": skipped,
+                "failed": failed,
+                "blocked": True,
+                "reasons": [f"MoviePilot 去重查询失败: {type(exc).__name__}"],
+                "backpressure": bp,
+                "items": results,
+                "real_115_writes": 0,
+            }
+        if in_lib or subscribed:
             reason = "已在 115 资源库账本中" if in_lib else "已在 MoviePilot 订阅列表中"
             with store.write() as db:
                 db.execute(
-                    "UPDATE pt_batch_queue SET status='SKIPPED', skip_reason=?, updated_at=? WHERE id=?",
-                    (reason, stamp, item["id"]),
+                    """
+                    UPDATE pt_batch_queue
+                    SET status='SKIPPED', skip_reason=?, claim_token='', claim_until=0,
+                        claim_error='', updated_at=?
+                    WHERE id=? AND claim_token=?
+                    """,
+                    (reason, stamp, item["id"], claim_token),
                 )
             skipped += 1
             results.append({"id": item["id"], "title": item["title"], "status": "SKIPPED", "reason": reason})
@@ -515,18 +611,24 @@ def run_scheduler_tick(
                 db.execute(
                     """
                     UPDATE pt_batch_queue
-                    SET status='SUBMITTED', subscribe_id=?, submitted_at=?, skip_reason='', updated_at=?
-                    WHERE id=?
+                    SET status='SUBMITTED', subscribe_id=?, submitted_at=?, skip_reason='',
+                        claim_token='', claim_until=0, claim_error='', updated_at=?
+                    WHERE id=? AND claim_token=?
                     """,
-                    (sub_id, stamp, stamp, item["id"]),
+                    (sub_id, stamp, stamp, item["id"], claim_token),
                 )
             submitted += 1
             results.append({"id": item["id"], "title": item["title"], "status": "SUBMITTED", "subscribe_id": sub_id})
         else:
             with store.write() as db:
                 db.execute(
-                    "UPDATE pt_batch_queue SET status='FAILED', skip_reason=?, updated_at=? WHERE id=?",
-                    (msg[:300] or "提交订阅失败", stamp, item["id"]),
+                    """
+                    UPDATE pt_batch_queue
+                    SET status='FAILED', skip_reason=?, claim_token='', claim_until=0,
+                        claim_error='', updated_at=?
+                    WHERE id=? AND claim_token=?
+                    """,
+                    (msg[:300] or "提交订阅失败", stamp, item["id"], claim_token),
                 )
             failed += 1
             results.append({"id": item["id"], "title": item["title"], "status": "FAILED", "reason": msg})
