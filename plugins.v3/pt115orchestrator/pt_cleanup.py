@@ -495,10 +495,12 @@ def execute_cleanup(
 
     is_live = (dry_run is False)
     explicit_manual = bool(confirmed and pipeline_ids)
+    # “核验完成后立即删”本身就是自动策略，不再要求额外的自动开关。
     explicit_auto = bool(
-        allow_auto
-        and cfg.auto_cleanup_enabled
-        and cfg.cleanup_timing_policy == "after_seed"
+        allow_auto and (
+            cfg.cleanup_timing_policy == "after_verified"
+            or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
+        )
     )
     legacy_unlocked = bool(cfg.cleanup_enabled and not cfg.cleanup_dry_run)
     if is_live and not (explicit_manual or explicit_auto or legacy_unlocked):

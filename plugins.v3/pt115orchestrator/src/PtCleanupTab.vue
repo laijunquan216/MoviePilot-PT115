@@ -50,6 +50,10 @@ const timingOptions = [
 ]
 
 const selectedTimingOption = computed(() => timingOptions.find(o => o.key === cfg.cleanup_timing_policy) || timingOptions[0])
+const automaticCleanupActive = computed(() =>
+  cfg.cleanup_timing_policy === 'after_verified'
+  || (cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled),
+)
 
 function fmtBytes(n) {
   const val = Number(n || 0)
@@ -133,8 +137,8 @@ async function saveCleanupSettings() {
       cleanup_timing_policy: cfg.cleanup_timing_policy,
       auto_cleanup_enabled: cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled,
     }, { feedback: 'silent' })
-    notice.value = cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled
-      ? '保种与空间清理策略已保存，达标资源将自动清理'
+    notice.value = automaticCleanupActive.value
+      ? (cfg.cleanup_timing_policy === 'after_verified' ? '已保存，核验完成后将自动清理' : '已保存，达标资源将自动清理')
       : '保种与空间清理策略已保存，清理需页面人工勾选执行'
     await loadAll()
   } catch (err) {
@@ -217,8 +221,8 @@ onMounted(loadAll)
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
       <div class="d-flex flex-wrap align-center justify-space-between ga-2">
         <div class="d-flex flex-wrap align-center ga-2">
-          <v-chip :color="cfg.auto_cleanup_enabled ? 'success' : 'secondary'" variant="tonal" :prepend-icon="cfg.auto_cleanup_enabled ? 'mdi-robot-outline' : 'mdi-hand-back-left-outline'">
-            {{ cfg.auto_cleanup_enabled ? '清理方式：达标后自动执行' : '清理方式：人工勾选后执行' }}
+          <v-chip :color="automaticCleanupActive ? 'success' : 'secondary'" variant="tonal" :prepend-icon="automaticCleanupActive ? 'mdi-robot-outline' : 'mdi-hand-back-left-outline'">
+            {{ automaticCleanupActive ? (cfg.cleanup_timing_policy === 'after_verified' ? '清理方式：核验后自动执行' : '清理方式：达标后自动执行') : '清理方式：人工勾选后执行' }}
           </v-chip>
           <v-chip size="small" color="primary" variant="outlined">
             策略：{{ selectedTimingOption.label }}

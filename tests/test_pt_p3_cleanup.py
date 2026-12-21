@@ -182,6 +182,14 @@ class PhaseP3CleanupTests(unittest.TestCase):
         self.assertIn("核验完成即删", next(g["detail"] for g in ev["gates"] if g["key"] == "pt_seeding_rule_met"))
         self.assertNotIn("delay_cleanup_elapsed", {g["key"] for g in ev["gates"]})
 
+        deleted = []
+        result = pt_cleanup.execute_cleanup(
+            self.store, phase="full", dry_run=False, allow_auto=True,
+            qb_deleter=lambda *args: deleted.append(args), now=t0 + 60_000,
+        )
+        self.assertEqual(result["cleaned_count"], 1)
+        self.assertEqual(len(deleted), 1)
+
     def test_mp_transfer_path_mapping_uses_hash_and_allows_expected_hardlink(self):
         src = self.root / "mapped_seed.mkv"
         dest = self.root / "mapped_library.mkv"

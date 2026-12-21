@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiFor, failure } from './feedback.js'
 import { pollPtJob } from './ptJobPoll.js'
 
@@ -14,6 +14,8 @@ const toggling = ref(false)
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
+const settingsOpen = ref(false)
+const savingSettings = ref(false)
 
 const statusFilter = ref('')
 const page = ref(1)
@@ -21,6 +23,7 @@ const pageSize = 20
 const manualMediaType = ref('movie')
 const manualText = ref('')
 const queueData = ref({ items: [], total: 0, total_pages: 0, status_counts: {}, backpressure: {} })
+const scheduleCfg = reactive({ min_free_disk_gb: 150, max_concurrent_downloads: 5, max_inflight_tasks: 10, batch_submit_size: 3 })
 
 const bp = computed(() => queueData.value?.backpressure || {})
 const items = computed(() => queueData.value?.items || [])
@@ -38,15 +41,39 @@ async function loadQueue() {
   loading.value = true
   error.value = ''
   try {
-    const res = await api.get(url('/pt/schedule/queue'), {
-      params: { status: statusFilter.value, page: page.value, page_size: pageSize },
-      feedback: 'silent',
-    })
+    const [res, configRes] = await Promise.all([
+      api.get(url('/pt/schedule/queue'), {
+        params: { status: statusFilter.value, page: page.value, page_size: pageSize },
+        feedback: 'silent',
+      }),
+      api.get(url('/pt/config'), { feedback: 'silent' }),
+    ])
     queueData.value = res || { items: [], total: 0, total_pages: 0, status_counts: {}, backpressure: {} }
+    if (configRes?.config) Object.assign(scheduleCfg, configRes.config)
   } catch (err) {
     error.value = failure(err, '读取自动追片队列失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function saveScheduleSettings() {
+  savingSettings.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.post(url('/pt/config'), {
+      min_free_disk_gb: scheduleCfg.min_free_disk_gb,
+      max_concurrent_downloads: scheduleCfg.max_concurrent_downloads,
+      max_inflight_tasks: scheduleCfg.max_inflight_tasks,
+      batch_submit_size: scheduleCfg.batch_submit_size,
+    }, { feedback: 'silent' })
+    notice.value = '自动追片的空间保护线和并发参数已保存'
+    await loadQueue()
+  } catch (err) {
+    error.value = failure(err, '保存自动追片设置失败')
+  } finally {
+    savingSettings.value = false
   }
 }
 
@@ -189,7 +216,7 @@ onMounted(loadQueue)
             {{ Number(bp.disk_free_gb || 0).toFixed(1) }} GB
           </div>
           <div class="pt115-meta-text text-medium-emphasis mt-1">
-            保护线 ≥ {{ bp.min_free_disk_gb ?? 150 }} GB · 盘符 {{ bp.disk_monitor_path || '/' }}
+            保护线 ≥ {{ bp.min_free_disk_gb ?? 150 }} GB · 所在存储卷 {{ bp.disk_monitor_path || '/' }}（按整个卷统计）
           </div>
         </v-card>
       </v-col>
@@ -258,9 +285,30 @@ onMounted(loadQueue)
             立即提交一批
           </v-btn>
           <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadQueue">刷新</v-btn>
+          <v-btn variant="tonal" color="primary" :prepend-icon="settingsOpen ? 'mdi-chevron-up' : 'mdi-tune'" class="pt115-action-btn" @click="settingsOpen = !settingsOpen">
+            {{ settingsOpen ? '收起追片设置' : '追片设置' }}
+          </v-btn>
         </div>
       </div>
     </v-card>
+
+    <v-alert type="info" variant="tonal" density="compact" class="mb-3">
+      <strong>按钮说明</strong>　开启自动追片会持续按设置调度队列；立即提交一批只执行一次调度；刷新只重新读取状态，不会提交下载。
+    </v-alert>
+
+    <v-expand-transition>
+      <v-card v-if="settingsOpen" variant="outlined" rounded="lg" class="pa-4 mb-3">
+        <div class="text-subtitle-1 font-weight-bold mb-1">自动追片设置</div>
+        <div class="pt115-meta-text text-medium-emphasis mb-3">剩余空间按下载目录所在的整个存储卷统计。并发数控制同时下载数量，批量数控制每轮最多提交数量。</div>
+        <v-row dense>
+          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.min_free_disk_gb" type="number" min="1" label="最低剩余保护线（GB）" variant="outlined" density="comfortable" hide-details /></v-col>
+          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.max_concurrent_downloads" type="number" min="1" max="50" label="同时下载上限" variant="outlined" density="comfortable" hide-details /></v-col>
+          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.max_inflight_tasks" type="number" min="1" max="200" label="处理中任务上限" variant="outlined" density="comfortable" hide-details /></v-col>
+          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.batch_submit_size" type="number" min="1" max="20" label="每轮最多提交数" variant="outlined" density="comfortable" hide-details /></v-col>
+        </v-row>
+        <div class="d-flex justify-end mt-3"><v-btn color="primary" prepend-icon="mdi-content-save" :loading="savingSettings" @click="saveScheduleSettings">保存追片设置</v-btn></div>
+      </v-card>
+    </v-expand-transition>
 
     <!-- 片单导入 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">

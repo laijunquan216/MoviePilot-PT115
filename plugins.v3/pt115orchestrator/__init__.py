@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.11"
+    plugin_version = "0.9.12"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -2028,7 +2028,8 @@ class PT115Orchestrator(_PluginBase):
                     cfg = pt_pipeline.load_pt_config(store)
                 explicit_manual = bool(confirmed and pids)
                 explicit_auto = bool(
-                    cfg.auto_cleanup_enabled and cfg.cleanup_timing_policy == "after_seed"
+                    cfg.cleanup_timing_policy == "after_verified"
+                    or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
                 )
                 if not dry_run and not explicit_manual and not explicit_auto and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
                     raise HTTPException(403, "自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
