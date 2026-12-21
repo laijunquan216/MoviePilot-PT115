@@ -344,11 +344,16 @@ def evaluate_cleanup_gates(
         summary_reason = f"已就绪 {ready_count}/{len(file_rows)} {unit}，未全部就绪严禁清理"
         quick_action = "verify"
     elif "all_media_uploaded" in blocked_keys:
-        summary_reason = "尚未完成 115 网盘上传，暂不能清理"
+        summary_reason = "上传结果尚未确认，暂不能清理"
         quick_action = "none"
     elif blocked_keys & {"cloud_exists_and_size_match", "sha1_match", "strm_matches_cloud", "strm_readable", "ffprobe_passed"}:
         unit = "集" if str(task.get("media_type") or "").lower() == "tv" else "个视频"
-        summary_reason = f"尚未核验就绪（{ready_count}/{len(file_rows)} {unit}），点击去核验即可毫秒级核对"
+        if "cloud_exists_and_size_match" in blocked_keys:
+            summary_reason = "云端存在性尚未确认，暂不能清理"
+        elif "sha1_match" in blocked_keys:
+            summary_reason = "云端 SHA1 尚未确认，暂不能清理"
+        else:
+            summary_reason = f"尚未核验就绪（{ready_count}/{len(file_rows)} {unit}），点击去核验即可继续"
         quick_action = "verify"
     elif "pt_seeding_rule_met" in blocked_keys:
         if timing_policy == "manual_only":

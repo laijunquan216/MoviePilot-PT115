@@ -155,7 +155,7 @@ async function quickVerify(item) {
   try {
     const res = await api.post(
       url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/verify`),
-      { enable_ffprobe: false, sync_ledger: true, async_mode: false },
+      { cloud_verify: true, enable_ffprobe: false, sync_ledger: true, async_mode: false },
       { feedback: 'silent' },
     )
     notice.value = `「${item.title}」本地核对完成：${res?.ready_summary || `已就绪 ${res?.verified_files}/${res?.total_files}`}`

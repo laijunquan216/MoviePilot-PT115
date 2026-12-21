@@ -191,6 +191,106 @@ class PtV094LocalFastTests(unittest.TestCase):
             release.set()
             t.join(timeout=2.0)
 
+    def test_4_upload_attempt_is_projected_before_verification(self):
+        now = 1796860000000
+        ih = "c" * 40
+        pid = f"qb-main:{ih}"
+        src = self.root / "projection.mkv"
+        src.write_bytes(b"projection")
+        with self.store.write() as db:
+            qb.observe(db, "qb-main", ih, {
+                "name": src.name, "state": "uploading", "total_size": 10,
+                "size": 10, "completed": 10, "amount_left": 0,
+            }, (qb.TorrentFile("id:0", src.name, str(src), 10, True, True),), now)
+            tid = db.execute("SELECT id FROM torrent_tasks WHERE info_hash=?", (ih,)).fetchone()[0]
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_tasks(
+                    pipeline_id, work_key, media_type, tmdb_id, title, downloader,
+                    info_hash, torrent_task_id, state, created_at, updated_at
+                ) VALUES (?, 'movie:projection', 'movie', '1', '投影测试', 'qb-main', ?, ?, 'UPLOADED', ?, ?)
+                """, (pid, ih, tid, now, now),
+            )
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_files(
+                    pipeline_id, task_id, file_key, local_src_path, size,
+                    upload_status, verify_status, state, updated_at
+                ) VALUES (?, ?, 'id:0', ?, 10, 'PENDING', 'PENDING', 'DOWNLOADED', ?)
+                """, (pid, tid, str(src), now),
+            )
+            revision = db.execute(
+                "SELECT revision FROM task_files WHERE task_id=? AND file_key='id:0' ORDER BY revision DESC LIMIT 1",
+                (tid,),
+            ).fetchone()[0]
+            db.execute(
+                """
+                INSERT INTO upload_attempts(
+                    source, src, dest, result, mode, ended_at, task_id, file_key, revision
+                ) VALUES ('test', ?, '/影视资源/投影测试.mkv', 'SUCCESS', 'INSTANT', ?, ?, 'id:0', ?)
+                """, (str(src), now, tid, revision),
+            )
+
+        self.assertEqual(pt_pipeline.sync_pipeline_upload_projection(self.store, pid, now=now + 1), 1)
+        with self.store.read() as db:
+            row = db.execute(
+                "SELECT upload_status, cloud_path FROM pt_pipeline_files WHERE pipeline_id=?", (pid,)
+            ).fetchone()
+        self.assertEqual(row["upload_status"], "SUCCESS")
+        self.assertEqual(row["cloud_path"], "/影视资源/投影测试.mkv")
+
+    def test_5_cloud_verify_mode_does_not_use_local_fast(self):
+        now = 1796860000000
+        ih = "d" * 40
+        pid = f"qb-main:{ih}"
+        src = self.root / "cloud_mode.mkv"
+        src.write_bytes(b"cloud-mode")
+        strm_root = self.root / "cloud_strm"
+        strm = strm_root / "电影/云端模式.strm"
+        strm.parent.mkdir(parents=True, exist_ok=True)
+        strm.write_text("http://mp/redirect_url?pickcode=pc-cloud\n", encoding="utf-8")
+        core_config.save_core_config(self.store, {
+            "u115_library_roots": ["/影视资源"], "local_strm_root": str(strm_root),
+        })
+        with self.store.write() as db:
+            qb.observe(db, "qb-main", ih, {
+                "name": src.name, "state": "uploading", "total_size": 10,
+                "size": 10, "completed": 10, "amount_left": 0,
+            }, (qb.TorrentFile("id:0", src.name, str(src), 10, True, True),), now)
+            tid = db.execute("SELECT id FROM torrent_tasks WHERE info_hash=?", (ih,)).fetchone()[0]
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_tasks(
+                    pipeline_id, work_key, media_type, tmdb_id, title, downloader,
+                    info_hash, torrent_task_id, state, created_at, updated_at
+                ) VALUES (?, 'movie:cloud', 'movie', '2', '云端模式', 'qb-main', ?, ?, 'UPLOADED', ?, ?)
+                """, (pid, ih, tid, now, now),
+            )
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_files(
+                    pipeline_id, task_id, file_key, local_src_path, cloud_path, size,
+                    upload_status, verify_status, state, updated_at
+                ) VALUES (?, ?, 'id:0', ?, '/影视资源/云端模式.mkv', 10, 'SUCCESS', 'PENDING', 'UPLOADED', ?)
+                """, (pid, tid, str(src), now),
+            )
+        res = pt_verifier.verify_pipeline_task(
+            self.store, pid, local_fast=False, enable_ffprobe=False, sync_ledger=False,
+            cloud_lookup=lambda path: {
+                "exists": True, "file_id": "cloud-id", "pickcode": "pc-cloud",
+                "size": 10, "sha1": "", "path": path,
+            }, now=now,
+        )
+        self.assertEqual(res["mode"], "strict")
+        with self.store.read() as db:
+            row = db.execute(
+                "SELECT cloud_fileid, cloud_size, verify_detail_json FROM pt_pipeline_files WHERE pipeline_id=?",
+                (pid,),
+            ).fetchone()
+        self.assertEqual(row["cloud_fileid"], "cloud-id")
+        self.assertEqual(row["cloud_size"], 10)
+        self.assertNotEqual(__import__("json").loads(row["verify_detail_json"]).get("mode"), "local_fast")
+
 
 if __name__ == "__main__":
     unittest.main()

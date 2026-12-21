@@ -100,7 +100,7 @@ class PtV092UxAndFixesTests(unittest.TestCase):
             )
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="local_temp", now=now + 7_200_000)
         self.assertFalse(ev["eligible"])
-        self.assertIn("尚未核验", ev["summary_reason"])
+        self.assertIn("云端存在性尚未确认", ev["summary_reason"])
         self.assertEqual(ev["quick_action"], "verify")
 
     def test_disk_path_detection_and_inflight_excludes_old_seeding_torrents(self):

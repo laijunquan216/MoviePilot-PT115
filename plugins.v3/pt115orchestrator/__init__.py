@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.13"
+    plugin_version = "0.9.14"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1918,7 +1918,8 @@ class PT115Orchestrator(_PluginBase):
 
     def verify_pt_task(self, pipeline_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = body if isinstance(body, dict) else {}
-        # 默认纯本地毫秒级核对（关闭 ffprobe 与 115 API 调用，零风控、1秒内完成）
+        cloud_verify = opts.get("cloud_verify") is True
+        # 默认纯本地核对。清理页显式请求 cloud_verify 时，执行云端存在/大小/SHA1 核验。
         enable_ffprobe = opts.get("enable_ffprobe", False) is True
         sync_ledger = opts.get("sync_ledger", True) is not False
         async_mode = opts.get("async_mode") is True and enable_ffprobe
@@ -1926,10 +1927,12 @@ class PT115Orchestrator(_PluginBase):
             def _runner(report, cancel):
                 report("verifying", {"message": f"正在后台串行校验任务 {pipeline_id}…"})
                 with self._writable_store() as store:
+                    pt_pipeline.sync_pipeline_upload_projection(store, pipeline_id, now=now_ms())
                     res = pt_verifier.verify_pipeline_task(
                         store,
                         pipeline_id,
                         enable_ffprobe=enable_ffprobe,
+                        local_fast=False if cloud_verify else None,
                         sync_ledger=sync_ledger,
                         on_progress=lambda p: report("verifying", p),
                         cancel_event=cancel,
@@ -1947,10 +1950,12 @@ class PT115Orchestrator(_PluginBase):
                 raise HTTPException(503, f"提交后台校验任务失败：{exc}") from exc
         try:
             with self._writable_store() as store:
+                pt_pipeline.sync_pipeline_upload_projection(store, pipeline_id, now=now_ms())
                 return pt_verifier.verify_pipeline_task(
                     store,
                     pipeline_id,
                     enable_ffprobe=enable_ffprobe,
+                    local_fast=False if cloud_verify else None,
                     sync_ledger=sync_ledger,
                     now=now_ms(),
                 )

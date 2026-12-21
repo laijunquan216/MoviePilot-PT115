@@ -886,6 +886,70 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
     return {"synced_tasks": synced_tasks, "synced_files": synced_files, "real_115_writes": 0}
 
 
+def sync_pipeline_upload_projection(store, pipeline_id: str, *, now: int | None = None) -> int:
+    """将已有 upload_attempts 终态投影到单条流水线文件，不访问下载器或外部服务。"""
+    pid = str(pipeline_id or "").strip()
+    if not pid:
+        return 0
+    stamp = int(time() * 1000) if now is None else int(now)
+    updated = 0
+    with store.write() as db:
+        task = db.execute(
+            "SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)
+        ).fetchone()
+        if task is None or task["torrent_task_id"] is None:
+            return 0
+        task_id = int(task["torrent_task_id"])
+        files = db.execute(
+            "SELECT id, file_key, local_src_path, transfer_dest_path FROM pt_pipeline_files WHERE pipeline_id=?",
+            (pid,),
+        ).fetchall()
+        for file in files:
+            revision_row = db.execute(
+                "SELECT revision FROM task_files WHERE task_id=? AND file_key=? ORDER BY revision DESC LIMIT 1",
+                (task_id, str(file["file_key"])),
+            ).fetchone()
+            attempt = None
+            if revision_row is not None:
+                attempt = db.execute(
+                    """
+                    SELECT result, dest FROM upload_attempts
+                    WHERE task_id=? AND file_key=? AND revision=?
+                    ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC LIMIT 1
+                    """,
+                    (task_id, str(file["file_key"]), int(revision_row["revision"])),
+                ).fetchone()
+            if attempt is None:
+                for source in (str(file["transfer_dest_path"] or ""), str(file["local_src_path"] or "")):
+                    if not source:
+                        continue
+                    attempt = db.execute(
+                        """
+                        SELECT result, dest FROM upload_attempts
+                        WHERE src=?
+                        ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC LIMIT 1
+                        """,
+                        (source,),
+                    ).fetchone()
+                    if attempt is not None:
+                        break
+            if attempt is None:
+                continue
+            dest = str(attempt["dest"] or "")
+            db.execute(
+                """
+                UPDATE pt_pipeline_files
+                SET upload_status=?,
+                    cloud_path=CASE WHEN ?<>'' THEN ? ELSE cloud_path END,
+                    updated_at=?
+                WHERE id=?
+                """,
+                (str(attempt["result"] or "UNKNOWN"), dest, dest, stamp, int(file["id"])),
+            )
+            updated += 1
+    return updated
+
+
 def _promo_kind_for_task(db, downloader: str, info_hash: str) -> str:
     """判定种子促销来源：'confirmed_free'(明确0x) / 'known_billed'(明确计费倍率) / 'unknown'(无促销记录)。"""
     row = db.execute(
