@@ -26,6 +26,44 @@ def _effective_site_rule(config: pt_pipeline.PtAutomationConfig, site_name: str)
     return max(0.0, base_hours), max(0.0, base_ratio)
 
 
+def _current_pipeline_files(db, task: dict[str, Any], pipeline_id: str) -> list[dict[str, Any]]:
+    """只返回当前 qB task/revision 的视频文件，排除流水线历史残留行。"""
+    all_rows = [dict(r) for r in db.execute(
+        "SELECT * FROM pt_pipeline_files WHERE pipeline_id=? ORDER BY id ASC",
+        (pipeline_id,),
+    ).fetchall()]
+    task_id = task.get("torrent_task_id")
+    if task_id is None or not all_rows:
+        return all_rows
+    revision_row = db.execute(
+        "SELECT revision FROM task_files WHERE task_id=? ORDER BY revision DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if revision_row is None:
+        return all_rows
+    current_revision = int(revision_row["revision"])
+    current_keys = {
+        str(r["file_key"])
+        for r in db.execute(
+            """
+            SELECT file_key, name FROM task_files
+            WHERE task_id=? AND revision=? AND selected=1
+            """,
+            (task_id, current_revision),
+        ).fetchall()
+        if PurePosixPath(str(r["name"] or "")).suffix.lower() in {
+            ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".wmv", ".flv"
+        }
+    }
+    if not current_keys:
+        return all_rows
+    return [
+        row for row in all_rows
+        if int(row.get("task_id") or -1) == int(task_id)
+        and str(row.get("file_key") or "") in current_keys
+    ]
+
+
 def _inode_info(path_str: str) -> tuple[bool, int, int, int, int]:
     """返回 (exists, dev, ino, nlink, size)。"""
     p = str(path_str or "").strip()
@@ -232,13 +270,7 @@ def evaluate_cleanup_gates(
             "SELECT * FROM torrent_tasks WHERE id=?",
             (task.get("torrent_task_id"),),
         ).fetchone() if task.get("torrent_task_id") else None
-        file_rows = [
-            dict(r)
-            for r in db.execute(
-                "SELECT * FROM pt_pipeline_files WHERE pipeline_id=? ORDER BY id ASC",
-                (pipeline_id,),
-            ).fetchall()
-        ]
+        file_rows = _current_pipeline_files(db, task, pipeline_id)
         # MP 整理历史有时没有携带 info_hash，且宿主路径映射可能不同，使用受限回退匹配。
         transfer_ok, file_rows = _match_mp_transfers(db, task, file_rows)
 
@@ -278,18 +310,33 @@ def evaluate_cleanup_gates(
         for f, d in zip(file_rows, parsed_details)
     )
     # 6. 云端 SHA1 与本地 SHA1 一致。缺少任一指纹时阻断完整清理。
-    def _file_sha1_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
+    def _file_content_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
         l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
+        if det.get("mode") == "local_fast":
+            return False
+        if det.get("sha1_mode") == "size_fallback":
+            return bool(
+                det.get("cloud_exists")
+                and det.get("size_ok")
+                and int(f_row.get("cloud_size") or 0) > 0
+                and int(f_row.get("cloud_size") or 0) == int(f_row.get("size") or 0)
+                and bool(det.get("sha1_ok"))
+            )
         return bool(
-            det.get("mode") != "local_fast"
-            and c_sha1
-            and l_sha1
-            and l_sha1 == c_sha1
-            and bool(det.get("sha1_ok"))
+            c_sha1 and l_sha1 and l_sha1 == c_sha1 and bool(det.get("sha1_ok"))
         )
 
-    g6_ok = has_files and all(_file_sha1_ok(f, d) for f, d in zip(file_rows, parsed_details))
+    g6_ok = has_files and all(_file_content_ok(f, d) for f, d in zip(file_rows, parsed_details))
+    fallback_content = has_files and all(
+        d.get("sha1_mode") == "size_fallback" for d in parsed_details
+    )
+    g6_label = "云端存在且大小一致" if fallback_content else "云端与本地 SHA1 一致"
+    g6_detail = "云端存在且大小一致" if g6_ok and fallback_content else (
+        "云端与本地 SHA1 一致" if g6_ok else (
+            "云端存在或大小证据不足" if fallback_content else "缺少一致的本地和云端 SHA1"
+        )
+    )
     # 7. STRM 对应正确云端文件
     g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 for f in file_rows)
     # 8. STRM 可读取媒体数据
@@ -325,7 +372,7 @@ def evaluate_cleanup_gates(
         {"key": "plugin_managed_scope", "label": "属于插件管理范围", "passed": g2_ok, "detail": task.get("downloader") or "缺失"},
         {"key": "all_media_uploaded", "label": "全部保留媒体已上传", "passed": g4_ok, "detail": f"共 {len(file_rows)} 个视频文件"},
         {"key": "cloud_exists_and_size_match", "label": "115云端文件已存在", "passed": g5_ok, "detail": "已确认存在" if g5_ok else "未确认云端文件"},
-        {"key": "sha1_match", "label": "云端与本地 SHA1 一致", "passed": g6_ok, "detail": "已确认一致" if g6_ok else "缺少一致的本地和云端 SHA1"},
+        {"key": "sha1_match", "label": g6_label, "passed": g6_ok, "detail": g6_detail},
         {"key": "strm_matches_cloud", "label": "STRM指向正确云端对象", "passed": g7_ok, "detail": "已匹配" if g7_ok else "STRM未核验通过"},
         {"key": "strm_readable", "label": "STRM可读取媒体链接", "passed": g8_ok, "detail": "可读" if g8_ok else "STRM不可读"},
         {"key": "pt_seeding_rule_met", "label": "满足PT站点保种与分享率", "passed": g11_ok, "detail": g11_msg},
@@ -351,7 +398,7 @@ def evaluate_cleanup_gates(
         if "cloud_exists_and_size_match" in blocked_keys:
             summary_reason = "云端存在性尚未确认，暂不能清理"
         elif "sha1_match" in blocked_keys:
-            summary_reason = "云端 SHA1 尚未确认，暂不能清理"
+            summary_reason = f"{g6_label}尚未确认，暂不能清理"
         else:
             summary_reason = f"尚未核验就绪（{ready_count}/{len(file_rows)} {unit}），点击去核验即可继续"
         quick_action = "verify"

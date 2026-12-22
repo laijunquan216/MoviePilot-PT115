@@ -158,8 +158,23 @@ async function quickVerify(item) {
       { cloud_verify: true, enable_ffprobe: false, sync_ledger: true, async_mode: false },
       { feedback: 'silent' },
     )
-    notice.value = `「${item.title}」本地核对完成：${res?.ready_summary || `已就绪 ${res?.verified_files}/${res?.total_files}`}`
     await loadAll()
+    const refreshed = (preview.value?.items || []).find(x => x.pipeline_id === item.pipeline_id)
+    const complete = Number(res?.verified_files || 0) === Number(res?.total_files || 0) && Number(res?.total_files || 0) > 0
+    if (res?.circuit_broken || res?.state === 'FAILED') {
+      notice.value = `「${item.title}」核验失败：${res?.last_error || '存在核验失败文件'}`
+    } else if (res?.mode === 'strict' && complete) {
+      notice.value = `「${item.title}」云端完整核验通过，清理状态已刷新`
+    } else if (res?.mode === 'strict') {
+      notice.value = `「${item.title}」云端证据不足，清理状态已刷新`
+    } else if (complete) {
+      notice.value = `「${item.title}」本地核验通过，清理状态已刷新`
+    } else {
+      notice.value = `「${item.title}」本地核验未完成，清理状态已刷新`
+    }
+    if (refreshed && refreshed.eligible) {
+      notice.value = `「${item.title}」核验通过，已进入可安全清理列表`
+    }
   } catch (err) {
     error.value = failure(err, '快捷核验失败')
   } finally {

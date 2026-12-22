@@ -1,0 +1,155 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from support import load_plugin
+
+
+plugin, _ = load_plugin()
+pt_cleanup = plugin.pt_cleanup
+pt_pipeline = plugin.pt_pipeline
+qb = plugin.qb
+moviepilot = plugin.moviepilot
+
+
+class PtV097CleanupConsistencyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.store = plugin.Store(self.root / "pt115.sqlite3")
+        self.store.start()
+        self.addCleanup(self.store.stop)
+
+    def _seed_real_fixture(self, *, stale_row: bool = False, mapped_upload: bool = False):
+        now = 1796865000000
+        info_hash = "d1934d59f18d50139a0fca85b2c5dda29faab6bf"
+        pid = f"pt:qb:{info_hash}"
+        src = self.root / "Dear.You.2026.1080p.WEB-DL.AAC2.0.H.264.mkv"
+        src.write_bytes(b"D" * 64)
+        detail = {
+            "mode": "strict",
+            "cloud_exists": True,
+            "size_ok": True,
+            "sha1_ok": True,
+            "sha1_mode": "size_fallback",
+            "strm": {"exists": True, "readable": True, "matches_cloud": True},
+            "ffprobe": {"checked": True, "ok": True},
+            "metadata": {"ok": True},
+        }
+        with self.store.write() as db:
+            qb.observe(db, "qb", info_hash, {
+                "name": src.name, "state": "uploading", "total_size": src.stat().st_size,
+                "size": src.stat().st_size, "completed": src.stat().st_size, "amount_left": 0,
+            }, (qb.TorrentFile("id:0", src.name, str(src), src.stat().st_size, True, True),), now)
+            tid = db.execute("SELECT id FROM torrent_tasks WHERE info_hash=?", (info_hash,)).fetchone()[0]
+            db.execute("UPDATE torrent_tasks SET status='COMPLETE' WHERE id=?", (tid,))
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_tasks(
+                    pipeline_id, work_key, media_type, tmdb_id, title, year,
+                    downloader, info_hash, torrent_task_id, state, created_at, updated_at
+                ) VALUES (?, 'movie:dear-you', 'movie', '999',
+                          'Dear You', '2026', 'qb', ?, ?, 'VERIFIED', ?, ?)
+                """, (pid, info_hash, tid, now, now),
+            )
+            db.execute(
+                """
+                INSERT INTO pt_pipeline_files(
+                    pipeline_id, task_id, file_key, local_src_path,
+                    cloud_path, cloud_fileid, size, cloud_size,
+                    upload_status, verify_status, verify_detail_json,
+                    strm_ok, ffprobe_ok, meta_ok, state, updated_at
+                ) VALUES (?, ?, 'id:0', ?, '/影视资源/电影/Dear You (2026)/Dear You.mkv',
+                          'cloud-343', ?, ?, 'SUCCESS', 'VERIFIED', ?, 1, 1, 1, 'VERIFIED', ?)
+                """, (pid, tid, str(src), src.stat().st_size, src.stat().st_size,
+                      json.dumps(detail, ensure_ascii=False), now),
+            )
+            if stale_row:
+                db.execute(
+                    """
+                    INSERT INTO pt_pipeline_files(
+                        pipeline_id, task_id, file_key, local_src_path, size,
+                        upload_status, verify_status, verify_detail_json, state, updated_at
+                    ) VALUES (?, ?, 'old-revision-file', ?, 64, 'PENDING', 'PENDING', '{}', 'DOWNLOADED', ?)
+                    """, (pid, tid, str(self.root / "old.mkv"), now),
+                )
+            if mapped_upload:
+                db.execute(
+                    """
+                    INSERT INTO mp_observations(
+                        record_key, kind, downloader, info_hash, src, dest, success,
+                        occurred_at, first_observed
+                    ) VALUES ('mapped-transfer', 'transfer', 'qb', ?, ?, ?, 1, ?, ?)
+                    """, (info_hash, str(src), "/mapped/Dear.You.mkv", now, now),
+                )
+                db.execute(
+                    """
+                    INSERT INTO upload_attempts(
+                        source, src, dest, result, mode, ended_at
+                    ) VALUES ('helper', ?, '/mapped/Dear.You.mkv', 'SUCCESS', 'INSTANT', ?)
+                    """, ("/mapped/Dear.You.mkv", now),
+                )
+                db.execute(
+                    "UPDATE pt_pipeline_files SET transfer_dest_path='' WHERE pipeline_id=?",
+                    (pid,),
+                )
+        return pid
+
+    def test_real_id343_fixture_accepts_size_fallback_without_upload_attempts(self):
+        pid = self._seed_real_fixture()
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full")
+        gates = {g["key"]: g for g in result["gates"]}
+        self.assertTrue(gates["all_media_uploaded"]["passed"])
+        self.assertTrue(gates["cloud_exists_and_size_match"]["passed"])
+        self.assertTrue(gates["sha1_match"]["passed"])
+        self.assertTrue(result["eligible"], result["blocked_reasons"])
+        self.assertNotIn("上传结果尚未确认", result["summary_reason"])
+        self.assertNotIn("SHA1 不一致", result["summary_reason"])
+
+    def test_old_revision_rows_do_not_block_current_pipeline(self):
+        pid = self._seed_real_fixture(stale_row=True)
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full")
+        self.assertTrue(result["eligible"], result["blocked_reasons"])
+        self.assertEqual(len(result["files"]), 1)
+        self.assertEqual(result["files"][0]["file_key"], "id:0")
+
+    def test_projection_uses_mp_destination_and_empty_observers_do_not_overwrite_final_state(self):
+        pid = self._seed_real_fixture(mapped_upload=True)
+        # 该投影必须能使用 MP 目标路径，并且不能因为其他观察表为空覆盖最终成功状态。
+        updated = pt_pipeline.sync_pipeline_upload_projection(self.store, pid)
+        self.assertEqual(updated, 1)
+        with self.store.read() as db:
+            row = db.execute(
+                "SELECT upload_status, verify_status FROM pt_pipeline_files WHERE pipeline_id=?",
+                (pid,),
+            ).fetchone()
+        self.assertEqual(row["upload_status"], "SUCCESS")
+        self.assertEqual(row["verify_status"], "VERIFIED")
+
+    def test_full_sync_with_empty_observers_preserves_final_file_state(self):
+        pid = self._seed_real_fixture()
+        pt_pipeline.sync_pipeline_state(self.store, now=1796865001000)
+        with self.store.read() as db:
+            row = db.execute(
+                "SELECT upload_status, verify_status, state FROM pt_pipeline_files WHERE pipeline_id=?",
+                (pid,),
+            ).fetchone()
+        self.assertEqual(row["upload_status"], "SUCCESS")
+        self.assertEqual(row["verify_status"], "VERIFIED")
+        self.assertEqual(row["state"], "VERIFIED")
+
+    def test_cleanup_button_refreshes_same_pipeline_and_reports_evidence_mode(self):
+        source = (Path(__file__).parents[1] / "plugins.v3/pt115orchestrator/src/PtCleanupTab.vue").read_text(encoding="utf-8")
+        self.assertIn("cloud_verify: true", source)
+        self.assertIn("await loadAll()", source)
+        self.assertIn("云端完整核验通过", source)
+        self.assertIn("云端证据不足", source)
+        self.assertIn("pipeline_id === item.pipeline_id", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

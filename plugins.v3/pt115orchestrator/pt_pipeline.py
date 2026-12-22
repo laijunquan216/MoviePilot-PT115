@@ -755,6 +755,13 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                 ).fetchone()
                 verify_status = str(old_pf["verify_status"]) if old_pf else "PENDING"
                 local_cleaned = int(old_pf["local_cleaned"]) if old_pf else 0
+                # 观察表轮转或暂时为空时，不得用 PENDING 覆盖已经确认的最终成功状态。
+                if attempt is None and old_pf and str(old_pf["upload_status"] or "") in {
+                    "SUCCESS", "ALL_OBSERVED_SUCCESS"
+                }:
+                    upload_status = str(old_pf["upload_status"])
+                    if not cloud_path:
+                        cloud_path = str(old_pf["cloud_path"] or "")
 
                 if local_cleaned:
                     f_state = "LOCAL_CLEANED"
@@ -895,7 +902,7 @@ def sync_pipeline_upload_projection(store, pipeline_id: str, *, now: int | None 
     updated = 0
     with store.write() as db:
         task = db.execute(
-            "SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)
+            "SELECT torrent_task_id, info_hash FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)
         ).fetchone()
         if task is None or task["torrent_task_id"] is None:
             return 0
@@ -920,7 +927,20 @@ def sync_pipeline_upload_projection(store, pipeline_id: str, *, now: int | None 
                     (task_id, str(file["file_key"]), int(revision_row["revision"])),
                 ).fetchone()
             if attempt is None:
-                for source in (str(file["transfer_dest_path"] or ""), str(file["local_src_path"] or "")):
+                sources = [str(file["transfer_dest_path"] or ""), str(file["local_src_path"] or "")]
+                mp_rows = db.execute(
+                    """
+                    SELECT src, dest FROM mp_observations
+                    WHERE kind='transfer' AND success=1
+                      AND (info_hash=? OR src=? OR dest=?)
+                    ORDER BY COALESCE(occurred_at, first_observed) DESC
+                    """,
+                    (str(task["info_hash"] or ""), str(file["local_src_path"] or ""),
+                     str(file["transfer_dest_path"] or "")),
+                ).fetchall()
+                if len(mp_rows) == 1:
+                    sources.extend([str(mp_rows[0]["src"] or ""), str(mp_rows[0]["dest"] or "")])
+                for source in dict.fromkeys(sources):
                     if not source:
                         continue
                     attempt = db.execute(
