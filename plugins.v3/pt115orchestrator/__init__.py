@@ -53,7 +53,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.15"
+    plugin_version = "0.9.16"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -73,6 +73,7 @@ class PT115Orchestrator(_PluginBase):
         self._public_native = None
         self._sealed_report = self._sealed_copy = self._sealed_native = None
         self._probe_lock = Lock()
+        self._pt_verify_jobs: dict[str, str] = {}
         self._browse_lock = Lock()
         self._last_request = {"browse": 0.0, "probe": 0.0}
         self._active_write_store: Store | None = None
@@ -145,6 +146,24 @@ class PT115Orchestrator(_PluginBase):
             return
         self._collector = collector
         self._status = "configured"
+        self._resume_pt_verify_job(store)
+
+    def _resume_pt_verify_job(self, store: Store) -> None:
+        """宿主重启后接管上次未完成的单任务云端核验。"""
+        try:
+            job = core_jobs.get_latest_job(store, "pt_verify")
+            progress = (job or {}).get("progress") or {}
+            pipeline_id = str(progress.get("pipeline_id") or "").strip()
+            if not job or job.get("status") != "running" or not pipeline_id:
+                return
+            core_jobs.finish_job(
+                store, str(job["job_id"]), status="failed", phase="recovered",
+                progress=progress, error="宿主重启后重新接管核验任务",
+            )
+            self.verify_pt_task(pipeline_id, {"cloud_verify": True, "async_mode": False})
+        except (OSError, sqlite3.Error, StoreError, ValueError):
+            # 恢复失败不影响插件正常启动，管理员仍可从清理页重新核验。
+            return
 
     def get_state(self) -> bool:
         return self._status == "configured"
@@ -1918,26 +1937,45 @@ class PT115Orchestrator(_PluginBase):
 
     def verify_pt_task(self, pipeline_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = body if isinstance(body, dict) else {}
+        pipeline_id = str(pipeline_id or "").strip()
         cloud_verify = opts.get("cloud_verify") is True
         # 默认纯本地核对。清理页显式请求 cloud_verify 时，执行云端存在/大小/SHA1 核验。
         enable_ffprobe = opts.get("enable_ffprobe", False) is True
         sync_ledger = opts.get("sync_ledger", True) is not False
         async_mode = opts.get("async_mode") is True and enable_ffprobe
-        if async_mode:
+        run_async = async_mode or cloud_verify
+        if run_async:
+            existing_id = self._pt_verify_jobs.get(pipeline_id)
+            if not existing_id:
+                latest = core_jobs.get_latest_job(self._read_store(), "pt_verify")
+                if latest and latest.get("status") == "running" and str(
+                    (latest.get("progress") or {}).get("pipeline_id") or ""
+                ) == pipeline_id:
+                    existing_id = str(latest["job_id"])
+                    self._pt_verify_jobs[pipeline_id] = existing_id
+            if existing_id:
+                existing = core_jobs.get_job(self._read_store(), existing_id)
+                if existing and existing.get("status") == "running":
+                    return {**existing, "already_running": True, "pipeline_id": pipeline_id}
+                self._pt_verify_jobs.pop(pipeline_id, None)
+
             def _runner(report, cancel):
-                report("verifying", {"message": f"正在后台串行校验任务 {pipeline_id}…"})
-                with self._writable_store() as store:
-                    pt_pipeline.sync_pipeline_upload_projection(store, pipeline_id, now=now_ms())
-                    res = pt_verifier.verify_pipeline_task(
-                        store,
-                        pipeline_id,
-                        enable_ffprobe=enable_ffprobe,
-                        local_fast=False if cloud_verify else None,
-                        sync_ledger=sync_ledger,
-                        on_progress=lambda p: report("verifying", p),
-                        cancel_event=cancel,
-                        now=now_ms(),
-                    )
+                report("verifying", {"pipeline_id": pipeline_id, "message": f"正在后台串行校验任务 {pipeline_id}…"})
+                try:
+                    with self._writable_store() as store:
+                        pt_pipeline.sync_pipeline_upload_projection(store, pipeline_id, now=now_ms())
+                        res = pt_verifier.verify_pipeline_task(
+                            store,
+                            pipeline_id,
+                            enable_ffprobe=enable_ffprobe,
+                            local_fast=False if cloud_verify else None,
+                            sync_ledger=sync_ledger,
+                            on_progress=lambda p: report("verifying", p),
+                            cancel_event=cancel,
+                            now=now_ms(),
+                        )
+                finally:
+                    self._pt_verify_jobs.pop(pipeline_id, None)
                 msg = (
                     f"校验已触发 115 风控熔断：{res.get('last_error')}"
                     if res.get("circuit_broken")
@@ -1945,7 +1983,10 @@ class PT115Orchestrator(_PluginBase):
                 )
                 return res, {"processed_files": res.get("processed_files", 0), "total_files": res.get("total_files", 0), "message": msg}
             try:
-                return self._core_jobs.submit("pt_verify", _runner)
+                job = self._core_jobs.submit("pt_verify", _runner)
+                if job.get("job_id"):
+                    self._pt_verify_jobs[pipeline_id] = str(job["job_id"])
+                return {**job, "pipeline_id": pipeline_id}
             except (StoreError, sqlite3.Error, OSError) as exc:
                 raise HTTPException(503, f"提交后台校验任务失败：{exc}") from exc
         try:

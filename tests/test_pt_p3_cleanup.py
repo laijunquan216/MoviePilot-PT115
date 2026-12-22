@@ -100,12 +100,12 @@ class PhaseP3CleanupTests(unittest.TestCase):
         with self.store.write() as db:
             db.execute("UPDATE pt_pipeline_files SET upload_status='PENDING' WHERE pipeline_id=?", (pid,))
 
-        # 元数据缺失 -> 阻断。清理不再设置与核验重复的冷却时间。
+        # STRM 已提供完整云端证据时，upload_attempts 缺失或 PENDING 不应单独阻断。
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="local_temp", now=t0 + 60_000)
-        self.assertFalse(ev["eligible"])
+        self.assertTrue(ev["eligible"], ev["blocked_reasons"])
         self.assertEqual(ev["total_gates"], 8)
         blocked_keys = {g["key"] for g in ev["gates"] if not g["passed"]}
-        self.assertIn("all_media_uploaded", blocked_keys)
+        self.assertNotIn("all_media_uploaded", blocked_keys)
         self.assertNotIn("delay_cleanup_elapsed", blocked_keys)
 
         # 默认安全模式下强行 live=True 必须拒绝

@@ -295,9 +295,24 @@ def evaluate_cleanup_gates(
         1 for f, d in zip(file_rows, parsed_details)
         if str(f.get("verify_status") or "") == "VERIFIED"
     )
-    # 3. 所有需保留媒体文件已上传成功。local_fast 不能替代上传状态或云端证据。
+    failed_count = sum(1 for f in file_rows if str(f.get("verify_status") or "") == "FAILED")
+    pending_count = max(0, len(file_rows) - ready_count - failed_count)
+
+    def _strm_cloud_evidence(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
+        return bool(
+            str(f_row.get("verify_status") or "") == "VERIFIED"
+            and det.get("cloud_exists")
+            and det.get("size_ok")
+            and (det.get("strm") or {}).get("exists")
+            and (det.get("strm") or {}).get("readable")
+            and (det.get("strm") or {}).get("matches_cloud")
+        )
+
+    # 3. 上传成功或已经由 STRM 直接确认云端对象。
     g4_ok = has_files and all(
-        str(f.get("upload_status") or "") == "SUCCESS" for f in file_rows
+        str(f.get("upload_status") or "") == "SUCCESS"
+        or _strm_cloud_evidence(f, d)
+        for f, d in zip(file_rows, parsed_details)
     )
     # 4. 云端文件存在且大小一致。上传记录不能替代云端证据。
     g5_ok = has_files and all(
@@ -432,6 +447,29 @@ def evaluate_cleanup_gates(
     if est_freed == 0:
         est_freed = int(task.get("total_bytes") or 0)
 
+    file_statuses = []
+    for f, d in zip(file_rows, parsed_details):
+        reasons = []
+        if str(f.get("upload_status") or "") != "SUCCESS" and not _strm_cloud_evidence(f, d):
+            reasons.append("上传结果尚未确认")
+        if not bool(d.get("cloud_exists")):
+            reasons.append("云端存在性尚未确认")
+        if not bool(d.get("size_ok")):
+            reasons.append("云端大小尚未确认")
+        if not bool((d.get("strm") or {}).get("matches_cloud")):
+            reasons.append("STRM尚未匹配云端对象")
+        if not bool((d.get("strm") or {}).get("readable")):
+            reasons.append("STRM不可读")
+        if str(f.get("verify_status") or "") == "FAILED":
+            reasons.append("核验失败")
+        file_statuses.append({
+            "file_id": f.get("id"),
+            "file_key": f.get("file_key"),
+            "status": f.get("verify_status") or "UNKNOWN",
+            "upload_status": f.get("upload_status") or "UNKNOWN",
+            "reasons": list(dict.fromkeys(reasons)),
+        })
+
     return {
         "pipeline_id": pipeline_id,
         "title": task.get("title") or task.get("info_hash"),
@@ -447,6 +485,10 @@ def evaluate_cleanup_gates(
         "required_seed_hours": req_hours,
         "timing_policy": timing_policy,
         "estimated_freed_bytes": est_freed,
+        "verified_count": ready_count,
+        "pending_count": pending_count,
+        "failed_count": failed_count,
+        "file_statuses": file_statuses,
         "blocked_reasons": [f"{g['label']}({g['detail']})" for g in blocked],
         "gates": gates,
         "files": file_rows,

@@ -815,13 +815,35 @@ def verify_pipeline_task(
         if task_row is None:
             raise ValueError(f"未找到流水线任务: {pid}")
         task = dict(task_row)
-        file_rows = [
+        all_file_rows = [
             dict(r)
             for r in db.execute(
                 "SELECT * FROM pt_pipeline_files WHERE pipeline_id=? ORDER BY id ASC",
                 (pid,),
             ).fetchall()
         ]
+        task_id = task.get("torrent_task_id")
+        revision_row = db.execute(
+            "SELECT revision FROM task_files WHERE task_id=? ORDER BY revision DESC LIMIT 1",
+            (task_id,),
+        ).fetchone() if task_id is not None else None
+        if revision_row is not None:
+            keys = {
+                str(r["file_key"])
+                for r in db.execute(
+                    "SELECT file_key,name FROM task_files WHERE task_id=? AND revision=? AND selected=1",
+                    (task_id, int(revision_row["revision"])),
+                ).fetchall()
+                if PurePosixPath(str(r["name"] or "")).suffix.lower() in {
+                    ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".wmv", ".flv"
+                }
+            }
+            file_rows = [
+                f for f in all_file_rows
+                if int(f.get("task_id") or -1) == int(task_id) and str(f.get("file_key") or "") in keys
+            ] if keys else all_file_rows
+        else:
+            file_rows = all_file_rows
 
     if not file_rows:
         return {
@@ -850,6 +872,32 @@ def verify_pipeline_task(
         except Exception:
             cached_transfer_index = None
 
+    def persist_file_result(fid: int, orig: dict[str, Any], vr: dict[str, Any]) -> None:
+        f_state = (
+            "VERIFIED" if vr["verify_status"] == "VERIFIED"
+            else ("FAILED" if vr["verify_status"] == "FAILED" else str(orig.get("state") or "UPLOADED"))
+        )
+        with store.write() as db:
+            db.execute(
+                """
+                UPDATE pt_pipeline_files
+                SET local_sha1=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
+                    cloud_sha1=?, strm_path=?, verify_status=?, verify_detail_json=?,
+                    strm_ok=?, ffprobe_ok=?, meta_ok=?, state=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    vr["local_sha1"], vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
+                    vr["cloud_sha1"], vr["strm_path"], vr["verify_status"],
+                    json.dumps(vr["detail"], ensure_ascii=False),
+                    1 if vr["detail"]["strm"].get("matches_cloud") else 0,
+                    1 if vr["detail"]["ffprobe"].get("ok") else 0,
+                    1 if vr["detail"]["metadata"].get("ok") else 0,
+                    f_state, stamp, fid,
+                ),
+            )
+
+    skipped_files = 0
     for idx, f in enumerate(file_rows):
         if cancel_event is not None and cancel_event.is_set():
             break
@@ -862,6 +910,46 @@ def verify_pipeline_task(
                 "current_path": str(f.get("cloud_path") or f.get("local_src_path") or ""),
                 "message": f"正在核对 {idx + 1}/{len(file_rows)}：{PurePosixPath(str(f.get('cloud_path') or f.get('file_key'))).name}",
             })
+        detail = {}
+        try:
+            detail = json.loads(f.get("verify_detail_json") or "{}")
+        except Exception:
+            detail = {}
+        cloud_ready = bool(
+            str(f.get("verify_status") or "") == "VERIFIED"
+            and detail.get("mode") != "local_fast"
+            and detail.get("cloud_exists")
+            and detail.get("size_ok")
+            and int(f.get("cloud_size") or 0) > 0
+            and int(f.get("cloud_size") or 0) == int(f.get("size") or 0)
+            and bool((detail.get("strm") or {}).get("exists"))
+            and bool((detail.get("strm") or {}).get("readable"))
+            and bool((detail.get("strm") or {}).get("matches_cloud"))
+            and (
+                (detail.get("sha1_mode") == "size_fallback" and bool(detail.get("sha1_ok")))
+                or (
+                    bool(f.get("local_sha1")) and bool(f.get("cloud_sha1"))
+                    and str(f.get("local_sha1")).lower() == str(f.get("cloud_sha1")).lower()
+                    and bool(detail.get("sha1_ok"))
+                )
+            )
+        )
+        if (use_local_fast and str(f.get("verify_status") or "") == "VERIFIED") or (not use_local_fast and cloud_ready):
+            results.append((int(f["id"]), f, {
+                "verify_status": "VERIFIED",
+                "local_sha1": str(f.get("local_sha1") or ""),
+                "cloud_file_id": str(f.get("cloud_fileid") or ""),
+                "cloud_pickcode": str(f.get("cloud_pickcode") or ""),
+                "cloud_size": int(f.get("cloud_size") or 0),
+                "cloud_sha1": str(f.get("cloud_sha1") or ""),
+                "strm_path": str(f.get("strm_path") or ""),
+                "reasons": [],
+                "detail": detail,
+                "skipped": True,
+            }))
+            persist_file_result(int(f["id"]), f, results[-1][2])
+            skipped_files += 1
+            continue
         if use_local_fast:
             vr = verify_pipeline_file_local_fast(
                 store,
@@ -873,6 +961,7 @@ def verify_pipeline_task(
                 transfer_index=cached_transfer_index,
             )
             results.append((int(f["id"]), f, vr))
+            persist_file_result(int(f["id"]), f, vr)
             continue
         try:
             vr = verify_pipeline_file(
@@ -887,6 +976,7 @@ def verify_pipeline_task(
                 enable_ffprobe=enable_ffprobe,
             )
             results.append((int(f["id"]), f, vr))
+            persist_file_result(int(f["id"]), f, vr)
         except RuntimeError as exc:
             if _is_rate_limit_text(str(exc)):
                 circuit_broken = True
@@ -964,6 +1054,7 @@ def verify_pipeline_task(
         "failed_files": sum(1 for st in statuses if st == "FAILED"),
         "total_files": total_count,
         "processed_files": len(results),
+        "skipped_files": skipped_files,
         "ready_summary": f"已就绪 {ready_count}/{total_count} {unit}",
         "mode": "local_fast" if use_local_fast else "strict",
         "ledger_synced": ledger_synced,

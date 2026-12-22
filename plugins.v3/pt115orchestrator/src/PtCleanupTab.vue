@@ -153,11 +153,15 @@ async function quickVerify(item) {
   error.value = ''
   notice.value = ''
   try {
-    const res = await api.post(
+    const start = await api.post(
       url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/verify`),
       { cloud_verify: true, enable_ffprobe: false, sync_ledger: true, async_mode: false },
       { feedback: 'silent' },
     )
+    const job = start?.job_id
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => { notice.value = p?.message || '后台核验进行中…' })
+      : { result: start }
+    const res = job?.result || start || {}
     await loadAll()
     const refreshed = (preview.value?.items || []).find(x => x.pipeline_id === item.pipeline_id)
     const complete = Number(res?.verified_files || 0) === Number(res?.total_files || 0) && Number(res?.total_files || 0) > 0

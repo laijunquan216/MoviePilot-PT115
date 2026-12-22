@@ -146,9 +146,112 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         source = (Path(__file__).parents[1] / "plugins.v3/pt115orchestrator/src/PtCleanupTab.vue").read_text(encoding="utf-8")
         self.assertIn("cloud_verify: true", source)
         self.assertIn("await loadAll()", source)
+        self.assertIn("pollPtJob", source)
         self.assertIn("云端完整核验通过", source)
         self.assertIn("云端证据不足", source)
         self.assertIn("pipeline_id === item.pipeline_id", source)
+        backend = (Path(__file__).parents[1] / "plugins.v3/pt115orchestrator/__init__.py").read_text(encoding="utf-8")
+        verifier = (Path(__file__).parents[1] / "plugins.v3/pt115orchestrator/pt_verifier.py").read_text(encoding="utf-8")
+        self.assertIn("_resume_pt_verify_job", backend)
+        self.assertIn("persist_file_result", verifier)
+
+    def test_strict_verification_skips_already_verified_cloud_evidence(self):
+        pid = self._seed_real_fixture()
+        calls = []
+
+        def unexpected_lookup(_path):
+            calls.append(_path)
+            raise AssertionError("已完成云端证据的文件不应重复远程查询")
+
+        result = plugin.pt_verifier.verify_pipeline_task(
+            self.store, pid, local_fast=False, enable_ffprobe=False,
+            cloud_lookup=unexpected_lookup, sync_ledger=False,
+        )
+        self.assertEqual(result["verified_files"], 1)
+        self.assertEqual(result["total_files"], 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(result["skipped_files"], 1)
+
+    def test_cleanup_reports_verified_pending_failed_counts(self):
+        pid = self._seed_real_fixture()
+        now = 1796865000000
+        with self.store.write() as db:
+            task = db.execute(
+                "SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)
+            ).fetchone()
+            tid = task["torrent_task_id"]
+            revision = db.execute(
+                "SELECT max(revision) FROM task_files WHERE task_id=?", (tid,)
+            ).fetchone()[0]
+            for idx, status in enumerate(("VERIFIED", "PENDING", "FAILED"), start=1):
+                db.execute(
+                    """
+                    INSERT INTO task_files(task_id,file_key,revision,name,full_path,size,selected,complete)
+                    VALUES (?, ?, ?, ?, ?, 64, 1, 1)
+                    """, (tid, f"id:{idx}", revision, f"extra{idx}.mkv", str(self.root / f"extra{idx}.mkv")),
+                )
+                db.execute(
+                    """
+                    INSERT INTO pt_pipeline_files(
+                        pipeline_id, task_id, file_key, local_src_path, size,
+                        upload_status, verify_status, verify_detail_json, state, updated_at
+                    ) VALUES (?, ?, ?, ?, 64, 'SUCCESS', ?, '{}', ?, ?)
+                    """, (pid, tid, f"id:{idx}", str(self.root / f"extra{idx}.mkv"), status, status, now),
+                )
+        result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full")
+        self.assertEqual(result["verified_count"], 2)
+        self.assertEqual(result["pending_count"], 1)
+        self.assertEqual(result["failed_count"], 1)
+
+    def test_batch_20_all_verified_and_24_partial_progress(self):
+        def add_files(pid, total, verified):
+            with self.store.write() as db:
+                tid = db.execute(
+                    "SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)
+                ).fetchone()[0]
+                revision = db.execute(
+                    "SELECT max(revision) FROM task_files WHERE task_id=?", (tid,)
+                ).fetchone()[0]
+                existing = db.execute(
+                    "SELECT count(*) FROM task_files WHERE task_id=? AND revision=?", (tid, revision)
+                ).fetchone()[0]
+                detail = json.dumps({
+                    "mode": "strict", "cloud_exists": True, "size_ok": True,
+                    "sha1_ok": True, "sha1_mode": "size_fallback",
+                    "strm": {"exists": True, "readable": True, "matches_cloud": True},
+                }, ensure_ascii=False)
+                for idx in range(existing, total):
+                    key = f"id:{idx}"
+                    db.execute(
+                        """
+                        INSERT INTO task_files(task_id,file_key,revision,name,full_path,size,selected,complete)
+                        VALUES (?, ?, ?, ?, ?, 64, 1, 1)
+                        """, (tid, key, revision, f"batch{idx}.mkv", str(self.root / f"batch{idx}.mkv")),
+                    )
+                    state = "VERIFIED" if idx < verified else "PENDING"
+                    db.execute(
+                        """
+                        INSERT INTO pt_pipeline_files(
+                            pipeline_id,task_id,file_key,local_src_path,size,cloud_size,
+                            upload_status,verify_status,verify_detail_json,state,updated_at
+                        ) VALUES (?, ?, ?, ?, 64, ?, 'SUCCESS', ?, ?, ?, 1)
+                        """, (pid, tid, key, str(self.root / f"batch{idx}.mkv"),
+                              64 if state == "VERIFIED" else 0, state,
+                              detail if state == "VERIFIED" else "{}", state),
+                    )
+
+        pid20 = self._seed_real_fixture()
+        add_files(pid20, 20, 20)
+        full = pt_cleanup.evaluate_cleanup_gates(self.store, pid20, phase="full")
+        self.assertEqual(full["verified_count"], 20)
+        self.assertEqual(full["pending_count"], 0)
+
+        # The same pipeline then grows to 24 files, leaving 4 waiting for evidence.
+        add_files(pid20, 24, 20)
+        partial = pt_cleanup.evaluate_cleanup_gates(self.store, pid20, phase="full")
+        self.assertEqual(partial["verified_count"], 20)
+        self.assertEqual(partial["pending_count"], 4)
+        self.assertFalse(partial["eligible"])
 
 
 if __name__ == "__main__":
