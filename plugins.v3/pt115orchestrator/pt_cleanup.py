@@ -277,9 +277,10 @@ def _replacement_evidence(
         cloud_path = str(row.get("cloud_path") or "").strip()
         strm_status = str(row.get("strm_status") or "").strip().lower()
         strm_path = str(row.get("strm_path") or "").strip()
-        if not cloud_path or strm_status not in {"present", "valid"}:
+        # 必须具备有效非空 strm_path 且本地可读文件，禁止空 strm_path 放行洗版
+        if not cloud_path or not strm_path or strm_status not in {"present", "valid"}:
             return False
-        if strm_path and not Path(strm_path).is_file():
+        if not Path(strm_path).is_file():
             return False
         old_cpath = str(f_row.get("cloud_path") or "").strip()
         if cloud_path == old_cpath:
@@ -340,29 +341,52 @@ def _replacement_evidence(
             "SELECT * FROM core_library_ledger WHERE media_type=? AND tmdb_id=? ORDER BY updated_at DESC",
             (media_type, tmdb_id),
         ).fetchall()]
-    if not candidates and title:
-        if year:
-            candidates = [dict(r) for r in db.execute(
-                "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND CAST(year AS TEXT)=? ORDER BY updated_at DESC",
-                (title, year),
-            ).fetchall()]
-        else:
-            candidates = [dict(r) for r in db.execute(
-                "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) ORDER BY updated_at DESC",
-                (title,),
-            ).fetchall()]
+    if not candidates and title and year:
+        # 仅当 title 与 year 同时存在时允许兜底匹配，防止同名不同年份影片误洗版
+        candidates = [dict(r) for r in db.execute(
+            "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND CAST(year AS TEXT)=? ORDER BY updated_at DESC",
+            (title, year),
+        ).fetchall()]
 
-    for row in candidates:
-        if all(_row_replaces_file(row, f) for f in file_rows):
-            return {
-                "matched": True,
-                "reason": "同作品已有新版资源库记录，STRM 已存在",
-                "work_key": str(row.get("work_key") or work_key),
-                "cloud_path": str(row.get("cloud_path") or ""),
-                "strm_path": str(row.get("strm_path") or ""),
-                "object_id": str(row.get("object_id") or row.get("provider_id") or ""),
-            }
-    return empty
+    if len(file_rows) == 1:
+        for row in candidates:
+            if _row_replaces_file(row, file_rows[0]):
+                return {
+                    "matched": True,
+                    "reason": "同作品已有新版资源库记录，STRM 已存在",
+                    "work_key": str(row.get("work_key") or work_key),
+                    "cloud_path": str(row.get("cloud_path") or ""),
+                    "strm_path": str(row.get("strm_path") or ""),
+                    "object_id": str(row.get("object_id") or row.get("provider_id") or ""),
+                }
+        return empty
+
+    # 多文件电影（如 CD1/CD2 或多正片）：必须每个旧文件都各自命中不同新版替换记录，禁止单条记录放行全部文件
+    used_cloud_paths: set[str] = set()
+    first_movie_hit: dict[str, Any] | None = None
+    for f_row in file_rows:
+        matched_row = next(
+            (
+                row for row in candidates
+                if str(row.get("cloud_path") or "").strip() not in used_cloud_paths
+                and _row_replaces_file(row, f_row)
+            ),
+            None,
+        )
+        if matched_row is None:
+            return empty
+        used_cloud_paths.add(str(matched_row.get("cloud_path") or "").strip())
+        if first_movie_hit is None:
+            first_movie_hit = matched_row
+    assert first_movie_hit is not None
+    return {
+        "matched": True,
+        "reason": "同作品全部文件均已有新版资源库记录，STRM 已存在",
+        "work_key": str(first_movie_hit.get("work_key") or work_key),
+        "cloud_path": str(first_movie_hit.get("cloud_path") or ""),
+        "strm_path": str(first_movie_hit.get("strm_path") or ""),
+        "object_id": str(first_movie_hit.get("object_id") or first_movie_hit.get("provider_id") or ""),
+    }
 
 
 def evaluate_cleanup_gates(
@@ -465,17 +489,12 @@ def evaluate_cleanup_gates(
                 break
             if d.get("cloud_exists") and not d.get("size_ok"):
                 g5_detail = "云端大小不一致（核验详情 size_ok=false）"
-    # 6. 云端 SHA1 与本地 SHA1 一致。缺少任一指纹时阻断完整清理。
+    # 6. 云端 SHA1 与本地 SHA1 一致。堵死存量 local_fast_skipped 绕过口，必须具有真实云端核验证据。
     def _file_content_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
         l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
-        if det.get("mode") == "local_fast" or det.get("sha1_mode") == "local_fast_skipped":
-            return bool(
-                str(f_row.get("verify_status") or "") == "VERIFIED"
-                and det.get("cloud_exists")
-                and det.get("size_ok")
-                and bool(det.get("sha1_ok"))
-            )
+        if det.get("mode") == "local_fast" or det.get("sha1_mode") in ("local_fast_skipped", "local_fast_unverified"):
+            return False
         if det.get("sha1_mode") == "size_fallback":
             return bool(
                 det.get("cloud_exists")
@@ -493,8 +512,7 @@ def evaluate_cleanup_gates(
         for f, d in zip(file_rows, parsed_details)
     )
     fallback_content = has_files and all(
-        d.get("sha1_mode") in ("size_fallback", "local_fast_skipped")
-        or d.get("mode") == "local_fast"
+        d.get("sha1_mode") == "size_fallback"
         for d in parsed_details
     )
     g6_label = "云端存在且大小一致" if fallback_content else "云端与本地 SHA1 一致"
@@ -537,12 +555,31 @@ def evaluate_cleanup_gates(
     g12_ok = len(shared_paths) == 0
     g12_detail = "无跨种子共享冲突" if g12_ok else f"与其他种子共享文件：{shared_paths[0]}"
 
-    # 13. 达到配置的延迟清理时间（核验后立即删模式除外；verified_at 缺失时兼容历史记录）
+    # 13. 核验新鲜度（7天上限）与延迟清理时间（verified_at=0 不豁免冷静期与复核）
+    max_verify_age_sec = 86400 * 7
     delay_min = max(0, int(getattr(cfg, "delay_cleanup_minutes", 0) or 0))
     verified_at = int(task.get("verified_at") or 0)
-    if delay_min <= 0 or verified_at <= 0 or timing_policy == "after_verified":
+    if replacement_ok:
+        verify_fresh_ok = True
+        verify_fresh_detail = "已由新版资源库洗版证据确认"
+    elif verified_at <= 0:
+        verify_fresh_ok = False
+        verify_fresh_detail = "缺少有效核验时间 (verified_at=0)，请重新核验"
+    else:
+        age_sec = max(0.0, (stamp - verified_at) / 1000.0)
+        verify_fresh_ok = age_sec <= max_verify_age_sec
+        verify_fresh_detail = (
+            f"核验于 {age_sec / 3600.0:.1f} 小时前（7天内有效）"
+            if verify_fresh_ok
+            else f"核验已过期（{age_sec / 86400.0:.1f} 天 > 7 天），需重新核验"
+        )
+
+    if delay_min <= 0 or timing_policy == "after_verified" or replacement_ok:
         g13_ok = True
         g13_detail = "已满足延迟要求"
+    elif verified_at <= 0:
+        g13_ok = False
+        g13_detail = f"缺少核验时间，未满足延迟清理 {delay_min} 分钟要求"
     else:
         elapsed_min = max(0.0, (stamp - verified_at) / 60000.0)
         g13_ok = elapsed_min >= delay_min
@@ -558,10 +595,11 @@ def evaluate_cleanup_gates(
         {"key": "sha1_match", "label": g6_label, "passed": g6_ok, "detail": g6_detail},
         {"key": "strm_matches_cloud", "label": "STRM指向正确云端对象", "passed": g7_ok, "detail": "已匹配" if g7_ok else "STRM未核验通过"},
         {"key": "strm_readable", "label": "STRM可读取媒体链接", "passed": g8_ok, "detail": "可读" if g8_ok else "STRM不可读"},
+        {"key": "verify_freshness", "label": "核验证据未过期(7天内)", "passed": verify_fresh_ok, "detail": verify_fresh_detail},
         {"key": "pt_seeding_rule_met", "label": "满足PT站点保种与分享率", "passed": g11_ok, "detail": g11_msg},
         {"key": "no_cross_torrent_shared_files", "label": "无其他做种任务共享文件", "passed": g12_ok, "detail": g12_detail},
     ]
-    if delay_min > 0 and verified_at > 0 and timing_policy != "after_verified":
+    if delay_min > 0 and timing_policy != "after_verified" and not replacement_ok:
         gates.append({
             "key": "cleanup_delay_elapsed",
             "label": "达到延迟清理缓冲时间",
@@ -776,6 +814,7 @@ def execute_cleanup(
     allow_auto: bool = False,
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
+    cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
     if not _CLEANUP_EXEC_LOCK.acquire(blocking=False):
@@ -789,6 +828,7 @@ def execute_cleanup(
             allow_auto=allow_auto,
             pipeline_ids=pipeline_ids,
             qb_deleter=qb_deleter,
+            cancel_event=cancel_event,
             now=now,
         )
     finally:
@@ -804,6 +844,7 @@ def _execute_cleanup_locked(
     allow_auto: bool = False,
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
+    cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
     """
@@ -854,6 +895,8 @@ def _execute_cleanup_locked(
     details: list[dict[str, Any]] = []
 
     for pid in target_pids:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         ev = evaluate_cleanup_gates(store, pid, cfg, phase=phase_norm, now=stamp)
         if not ev["eligible"]:
             blocked_count += 1
@@ -878,11 +921,16 @@ def _execute_cleanup_locked(
             for f in files:
                 src = str(f.get("local_src_path") or "").strip()
                 dest = str(f.get("transfer_dest_path") or "").strip()
-                # 阶段 A 严禁删除做种源文件，仅清理非做种的整理临时副本
+                # 阶段 A 严禁删除做种源文件，校验 dest 的 inode 防止通过符号链接/路径别名误删做种源文件
                 if not dest or dest == src:
                     continue
-                exists, _dev, _ino, nlink, fsz = _inode_info(dest)
+                exists, d_dev, d_ino, nlink, fsz = _inode_info(dest)
                 if not exists:
+                    continue
+                s_ok, s_dev, s_ino, _s_nlink, _s_sz = _inode_info(src)
+                if s_ok and d_dev == s_dev and d_ino == s_ino and nlink <= 1:
+                    continue
+                if s_ok and Path(dest).resolve() == Path(src).resolve():
                     continue
                 item_logical += fsz
                 will_free = fsz if nlink <= 1 else 0

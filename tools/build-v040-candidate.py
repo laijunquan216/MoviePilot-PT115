@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-EXPECTED_VERSION = "0.9.30"
+EXPECTED_VERSION = "0.9.31"
 FORBIDDEN_PARTS = {"__pycache__", "node_modules", "runtime", ".git"}
 FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".sqlite", ".sqlite3", ".db", ".log"}
 
@@ -18,12 +18,16 @@ def verify_version_consistency(root: Path) -> str:
     v3_ver = pkg_v3["PT115Orchestrator"]["version"]
     pkg_json = json.loads((root / "plugins.v3/pt115orchestrator/package.json").read_text(encoding="utf-8"))
     fe_ver = pkg_json["version"]
+    lock_json = json.loads((root / "plugins.v3/pt115orchestrator/package-lock.json").read_text(encoding="utf-8"))
+    lock_ver = lock_json.get("version", "")
+    lock_root_ver = ((lock_json.get("packages") or {}).get("") or {}).get("version", "")
     init_text = (root / "plugins.v3/pt115orchestrator/__init__.py").read_text(encoding="utf-8")
     match = re.search(r'plugin_version\s*=\s*"([^"]+)"', init_text)
     py_ver = match.group(1) if match else ""
-    if not (v3_ver == fe_ver == py_ver == EXPECTED_VERSION):
+    if not (v3_ver == fe_ver == lock_ver == lock_root_ver == py_ver == EXPECTED_VERSION):
         raise ValueError(
-            f"版本不一致: package.v3.json={v3_ver}, package.json={fe_ver}, __init__.py={py_ver}"
+            f"版本不一致: package.v3.json={v3_ver}, package.json={fe_ver}, "
+            f"package-lock.json={lock_ver}/{lock_root_ver}, __init__.py={py_ver}"
         )
     return v3_ver
 

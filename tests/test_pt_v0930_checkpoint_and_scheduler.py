@@ -38,10 +38,12 @@ class PtV0930CheckpointAndSchedulerTests(unittest.TestCase):
         fail_tv = {"flag": True}
         listed_paths = []
 
+        dir_ids = {"/影视资源": "root0", "/影视资源/电影": "d1", "/影视资源/剧集": "d2"}
+
         def fake_get_item(_sid, p):
             ps = str(p)
             if ps in tree:
-                return SimpleNamespace(type="dir", path=ps, name=Path(ps).name or "/", fileid=f"id-{ps}")
+                return SimpleNamespace(type="dir", path=ps, name=Path(ps).name or "/", fileid=dir_ids[ps])
             return None
 
         def fake_list_files(dir_item):

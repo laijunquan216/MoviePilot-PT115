@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.30"
+    plugin_version = "0.9.31"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -152,7 +152,11 @@ class PT115Orchestrator(_PluginBase):
         self._collector = collector
         self._status = "configured"
         try:
-            core_jobs.mark_stale_running_jobs_interrupted(store, exclude_kinds=("pt_verify",))
+            core_jobs.mark_stale_running_jobs_interrupted(
+                store,
+                exclude_kinds=("pt_verify",),
+                exclude_job_ids=self._core_jobs.active_job_ids(),
+            )
         except Exception:
             pass
         self._resume_pt_verify_job(store)
@@ -412,6 +416,10 @@ class PT115Orchestrator(_PluginBase):
         if not self.get_state():
             raise HTTPException(403, "PT115 插件当前未启用，已拒绝写入操作")
 
+    def _require_enabled_cloud_api(self) -> None:
+        if not self.get_state():
+            raise HTTPException(409, "PT115 插件当前未启用，已拒绝写入操作")
+
     def get_api(self) -> list[dict[str, Any]]:
         return [{
             "path": path,
@@ -461,13 +469,22 @@ class PT115Orchestrator(_PluginBase):
                 [Depends(require_bearer), Depends(get_current_active_superuser_async)]
                 if path in (
                     "/settings/validate", "/settings/test-log", "/settings/test-downloader",
-                    "/cloud/items/{object_id}/verify", "/cloud/verify", "/cloud/scans", "/sources/replay",
+                    "/core/config", "/pt/config",
+                    "/core/jobs/{job_id}/cancel", "/core/screen/probe-batch/stop", "/sources/replay/cancel",
                 )
-                else [
-                    Depends(require_bearer),
-                    Depends(get_current_active_superuser_async),
-                    Depends(self._require_enabled_api),
-                ]
+                else (
+                    [
+                        Depends(require_bearer),
+                        Depends(get_current_active_superuser_async),
+                        Depends(self._require_enabled_cloud_api),
+                    ]
+                    if path in ("/cloud/items/{object_id}/verify", "/cloud/verify", "/cloud/scans", "/sources/replay")
+                    else [
+                        Depends(require_bearer),
+                        Depends(get_current_active_superuser_async),
+                        Depends(self._require_enabled_api),
+                    ]
+                )
             ),
             "summary": summary,
         } for path, endpoint, summary in (
@@ -709,8 +726,8 @@ class PT115Orchestrator(_PluginBase):
         }
 
     @contextmanager
-    def _writable_store(self) -> Iterator[Store]:
-        if self._initialized and not self.get_state():
+    def _writable_store(self, *, allow_when_disabled: bool = False) -> Iterator[Store]:
+        if self._initialized and not allow_when_disabled and not self.get_state():
             raise HTTPException(403, "PT115 插件当前未启用，已拒绝写入操作")
         with self._lifecycle:
             if self._collector is not None:
@@ -759,7 +776,7 @@ class PT115Orchestrator(_PluginBase):
         except (ValueError, TypeError) as exc:
             raise HTTPException(422, str(exc)) from exc
         try:
-            with self._writable_store() as store:
+            with self._writable_store(allow_when_disabled=True) as store:
                 saved = core_config.save_core_config(store, validated.to_dict())
             return {"config": saved.to_dict(), "real_115_writes": 0}
         except (ValueError, TypeError) as exc:
@@ -1009,6 +1026,8 @@ class PT115Orchestrator(_PluginBase):
                 raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
             if not cfg.u115_package_roots:
                 raise HTTPException(422, "请先在「通用配置」中配置待扫描 115 资源大包目录并保存")
+            req_body = body if isinstance(body, dict) else {}
+            fresh_scan = bool(req_body.get("fresh_scan") or req_body.get("full_rescan")) or (req_body.get("resume") is False)
 
             def _runner(report, cancel):
                 report("scanning", {"message": "正在递归扫描 115 大包目录…"})
@@ -1020,7 +1039,7 @@ class PT115Orchestrator(_PluginBase):
                         cancel_event=cancel,
                         checkpoint_store=ckpt_store,
                         checkpoint_key="package_screen",
-                        resume=True,
+                        resume=not fresh_scan,
                     )
                 if cancel.is_set():
                     return {
@@ -1249,6 +1268,7 @@ class PT115Orchestrator(_PluginBase):
                     res = core_executor.execute_core_tasks(
                         store, tasks, cfg, adapter, dry_run=dry_run,
                         on_progress=lambda p: report("executing", p),
+                        cancel_event=cancel,
                     )
                     if not dry_run:
                         self._sync_latest_screen_job(store)
@@ -1289,7 +1309,7 @@ class PT115Orchestrator(_PluginBase):
             def _runner(report, cancel):
                 report("rolling_back", {"message": f"正在按逆序回滚批次 {run_id}…"})
                 with self._writable_store() as wstore:
-                    res = core_executor.rollback_execution_run(wstore, run_id, config=cfg)
+                    res = core_executor.rollback_execution_run(wstore, run_id, config=cfg, cancel_event=cancel)
                     self._sync_latest_screen_job(wstore)
                 final_progress = {
                     "recognized": len(res.get("reverted_work_keys") or []),
@@ -1936,7 +1956,7 @@ class PT115Orchestrator(_PluginBase):
         if not isinstance(body, dict):
             raise HTTPException(422, "配置内容必须为 JSON 对象")
         try:
-            with self._writable_store() as store:
+            with self._writable_store(allow_when_disabled=True) as store:
                 saved = pt_pipeline.save_pt_config(store, body)
                 return {"config": saved.to_dict(), "saved": True}
         except ValueError as exc:
@@ -2195,7 +2215,7 @@ class PT115Orchestrator(_PluginBase):
             except (StoreError, sqlite3.Error, OSError) as exc:
                 raise HTTPException(503, f"读取清理配置失败：{exc}") from exc
 
-            def _runner(report, _cancel):
+            def _runner(report, cancel):
                 mode_lbl = "Dry-Run 模拟演练" if dry_run else "真实彻底清理"
                 report("cleaning", {"message": f"正在后台执行 {mode_lbl} ({phase})…"})
                 with self._writable_store() as store:
@@ -2206,6 +2226,7 @@ class PT115Orchestrator(_PluginBase):
                         confirmed=confirmed,
                         allow_auto=explicit_auto,
                         pipeline_ids=pids,
+                        cancel_event=cancel,
                         now=now_ms(),
                     )
                 msg = f"{mode_lbl}完成：通过 {res.get('eligible_count', 0)}，阻断 {res.get('blocked_count', 0)}，逻辑删除 {res.get('logical_bytes', 0)}B，实际释放 {res.get('freed_bytes', 0)}B"

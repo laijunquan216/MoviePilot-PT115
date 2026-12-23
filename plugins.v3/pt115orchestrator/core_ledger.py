@@ -537,6 +537,8 @@ def _resolve_u115_storage_id(storage: str) -> str:
     return by_id.get(clean) or by_name.get(clean) or clean
 
 
+DEFAULT_CHECKPOINT_TTL_SECONDS = 86400
+
 _SCAN_CHECKPOINT_DDL = """
 CREATE TABLE IF NOT EXISTS core_scan_checkpoints (
     checkpoint_key TEXT PRIMARY KEY,
@@ -552,9 +554,17 @@ CREATE TABLE IF NOT EXISTS core_scan_checkpoints (
 """
 
 
-def load_scan_checkpoint(store, checkpoint_key: str) -> dict | None:
+def load_scan_checkpoint(
+    store,
+    checkpoint_key: str,
+    *,
+    ttl_seconds: int = DEFAULT_CHECKPOINT_TTL_SECONDS,
+    now: int | None = None,
+) -> dict | None:
     if store is None or not str(checkpoint_key or "").strip():
         return None
+    ckey = str(checkpoint_key).strip()
+    stamp = int(time() * 1000) if now is None else int(now)
     try:
         with store.read() as db:
             exists = db.execute(
@@ -564,21 +574,41 @@ def load_scan_checkpoint(store, checkpoint_key: str) -> dict | None:
                 return None
             row = db.execute(
                 "SELECT * FROM core_scan_checkpoints WHERE checkpoint_key=? AND status='in_progress'",
-                (str(checkpoint_key).strip(),),
+                (ckey,),
             ).fetchone()
         if row is None:
+            return None
+        updated_at = int(row["updated_at"] or 0)
+        if ttl_seconds > 0 and updated_at > 0 and (stamp - updated_at) > int(ttl_seconds) * 1000:
+            clear_scan_checkpoint(store, ckey)
+            return None
+        roots = json.loads(row["roots_json"] or "[]")
+        pending_dirs = json.loads(row["pending_dirs_json"] or "[]")
+        seen_dirs = json.loads(row["seen_dirs_json"] or "[]")
+        videos = json.loads(row["videos_json"] or "[]")
+        stats = json.loads(row["stats_json"] or "{}")
+        if not (
+            isinstance(roots, list)
+            and isinstance(pending_dirs, list)
+            and isinstance(seen_dirs, list)
+            and isinstance(videos, list)
+            and isinstance(stats, dict)
+        ):
+            clear_scan_checkpoint(store, ckey)
             return None
         return {
             "checkpoint_key": str(row["checkpoint_key"]),
             "storage": str(row["storage"] or ""),
-            "roots": json.loads(row["roots_json"] or "[]"),
-            "pending_dirs": json.loads(row["pending_dirs_json"] or "[]"),
-            "seen_dirs": json.loads(row["seen_dirs_json"] or "[]"),
-            "videos": json.loads(row["videos_json"] or "[]"),
-            "stats": json.loads(row["stats_json"] or "{}"),
-            "updated_at": int(row["updated_at"] or 0),
+            "roots": roots,
+            "pending_dirs": pending_dirs,
+            "seen_dirs": seen_dirs,
+            "videos": videos,
+            "stats": stats,
+            "updated_at": updated_at,
         }
     except Exception:
+        # 损坏断点自动清理并降级全新重扫
+        clear_scan_checkpoint(store, ckey)
         return None
 
 
@@ -598,36 +628,40 @@ def save_scan_checkpoint(
     if store is None or not str(checkpoint_key or "").strip():
         return
     stamp = int(time() * 1000) if now is None else int(now)
-    with store.write() as db:
-        db.execute(_SCAN_CHECKPOINT_DDL)
-        db.execute(
-            """
-            INSERT INTO core_scan_checkpoints(
-                checkpoint_key, storage, roots_json, pending_dirs_json,
-                seen_dirs_json, videos_json, stats_json, status, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(checkpoint_key) DO UPDATE SET
-                storage=excluded.storage,
-                roots_json=excluded.roots_json,
-                pending_dirs_json=excluded.pending_dirs_json,
-                seen_dirs_json=excluded.seen_dirs_json,
-                videos_json=excluded.videos_json,
-                stats_json=excluded.stats_json,
-                status=excluded.status,
-                updated_at=excluded.updated_at
-            """,
-            (
-                str(checkpoint_key).strip(),
-                str(storage or ""),
-                json.dumps(list(roots), ensure_ascii=False),
-                json.dumps(list(dict.fromkeys(pending_dirs)), ensure_ascii=False),
-                json.dumps(sorted(seen_dirs), ensure_ascii=False),
-                json.dumps(videos, ensure_ascii=False),
-                json.dumps(stats, ensure_ascii=False),
-                status,
-                stamp,
-            ),
-        )
+    try:
+        with store.write() as db:
+            db.execute(_SCAN_CHECKPOINT_DDL)
+            db.execute(
+                """
+                INSERT INTO core_scan_checkpoints(
+                    checkpoint_key, storage, roots_json, pending_dirs_json,
+                    seen_dirs_json, videos_json, stats_json, status, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(checkpoint_key) DO UPDATE SET
+                    storage=excluded.storage,
+                    roots_json=excluded.roots_json,
+                    pending_dirs_json=excluded.pending_dirs_json,
+                    seen_dirs_json=excluded.seen_dirs_json,
+                    videos_json=excluded.videos_json,
+                    stats_json=excluded.stats_json,
+                    status=excluded.status,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(checkpoint_key).strip(),
+                    str(storage or ""),
+                    json.dumps(list(roots), ensure_ascii=False),
+                    json.dumps(list(dict.fromkeys(pending_dirs)), ensure_ascii=False),
+                    json.dumps(sorted(seen_dirs), ensure_ascii=False),
+                    json.dumps(videos, ensure_ascii=False),
+                    json.dumps(stats, ensure_ascii=False),
+                    status,
+                    stamp,
+                ),
+            )
+    except Exception:
+        # 断点落盘异常不得中断主扫描流程
+        return
 
 
 def clear_scan_checkpoint(store, checkpoint_key: str) -> None:
@@ -662,6 +696,7 @@ def scan_115_roots_live(
     checkpoint_key: str = "",
     resume: bool = True,
     checkpoint_every: int = 10,
+    checkpoint_ttl_seconds: int = DEFAULT_CHECKPOINT_TTL_SECONDS,
 ) -> tuple[list[dict], dict]:
     """通过 MP 原生 StorageChain 实时递归扫描 115 目录，带防风控节流、限流退避重试与明确诊断信息。"""
     clean_roots = [str(r).strip() for r in (roots or ()) if str(r).strip()]
@@ -718,20 +753,25 @@ def scan_115_roots_live(
     stats["resumed"] = False
     pending_seed_paths: list[str] = list(clean_roots)
 
-    # 断点续扫：从 SQLite 恢复上次未完成的待扫目录、已扫集合与已发现视频
-    if checkpoint_store is not None and checkpoint_key and resume:
-        ckpt = load_scan_checkpoint(checkpoint_store, checkpoint_key)
-        if ckpt and ckpt.get("storage") == resolved_storage and ckpt.get("roots") == clean_roots:
-            pending_loaded = [str(p).strip() for p in (ckpt.get("pending_dirs") or []) if str(p).strip()]
-            if pending_loaded:
-                pending_seed_paths = pending_loaded
-                seen_dirs = set(str(x) for x in (ckpt.get("seen_dirs") or []))
-                videos = list(ckpt.get("videos") or [])
-                prev_stats = ckpt.get("stats") or {}
-                stats["scanned_dirs"] = int(prev_stats.get("scanned_dirs") or 0)
-                stats["scanned_files"] = int(prev_stats.get("scanned_files") or 0)
-                stats["video_files"] = len(videos)
-                stats["resumed"] = True
+    # 断点续扫：resume=False（全量重扫/强制全新扫描）开头清理旧断点；否则按 TTL 恢复有效断点
+    resumed_seed_paths: set[str] = set()
+    if checkpoint_store is not None and checkpoint_key:
+        if not resume:
+            clear_scan_checkpoint(checkpoint_store, checkpoint_key)
+        else:
+            ckpt = load_scan_checkpoint(checkpoint_store, checkpoint_key, ttl_seconds=checkpoint_ttl_seconds)
+            if ckpt and ckpt.get("storage") == resolved_storage and ckpt.get("roots") == clean_roots:
+                pending_loaded = [str(p).strip() for p in (ckpt.get("pending_dirs") or []) if str(p).strip()]
+                if pending_loaded:
+                    pending_seed_paths = pending_loaded
+                    resumed_seed_paths = {p.rstrip("/") or "/" for p in pending_loaded}
+                    seen_dirs = set(str(x) for x in (ckpt.get("seen_dirs") or []))
+                    videos = list(ckpt.get("videos") or [])
+                    prev_stats = ckpt.get("stats") or {}
+                    stats["scanned_dirs"] = int(prev_stats.get("scanned_dirs") or 0)
+                    stats["scanned_files"] = int(prev_stats.get("scanned_files") or 0)
+                    stats["video_files"] = len(videos)
+                    stats["resumed"] = True
 
     def _flush_checkpoint(remaining_queue: deque, remaining_seeds: list[str]) -> None:
         if checkpoint_store is None or not checkpoint_key:
@@ -816,9 +856,9 @@ def scan_115_roots_live(
             current = queue.popleft()
             cur_path = str(getattr(current, "path", "") or "").rstrip("/") or "/"
             cur_key = f"{getattr(current, 'fileid', '')}:{cur_path}"
-            if cur_key in seen_dirs:
+            is_resumed_seed = cur_path in resumed_seed_paths
+            if cur_key in seen_dirs and not is_resumed_seed:
                 continue
-            seen_dirs.add(cur_key)
 
             rows, list_err = _call_with_retry(list_files_fn, current, require_list=True)
             if list_err is not None or not isinstance(rows, list):
@@ -826,6 +866,9 @@ def scan_115_roots_live(
                 stats["errors"].append(f"列举目录 {cur_path} 失败（已重试 {max_retries} 次）：{list_err}")
                 _flush_checkpoint(queue, remaining_seeds)
                 continue
+            # 仅在列举成功后才加入 seen_dirs，彻底避免失败目录毒化 seen
+            seen_dirs.add(cur_key)
+            resumed_seed_paths.discard(cur_path)
             stats["scanned_dirs"] = int(stats["scanned_dirs"]) + 1
 
             for row in rows:
@@ -870,6 +913,7 @@ def scan_115_roots_live(
         checkpoint_store is not None
         and checkpoint_key
         and not stats["failed_dirs"]
+        and not stats["missing_roots"]
         and not stats["truncated"]
         and not (cancel_event is not None and cancel_event.is_set())
     ):

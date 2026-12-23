@@ -187,13 +187,13 @@ def cleanup_old_version_strm_and_nfo(
     keep_dir: str = "",
 ) -> list[str]:
     """洗版替换时删除本地旧版 .strm 及同名前缀 .nfo，若旧目录已空且不同于新版目录则清理空目录。"""
-    if not old_strm_path:
+    if not old_strm_path or not str(local_strm_root or "").strip():
         return []
     removed: list[str] = []
     target = Path(old_strm_path).resolve()
-    root = Path(local_strm_root).resolve() if local_strm_root else None
+    root = Path(local_strm_root).resolve()
     keep = Path(keep_dir).resolve() if keep_dir else None
-    if root is not None and not target.is_relative_to(root):
+    if not target.is_relative_to(root):
         return []
 
     parent = target.parent
@@ -679,6 +679,7 @@ def execute_core_tasks(
     dry_run: bool = True,
     now: int | None = None,
     on_progress=None,
+    cancel_event=None,
 ) -> dict:
     """执行已选中的 ADD/UPGRADE 任务，支持 Dry-Run 模拟与显式开启后的真实 115 执行闭环。"""
     if not dry_run and not config.real_115_write_enabled:
@@ -717,6 +718,8 @@ def execute_core_tasks(
 
     try:
         for idx, task in enumerate(tasks, 1):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             raw_decision = str(task.get("decision") or "")
             force_execute = task.get("force_execute") is True
             existing = task.get("existing") or {}
@@ -1041,6 +1044,7 @@ def rollback_execution_run(
     storage=None,
     config: CoreLoopConfig | None = None,
     now: int | None = None,
+    cancel_event=None,
 ) -> dict:
     """按执行逆序回滚指定批次的全部已完成步骤（删除新 STRM、还原新旧云端路径、恢复账本快照）。"""
     stamp = int(time() * 1000) if now is None else int(now)
@@ -1069,6 +1073,8 @@ def rollback_execution_run(
     reverted: list[str] = []
     cleaned_local: list[str] = []
     for step in steps:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         if run["mode"] == "live" and step["strm_path"]:
             cleaned_local.extend(cleanup_local_strm_artifacts(step["strm_path"], local_strm_root))
         if (

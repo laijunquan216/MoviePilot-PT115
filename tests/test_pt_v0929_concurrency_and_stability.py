@@ -79,12 +79,12 @@ class PtV0929ConcurrencyAndStabilityTests(unittest.TestCase):
         instance.init_plugin({"enabled": False})
         self.assertFalse(instance.get_state())
 
-        # API 级禁用校验 + 写入存储禁用校验均返回 403
+        # API 级禁用校验 + 非豁免写操作均返回 403（保存配置已豁免防锁死管理）
         with self.assertRaises(plugin.HTTPException) as ctx1:
             instance._require_enabled_api()
         self.assertEqual(ctx1.exception.status_code, 403)
         with self.assertRaises(plugin.HTTPException) as ctx2:
-            instance.write_pt_config({"min_seed_hours": 10})
+            instance.sync_pt_tasks()
         self.assertEqual(ctx2.exception.status_code, 403)
 
     def test_3_strict_config_bool_and_null_parsing(self):

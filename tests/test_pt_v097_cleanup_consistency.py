@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 import unittest
 
 from support import load_plugin
@@ -23,7 +24,7 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.addCleanup(self.store.stop)
 
     def _seed_real_fixture(self, *, stale_row: bool = False, mapped_upload: bool = False, hash_suffix: str = ""):
-        now = 1796865000000
+        now = int(time() * 1000) - 3_600_000
         info_hash = ("d1934d59f18d50139a0fca85b2c5dda29faab6b" + (hash_suffix or "f"))[:40]
         pid = f"pt:qb:{info_hash}"
         src = self.root / "Dear.You.2026.1080p.WEB-DL.AAC2.0.H.264.mkv"
@@ -49,10 +50,10 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
                 """
                 INSERT INTO pt_pipeline_tasks(
                     pipeline_id, work_key, media_type, tmdb_id, title, year,
-                    downloader, info_hash, torrent_task_id, state, created_at, updated_at
+                    downloader, info_hash, torrent_task_id, state, verified_at, created_at, updated_at
                 ) VALUES (?, 'movie:dear-you', 'movie', '999',
-                          'Dear You', '2026', 'qb', ?, ?, 'VERIFIED', ?, ?)
-                """, (pid, info_hash, tid, now, now),
+                          'Dear You', '2026', 'qb', ?, ?, 'VERIFIED', ?, ?, ?)
+                """, (pid, info_hash, tid, now, now, now),
             )
             db.execute(
                 """
@@ -110,6 +111,7 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.assertNotIn("SHA1 不一致", result["summary_reason"])
 
     def test_local_fast_verified_cloud_evidence_ignores_pending_upload_and_missing_fileid(self):
+        # v0.9.31 收口：存量 local_fast_skipped 不再被清理门禁 g6 采信，必须通过真实云端核验
         pid = self._seed_real_fixture()
         detail = {
             "mode": "local_fast",
@@ -132,10 +134,8 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
         result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full")
         gates = {g["key"]: g for g in result["gates"]}
-        self.assertTrue(gates["all_media_uploaded"]["passed"], result["blocked_reasons"])
-        self.assertTrue(gates["cloud_exists_and_size_match"]["passed"], result["blocked_reasons"])
-        self.assertTrue(gates["sha1_match"]["passed"], result["blocked_reasons"])
-        self.assertTrue(result["eligible"], result["blocked_reasons"])
+        self.assertFalse(gates["sha1_match"]["passed"])
+        self.assertFalse(result["eligible"])
 
     def test_replaced_old_pt_task_uses_current_library_evidence_only(self):
         pid = self._seed_real_fixture()
@@ -245,6 +245,7 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.assertEqual(result["skipped_files"], 1)
 
     def test_strict_verification_skips_complete_local_fast_cloud_evidence(self):
+        # v0.9.31 收口：strict 跳过路径不再采信旧 local_fast_skipped，必须重新核验云端
         pid = self._seed_real_fixture()
         detail = {
             "mode": "local_fast",
@@ -261,17 +262,16 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
             )
         calls = []
 
-        def unexpected_lookup(_path):
-            calls.append(_path)
-            raise AssertionError("完整 local_fast 云端证据不应重复远程查询")
+        def real_lookup(path):
+            calls.append(path)
+            return {"exists": True, "file_id": "f343", "pickcode": "pc343", "size": 64, "sha1": ""}
 
         result = plugin.pt_verifier.verify_pipeline_task(
             self.store, pid, local_fast=False, enable_ffprobe=False,
-            cloud_lookup=unexpected_lookup, sync_ledger=False,
+            cloud_lookup=real_lookup, sync_ledger=False,
         )
-        self.assertEqual(result["verified_files"], 1)
-        self.assertEqual(result["skipped_files"], 1)
-        self.assertEqual(calls, [])
+        self.assertEqual(result["skipped_files"], 0)
+        self.assertEqual(len(calls), 1)
 
     def test_cleanup_reports_verified_pending_failed_counts(self):
         pid = self._seed_real_fixture()

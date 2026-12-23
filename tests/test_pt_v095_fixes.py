@@ -174,10 +174,10 @@ class PtV095FixesTests(unittest.TestCase):
                 """
                 INSERT INTO pt_pipeline_tasks(
                     pipeline_id, work_key, media_type, tmdb_id, title, downloader, info_hash,
-                    torrent_task_id, site_name, state, total_bytes, created_at, updated_at
-                ) VALUES (?, 'movie:99', 'movie', '99', '手动勾选清理测试', 'qb-main', ?, ?, '天空', 'VERIFIED', 4096, ?, ?)
+                    torrent_task_id, site_name, state, total_bytes, verified_at, created_at, updated_at
+                ) VALUES (?, 'movie:99', 'movie', '99', '手动勾选清理测试', 'qb-main', ?, ?, '天空', 'VERIFIED', 4096, ?, ?, ?)
                 """,
-                (pid, ih, tid, now, now),
+                (pid, ih, tid, now, now, now),
             )
             db.execute(
                 """

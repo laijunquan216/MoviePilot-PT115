@@ -122,9 +122,11 @@ def _parse_bool(raw: Any, default: bool) -> bool:
         return bool(raw)
     if isinstance(raw, str):
         low = raw.strip().lower()
+        if not low:
+            return default
         if low in ("true", "1", "yes", "on"):
             return True
-        if low in ("false", "0", "no", "off", ""):
+        if low in ("false", "0", "no", "off"):
             return False
         raise ValueError(f"无效的布尔配置值: {raw!r}")
     raise ValueError(f"无效的布尔配置值: {raw!r}")

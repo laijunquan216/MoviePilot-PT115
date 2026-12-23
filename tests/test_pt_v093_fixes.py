@@ -178,10 +178,10 @@ class PtV093FixesTests(unittest.TestCase):
                 """
                 INSERT INTO pt_pipeline_tasks(
                     pipeline_id, work_key, media_type, tmdb_id, title, downloader, info_hash,
-                    torrent_task_id, site_name, state, seeding_time_sec, created_at, updated_at
-                ) VALUES (?, 'movie:4', 'movie', '4', '单阶段清理片', 'qb-main', ?, ?, '天空', 'VERIFIED', 60, ?, ?)
+                    torrent_task_id, site_name, state, seeding_time_sec, verified_at, created_at, updated_at
+                ) VALUES (?, 'movie:4', 'movie', '4', '单阶段清理片', 'qb-main', ?, ?, '天空', 'VERIFIED', 60, ?, ?, ?)
                 """,
-                (pid, ih, tid, now, now),
+                (pid, ih, tid, now, now, now),
             )
             detail = {"cloud_exists": True, "size_ok": True, "sha1_ok": True, "strm": {"readable": True}, "metadata": {"ok": True}}
             db.execute(

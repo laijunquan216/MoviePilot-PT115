@@ -63,11 +63,12 @@ class PhaseP3CleanupTests(unittest.TestCase):
                     pipeline_id, work_key, media_type, tmdb_id, title, year,
                     downloader, info_hash, torrent_task_id, site_name, state,
                     total_bytes, downloaded_bytes, uploaded_bytes, ratio, seeding_time_sec,
-                    created_at, updated_at
+                    verified_at, created_at, updated_at
                 ) VALUES (?, 'movie:1', 'movie', '1', '门禁测试片', '2025',
-                          'qb-main', ?, ?, 'M-Team', 'VERIFIED', ?, ?, ?, ?, ?, ?, ?)
+                          'qb-main', ?, ?, 'M-Team', 'VERIFIED', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (pid, info_hash, tid, size, size, int(size * ratio), ratio, seeding_time_sec, updated_at, updated_at),
+                (pid, info_hash, tid, size, size, int(size * ratio), ratio, seeding_time_sec,
+                 updated_at - 3_600_000, updated_at, updated_at),
             )
             detail = {
                 "cloud_exists": True, "size_ok": True, "sha1_ok": True,
@@ -103,7 +104,7 @@ class PhaseP3CleanupTests(unittest.TestCase):
         # STRM 已提供完整云端证据时，upload_attempts 缺失或 PENDING 不应单独阻断。
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="local_temp", now=t0 + 60_000)
         self.assertTrue(ev["eligible"], ev["blocked_reasons"])
-        self.assertEqual(ev["total_gates"], 9)
+        self.assertEqual(ev["total_gates"], 11)
         blocked_keys = {g["key"] for g in ev["gates"] if not g["passed"]}
         self.assertNotIn("all_media_uploaded", blocked_keys)
         self.assertNotIn("delay_cleanup_elapsed", blocked_keys)

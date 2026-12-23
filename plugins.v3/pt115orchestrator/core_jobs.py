@@ -244,11 +244,13 @@ def mark_stale_running_jobs_interrupted(
     store,
     *,
     exclude_kinds: tuple[str, ...] = (),
+    exclude_job_ids: set[str] | tuple[str, ...] = (),
     now: int | None = None,
 ) -> int:
-    """插件启动/重启时将遗留的 running 僵尸任务自动标记为 interrupted。"""
+    """插件启动/重启时将遗留的 running 僵尸任务自动标记为 interrupted（跳过仍在活跃运行的 job_id）。"""
     stamp = int(time() * 1000) if now is None else int(now)
     excluded = {str(k).strip() for k in exclude_kinds if str(k).strip()}
+    excluded_ids = {str(jid).strip() for jid in exclude_job_ids if str(jid).strip()}
     with store.write() as db:
         exists = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_jobs'"
@@ -258,7 +260,8 @@ def mark_stale_running_jobs_interrupted(
         rows = db.execute("SELECT job_id, kind, progress_json FROM core_jobs WHERE status='running'").fetchall()
         count = 0
         for r in rows:
-            if str(r["kind"]) in excluded:
+            jid = str(r["job_id"])
+            if str(r["kind"]) in excluded or jid in excluded_ids:
                 continue
             prog = default_progress("插件重启，上次未完成的后台任务已标记为中断")
             try:
@@ -308,6 +311,16 @@ class CoreJobManager:
         self._lock = Lock()
         self._cancel = Event()
         self._active: dict[str, tuple[str, Thread, Event]] = {}
+
+    def active_job_ids(self) -> set[str]:
+        with self._lock:
+            alive: set[str] = set()
+            for k, entry in list(self._active.items()):
+                if entry[1].is_alive():
+                    alive.add(entry[0])
+                else:
+                    self._active.pop(k, None)
+            return alive
 
     def is_running(self, kind: str) -> str | None:
         with self._lock:
