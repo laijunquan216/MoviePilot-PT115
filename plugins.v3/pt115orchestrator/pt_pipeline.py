@@ -1435,13 +1435,36 @@ def list_pipeline_tasks(
         replacement = _task_replacement_evidence(store, r, files)
         r["replacement_evidence"] = replacement
         r["replacement_archived"] = bool(replacement.get("matched"))
+        task_converged = bool(files) and r["ready_files"] == len(files) and not duplicated_projection
+        if task_converged:
+            r["needs_reverify"] = False
+            r["data_quality_reason"] = ""
+            r["last_error"] = ""
+            r["state"] = "VERIFIED"
+            # 旧版本可能只回写文件行，任务行仍停留在 UPLOADED/待核验。
+            # 在当前文件集合全部通过后收敛任务状态并清除旧错误提示。
+            with store.write() as db:
+                db.execute(
+                    "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error='', updated_at=? WHERE pipeline_id=?",
+                    (int(time() * 1000), str(r["pipeline_id"])),
+                )
+                for f in files:
+                    detail = f.get("verify_detail") if isinstance(f.get("verify_detail"), dict) else {}
+                    detail = {**detail, "needs_reverify": False}
+                    reasons = [x for x in (detail.get("reasons") or []) if "重复云端证据" not in str(x)]
+                    detail["reasons"] = reasons
+                    f["verify_detail"] = detail
+                    db.execute(
+                        "UPDATE pt_pipeline_files SET verify_detail_json=?, verify_status=CASE WHEN verify_status='VERIFIED' THEN verify_status ELSE 'VERIFIED' END WHERE id=?",
+                        (json.dumps(detail, ensure_ascii=False), int(f["id"])),
+                    )
         grp = _state_to_group(st)
         if qb_active:
             # 下载状态优先于上传/核验计数，下载未完成绝不归入异常。
             grp = "in_progress"
         elif duplicated_projection:
             grp = "pending_verify"
-        elif r["cleanup_eligible"]:
+        elif r["cleanup_eligible"] or task_converged:
             grp = "done_seeding"
         elif r["replacement_archived"]:
             grp = "done_seeding"
@@ -1459,11 +1482,13 @@ def list_pipeline_tasks(
         if grp_filter and grp_filter != "all" and grp != grp_filter:
             continue
         r["friendly_group"] = grp
-        r["progress_steps"] = build_progress_steps(st, cleanup_eligible=r["cleanup_eligible"] or r["replacement_archived"])
+        r["progress_steps"] = build_progress_steps(st, cleanup_eligible=r["cleanup_eligible"] or r["replacement_archived"] or task_converged)
         if grp == "abnormal":
             r["progress_steps"] = build_progress_steps("FAILED")
         local_paths = [str(f.get("local_src_path") or "") for f in files if f.get("local_src_path")]
-        if r["replacement_archived"]:
+        if task_converged:
+            r["friendly_error"] = ""
+        elif r["replacement_archived"]:
             r["friendly_error"] = replacement.get("reason") or "旧 PT 任务已由新版资源替换并归档"
         elif r["needs_reverify"]:
             r["friendly_error"] = r["data_quality_reason"]
