@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 import json
 import sqlite3
-from threading import Lock, RLock
+from threading import Event as ThreadEvent, Lock, RLock
 from time import monotonic, time
 from typing import Annotated, Any
 from zoneinfo import ZoneInfoNotFoundError
@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.25"
+    plugin_version = "0.9.26"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -455,6 +455,7 @@ class PT115Orchestrator(_PluginBase):
             ("/packages/checkpoints/dry-run", self.run_plan_dry_run, "运行内存模拟Dry-Run与逆序回滚演练"),
             ("/core/config", self.write_core_config, "保存 V0.6 通用核心配置"),
             ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
+            ("/core/library/repair-strm", self.repair_core_library_strm, "后台异步补齐缺失本地 STRM 并触发 MP 原生刮削"),
             ("/core/screen", self.run_core_screen, "实时递归扫描 115 大包目录并运行三态筛选"),
             ("/core/screen/recompute", self.recompute_core_screen, "免扫 115 基于缓存极速重算单个作品或全部大包规则与目标路径"),
             ("/core/screen/probe", self.probe_core_screen_item, "按需手动对单个未命中大包条目执行限速 115 直链与 ffprobe 媒体探测"),
@@ -748,6 +749,7 @@ class PT115Orchestrator(_PluginBase):
         top_category: Search = "",
         category: Search = "",
         query: Search = "",
+        strm_filter: Search = "",
         page: Page = 1,
         page_size: PageSize = 50,
         grouped: bool = False,
@@ -756,6 +758,7 @@ class PT115Orchestrator(_PluginBase):
         if not store:
             return {
                 "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
+                "total_missing_strm": 0,
                 "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped,
                 "top_categories": [], "categories_by_top": {},
                 "categories_by_type": {"movie": [], "tv": []},
@@ -765,13 +768,66 @@ class PT115Orchestrator(_PluginBase):
             cfg = core_config.load_core_config(store)
             data = core_ledger.list_library_ledger(
                 store, media_type=media_type, top_category=top_category, category=category,
-                query=query, page=page, page_size=page_size, grouped=grouped,
+                query=query, strm_filter=strm_filter, page=page, page_size=page_size, grouped=grouped,
                 library_roots=cfg.u115_library_roots,
             )
             data["real_115_writes"] = 0
             return data
         except sqlite3.Error:
             raise HTTPException(503, "PT115 资源库账本暂不可读") from None
+
+    def repair_core_library_strm(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+            if not str(cfg.local_strm_root or "").strip():
+                raise HTTPException(422, "请先在「通用配置」中配置本地 STRM 根目录并保存")
+            if not str(cfg.strm_helper_origin or "").strip():
+                raise HTTPException(422, "请先在「通用配置」中配置 115网盘STRM助手 地址并保存")
+            req_body = body if isinstance(body, dict) else {}
+            raw_keys = req_body.get("work_keys")
+            work_keys = [str(k).strip() for k in raw_keys if str(k).strip()] if isinstance(raw_keys, list) else None
+            async_mode = req_body.get("async_mode", True) is not False
+
+            def _runner(report, cancel):
+                report("repairing", {"message": "正在统计并补齐缺失本地 STRM 及触发 MP 原生刮削…"})
+                adapter = core_mp_adapter.MPNativeAdapter()
+                with self._writable_store() as store:
+                    res = core_ledger.repair_missing_strm_and_scrape(
+                        store,
+                        cfg,
+                        adapter,
+                        work_keys=work_keys,
+                        build_strm_url=core_executor.build_p115_strm_url,
+                        write_strm=core_executor.write_local_strm,
+                        on_progress=lambda p: report("repairing", p),
+                        cancel_event=cancel,
+                    )
+                final_progress = {
+                    "processed_files": res["total_targets"],
+                    "total_files": res["total_targets"],
+                    "repaired": res["repaired"],
+                    "scraped": res["scraped"],
+                    "failed": res["failed"],
+                    "current_path": "",
+                    "message": (
+                        "当前没有缺失 STRM 的在库作品。"
+                        if res["total_targets"] == 0
+                        else f"补齐完成：共 {res['total_targets']} 项，成功生成 STRM {res['repaired']} 项、刮削成功 {res['scraped']} 项、失败 {res['failed']} 项。"
+                    ),
+                }
+                return res, final_progress
+
+            if not async_mode:
+                res, _ = _runner(lambda *_a, **_kw: None, ThreadEvent())
+                return res
+            return self._core_jobs.submit("library_strm_repair", _runner)
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"补齐缺失 STRM 失败：{exc}") from exc
 
     def _enrich_screen_job(self, store: Store, job: dict[str, Any] | None) -> dict[str, Any] | None:
         if job and job.get("kind") == "package_screen" and isinstance(job.get("result"), dict):

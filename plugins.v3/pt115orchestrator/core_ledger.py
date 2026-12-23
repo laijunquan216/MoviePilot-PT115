@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from pathlib import Path, PurePosixPath
 import re
+import sys
 from time import sleep, time
 from typing import Callable
 
@@ -438,6 +439,37 @@ def _lookup_transfer_meta(
     }
 
 
+def is_ghost_tv_entry(row: dict) -> bool:
+    """判定是否为剧集 S00E00 / 缺失季集信息的幽灵脏记录。"""
+    if str(row.get("media_type") or "").strip().lower() != "tv":
+        return False
+    season = row.get("season")
+    episode = row.get("episode")
+    if season is None or episode is None:
+        return True
+    try:
+        s_val = int(season)
+        e_val = int(episode)
+    except (TypeError, ValueError):
+        return True
+    if e_val <= 0 or (s_val <= 0 and e_val <= 0):
+        return True
+    wk = str(row.get("work_key") or "").strip()
+    if wk.endswith(":S00E00") or ":f" in wk:
+        return True
+    return False
+
+
+def normalize_strm_status(status: str | None) -> str:
+    """统一 STRM 状态：将 historical 'valid' 与 'present' 均归一化为 'present'。"""
+    raw = str(status or "").strip().lower()
+    if raw in ("present", "valid"):
+        return "present"
+    if raw == "partial":
+        return "partial"
+    return "missing"
+
+
 def build_work_key(recognition: dict) -> str | None:
     media_type = recognition.get("media_type")
     tmdb_id = str(recognition.get("tmdb_id") or "").strip()
@@ -448,7 +480,14 @@ def build_work_key(recognition: dict) -> str | None:
         episode = recognition.get("episode")
         if season is None or episode is None:
             return None
-        return f"tv:{tmdb_id}:S{int(season):02d}E{int(episode):02d}"
+        try:
+            s_val = int(season)
+            e_val = int(episode)
+        except (TypeError, ValueError):
+            return None
+        if e_val <= 0 or (s_val <= 0 and e_val <= 0):
+            return None
+        return f"tv:{tmdb_id}:S{s_val:02d}E{e_val:02d}"
     return f"movie:{tmdb_id}"
 
 
@@ -712,7 +751,7 @@ def collect_library_ledger_entries(
     prev_by_path: dict[str, dict] = {
         str(row.get("cloud_path") or ""): row
         for row in prev_map.values()
-        if isinstance(row, dict) and row.get("cloud_path")
+        if isinstance(row, dict) and row.get("cloud_path") and not is_ghost_tv_entry(row)
     }
 
     for raw in library_files:
@@ -962,6 +1001,33 @@ def collect_library_ledger_entries(
     return best_by_work, unrecognized
 
 
+def cleanup_ghost_ledger_rows(db, *, valid_cloud_paths: set[str] | None = None) -> int:
+    """清理账本中 S00E00 幽灵脏行、重复 cloud_path 旧脏行及（可选）已不存在云端文件的脏行。"""
+    ensure_ledger_schema(db)
+    rows = [dict(r) for r in db.execute("SELECT * FROM core_library_ledger ORDER BY updated_at DESC, work_key ASC").fetchall()]
+    to_delete: set[str] = set()
+    kept_by_path: dict[str, dict] = {}
+    for row in rows:
+        wk = str(row.get("work_key") or "")
+        cpath = str(row.get("cloud_path") or "").strip()
+        if is_ghost_tv_entry(row):
+            to_delete.add(wk)
+            continue
+        if valid_cloud_paths is not None and cpath and cpath not in valid_cloud_paths:
+            to_delete.add(wk)
+            continue
+        if cpath:
+            prev = kept_by_path.get(cpath)
+            if prev is None:
+                kept_by_path[cpath] = row
+            else:
+                # 同一 cloud_path 仅保留合法且最新的一条，其余重复行直接清理
+                to_delete.add(wk)
+    for wk in to_delete:
+        db.execute("DELETE FROM core_library_ledger WHERE work_key=?", (wk,))
+    return len(to_delete)
+
+
 def persist_library_ledger_entries(
     store,
     best_by_work: dict[str, dict],
@@ -969,7 +1035,14 @@ def persist_library_ledger_entries(
     unrecognized: int,
     rule_group: str,
     prune_missing: bool = False,
+    preserve_existing_metadata: bool = False,
 ) -> dict:
+    # 严禁将剧集 S00E00 / 无季集幽灵脏记录写入账本
+    sanitized_entries = {
+        wk: {**entry, "strm_status": normalize_strm_status(entry.get("strm_status"))}
+        for wk, entry in best_by_work.items()
+        if not is_ghost_tv_entry(entry)
+    }
     pruned = 0
     with store.write() as db:
         ensure_ledger_schema(db)
@@ -977,47 +1050,104 @@ def persist_library_ledger_entries(
             existing_keys = {
                 row[0] for row in db.execute("SELECT work_key FROM core_library_ledger").fetchall()
             }
-            stale_keys = existing_keys - set(best_by_work.keys())
+            stale_keys = existing_keys - set(sanitized_entries.keys())
             for wk in stale_keys:
                 db.execute("DELETE FROM core_library_ledger WHERE work_key=?", (wk,))
-            pruned = len(stale_keys)
-        for entry in best_by_work.values():
-            db.execute(
-                """
-                INSERT INTO core_library_ledger(
-                    work_key, media_type, tmdb_id, title, year, season, episode,
-                    object_id, provider_id, pickcode, sha1, size, cloud_path,
-                    rule_group, priority_rank, priority_label, pri_order,
-                    strm_path, strm_status, top_category, category, poster_url, original_name, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(work_key) DO UPDATE SET
-                    title=excluded.title, year=excluded.year,
-                    object_id=excluded.object_id, provider_id=excluded.provider_id,
-                    pickcode=excluded.pickcode, sha1=excluded.sha1, size=excluded.size,
-                    cloud_path=excluded.cloud_path, rule_group=excluded.rule_group,
-                    priority_rank=excluded.priority_rank, priority_label=excluded.priority_label,
-                    pri_order=excluded.pri_order, strm_path=excluded.strm_path,
-                    strm_status=excluded.strm_status,
-                    top_category=excluded.top_category,
-                    category=excluded.category,
-                    poster_url=CASE WHEN excluded.poster_url<>'' THEN excluded.poster_url ELSE core_library_ledger.poster_url END,
-                    original_name=CASE WHEN excluded.original_name<>'' THEN excluded.original_name ELSE core_library_ledger.original_name END,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    entry["work_key"], entry["media_type"], entry["tmdb_id"], entry["title"],
-                    entry["year"], entry["season"], entry["episode"],
-                    entry["object_id"], entry["provider_id"], entry["pickcode"], entry["sha1"],
-                    entry["size"], entry["cloud_path"], entry["rule_group"],
-                    entry["priority_rank"], entry["priority_label"], entry["pri_order"],
-                    entry["strm_path"], entry["strm_status"],
-                    entry.get("top_category", ""), entry.get("category", ""),
-                    entry.get("poster_url", ""), entry.get("original_name", ""),
-                    entry["updated_at"],
-                ),
-            )
+            pruned += len(stale_keys)
+        for entry in sanitized_entries.values():
+            cpath = str(entry.get("cloud_path") or "").strip()
+            if cpath:
+                # 清理指向同一 cloud_path 的旧 work_key（如历史 tv:id:f1 或 S00E00 幽灵行）
+                dup_rows = db.execute(
+                    "SELECT work_key FROM core_library_ledger WHERE cloud_path=? AND work_key<>?",
+                    (cpath, entry["work_key"]),
+                ).fetchall()
+                for dr in dup_rows:
+                    db.execute("DELETE FROM core_library_ledger WHERE work_key=?", (dr["work_key"],))
+                    pruned += 1
+            if preserve_existing_metadata:
+                db.execute(
+                    """
+                    INSERT INTO core_library_ledger(
+                        work_key, media_type, tmdb_id, title, year, season, episode,
+                        object_id, provider_id, pickcode, sha1, size, cloud_path,
+                        rule_group, priority_rank, priority_label, pri_order,
+                        strm_path, strm_status, top_category, category, poster_url, original_name, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(work_key) DO UPDATE SET
+                        title=CASE WHEN core_library_ledger.title<>'' THEN core_library_ledger.title ELSE excluded.title END,
+                        year=CASE WHEN core_library_ledger.year IS NOT NULL AND CAST(core_library_ledger.year AS TEXT)<>'' THEN core_library_ledger.year ELSE excluded.year END,
+                        season=CASE WHEN core_library_ledger.season IS NOT NULL THEN core_library_ledger.season ELSE excluded.season END,
+                        episode=CASE WHEN core_library_ledger.episode IS NOT NULL THEN core_library_ledger.episode ELSE excluded.episode END,
+                        object_id=CASE WHEN excluded.object_id<>'' THEN excluded.object_id ELSE core_library_ledger.object_id END,
+                        provider_id=CASE WHEN excluded.provider_id<>'' THEN excluded.provider_id ELSE core_library_ledger.provider_id END,
+                        pickcode=CASE WHEN excluded.pickcode<>'' THEN excluded.pickcode ELSE core_library_ledger.pickcode END,
+                        sha1=CASE WHEN excluded.sha1<>'' THEN excluded.sha1 ELSE core_library_ledger.sha1 END,
+                        size=CASE WHEN excluded.size>0 THEN excluded.size ELSE core_library_ledger.size END,
+                        cloud_path=CASE WHEN excluded.cloud_path<>'' THEN excluded.cloud_path ELSE core_library_ledger.cloud_path END,
+                        rule_group=CASE WHEN core_library_ledger.rule_group<>'' THEN core_library_ledger.rule_group ELSE excluded.rule_group END,
+                        priority_rank=CASE WHEN core_library_ledger.pri_order>0 THEN core_library_ledger.priority_rank ELSE excluded.priority_rank END,
+                        priority_label=CASE WHEN core_library_ledger.pri_order>0 THEN core_library_ledger.priority_label ELSE excluded.priority_label END,
+                        pri_order=CASE WHEN core_library_ledger.pri_order>0 THEN core_library_ledger.pri_order ELSE excluded.pri_order END,
+                        strm_path=CASE WHEN excluded.strm_path<>'' THEN excluded.strm_path ELSE core_library_ledger.strm_path END,
+                        strm_status=CASE WHEN excluded.strm_status='present' THEN 'present' ELSE core_library_ledger.strm_status END,
+                        top_category=CASE WHEN core_library_ledger.top_category<>'' THEN core_library_ledger.top_category ELSE excluded.top_category END,
+                        category=CASE WHEN core_library_ledger.category<>'' THEN core_library_ledger.category ELSE excluded.category END,
+                        poster_url=CASE WHEN core_library_ledger.poster_url<>'' THEN core_library_ledger.poster_url ELSE excluded.poster_url END,
+                        original_name=CASE WHEN core_library_ledger.original_name<>'' THEN core_library_ledger.original_name ELSE excluded.original_name END,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        entry["work_key"], entry["media_type"], entry["tmdb_id"], entry["title"],
+                        entry["year"], entry["season"], entry["episode"],
+                        entry["object_id"], entry["provider_id"], entry["pickcode"], entry["sha1"],
+                        entry["size"], entry["cloud_path"], entry["rule_group"],
+                        entry["priority_rank"], entry["priority_label"], entry["pri_order"],
+                        entry["strm_path"], entry["strm_status"],
+                        entry.get("top_category", ""), entry.get("category", ""),
+                        entry.get("poster_url", ""), entry.get("original_name", ""),
+                        entry["updated_at"],
+                    ),
+                )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO core_library_ledger(
+                        work_key, media_type, tmdb_id, title, year, season, episode,
+                        object_id, provider_id, pickcode, sha1, size, cloud_path,
+                        rule_group, priority_rank, priority_label, pri_order,
+                        strm_path, strm_status, top_category, category, poster_url, original_name, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(work_key) DO UPDATE SET
+                        title=excluded.title, year=excluded.year,
+                        season=excluded.season, episode=excluded.episode,
+                        object_id=excluded.object_id, provider_id=excluded.provider_id,
+                        pickcode=excluded.pickcode, sha1=excluded.sha1, size=excluded.size,
+                        cloud_path=excluded.cloud_path, rule_group=excluded.rule_group,
+                        priority_rank=excluded.priority_rank, priority_label=excluded.priority_label,
+                        pri_order=excluded.pri_order, strm_path=excluded.strm_path,
+                        strm_status=excluded.strm_status,
+                        top_category=excluded.top_category,
+                        category=excluded.category,
+                        poster_url=CASE WHEN excluded.poster_url<>'' THEN excluded.poster_url ELSE core_library_ledger.poster_url END,
+                        original_name=CASE WHEN excluded.original_name<>'' THEN excluded.original_name ELSE core_library_ledger.original_name END,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        entry["work_key"], entry["media_type"], entry["tmdb_id"], entry["title"],
+                        entry["year"], entry["season"], entry["episode"],
+                        entry["object_id"], entry["provider_id"], entry["pickcode"], entry["sha1"],
+                        entry["size"], entry["cloud_path"], entry["rule_group"],
+                        entry["priority_rank"], entry["priority_label"], entry["pri_order"],
+                        entry["strm_path"], entry["strm_status"],
+                        entry.get("top_category", ""), entry.get("category", ""),
+                        entry.get("poster_url", ""), entry.get("original_name", ""),
+                        entry["updated_at"],
+                    ),
+                )
+        pruned += cleanup_ghost_ledger_rows(db)
     return {
-        "indexed": len(best_by_work),
+        "indexed": len(sanitized_entries),
         "unrecognized": unrecognized,
         "pruned": pruned,
         "rule_group": rule_group,
@@ -1071,6 +1201,7 @@ def list_library_ledger(
     top_category: str = "",
     category: str = "",
     query: str = "",
+    strm_filter: str = "",
     page: int = 1,
     page_size: int = 50,
     grouped: bool = False,
@@ -1083,16 +1214,30 @@ def list_library_ledger(
         if not exists:
             return {
                 "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
+                "total_missing_strm": 0,
                 "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped,
                 "top_categories": [], "categories_by_top": {},
                 "categories_by_type": {"movie": [], "tv": []}, "items": [],
             }
-        all_unfiltered = [
+        raw_rows = [
             dict(row)
             for row in db.execute(
                 "SELECT * FROM core_library_ledger ORDER BY updated_at DESC, work_key ASC"
             ).fetchall()
         ]
+    # 展示层兜底过滤历史 S00E00 幽灵脏记录与重复 cloud_path，并统一归一化 strm_status（valid -> present）
+    all_unfiltered: list[dict] = []
+    seen_paths: set[str] = set()
+    for row in raw_rows:
+        if is_ghost_tv_entry(row):
+            continue
+        cpath = str(row.get("cloud_path") or "").strip()
+        if cpath and cpath in seen_paths:
+            continue
+        if cpath:
+            seen_paths.add(cpath)
+        row["strm_status"] = normalize_strm_status(row.get("strm_status"))
+        all_unfiltered.append(row)
 
     # 严格按真实目录层级规范化每条记录的 top_category 与 category（彻底清洗作品目录误入二级分类的历史脏值）
     top_cats_set: set[str] = set()
@@ -1159,8 +1304,12 @@ def list_library_ledger(
     total_movies = sum(1 for r in all_rows if r["media_type"] == "movie")
     total_episodes = sum(1 for r in all_rows if r["media_type"] == "tv")
     distinct_works = len({(r["media_type"], r["tmdb_id"]) for r in all_rows})
+    sf = str(strm_filter or "").strip().lower()
 
     if not grouped:
+        total_missing_strm = sum(1 for r in all_rows if normalize_strm_status(r.get("strm_status")) != "present")
+        if sf == "missing":
+            all_rows = [r for r in all_rows if normalize_strm_status(r.get("strm_status")) != "present"]
         total = len(all_rows)
         total_pages = (total + page_size - 1) // page_size if total > 0 else 0
         start = (page - 1) * page_size
@@ -1169,6 +1318,7 @@ def list_library_ledger(
             "total_works": distinct_works,
             "total_movies": total_movies,
             "total_episodes": total_episodes,
+            "total_missing_strm": total_missing_strm,
             "page": page,
             "page_size": page_size,
             "total_pages": total_pages,
@@ -1266,6 +1416,15 @@ def list_library_ledger(
         })
 
     grouped_items.sort(key=lambda item: (-int(item.get("updated_at") or 0), str(item.get("work_key") or "")))
+    total_missing_strm = sum(
+        1 for item in grouped_items
+        if normalize_strm_status(item.get("strm_status")) in ("missing", "partial")
+    )
+    if sf == "missing":
+        grouped_items = [
+            item for item in grouped_items
+            if normalize_strm_status(item.get("strm_status")) in ("missing", "partial")
+        ]
     total = len(grouped_items)
     total_pages = (total + page_size - 1) // page_size if total > 0 else 0
     start = (page - 1) * page_size
@@ -1274,6 +1433,7 @@ def list_library_ledger(
         "total_works": distinct_works,
         "total_movies": total_movies,
         "total_episodes": total_episodes,
+        "total_missing_strm": total_missing_strm,
         "page": page,
         "page_size": page_size,
         "total_pages": total_pages,
@@ -1282,6 +1442,212 @@ def list_library_ledger(
         "categories_by_top": categories_by_top,
         "categories_by_type": categories_by_type,
         "items": grouped_items[start:start + page_size],
+    }
+
+
+def _resolve_missing_pickcode(store, cloud_path: str, storage: str = "") -> str:
+    """当账本记录缺少 pickcode 时，尝试从本地云端索引或 MP StorageChain 只读补查。"""
+    cpath = str(cloud_path or "").strip()
+    if not cpath:
+        return ""
+    try:
+        with store.read() as db:
+            has_obj = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_objects'"
+            ).fetchone()
+            if has_obj:
+                row = db.execute(
+                    "SELECT pickcode FROM cloud_objects WHERE path=? AND pickcode<>'' ORDER BY updated_at DESC LIMIT 1",
+                    (cpath,),
+                ).fetchone()
+                if row and row["pickcode"]:
+                    return str(row["pickcode"])
+    except Exception:
+        pass
+    try:
+        sid = _resolve_u115_storage_id(storage) if storage else "u115"
+        from app.chain.storage import StorageChain  # type: ignore
+        sc = StorageChain()
+        item = sc.get_file_item(sid, Path(cpath)) if hasattr(sc, "get_file_item") else None
+        if item is not None and getattr(item, "pickcode", ""):
+            return str(getattr(item, "pickcode"))
+    except Exception:
+        pass
+    return ""
+
+
+def repair_missing_strm_and_scrape(
+    store,
+    config: CoreLoopConfig,
+    adapter: MPNativeAdapter,
+    *,
+    work_keys: list[str] | None = None,
+    build_strm_url: Callable[..., str] | None = None,
+    write_strm: Callable[..., Path] | None = None,
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
+    now: int | None = None,
+) -> dict:
+    """对 115 资源库账本中缺失本地 .strm 的作品生成兼容 P115StrmHelper 的 .strm 并触发 MP 原生刮削。"""
+    if build_strm_url is None or write_strm is None:
+        exec_mod = (
+            sys.modules.get(f"{__package__}.core_executor")
+            or sys.modules.get("app.plugins.pt115orchestrator.core_executor")
+        )
+        if exec_mod is None:
+            from . import core_executor as exec_mod
+        if build_strm_url is None:
+            build_strm_url = exec_mod.build_p115_strm_url
+        if write_strm is None:
+            write_strm = exec_mod.write_local_strm
+
+    if not str(config.local_strm_root or "").strip():
+        raise ValueError("请先在「通用配置」中配置本地 STRM 根目录并保存")
+    if not str(config.strm_helper_origin or "").strip():
+        raise ValueError("请先在「通用配置」中配置 115网盘STRM助手 地址并保存")
+
+    stamp = int(time() * 1000) if now is None else int(now)
+    requested_keys = [str(k).strip() for k in (work_keys or []) if str(k).strip()]
+
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+        ).fetchone()
+        if not exists:
+            return {
+                "total_targets": 0, "repaired": 0, "scraped": 0, "failed": 0,
+                "items": [], "real_115_writes": 0,
+            }
+        all_rows = [
+            dict(r)
+            for r in db.execute(
+                "SELECT * FROM core_library_ledger ORDER BY updated_at DESC, work_key ASC"
+            ).fetchall()
+        ]
+
+    targets: list[dict] = []
+    seen_wk: set[str] = set()
+    for row in all_rows:
+        if is_ghost_tv_entry(row):
+            continue
+        wk = str(row.get("work_key") or "")
+        if wk in seen_wk:
+            continue
+        if requested_keys:
+            matched = False
+            for rk in requested_keys:
+                if wk == rk:
+                    matched = True
+                    break
+                # 兼容折叠剧集 work_key（tv:{tmdb_id}）批量补齐该剧下所有缺 STRM 分集
+                if rk.startswith("tv:") and rk.count(":") == 1 and row.get("media_type") == "tv" and f"tv:{row.get('tmdb_id')}" == rk:
+                    matched = True
+                    break
+            if not matched:
+                continue
+        cpath = str(row.get("cloud_path") or "").strip()
+        if not cpath:
+            continue
+        existing_strm = str(row.get("strm_path") or "").strip() or compute_local_strm_path(
+            cpath, config.u115_library_roots, config.local_strm_root,
+        )
+        strm_exists = bool(existing_strm and Path(existing_strm).is_file())
+        if not requested_keys and normalize_strm_status(row.get("strm_status")) == "present" and strm_exists:
+            continue
+        if requested_keys and strm_exists and normalize_strm_status(row.get("strm_status")) == "present":
+            continue
+        seen_wk.add(wk)
+        targets.append({**row, "_target_strm_path": existing_strm})
+
+    repaired = 0
+    scraped = 0
+    failed = 0
+    outcomes: list[dict] = []
+    total_targets = len(targets)
+
+    for idx, row in enumerate(targets, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        wk = str(row["work_key"])
+        cpath = str(row["cloud_path"])
+        strm_path = str(row["_target_strm_path"])
+        title = str(row.get("title") or PurePosixPath(cpath).stem)
+        if on_progress is not None:
+            on_progress({
+                "processed_files": idx - 1,
+                "total_files": total_targets,
+                "repaired": repaired,
+                "scraped": scraped,
+                "failed": failed,
+                "current_path": cpath,
+                "message": f"正在补齐 STRM 并刮削 ({idx}/{total_targets})：{title}",
+            })
+        pickcode = str(row.get("pickcode") or "").strip() or _resolve_missing_pickcode(store, cpath, config.u115_storage)
+        if not pickcode:
+            failed += 1
+            outcomes.append({
+                "work_key": wk, "title": title, "cloud_path": cpath, "strm_path": strm_path,
+                "repaired": False, "scraped": False, "error": "缺少 115 pickcode，请先执行一次增量同步",
+            })
+            continue
+        try:
+            strm_url = build_strm_url(
+                config.strm_helper_origin,
+                pickcode,
+                PurePosixPath(cpath).name,
+                url_format=config.strm_url_format,
+            )
+            write_strm(strm_path, config.local_strm_root, strm_url)
+            repaired += 1
+        except Exception as exc:
+            failed += 1
+            outcomes.append({
+                "work_key": wk, "title": title, "cloud_path": cpath, "strm_path": strm_path,
+                "repaired": False, "scraped": False, "error": f"生成 STRM 失败：{exc}",
+            })
+            continue
+
+        scrape_ok = False
+        scrape_err = ""
+        try:
+            scrape_res = adapter.scrape_strm(strm_path, {
+                "media_type": row.get("media_type"),
+                "tmdb_id": row.get("tmdb_id"),
+                "title": title,
+                "year": row.get("year"),
+                "season": row.get("season"),
+                "episode": row.get("episode"),
+            })
+            scrape_ok = bool((scrape_res or {}).get("scraped", False))
+            if scrape_ok:
+                scraped += 1
+            else:
+                scrape_err = str((scrape_res or {}).get("error") or "刮削未返回成功")
+        except Exception as exc:
+            scrape_err = str(exc)
+
+        with store.write() as db:
+            db.execute(
+                """
+                UPDATE core_library_ledger
+                SET pickcode=CASE WHEN ?<>'' THEN ? ELSE pickcode END,
+                    strm_path=?, strm_status='present', updated_at=?
+                WHERE work_key=?
+                """,
+                (pickcode, pickcode, strm_path, stamp, wk),
+            )
+        outcomes.append({
+            "work_key": wk, "title": title, "cloud_path": cpath, "strm_path": strm_path,
+            "repaired": True, "scraped": scrape_ok, "error": scrape_err,
+        })
+
+    return {
+        "total_targets": total_targets,
+        "repaired": repaired,
+        "scraped": scraped,
+        "failed": failed,
+        "items": outcomes,
+        "real_115_writes": 0,
     }
 
 

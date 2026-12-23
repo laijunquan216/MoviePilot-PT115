@@ -7,10 +7,14 @@ import { formatBytes } from './coreLoop.js'
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const loading = ref(false)
 const scanning = ref(false)
+const repairing = ref(false)
+const repairingWorkKey = ref('')
 const feedback = ref(null)
 const activeJob = ref(null)
+const repairJob = ref(null)
 const topCategory = ref('')
 const category = ref('')
+const strmFilter = ref('')
 const topCategories = ref([])
 const categoriesByTop = ref({})
 const query = ref('')
@@ -22,11 +26,32 @@ const totalPages = ref(0)
 const totalMovies = ref(0)
 const totalEpisodes = ref(0)
 const totalWorks = ref(0)
+const totalMissingStrm = ref(0)
 const items = ref([])
 const expandedSeries = ref({})
 
 let pollTimer = null
+let repairPollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
+
+function isStrmPresent(status) {
+  const s = String(status || '').trim().toLowerCase()
+  return s === 'present' || s === 'valid'
+}
+
+function strmBadgeColor(row) {
+  if (isStrmPresent(row?.strm_status)) return 'success'
+  if (String(row?.strm_status || '').toLowerCase() === 'partial') return 'warning'
+  return 'error'
+}
+
+function strmBadgeLabel(row) {
+  if (isStrmPresent(row?.strm_status)) return 'STRM正常'
+  if (row?.is_series_group && String(row?.strm_status || '').toLowerCase() === 'partial') {
+    return `缺STRM (${row.strm_present_count || 0}/${row.episode_count || 0})`
+  }
+  return '缺STRM'
+}
 
 const activeSubCategories = computed(() => {
   if (topCategory.value) {
@@ -46,6 +71,7 @@ const activeSubCategories = computed(() => {
 })
 
 const jobProgress = computed(() => activeJob.value?.progress || {})
+const repairProgress = computed(() => repairJob.value?.progress || {})
 const jobStatusLabel = computed(() => {
   const status = activeJob.value?.status
   if (status === 'running') return '后台运行中'
@@ -66,6 +92,18 @@ function stopPolling() {
   }
 }
 
+function stopRepairPolling() {
+  if (repairPollTimer !== null) {
+    clearTimeout(repairPollTimer)
+    repairPollTimer = null
+  }
+}
+
+function stopAllPolling() {
+  stopPolling()
+  stopRepairPolling()
+}
+
 function toggleSeries(workKey) {
   expandedSeries.value = {
     ...expandedSeries.value,
@@ -84,6 +122,11 @@ function selectCategory(nextCat) {
   loadLedger(true)
 }
 
+function toggleMissingStrmFilter() {
+  strmFilter.value = strmFilter.value === 'missing' ? '' : 'missing'
+  loadLedger(true)
+}
+
 async function loadLedger(resetPage = false) {
   if (resetPage) page.value = 1
   loading.value = true
@@ -95,6 +138,7 @@ async function loadLedger(resetPage = false) {
     }
     if (topCategory.value) params.top_category = topCategory.value
     if (category.value) params.category = category.value
+    if (strmFilter.value) params.strm_filter = strmFilter.value
     if (query.value.trim()) params.query = query.value.trim()
     const data = await request(props.api.get(`${base.value}/core/library`, { params }))
     total.value = Number(data.total || 0)
@@ -102,6 +146,7 @@ async function loadLedger(resetPage = false) {
     totalMovies.value = Number(data.total_movies || 0)
     totalEpisodes.value = Number(data.total_episodes || 0)
     totalWorks.value = Number(data.total_works || 0)
+    totalMissingStrm.value = Number(data.total_missing_strm || 0)
     topCategories.value = Array.isArray(data.top_categories) ? data.top_categories : []
     categoriesByTop.value = (data.categories_by_top && typeof data.categories_by_top === 'object')
       ? data.categories_by_top
@@ -218,12 +263,108 @@ async function scanLibrary(fullRescan = false) {
   }
 }
 
+function applyFinishedRepairJob(job) {
+  repairing.value = false
+  repairingWorkKey.value = ''
+  stopRepairPolling()
+  if (!job) return
+  if (job.status === 'failed') {
+    feedback.value = { type: 'error', text: `补齐缺失 STRM 失败：${job.error || '未知错误'}` }
+    return
+  }
+  if (job.status === 'cancelled') {
+    feedback.value = { type: 'warning', text: job.error || '补齐缺失 STRM 任务已取消' }
+    return
+  }
+  const res = job.result || {}
+  const totalTargets = Number(res.total_targets || 0)
+  const repaired = Number(res.repaired || 0)
+  const scraped = Number(res.scraped || 0)
+  const failed = Number(res.failed || 0)
+  if (totalTargets === 0) {
+    feedback.value = { type: 'info', text: '当前没有需要补齐的缺失 STRM 作品。' }
+  } else if (failed > 0) {
+    feedback.value = {
+      type: 'warning',
+      text: `补齐完成：共 ${totalTargets} 项，成功生成 STRM ${repaired} 项、刮削成功 ${scraped} 项、失败 ${failed} 项。`,
+    }
+  } else {
+    feedback.value = {
+      type: 'success',
+      text: `补齐完成：已生成 STRM ${repaired} 项，MP 原生刮削成功 ${scraped} 项，账本状态已更新为 STRM正常。`,
+    }
+  }
+}
+
+async function pollRepairJob(jobId) {
+  stopRepairPolling()
+  try {
+    const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
+    repairJob.value = job
+    if (job.status === 'running') {
+      repairing.value = true
+      repairPollTimer = setTimeout(() => pollRepairJob(jobId), 2000)
+      return
+    }
+    applyFinishedRepairJob(job)
+    await loadLedger(false)
+  } catch (error) {
+    repairing.value = false
+    repairingWorkKey.value = ''
+    stopRepairPolling()
+    feedback.value = { type: 'error', text: failure(error, '查询补齐 STRM 任务进度') }
+  }
+}
+
+async function restoreLatestRepairJob() {
+  try {
+    const data = await request(props.api.get(`${base.value}/core/jobs/latest`, { params: { kind: 'library_strm_repair' } }))
+    const job = data?.job || null
+    if (!job) return
+    repairJob.value = job
+    if (job.status === 'running') {
+      repairing.value = true
+      repairPollTimer = setTimeout(() => pollRepairJob(job.job_id), 2000)
+    }
+  } catch {
+    // 忽略首次无历史任务
+  }
+}
+
+async function repairMissingStrm(workKeys = null) {
+  repairing.value = true
+  repairingWorkKey.value = Array.isArray(workKeys) && workKeys.length === 1 ? workKeys[0] : ''
+  feedback.value = null
+  try {
+    const payload = { async_mode: true }
+    if (Array.isArray(workKeys) && workKeys.length > 0) {
+      payload.work_keys = workKeys
+    }
+    const job = await request(props.api.post(`${base.value}/core/library/repair-strm`, payload))
+    repairJob.value = job
+    if (job.already_running) {
+      feedback.value = { type: 'info', text: '已有补齐缺失 STRM 任务在后台运行，已自动续接进度。' }
+    }
+    if (job.status === 'running' && job.job_id) {
+      repairPollTimer = setTimeout(() => pollRepairJob(job.job_id), 2000)
+    } else {
+      applyFinishedRepairJob(job)
+      await loadLedger(false)
+    }
+  } catch (error) {
+    repairing.value = false
+    repairingWorkKey.value = ''
+    feedback.value = { type: 'error', text: failure(error, '启动补齐缺失 STRM 并刮削') }
+  }
+}
+
 onMounted(async () => {
   await loadLedger(false)
   await restoreLatestJob()
+  await restoreLatestRepairJob()
 })
 
-onUnmounted(stopPolling)
+onUnmounted(stopAllPolling)
 </script>
 
 <template>
@@ -241,6 +382,17 @@ onUnmounted(stopPolling)
         </div>
       </div>
       <div class="d-flex flex-wrap ga-2">
+        <v-btn
+          class="pt115-action-btn"
+          color="warning"
+          variant="flat"
+          prepend-icon="mdi-file-plus-outline"
+          :loading="repairing && !repairingWorkKey"
+          :disabled="repairing || totalMissingStrm <= 0"
+          @click="repairMissingStrm(null)"
+        >
+          一键补齐缺失STRM并刮削 ({{ totalMissingStrm }})
+        </v-btn>
         <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary(false)">
           一键增量同步 115 资源库
         </v-btn>
@@ -264,12 +416,35 @@ onUnmounted(stopPolling)
         <div class="pt115-kpi-label">剧集 / 动漫 / 综艺分集</div>
         <div class="pt115-kpi-value">{{ totalEpisodes }}</div>
       </v-card>
+      <v-card
+        variant="tonal"
+        :color="totalMissingStrm > 0 ? 'error' : 'success'"
+        rounded="lg"
+        class="pa-3"
+        style="cursor: pointer"
+        @click="toggleMissingStrmFilter"
+      >
+        <div class="pt115-kpi-label">缺STRM</div>
+        <div class="pt115-kpi-value">{{ totalMissingStrm }}</div>
+      </v-card>
       <v-card v-if="activeJob && activeJob.status === 'done'" variant="outlined" rounded="lg" class="pa-3">
         <div class="pt115-kpi-label">最近同步</div>
         <div class="text-subtitle-1 font-weight-bold">{{ jobProgress.scanned_dirs || 0 }} 目录 · {{ jobProgress.video_files || 0 }} 视频</div>
         <div v-if="failedDirs.length" class="text-body-2 text-warning">未扫 {{ failedDirs.length }} 目录</div>
       </v-card>
     </div>
+
+    <v-card v-if="repairJob && (repairing || repairJob.status === 'running')" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3">
+      <v-progress-linear indeterminate color="warning" rounded class="mb-2" />
+      <div class="d-flex flex-wrap align-center ga-2 mb-1">
+        <v-chip size="small" color="warning" variant="flat">补齐 STRM 后台运行中</v-chip>
+        <v-chip size="small" variant="outlined">进度 {{ repairProgress.processed_files || 0 }}/{{ repairProgress.total_files || 0 }}</v-chip>
+        <v-chip size="small" color="success" variant="outlined">已生成 {{ repairProgress.repaired || 0 }}</v-chip>
+        <v-chip size="small" color="info" variant="outlined">已刮削 {{ repairProgress.scraped || 0 }}</v-chip>
+        <v-chip v-if="repairProgress.failed" size="small" color="error" variant="outlined">失败 {{ repairProgress.failed }}</v-chip>
+      </div>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ repairProgress.message || '后台正在生成兼容 P115StrmHelper 的本地 STRM 并触发 MP 原生刮削…' }}</p>
+    </v-card>
 
     <v-card v-if="activeJob && (scanning || activeJob.status === 'running')" variant="tonal" color="primary" rounded="lg" class="pa-3 mb-3">
       <v-progress-linear indeterminate color="primary" rounded class="mb-2" />
@@ -299,6 +474,16 @@ onUnmounted(stopPolling)
           @click="selectTopCategory(top)"
         >
           {{ top }}
+        </v-btn>
+        <v-btn
+          class="pt115-pill-btn"
+          rounded="pill"
+          :color="strmFilter === 'missing' ? 'error' : 'warning'"
+          :variant="strmFilter === 'missing' ? 'flat' : 'outlined'"
+          prepend-icon="mdi-alert-circle-outline"
+          @click="toggleMissingStrmFilter"
+        >
+          缺STRM ({{ totalMissingStrm }})
         </v-btn>
         <v-btn
           class="pt115-pill-btn"
@@ -387,11 +572,23 @@ onUnmounted(stopPolling)
                 <v-chip size="small" :color="row.priority_label === '未命中' ? 'default' : 'secondary'" variant="tonal">{{ row.priority_label }}</v-chip>
                 <v-chip
                   size="small"
-                  :color="row.strm_status === 'present' ? 'success' : row.strm_status === 'partial' ? 'info' : 'warning'"
+                  :color="strmBadgeColor(row)"
                   variant="tonal"
                 >
-                  STRM: {{ row.is_series_group && row.strm_status === 'partial' ? `${row.strm_present_count}/${row.episode_count}` : row.strm_status }}
+                  {{ strmBadgeLabel(row) }}
                 </v-chip>
+                <v-btn
+                  v-if="!isStrmPresent(row.strm_status)"
+                  size="small"
+                  color="warning"
+                  variant="tonal"
+                  prepend-icon="mdi-file-plus-outline"
+                  :loading="repairing && repairingWorkKey === row.work_key"
+                  :disabled="repairing"
+                  @click="repairMissingStrm([row.work_key])"
+                >
+                  补齐STRM并刮削
+                </v-btn>
               </div>
             </div>
 
@@ -409,7 +606,9 @@ onUnmounted(stopPolling)
                   <v-chip size="small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
                   <v-chip size="small" variant="outlined">{{ formatBytes(ep.size) }}</v-chip>
                   <v-chip size="small" variant="tonal">{{ ep.priority_label }}</v-chip>
-                  <v-chip size="small" :color="ep.strm_status === 'present' ? 'success' : 'warning'" variant="tonal">{{ ep.strm_status }}</v-chip>
+                  <v-chip size="small" :color="isStrmPresent(ep.strm_status) ? 'success' : 'error'" variant="tonal">
+                    {{ isStrmPresent(ep.strm_status) ? 'STRM正常' : '缺STRM' }}
+                  </v-chip>
                   <span class="text-medium-emphasis pt115-wrap">{{ ep.cloud_path }}</span>
                 </div>
               </div>

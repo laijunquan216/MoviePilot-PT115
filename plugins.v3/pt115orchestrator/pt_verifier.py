@@ -789,12 +789,16 @@ def _sync_verified_task_to_ledger(
         if not cloud_path:
             continue
         se = _extract_file_se(f)
-        season_val = se[0] if (media_type == "tv" and se is not None) else None
-        episode_val = se[1] if (media_type == "tv" and se is not None) else None
-        if media_type == "tv" and se is not None:
-            wk = f"{work_key}:S{se[0]:02d}E{se[1]:02d}"
+        if media_type == "tv":
+            # 严禁将缺少合法季集信息（如 S00E00）的剧集文件写入账本，避免产生幽灵脏记录
+            if se is None or se[1] <= 0 or (se[0] <= 0 and se[1] <= 0):
+                continue
+            season_val, episode_val = se[0], se[1]
+            wk = f"{work_key}:S{season_val:02d}E{episode_val:02d}"
         else:
-            wk = work_key if len(verified_files) == 1 else f"{work_key}:f{idx + 1}"
+            season_val = None
+            episode_val = None
+            wk = work_key
         orig_name = PurePosixPath(str(f.get("local_src_path") or cloud_path)).name
         top_cat, sub_cat = _derive_categories_from_cloud_path(cloud_path, library_roots, str(task.get("title") or ""))
 
@@ -836,7 +840,7 @@ def _sync_verified_task_to_ledger(
             "priority_label": prio_label,
             "pri_order": pri_order,
             "strm_path": str(f.get("strm_path") or ""),
-            "strm_status": "valid" if f.get("strm_path") else "missing",
+            "strm_status": "present" if f.get("strm_path") else "missing",
             "top_category": top_cat,
             "category": sub_cat,
             "poster_url": "",
@@ -851,6 +855,7 @@ def _sync_verified_task_to_ledger(
         unrecognized=0,
         rule_group=rule_group,
         prune_missing=False,
+        preserve_existing_metadata=True,
     )
     return len(best_by_work)
 
