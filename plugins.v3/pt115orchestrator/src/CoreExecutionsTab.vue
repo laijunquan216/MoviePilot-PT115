@@ -41,8 +41,19 @@ function statusMeta(status) {
 }
 
 function modeMeta(mode) {
-  if (mode === 'live') return { label: '真实执行', color: 'error' }
-  return { label: '沙箱模拟（未动真实文件）', color: 'secondary' }
+  if (mode === 'live') return { label: '真实执行', color: 'secondary', icon: 'mdi-rocket-launch-outline' }
+  return { label: '沙箱模拟', color: 'secondary', icon: 'mdi-flask-outline' }
+}
+
+// 第二期展示层：批次标题人话化，run id 降为小字（不改任何字段用法）
+function runTitle(run) {
+  const stamp = Number(run.created_at) || Number(String(run.run_id || '').match(/^run-(\d+)-/)?.[1]) || 0
+  const when = stamp ? new Date(stamp) : null
+  const time = when && !Number.isNaN(when.getTime())
+    ? `${when.getMonth() + 1}月${when.getDate()}日 ${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`
+    : '未知时间'
+  const total = Number(run.total_steps ?? run.steps?.length ?? 0)
+  return `${time} · ${modeMeta(run.mode).label} · ${total} 项`
 }
 
 async function loadRuns() {
@@ -132,16 +143,8 @@ onUnmounted(stopPolling)
 
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
-      <div class="d-flex align-center ga-3">
-        <v-avatar color="info" variant="tonal" size="42" rounded="lg">
-          <v-icon icon="mdi-history" size="24" />
-        </v-avatar>
-        <div>
-          <h2 class="text-h6 font-weight-bold mb-0">执行记录与一键逆序回滚</h2>
-          <p class="text-body-2 text-medium-emphasis mb-0">默认折叠为单行批次摘要，点击可展开逐条明细，回滚自动清理本地 .strm、刮削文件与空目录。</p>
-        </div>
-      </div>
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <h2 class="pt115-section-title">执行记录与一键逆序回滚</h2>
       <v-btn class="pt115-action-btn" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadRuns">刷新记录</v-btn>
     </div>
 
@@ -182,8 +185,11 @@ onUnmounted(stopPolling)
               :icon="expandedRuns[run.run_id] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
               @click.stop="toggleRun(run.run_id)"
             />
-            <strong class="text-subtitle-1">{{ run.run_id }}</strong>
-            <v-chip size="small" :color="modeMeta(run.mode).color" variant="flat">{{ modeMeta(run.mode).label }}</v-chip>
+            <span class="d-flex flex-column">
+              <strong class="text-subtitle-1">{{ runTitle(run) }}</strong>
+              <small class="text-medium-emphasis">{{ run.run_id }}</small>
+            </span>
+            <v-chip size="small" :color="modeMeta(run.mode).color" variant="tonal" :prepend-icon="modeMeta(run.mode).icon">{{ modeMeta(run.mode).label }}</v-chip>
             <v-chip size="small" :color="statusMeta(run.status).color" variant="tonal">{{ statusMeta(run.status).label }}</v-chip>
             <span class="text-body-2 text-medium-emphasis">完成 {{ run.done_steps }} · 失败 {{ run.failed_steps }} · 回滚 {{ run.rolled_back_steps }}</span>
           </div>
@@ -197,10 +203,9 @@ onUnmounted(stopPolling)
               {{ expandedRuns[run.run_id] ? '收起明细' : `展开明细 (${run.steps.length})` }}
             </v-btn>
             <v-btn
-              v-if="run.done_steps > 0"
+              v-if="run.done_steps > 0 && run.status !== 'rolled_back' && run.status !== 'running'"
               class="pt115-pill-btn"
-              color="warning"
-              variant="tonal"
+              variant="outlined"
               prepend-icon="mdi-undo-variant"
               :loading="rolling === run.run_id"
               @click="rollbackRun(run.run_id)"

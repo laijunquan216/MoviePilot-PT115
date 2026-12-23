@@ -257,8 +257,10 @@ def _replacement_evidence(
 
     A library row is accepted only when it identifies the same work and has a current
     cloud path plus a present STRM.  The row must represent a different cloud object
-    from every stale pipeline file.  This keeps a genuinely missing cloud object
-    blocked while allowing an old torrent source to be removed after a wash/replacement.
+    from every stale pipeline file: either a different cloud path, or the same path
+    with a different size (in-place wash replacement).  This keeps a genuinely
+    missing cloud object blocked while allowing an old torrent source to be removed
+    after a wash/replacement.
     """
     empty = {"matched": False, "reason": "未发现同作品的新版资源库记录", "work_key": "", "cloud_path": ""}
     exists = db.execute(
@@ -300,8 +302,20 @@ def _replacement_evidence(
         cloud_path = str(row.get("cloud_path") or "").strip()
         strm_status = str(row.get("strm_status") or "").strip().lower()
         strm_path = str(row.get("strm_path") or "").strip()
-        if not cloud_path or cloud_path in stale_cloud_paths:
+        if not cloud_path:
             continue
+        if cloud_path in stale_cloud_paths:
+            # 同路径但账本大小与旧种子文件大小不同，说明云端对象已被洗版
+            # 原地替换，仍是新版证据；大小相同/未知则可能是本任务自己的
+            # 核验回写，不能自证，保守跳过。
+            ledger_size = int(row.get("size") or 0)
+            same_path_sizes = {
+                int(f.get("size") or 0)
+                for f in file_rows
+                if str(f.get("cloud_path") or "").strip() == cloud_path
+            }
+            if ledger_size <= 0 or ledger_size in same_path_sizes:
+                continue
         if strm_status != "present":
             continue
         # A present ledger row is the persisted result of the library scan.  When a
@@ -400,6 +414,20 @@ def evaluate_cleanup_gates(
         or replacement_ok
         for f, d in zip(file_rows, parsed_details)
     )
+    if g5_ok:
+        g5_detail = "已确认存在"
+    else:
+        # 区分「还没核验」与「核验/同步到的云端大小对不上」，后者要给出
+        # 本地与云端大小，避免只写「未确认」误导排查（洗版时云端是新版大小）。
+        g5_detail = "未核验云端文件"
+        for f, d in zip(file_rows, parsed_details):
+            local_size = int(f.get("size") or 0)
+            cloud_size = int(f.get("cloud_size") or 0)
+            if cloud_size > 0 and local_size > 0 and cloud_size != local_size:
+                g5_detail = f"云端大小不一致（本地 {local_size} vs 云端 {cloud_size}）"
+                break
+            if d.get("cloud_exists") and not d.get("size_ok"):
+                g5_detail = "云端大小不一致（核验详情 size_ok=false）"
     # 6. 云端 SHA1 与本地 SHA1 一致。缺少任一指纹时阻断完整清理。
     def _file_content_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
@@ -472,7 +500,7 @@ def evaluate_cleanup_gates(
         {"key": "download_complete", "label": "下载任务已完成", "passed": g1_ok, "detail": f"qB状态: {qb_status}"},
         {"key": "plugin_managed_scope", "label": "属于插件管理范围", "passed": g2_ok, "detail": task.get("downloader") or "缺失"},
         {"key": "all_media_uploaded", "label": "全部保留媒体已上传", "passed": g4_ok, "detail": f"共 {len(file_rows)} 个视频文件"},
-        {"key": "cloud_exists_and_size_match", "label": "115云端文件已存在", "passed": g5_ok, "detail": "已确认存在" if g5_ok else "未确认云端文件"},
+        {"key": "cloud_exists_and_size_match", "label": "115云端文件已存在", "passed": g5_ok, "detail": g5_detail},
         {"key": "sha1_match", "label": g6_label, "passed": g6_ok, "detail": g6_detail},
         {"key": "strm_matches_cloud", "label": "STRM指向正确云端对象", "passed": g7_ok, "detail": "已匹配" if g7_ok else "STRM未核验通过"},
         {"key": "strm_readable", "label": "STRM可读取媒体链接", "passed": g8_ok, "detail": "可读" if g8_ok else "STRM不可读"},
@@ -497,7 +525,11 @@ def evaluate_cleanup_gates(
     elif blocked_keys & {"cloud_exists_and_size_match", "sha1_match", "strm_matches_cloud", "strm_readable", "ffprobe_passed"}:
         unit = "集" if str(task.get("media_type") or "").lower() == "tv" else "个视频"
         if "cloud_exists_and_size_match" in blocked_keys:
-            summary_reason = "云端存在性尚未确认，暂不能清理"
+            summary_reason = (
+                f"{g5_detail}，暂不能清理"
+                if g5_detail.startswith("云端大小不一致")
+                else "云端存在性尚未确认，暂不能清理"
+            )
         elif "sha1_match" in blocked_keys:
             summary_reason = f"{g6_label}尚未确认，暂不能清理"
         else:
@@ -561,6 +593,7 @@ def evaluate_cleanup_gates(
         "title": task.get("title") or task.get("info_hash"),
         "site_name": task.get("site_name") or "",
         "state": task.get("state") or "",
+        "last_error": task.get("last_error") or "",
         "phase": phase_norm,
         "eligible": len(blocked) == 0,
         "passed_count": len(gates) - len(blocked),
@@ -589,14 +622,21 @@ def preview_cleanup(
     phase: str = "full",
     now: int | None = None,
 ) -> dict[str, Any]:
-    """扫描所有处于 VERIFIED / LOCAL_CLEANED / SEEDING / UPLOADED 的任务并输出清理预检结果。"""
+    """扫描可进入清理评估的任务并输出清理预检结果。
+
+    含 FAILED：严格核验可能把已被洗版替换的旧对象判 FAILED，若列表不查
+    FAILED，该项会从清理页两区同时消失。纳入后 eligible 仍完全由门禁
+    决定（洗版证据放行时可 eligible，否则留在暂不能清理区并带失败原因）。
+    注意 execute_cleanup 无 pipeline_ids 的自动批量路径仍不含 FAILED，
+    自动删除不碰失败任务；FAILED 项只能人工勾选后显式执行。
+    """
     cfg = pt_pipeline.load_pt_config(store)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
     with store.read() as db:
         rows = db.execute(
             """
             SELECT pipeline_id FROM pt_pipeline_tasks
-            WHERE state IN ('VERIFIED', 'LOCAL_CLEANED', 'SEEDING', 'UPLOADED')
+            WHERE state IN ('VERIFIED', 'LOCAL_CLEANED', 'SEEDING', 'UPLOADED', 'FAILED')
             ORDER BY updated_at ASC
             """
         ).fetchall()

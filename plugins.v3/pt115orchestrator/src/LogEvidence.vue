@@ -125,13 +125,13 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
     <v-alert v-if="error" type="error" variant="tonal" role="alert">{{ error }}</v-alert>
     <Feedback :error="error" :notice="notice" :pending="!!busy || reading" />
     <v-card variant="outlined">
-      <v-card-title>115 日志采集诊断</v-card-title>
+      <v-card-title class="text-subtitle-1 font-weight-bold">115 日志采集诊断</v-card-title>
       <v-card-text>
         <v-form class="log-filters" @submit.prevent="apply">
-          <v-text-field v-model="dates.from_day" label="日志起始日期" type="date" hide-details />
-          <v-text-field v-model="dates.to_day" label="日志结束日期" type="date" hide-details />
-          <v-text-field v-model="search" label="文件名或路径" maxlength="256" hide-details />
-          <v-btn type="submit" variant="tonal">筛选日志证据</v-btn>
+          <v-text-field v-model="dates.from_day" label="日志起始日期" type="date" variant="outlined" density="compact" hide-details />
+          <v-text-field v-model="dates.to_day" label="日志结束日期" type="date" variant="outlined" density="compact" hide-details />
+          <v-text-field v-model="search" label="文件名或路径" maxlength="256" variant="outlined" density="compact" hide-details />
+          <v-btn type="submit" color="primary" variant="tonal" class="pt115-action-btn">筛选日志证据</v-btn>
           <v-btn variant="text" prepend-icon="mdi-refresh" :loading="reading" @click="refresh()">刷新诊断</v-btn>
         </v-form>
         <small>按 {{ timezone || '插件配置时区' }} 解释日期。历史重扫使用上方日期范围，留空读取可验证的保留区间。</small>
@@ -175,7 +175,7 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
       </v-card-text>
     </v-card>
     <v-card variant="outlined">
-      <v-card-title>助手日志证据</v-card-title>
+      <v-card-title class="text-subtitle-1 font-weight-bold">助手日志证据</v-card-title>
       <v-card-text>包含上传、辅助操作和播放地址解析。日志条数不能代表上传文件数。</v-card-text>
       <v-card-text><v-switch v-model="unassigned" label="仅显示未归属证据" hide-details color="primary" /></v-card-text>
       <v-empty-state v-if="!items.length && !error" compact headline="当前范围没有日志证据" />
@@ -208,12 +208,13 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
 </template>
 
 <style scoped>
-.log-workspace { display:grid; gap:1rem; min-width:0; }
+.log-workspace { display:grid; gap:.75rem; min-width:0; font-size:.9rem; }
 .log-filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(9rem,1fr)); gap:.65rem; align-items:center; }
-.log-path { overflow-wrap:anywhere; white-space:normal; }
+.log-path { overflow-wrap:anywhere; white-space:normal; font-size:.9rem; line-height:1.45; }
+strong.log-path { font-weight:600; }
 .log-tags { display:flex; flex-wrap:wrap; gap:.4rem; margin:.4rem 0; }
 .log-source { padding-block:.7rem; }
-.log-workspace small { display:block; opacity:.82; margin:.25rem 0; }
+.log-workspace small { display:block; opacity:.82; margin:.2rem 0; font-size:.82rem; line-height:1.5; }
 .log-mobile { display:none; }
 @media (max-width:720px) {
   .log-table { display:none; }

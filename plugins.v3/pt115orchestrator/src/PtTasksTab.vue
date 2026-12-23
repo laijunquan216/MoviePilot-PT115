@@ -81,6 +81,11 @@ function fmtBytes(n) {
   return `${v >= 100 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`
 }
 
+// 第二期展示层：异常文案中的原始字节数格式化为 GB
+function formatFriendlyError(text) {
+  return String(text || '').replace(/\d{7,}/g, digits => fmtBytes(Number(digits)))
+}
+
 function stepColor(st) {
   if (st === 'done') return 'success'
   if (st === 'active') return 'primary'
@@ -329,10 +334,10 @@ onMounted(loadTasks)
       <v-card v-for="item in items" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3">
         <!-- 第 1 行：仅放状态徽章 + 片名 + 站点 + 集数/洗版归档徽章 -->
         <div class="d-flex flex-wrap align-center ga-2 pt-task-row-1" style="min-width: 0;">
+          <strong class="text-body-1 font-weight-bold pt-wrap-text">{{ item.title || item.info_hash }}</strong>
           <v-chip :color="(groupBadgeMap[item.friendly_group] || ['', 'secondary'])[1]" size="small" variant="flat">
             {{ (groupBadgeMap[item.friendly_group] || ['进行中'])[0] }}
           </v-chip>
-          <strong class="text-body-1 pt-wrap-text">{{ item.title || item.info_hash }}</strong>
           <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
           <v-chip
             v-if="item.replacement_archived"
@@ -370,6 +375,7 @@ onMounted(loadTasks)
           </div>
           <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
             <v-btn
+              v-if="item.friendly_group !== 'done_seeding'"
               size="small"
               color="primary"
               variant="tonal"
@@ -412,7 +418,7 @@ onMounted(loadTasks)
 
         <!-- 大白话异常提示 -->
         <v-alert v-if="item.friendly_error" type="error" variant="tonal" density="compact" class="mt-2">
-          <span class="pt-wrap-text">{{ item.friendly_error }}</span>
+          <span class="pt-wrap-text">{{ formatFriendlyError(item.friendly_error) }}</span>
         </v-alert>
 
         <!-- 文件明细折叠 -->

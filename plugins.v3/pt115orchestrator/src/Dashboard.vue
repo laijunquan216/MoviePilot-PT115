@@ -39,23 +39,6 @@ const breakdown = [
       </v-card-text>
     </v-card>
   </div>
-  <v-card v-if="globalUpload" variant="outlined">
-    <v-card-title>全局 115 上传观察</v-card-title>
-    <v-card-text class="capacity-grid">
-      <div><small>观察到的视频尝试</small>{{ globalUpload.attempts }}</div>
-      <div><small>成功 / 失败 / 上传中</small>{{ globalUpload.results.SUCCESS || 0 }} / {{ globalUpload.results.FAILED || 0 }} / {{ globalUpload.results.UPLOADING || 0 }}</div>
-      <div><small>视频终态成功率（成功 / 成功与失败）</small>{{ ratio(globalUpload.success_rate) }}</div>
-      <div><small>视频成功终态 · 确认普通 / 方式未知</small>{{ globalUpload.modes.NORMAL || 0 }} / {{ globalUpload.modes.UNKNOWN || 0 }}</div>
-      <div><small>实际唯一文件数</small>{{ globalUpload.unique_files ?? '未知，重试可能重复' }}</div>
-      <div><small>确定秒传及转秒传</small>未知，缺少可靠尝试标识</div>
-      <div><small>直接秒传 / 转秒传日志（所有类型）</small>{{ globalUpload.instant_markers ?? '未知' }} / {{ globalUpload.converted_markers ?? '未知' }}</div>
-      <div><small>302 地址解析（不计上传）</small>{{ globalUpload.redirect_markers ?? '未知' }}</div>
-      <div><small>秒传标记合计（含转秒传，按日志条数）</small>{{ globalUpload.instant_evidence }}</div>
-      <div><small>已关联 / 未归属视频终态</small>{{ globalUpload.linked_terminals }} / {{ globalUpload.unassigned_terminals }}</div>
-      <div><small>可确认的上传容量</small><ByteValue :value="globalUpload.confirmed_bytes" /></div>
-      <div><small>已记录日志范围</small>{{ globalUpload.window.start || globalUpload.window.end ? '应用当前日期筛选' : '全部已记录日期' }} · {{ globalUpload.open_gaps }} 项缺口</div>
-    </v-card-text>
-  </v-card>
   <div class="summary-columns">
     <v-card variant="outlined">
       <v-card-title>PT 关联上传观察</v-card-title>
@@ -99,6 +82,26 @@ const breakdown = [
       </v-card-text>
     </v-card>
   </div>
+  <v-expansion-panels variant="accordion" class="dashboard-detail">
+    <v-expansion-panel title="详细证据（全局上传观察与容量明细）">
+      <v-expansion-panel-text>
+  <v-card v-if="globalUpload" variant="outlined">
+    <v-card-title>全局 115 上传观察</v-card-title>
+    <v-card-text class="capacity-grid">
+      <div><small>观察到的视频尝试</small>{{ globalUpload.attempts }}</div>
+      <div><small>成功 / 失败 / 上传中</small>{{ globalUpload.results.SUCCESS || 0 }} / {{ globalUpload.results.FAILED || 0 }} / {{ globalUpload.results.UPLOADING || 0 }}</div>
+      <div><small>视频终态成功率（成功 / 成功与失败）</small>{{ ratio(globalUpload.success_rate) }}</div>
+      <div><small>视频成功终态 · 确认普通 / 方式未知</small>{{ globalUpload.modes.NORMAL || 0 }} / {{ globalUpload.modes.UNKNOWN || 0 }}</div>
+      <div><small>实际唯一文件数</small>{{ globalUpload.unique_files ?? '未知，重试可能重复' }}</div>
+      <div><small>确定秒传及转秒传</small>未知，缺少可靠尝试标识</div>
+      <div><small>直接秒传 / 转秒传日志（所有类型）</small>{{ globalUpload.instant_markers ?? '未知' }} / {{ globalUpload.converted_markers ?? '未知' }}</div>
+      <div><small>302 地址解析（不计上传）</small>{{ globalUpload.redirect_markers ?? '未知' }}</div>
+      <div><small>秒传标记合计（含转秒传，按日志条数）</small>{{ globalUpload.instant_evidence }}</div>
+      <div><small>已关联 / 未归属视频终态</small>{{ globalUpload.linked_terminals }} / {{ globalUpload.unassigned_terminals }}</div>
+      <div><small>可确认的上传容量</small><ByteValue :value="globalUpload.confirmed_bytes" /></div>
+      <div><small>已记录日志范围</small>{{ globalUpload.window.start || globalUpload.window.end ? '应用当前日期筛选' : '全部已记录日期' }} · {{ globalUpload.open_gaps }} 项缺口</div>
+    </v-card-text>
+  </v-card>
   <v-card variant="outlined" class="capacity-card">
     <v-card-title>容量明细</v-card-title>
     <v-card-text class="capacity-grid">
@@ -111,6 +114,9 @@ const breakdown = [
       <div><small>归属未知的可计量下载</small><ByteValue :value="summary.unknown_tasks ? summary.unknown_bytes : null" /></div>
     </v-card-text>
   </v-card>
+      </v-expansion-panel-text>
+    </v-expansion-panel>
+  </v-expansion-panels>
 </template>
 
 <style scoped>
@@ -127,6 +133,8 @@ const breakdown = [
 .capacity-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(8rem,1fr)); gap:.8rem; }
 .capacity-grid small { display:block; opacity:.8; }
 .coverage-list { background:transparent; }
+.dashboard-detail { margin-top:12px; }
+.dashboard-detail :deep(.v-expansion-panel-text__wrapper) { display:grid; gap:12px; padding:12px; }
 :deep(.v-expansion-panel-text__wrapper) { overflow-wrap:anywhere; }
 @media(max-width:850px) { .summary-grid {grid-template-columns:repeat(2,minmax(0,1fr));} }
 @media(max-width:560px) { .summary-columns {grid-template-columns:1fr;} .metric-heading{font-size:.77rem;} }

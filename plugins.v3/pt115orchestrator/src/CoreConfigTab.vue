@@ -44,6 +44,11 @@ const picker = ref({
 
 const base = computed(() => `plugin/${props.pluginId}`)
 const storageOptions = computed(() => formatStorageOptions(storages.value, form.value.u115_storage))
+// 第二期展示层：下拉只显示存储名称，不展示 storage-<uuid>（value 不变）
+const displayStorageOptions = computed(() => storageOptions.value.map(option => {
+  const title = String(option.title || '').replace(/\s*\([^)]*\)\s*$/, '').trim()
+  return { value: option.value, title: title && title !== option.value ? title : '115 存储实例' }
+}))
 
 function defaultOrigin() {
   try {
@@ -200,16 +205,8 @@ onMounted(loadConfig)
 
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
-      <div class="d-flex align-center ga-3">
-        <v-avatar color="secondary" variant="tonal" size="40" rounded="lg">
-          <v-icon icon="mdi-cog-outline" />
-        </v-avatar>
-        <div>
-          <h2 class="text-h6 mb-0">通用核心配置（零硬编码）</h2>
-          <p class="text-body-2 text-medium-emphasis mb-0">下拉选择 115 存储实例与优先级规则组，支持目录树点选与一键导入 115网盘STRM助手 配置。</p>
-        </div>
-      </div>
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <h2 class="pt115-section-title">通用核心配置</h2>
       <div class="d-flex flex-wrap ga-2">
         <v-btn
           class="pt115-action-btn"
@@ -221,10 +218,13 @@ onMounted(loadConfig)
         >
           一键从 115网盘STRM助手 导入
         </v-btn>
+      </div>
+    </div>
+
+    <div class="pt115-sticky-save">
         <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-content-save-outline" :loading="saving" @click="saveConfig">
           保存配置
         </v-btn>
-      </div>
     </div>
 
     <v-alert
@@ -249,7 +249,7 @@ onMounted(loadConfig)
         <div class="d-flex flex-column ga-3">
           <v-select
             v-model="form.u115_storage"
-            :items="storageOptions"
+            :items="displayStorageOptions"
             item-title="title"
             item-value="value"
             label="115 存储实例（自动读取 MP 已配置存储）"
@@ -301,24 +301,25 @@ onMounted(loadConfig)
             </v-btn>
           </div>
 
-          <v-text-field
-            v-model="form.u115_staging_root"
-            label="洗版旧文件暂存目录（绝不硬删）"
-            density="compact"
-            variant="outlined"
-            hide-details
-          >
-            <template #append-inner>
-              <v-btn
-                size="x-small"
-                variant="tonal"
-                prepend-icon="mdi-folder-search-outline"
-                @click.stop="openPicker('cloud', 'u115_staging_root', '选择 115 洗版旧文件暂存目录', false)"
-              >
-                浏览 115
-              </v-btn>
-            </template>
-          </v-text-field>
+          <div class="d-flex align-start ga-2">
+            <v-text-field
+              v-model="form.u115_staging_root"
+              label="洗版旧文件暂存目录（绝不硬删）"
+              density="compact"
+              variant="outlined"
+              hide-details
+              class="flex-grow-1"
+            />
+            <v-btn
+              size="small"
+              variant="tonal"
+              prepend-icon="mdi-folder-search-outline"
+              class="mt-1"
+              @click.stop="openPicker('cloud', 'u115_staging_root', '选择 115 洗版旧文件暂存目录', false)"
+            >
+              浏览 115
+            </v-btn>
+          </div>
         </div>
       </v-card>
 
@@ -328,24 +329,25 @@ onMounted(loadConfig)
           <span>规则组与本地 STRM 输出</span>
         </div>
         <div class="d-flex flex-column ga-3">
-          <v-text-field
-            v-model="form.local_strm_root"
-            label="本地 STRM 输出根目录（NAS 本地路径）"
-            density="compact"
-            variant="outlined"
-            hide-details
-          >
-            <template #append-inner>
-              <v-btn
-                size="x-small"
-                variant="tonal"
-                prepend-icon="mdi-folder-search-outline"
-                @click.stop="openPicker('local', 'local_strm_root', '选择 NAS 本地 STRM 输出根目录', false)"
-              >
-                选择目录
-              </v-btn>
-            </template>
-          </v-text-field>
+          <div class="d-flex align-start ga-2">
+            <v-text-field
+              v-model="form.local_strm_root"
+              label="本地 STRM 输出根目录（NAS 本地路径）"
+              density="compact"
+              variant="outlined"
+              hide-details
+              class="flex-grow-1"
+            />
+            <v-btn
+              size="small"
+              variant="tonal"
+              prepend-icon="mdi-folder-search-outline"
+              class="mt-1"
+              @click.stop="openPicker('local', 'local_strm_root', '选择 NAS 本地 STRM 输出根目录', false)"
+            >
+              选择目录
+            </v-btn>
+          </div>
 
           <v-select
             v-model="form.priority_rule_group"

@@ -1,8 +1,15 @@
+/* PT115 设计令牌 + 第一期视觉层。
+   颜色只表达语义：primary=主操作，success=完成/安全，warning=需注意，
+   error=危险，info=进度；其余一律中性灰。全部规则限定在插件工作区内。 */
 .pt115-workspace {
+  --pt115-radius-card: 10px;
+  --pt115-radius-btn: 8px;
+  --pt115-border: rgba(var(--v-theme-on-surface), .12);
+  --pt115-neutral-bg: rgba(var(--v-theme-on-surface), .035);
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: clamp(.75rem, 2vw, 1.35rem);
+  gap: 10px;
+  padding: clamp(.6rem, 1.6vw, 1rem);
   width: 100%;
   min-width: 0;
   min-height: 78vh;
@@ -11,43 +18,111 @@
   overflow: hidden;
   color: rgb(var(--v-theme-on-surface));
   font-size: 14px;
+  line-height: 1.45;
 }
+/* 紧凑一行头部：名称 + 状态 chip */
 .pt115-workspace .workspace-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: .85rem;
-  flex-wrap: wrap;
-  flex-shrink: 0;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: .75rem; flex-wrap: wrap; flex-shrink: 0;
 }
-.pt115-workspace .workspace-header h1 { font-size: clamp(1.4rem, 2.8vw, 1.85rem); line-height: 1.25; font-weight: 700; letter-spacing: -.02em; }
-.pt115-workspace .workspace-header p { opacity: .8; font-size: .95rem; margin: .35rem 0 0; }
+.pt115-workspace .workspace-header h1 {
+  font-size: 1.125rem; line-height: 1.3; font-weight: 700; letter-spacing: -.01em; margin: 0;
+}
+.pt115-workspace .pt115-section-title { font-size: .9375rem; font-weight: 600; line-height: 1.35; margin: 0; }
+/* 页签：主/子统一选中态（主色文字+滑杆，无灰色焦点块），子页签更轻 */
 .pt115-workspace .pt115-main-tabs { flex-shrink: 0; }
-.pt115-workspace .pt115-main-tabs .v-tab { font-size: 0.95rem; font-weight: 600; min-height: 44px; }
-.pt115-workspace .pt115-tab-scroll {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding-right: 4px;
+.pt115-workspace .v-tabs .v-tab {
+  font-size: .875rem; font-weight: 600; min-height: 38px;
+  text-transform: none; letter-spacing: 0;
 }
+.pt115-workspace .pt115-sub-tabs .v-tab { font-size: .8125rem; font-weight: 500; min-height: 34px; }
+.pt115-workspace .v-tab--selected { color: rgb(var(--v-theme-primary)); }
+.pt115-workspace .v-tab .v-btn__overlay { opacity: 0 !important; }
+.pt115-workspace .v-tab:focus-visible { outline: 2px solid rgba(var(--v-theme-primary), .55); outline-offset: -2px; }
+.pt115-workspace .pt115-tab-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 4px; }
+/* 按钮 8px 圆角矩形；只有状态 chip 保持 pill，能点的与纯状态一眼可分 */
+.pt115-workspace .v-btn { border-radius: var(--pt115-radius-btn) !important; text-transform: none; letter-spacing: 0; }
+.pt115-workspace .v-chip { border-radius: 999px; font-size: .75rem; height: 24px; padding: 0 9px; }
+.pt115-workspace .v-chip.v-chip--size-small { height: 22px; font-size: .72rem; }
+.pt115-workspace .v-chip.v-chip--size-x-small { height: 20px; font-size: .68rem; }
+/* 筛选/分段按钮：矩形，选中态统一主色（不再随分类变色） */
 .pt115-workspace .pt115-pill-btn {
-  font-size: 0.875rem !important;
-  min-height: 34px !important;
-  padding: 0 14px !important;
-  letter-spacing: 0 !important;
+  font-size: .8125rem !important; min-height: 32px !important;
+  padding: 0 12px !important; letter-spacing: 0 !important;
+  border-radius: var(--pt115-radius-btn) !important;
 }
-.pt115-workspace .pt115-action-btn {
-  font-size: 0.875rem !important;
-  min-height: 36px !important;
-  padding: 0 14px !important;
+.pt115-workspace .pt115-pill-btn.v-btn--variant-flat {
+  background: rgb(var(--v-theme-primary)) !important;
+  color: rgb(var(--v-theme-on-primary)) !important;
 }
-.pt115-workspace .pt115-kpi-label { font-size: 0.875rem; font-weight: 500; opacity: .86; }
-.pt115-workspace .pt115-kpi-value { font-size: 1.6rem; line-height: 1.25; font-weight: 700; }
-.pt115-workspace .pt115-meta-text { font-size: 0.875rem; line-height: 1.5; word-break: break-word; overflow-wrap: anywhere; }
-.pt115-workspace .pt115-path-text { font-size: 0.84rem; line-height: 1.48; word-break: break-word; overflow-wrap: anywhere; }
+.pt115-workspace .pt115-action-btn { font-size: .875rem !important; min-height: 36px !important; padding: 0 14px !important; }
+/* 禁用态保持可读：降饱和而非淡到看不见 */
+.pt115-workspace .v-btn.v-btn--disabled { opacity: .62 !important; filter: saturate(.35); }
+.pt115-workspace .v-btn.v-btn--disabled .v-btn__content { opacity: 1 !important; }
+/* 卡片：单层中性边框，内边距收紧 */
+.pt115-workspace .v-card { border-radius: var(--pt115-radius-card); }
+.pt115-workspace .v-card--variant-outlined { border-color: var(--pt115-border); }
+.pt115-workspace .v-card--variant-tonal { background: var(--pt115-neutral-bg); }
+.pt115-workspace .v-card--variant-tonal > .v-card__underlay { opacity: .035 !important; }
+.pt115-workspace .v-card-text { padding: 12px 14px; }
+.pt115-workspace .v-card-title { padding: 10px 14px 6px; font-size: .9375rem; font-weight: 600; }
+/* KPI 粉彩卡改为中性统计条；只有异常数字上语义色（模板 text-error/text-warning） */
+.pt115-workspace .pt115-kpi-grid > .v-card,
+.pt115-workspace .summary-grid > .v-card {
+  background: transparent !important;
+  border: 1px solid var(--pt115-border);
+  color: rgb(var(--v-theme-on-surface)) !important;
+  box-shadow: none !important;
+}
+.pt115-workspace .pt115-kpi-grid > .v-card > .v-card__underlay,
+.pt115-workspace .summary-grid > .v-card > .v-card__underlay { opacity: 0 !important; }
+.pt115-workspace .pt115-kpi-grid > .v-card { min-height: 0; padding: 8px 12px !important; }
+.pt115-workspace .pt115-kpi-label { font-size: .75rem; line-height: 1.3; font-weight: 500; opacity: .68; }
+.pt115-workspace .pt115-kpi-value {
+  font-size: 1.25rem; line-height: 1.15; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.pt115-workspace .pt115-kpi-sub { font-size: .75rem; line-height: 1.3; }
+.pt115-workspace .metric-value { font-size: 1.375rem !important; }
+/* alert 紧凑化，不再整行占高 */
+.pt115-workspace .v-alert { padding: 8px 12px; font-size: .8125rem; border-radius: var(--pt115-radius-card); }
+.pt115-workspace .pt115-inline-note { font-size: .8125rem; color: rgba(var(--v-theme-on-surface), .72); }
+/* 密度：辅助/路径文字与表单收紧 */
+.pt115-workspace .pt115-meta-text { font-size: .8125rem; line-height: 1.45; word-break: break-word; overflow-wrap: anywhere; }
+.pt115-workspace .pt115-path-text { font-size: .78rem; line-height: 1.42; word-break: break-word; overflow-wrap: anywhere; opacity: .78; }
 .pt115-workspace .pt-wrap-text { min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
 .pt115-workspace .pt-card-root { min-width: 0; overflow-x: hidden; }
 .pt115-workspace .pt115-checkbox { width: 18px; height: 18px; cursor: pointer; accent-color: rgb(var(--v-theme-primary)); }
-.pt115-workspace .v-card--variant-outlined { border-color: rgba(var(--v-theme-on-surface), .16); }
+.pt115-workspace .v-field { border-radius: var(--pt115-radius-btn); }
 .pt115-workspace .v-pagination__item--is-active .v-btn { background: rgb(var(--v-theme-primary)); color: rgb(var(--v-theme-on-primary)); }
 .pt115-workspace .v-pagination__item--is-active .v-btn__content { color: rgb(var(--v-theme-on-primary)); }
+/* 第二期结构层 */
+.pt115-workspace .pt115-selection-bar {
+  position: sticky; top: 0; z-index: 3;
+  padding: 8px 10px; border: 1px solid var(--pt115-border);
+  border-radius: var(--pt115-radius-card);
+  background: rgb(var(--v-theme-surface));
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .08);
+}
+.pt115-workspace .pt115-kpi-clickable { cursor: pointer; }
+.pt115-workspace .pt115-kpi-clickable:hover { border-color: rgba(var(--v-theme-primary), .45) !important; }
+.pt115-workspace .pt115-kpi-active {
+  border-color: rgb(var(--v-theme-primary)) !important;
+  box-shadow: inset 0 0 0 1px rgb(var(--v-theme-primary)) !important;
+}
+.pt115-workspace .pt115-partition-head {
+  margin-top: 6px; padding: 2px 2px 0;
+  border-top: 1px solid var(--pt115-border);
+}
+.pt115-workspace .pt115-partition-head:first-child { margin-top: 0; border-top: 0; }
+.pt115-workspace .pt115-reason-group-head {
+  padding: 8px 10px; border: 1px dashed var(--pt115-border);
+  border-radius: var(--pt115-radius-card); background: var(--pt115-neutral-bg);
+}
+.pt115-workspace .pt115-sticky-save {
+  position: sticky; top: 0; z-index: 3;
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 6px 0 8px; margin-bottom: 8px;
+  border-bottom: 1px solid var(--pt115-border);
+  background: rgb(var(--v-theme-surface));
+}
+.pt115-workspace .pt115-cleanup-row { border-left: 3px solid rgb(var(--v-theme-success)); }

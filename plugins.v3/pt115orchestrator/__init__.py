@@ -54,9 +54,9 @@ def require_bearer(token: Annotated[str | None, Depends(oauth2_scheme_manual_err
 
 class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
-    plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
+    plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.26"
+    plugin_version = "0.9.27"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1

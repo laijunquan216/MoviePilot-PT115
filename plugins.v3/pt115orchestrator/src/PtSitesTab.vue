@@ -174,8 +174,15 @@ onMounted(loadAll)
       </div>
       <div class="d-flex flex-wrap align-center ga-2">
         <v-btn color="primary" variant="flat" prepend-icon="mdi-sync" class="pt115-action-btn" :loading="syncing" @click="syncPipeline">同步最新数据</v-btn>
-        <v-btn color="secondary" variant="tonal" prepend-icon="mdi-clock-start" class="pt115-action-btn" :loading="resetting" @click="resetBaseline(false)">重置统计起点</v-btn>
-        <v-btn v-if="statsSinceLabel" variant="text" size="small" :loading="resetting" @click="resetBaseline(true)">恢复全部历史</v-btn>
+        <v-menu>
+          <template #activator="{ props: menuProps }">
+            <v-btn variant="text" prepend-icon="mdi-dots-horizontal" class="pt115-action-btn" :loading="resetting" v-bind="menuProps">更多操作</v-btn>
+          </template>
+          <v-list density="compact">
+            <v-list-item prepend-icon="mdi-clock-start" title="重置统计起点" :disabled="resetting" @click="resetBaseline(false)" />
+            <v-list-item v-if="statsSinceLabel" prepend-icon="mdi-history" title="恢复全部历史" :disabled="resetting" @click="resetBaseline(true)" />
+          </v-list>
+        </v-menu>
         <v-btn variant="tonal" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadAll">刷新</v-btn>
         <v-btn variant="outlined" :prepend-icon="configOpen ? 'mdi-chevron-up' : 'mdi-tune'" class="pt115-action-btn" @click="configOpen = !configOpen">
           {{ configOpen ? '收起站点与保种设置' : '站点归并与保种设置' }}
@@ -188,8 +195,15 @@ onMounted(loadAll)
       </v-chip>
     </div>
 
+    <v-card v-if="!sites.length && !loading" variant="outlined" rounded="lg" class="pa-6 text-center mb-3">
+      <v-icon icon="mdi-chart-bar" size="36" color="primary" class="mb-2" />
+      <div class="text-subtitle-1 font-weight-bold mb-1">暂无站点统计数据</div>
+      <div class="pt115-meta-text text-medium-emphasis mb-3">请确认已启用 qBittorrent 观察，然后同步最新数据。<span v-if="summary.actual_freed_bytes">已累计腾出本地空间 {{ fmtBytes(summary.actual_freed_bytes) }}。</span></div>
+      <v-btn color="primary" variant="flat" prepend-icon="mdi-sync" class="pt115-action-btn" :loading="syncing" @click="syncPipeline">同步最新数据</v-btn>
+    </v-card>
+
     <!-- KPI 概览卡片 -->
-    <v-row dense class="mb-3">
+    <v-row v-if="sites.length || loading" dense class="mb-3">
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
           <div class="pt115-kpi-label">已统计站点与种子</div>
@@ -215,7 +229,7 @@ onMounted(loadAll)
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
           <div class="pt115-kpi-label">累计上传 & 综合分享率</div>
-          <div class="pt115-kpi-value text-success mt-1">{{ fmtBytes(summary.uploaded_bytes) }}</div>
+          <div class="pt115-kpi-value mt-1">{{ fmtBytes(summary.uploaded_bytes) }}</div>
           <div class="pt115-meta-text text-medium-emphasis mt-1">
             综合分享率 {{ Number(summary.overall_ratio || 0).toFixed(2) }}
           </div>
@@ -224,7 +238,7 @@ onMounted(loadAll)
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
           <div class="pt115-kpi-label">已腾出本地空间</div>
-          <div class="pt115-kpi-value text-info mt-1">{{ fmtBytes(summary.actual_freed_bytes) }}</div>
+          <div class="pt115-kpi-value mt-1">{{ fmtBytes(summary.actual_freed_bytes) }}</div>
           <div class="pt115-meta-text text-medium-emphasis mt-1">
             逻辑清理 {{ fmtBytes(summary.logical_cleanup_bytes) }} · 已清旧种 {{ summary.torrent_cleaned_count || 0 }} 个
           </div>
@@ -297,7 +311,7 @@ onMounted(loadAll)
     </v-expand-transition>
 
     <!-- PT 站点贡献排行 -->
-    <v-card variant="outlined" rounded="lg">
+    <v-card v-if="sites.length || loading" variant="outlined" rounded="lg">
       <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
         <span class="text-subtitle-1 font-weight-bold">PT 站点下载 / 上传 / 分享率 / 保种排行</span>
         <v-chip size="small" color="primary" variant="tonal">{{ sites.length }} 个站点</v-chip>

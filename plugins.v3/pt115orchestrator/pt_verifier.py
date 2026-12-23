@@ -9,7 +9,7 @@ from time import sleep, time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
-from . import core_config, core_executor, core_ledger, core_mp_adapter, core_probe
+from . import core_config, core_executor, core_ledger, core_mp_adapter, core_probe, pt_cleanup
 from .cloud_provider import configured_storages
 
 SHA1_CHUNK_BYTES = 4 * 1024 * 1024
@@ -983,6 +983,29 @@ def verify_pipeline_task(
         for f in file_rows:
             f.update(cloud_path="", strm_path="", cloud_fileid="", cloud_pickcode="", cloud_size=0, cloud_sha1="", verify_status="PENDING")
 
+    # 洗版感知：同作品已有新版资源库记录时，旧种子的云端对象已被替换，
+    # 严格核验对旧对象判 FAILED 只会让任务从清理列表消失；此时降为
+    # PENDING 并保留原因，是否可清理交给清理门禁凭新版证据判定。
+    replacement: dict[str, Any] = {"matched": False}
+    try:
+        with store.read() as db:
+            replacement = pt_cleanup._replacement_evidence(db, task, file_rows)
+    except Exception:
+        replacement = {"matched": False}
+    replacement_ok = bool(replacement.get("matched"))
+
+    def _apply_replacement_relaxation(vr: dict[str, Any]) -> dict[str, Any]:
+        if replacement_ok and vr.get("verify_status") == "FAILED":
+            note = "同作品已有新版资源库记录（洗版），旧对象核验不一致不判失败，清理门禁将凭新版证据判定"
+            vr = dict(vr)
+            vr["verify_status"] = "PENDING"
+            vr["reasons"] = list(dict.fromkeys([*(vr.get("reasons") or []), note]))
+            detail = dict(vr.get("detail") or {})
+            detail["reasons"] = list(dict.fromkeys([*(detail.get("reasons") or []), note]))
+            detail["replacement_evidence"] = replacement
+            vr["detail"] = detail
+        return vr
+
     results: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     circuit_broken = False
     circuit_reason = ""
@@ -1094,6 +1117,9 @@ def verify_pipeline_task(
                 strm_index=cached_strm_index,
                 transfer_index=cached_transfer_index,
             )
+            vr = _apply_replacement_relaxation(vr)
+            if replacement_ok and vr["verify_status"] == "PENDING" and str(f.get("state") or "") == "FAILED":
+                f = {**f, "state": "UPLOADED"}
             results.append((int(f["id"]), f, vr))
             persist_file_result(int(f["id"]), f, vr)
             continue
@@ -1109,6 +1135,9 @@ def verify_pipeline_task(
                 ffprobe_runner=ffprobe_runner,
                 enable_ffprobe=enable_ffprobe,
             )
+            vr = _apply_replacement_relaxation(vr)
+            if replacement_ok and vr["verify_status"] == "PENDING" and str(f.get("state") or "") == "FAILED":
+                f = {**f, "state": "UPLOADED"}
             results.append((int(f["id"]), f, vr))
             persist_file_result(int(f["id"]), f, vr)
         except RuntimeError as exc:
@@ -1139,6 +1168,9 @@ def verify_pipeline_task(
     else:
         next_task_state = str(task["state"])
         task_error = ""
+        if replacement_ok and next_task_state == "FAILED":
+            # 旧对象已被洗版替换且本次未再判失败，任务不应继续停留在 FAILED。
+            next_task_state = "UPLOADED"
 
     if all_verified:
         for _fid, _orig, vr in results:

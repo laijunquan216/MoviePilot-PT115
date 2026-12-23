@@ -601,9 +601,32 @@ def load_pt_config(store) -> PtAutomationConfig:
 
 
 def save_pt_config(store, payload: dict[str, Any], *, now: int | None = None) -> PtAutomationConfig:
-    cfg = PtAutomationConfig.from_dict(payload)
+    """保存 PT 配置（patch 语义）。
+
+    多个页面只提交局部字段（清理页、追片页、追片开关、重置统计起点），
+    因此只覆盖 payload 中出现的已知字段，未出现的字段保留已保存的值，
+    避免局部保存把其他设置静默重置为默认值。全量保存行为不变。
+    """
     stamp = int(time() * 1000) if now is None else int(now)
     with store.write() as db:
+        merged: dict[str, Any] = {}
+        if _table_exists(db, "pt_pipeline_config"):
+            row = db.execute(
+                "SELECT value_json FROM pt_pipeline_config WHERE key='default'"
+            ).fetchone()
+            if row and row["value_json"]:
+                try:
+                    existing = json.loads(row["value_json"])
+                    if isinstance(existing, dict):
+                        merged = existing
+                except Exception:
+                    merged = {}
+        known_fields = set(PtAutomationConfig().to_dict())
+        if isinstance(payload, dict):
+            for key, value in payload.items():
+                if key in known_fields:
+                    merged[key] = value
+        cfg = PtAutomationConfig.from_dict(merged)
         db.execute(
             """
             INSERT INTO pt_pipeline_config(key, value_json, updated_at)
@@ -951,6 +974,8 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                     last_error if task_state == "FAILED" else "", stamp, stamp,
                 ),
             )
+            # 已核验文件的 cloud_size 以核验结果为准：账本/STRM 回退值可能是洗版新版
+            # 大小，覆盖后会与核验详情打架并误阻清理门禁，故同步时不覆盖。
             for pf_params in pending_file_rows:
                 db.execute(
                     """
@@ -966,7 +991,10 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                         cloud_path=CASE WHEN excluded.cloud_path<>'' THEN excluded.cloud_path ELSE pt_pipeline_files.cloud_path END,
                         strm_path=CASE WHEN excluded.strm_path<>'' THEN excluded.strm_path ELSE pt_pipeline_files.strm_path END,
                         cloud_pickcode=CASE WHEN excluded.cloud_pickcode<>'' THEN excluded.cloud_pickcode ELSE pt_pipeline_files.cloud_pickcode END,
-                        cloud_size=CASE WHEN excluded.cloud_size>0 THEN excluded.cloud_size ELSE pt_pipeline_files.cloud_size END,
+                        cloud_size=CASE
+                            WHEN pt_pipeline_files.verify_status='VERIFIED' THEN pt_pipeline_files.cloud_size
+                            WHEN excluded.cloud_size>0 THEN excluded.cloud_size
+                            ELSE pt_pipeline_files.cloud_size END,
                         cloud_sha1=CASE WHEN excluded.cloud_sha1<>'' THEN excluded.cloud_sha1 ELSE pt_pipeline_files.cloud_sha1 END,
                         size=CASE WHEN excluded.size>0 THEN excluded.size ELSE pt_pipeline_files.size END,
                         upload_status=excluded.upload_status,

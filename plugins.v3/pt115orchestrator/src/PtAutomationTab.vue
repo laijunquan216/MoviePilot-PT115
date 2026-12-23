@@ -11,7 +11,7 @@ const subTab = ref('sites')
 
 <template>
   <div class="pt-automation-wrapper">
-    <v-tabs v-model="subTab" color="primary" density="comfortable" class="mb-3" aria-label="PT 自动化子功能">
+    <v-tabs v-model="subTab" color="primary" density="compact" class="pt115-sub-tabs mb-2" aria-label="PT 自动化子功能">
       <v-tab value="sites" prepend-icon="mdi-chart-bar">站点与流量</v-tab>
       <v-tab value="tasks" prepend-icon="mdi-progress-check">任务进度</v-tab>
       <v-tab value="cleanup" prepend-icon="mdi-broom">空间清理</v-tab>

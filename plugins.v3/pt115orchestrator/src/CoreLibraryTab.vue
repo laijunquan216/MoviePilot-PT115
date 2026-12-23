@@ -369,20 +369,14 @@ onUnmounted(stopAllPolling)
 
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
-      <div class="d-flex align-center ga-3">
-        <v-avatar color="primary" variant="tonal" size="42" rounded="lg">
-          <v-icon icon="mdi-movie-open-outline" size="24" />
-        </v-avatar>
-        <div>
-          <h2 class="text-h6 font-weight-bold mb-0">115 资源库清单（账本）</h2>
-          <p class="text-body-2 text-medium-emphasis mb-0">
-            默认增量同步跳过未变更文件大幅提速，严格按真实目录层级展示一级与二级分类。
-          </p>
-        </div>
-      </div>
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <h2 class="pt115-section-title">115 资源库清单（账本）</h2>
       <div class="d-flex flex-wrap ga-2">
+        <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary(false)">
+          一键增量同步 115 资源库
+        </v-btn>
         <v-btn
+          v-if="totalMissingStrm > 0"
           class="pt115-action-btn"
           color="warning"
           variant="flat"
@@ -392,9 +386,6 @@ onUnmounted(stopAllPolling)
           @click="repairMissingStrm(null)"
         >
           一键补齐缺失STRM并刮削 ({{ totalMissingStrm }})
-        </v-btn>
-        <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary(false)">
-          一键增量同步 115 资源库
         </v-btn>
         <v-btn class="pt115-action-btn" variant="outlined" color="primary" prepend-icon="mdi-reload" :disabled="scanning" @click="scanLibrary(true)">
           全量重扫
@@ -425,7 +416,7 @@ onUnmounted(stopAllPolling)
         @click="toggleMissingStrmFilter"
       >
         <div class="pt115-kpi-label">缺STRM</div>
-        <div class="pt115-kpi-value">{{ totalMissingStrm }}</div>
+        <div class="pt115-kpi-value" :class="totalMissingStrm > 0 ? 'text-error' : ''">{{ totalMissingStrm }}</div>
       </v-card>
       <v-card v-if="activeJob && activeJob.status === 'done'" variant="outlined" rounded="lg" class="pa-3">
         <div class="pt115-kpi-label">最近同步</div>
@@ -593,7 +584,6 @@ onUnmounted(stopAllPolling)
             </div>
 
             <div class="pt115-path-text text-medium-emphasis pt115-wrap">
-              <span class="mr-2 font-weight-medium">{{ row.work_key }}</span>
               <span>{{ row.cloud_path }}</span>
             </div>
             <div v-if="row.original_name" class="pt115-path-text text-medium-emphasis pt115-wrap">

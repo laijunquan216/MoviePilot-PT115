@@ -58,6 +58,10 @@ const cfg = reactive({
 })
 
 const eligibleItems = computed(() => (preview.value.items || []).filter(i => i.eligible))
+const sortBySize = ref(false)
+const displayEligibleItems = computed(() => sortBySize.value
+  ? [...eligibleItems.value].sort((a, b) => Number(b.estimated_freed_bytes || 0) - Number(a.estimated_freed_bytes || 0))
+  : eligibleItems.value)
 const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
 const selectedEligibleItems = computed(() => eligibleItems.value.filter(i => selectedIds.value.has(i.pipeline_id)))
 const selectedTotalBytes = computed(() =>
@@ -74,6 +78,19 @@ const selectedTimingOption = computed(() => timingOptions.find(o => o.key === cf
 const automaticCleanupActive = computed(() =>
   cfg.cleanup_timing_policy === 'after_verified'
   || (cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled),
+)
+// 第二期展示层：顶部摘要只反映已保存配置，未保存选择不冒充已生效
+const savedCfg = ref({ ...cfg })
+const savedTimingOption = computed(() => timingOptions.find(o => o.key === savedCfg.value.cleanup_timing_policy) || timingOptions[0])
+const savedAutomaticCleanupActive = computed(() =>
+  savedCfg.value.cleanup_timing_policy === 'after_verified'
+  || (savedCfg.value.cleanup_timing_policy === 'after_seed' && savedCfg.value.auto_cleanup_enabled),
+)
+const configDirty = computed(() =>
+  Number(cfg.min_seed_hours) !== Number(savedCfg.value.min_seed_hours)
+  || Number(cfg.min_ratio) !== Number(savedCfg.value.min_ratio)
+  || cfg.cleanup_timing_policy !== savedCfg.value.cleanup_timing_policy
+  || Boolean(cfg.auto_cleanup_enabled) !== Boolean(savedCfg.value.auto_cleanup_enabled),
 )
 
 function fmtBytes(n) {
@@ -136,6 +153,7 @@ async function loadAll() {
       cfg.cleanup_timing_policy = String(pRes.config.cleanup_timing_policy || 'after_seed')
       cfg.auto_cleanup_enabled = Boolean(pRes.config.auto_cleanup_enabled)
       if (cfg.cleanup_timing_policy !== 'after_seed') cfg.auto_cleanup_enabled = false
+      savedCfg.value = { ...cfg }
     }
     // 清理已失效的勾选项
     const validIds = new Set(eligibleItems.value.map(i => i.pipeline_id))
@@ -261,11 +279,14 @@ onMounted(loadAll)
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
       <div class="d-flex flex-wrap align-center justify-space-between ga-2">
         <div class="d-flex flex-wrap align-center ga-2">
-          <v-chip :color="automaticCleanupActive ? 'success' : 'secondary'" variant="tonal" :prepend-icon="automaticCleanupActive ? 'mdi-robot-outline' : 'mdi-hand-back-left-outline'">
-            {{ automaticCleanupActive ? (cfg.cleanup_timing_policy === 'after_verified' ? '清理方式：核验后自动执行' : '清理方式：达标后自动执行') : '清理方式：人工勾选后执行' }}
+          <v-chip :color="savedAutomaticCleanupActive ? 'success' : 'secondary'" variant="tonal" :prepend-icon="savedAutomaticCleanupActive ? 'mdi-robot-outline' : 'mdi-hand-back-left-outline'">
+            {{ savedAutomaticCleanupActive ? (savedCfg.cleanup_timing_policy === 'after_verified' ? '清理方式：核验后自动执行' : '清理方式：达标后自动执行') : '清理方式：人工勾选后执行' }}
           </v-chip>
           <v-chip size="small" color="primary" variant="outlined">
-            策略：{{ selectedTimingOption.label }}
+            策略：{{ savedTimingOption.label }}
+          </v-chip>
+          <v-chip v-if="configDirty" size="small" color="warning" variant="tonal" prepend-icon="mdi-content-save-alert-outline">
+            有未保存修改
           </v-chip>
         </div>
         <div class="d-flex flex-wrap ga-2">
@@ -342,12 +363,14 @@ onMounted(loadAll)
       <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
         <div class="d-flex align-center ga-2">
           <span class="text-subtitle-1 font-weight-bold text-success">可安全清理</span>
+          <span class="pt115-meta-text text-medium-emphasis">全部已通过安全检查，可放心清理</span>
           <v-chip size="small" color="success" variant="flat">{{ eligibleItems.length }} 项</v-chip>
           <span v-if="selectedEligibleItems.length" class="pt115-meta-text text-medium-emphasis">
             已选 {{ selectedEligibleItems.length }} 项 · 预计腾出 <strong>{{ fmtBytes(selectedTotalBytes) }}</strong>
           </span>
         </div>
         <div class="d-flex flex-wrap ga-2">
+          <v-btn size="small" :variant="sortBySize ? 'flat' : 'tonal'" :color="sortBySize ? 'primary' : 'default'" prepend-icon="mdi-sort-descending" class="pt115-pill-btn" :disabled="!eligibleItems.length" @click="sortBySize = !sortBySize">按腾出大小</v-btn>
           <v-btn size="small" variant="tonal" class="pt115-pill-btn" :disabled="!eligibleItems.length" @click="selectAllEligible">全选</v-btn>
           <v-btn size="small" variant="tonal" class="pt115-pill-btn" :disabled="!selectedEligibleItems.length" @click="clearSelection">取消全选</v-btn>
           <v-btn size="small" color="primary" variant="tonal" prepend-icon="mdi-eye-check-outline" class="pt115-action-btn" :disabled="!eligibleItems.length" :loading="running" @click="runCleanup(true)">
@@ -370,7 +393,7 @@ onMounted(loadAll)
         当前没有满足全部安全条件、可立刻清理的项目。
       </v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
-        <v-card v-for="item in eligibleItems" :key="item.pipeline_id" variant="tonal" color="success" rounded="lg" class="pa-3">
+        <v-card v-for="item in displayEligibleItems" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3 pt115-cleanup-row">
           <div class="d-flex flex-wrap align-center justify-space-between ga-3 pt-cleanup-row">
             <div class="d-flex align-center ga-3" style="min-width: 0; flex: 1;">
               <input
@@ -381,12 +404,11 @@ onMounted(loadAll)
               />
               <div style="min-width: 0;">
                 <strong class="text-body-1 pt-wrap-text d-block">{{ item.title }}</strong>
-                <div class="pt115-meta-text mt-1">{{ item.summary_reason }}</div>
               </div>
             </div>
             <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
               <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
-              <v-chip size="small" color="info" variant="flat">预计腾出 {{ fmtBytes(item.estimated_freed_bytes) }}</v-chip>
+              <span class="pt115-meta-text">预计腾出 <strong>{{ fmtBytes(item.estimated_freed_bytes) }}</strong></span>
               <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">
                 技术详情
               </v-btn>

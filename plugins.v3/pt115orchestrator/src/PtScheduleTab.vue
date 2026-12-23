@@ -28,6 +28,13 @@ const scheduleCfg = reactive({ min_free_disk_gb: 150, max_concurrent_downloads: 
 const bp = computed(() => queueData.value?.backpressure || {})
 const items = computed(() => queueData.value?.items || [])
 const counts = computed(() => queueData.value?.status_counts || {})
+const diskClass = computed(() => {
+  const free = Number(bp.value.disk_free_gb || 0)
+  const line = Number(bp.value.min_free_disk_gb ?? 150)
+  if (bp.value.disk_ok === false || free < line) return 'text-error'
+  if (free < line * 1.1) return 'text-warning'
+  return 'text-success'
+})
 
 const statusMeta = {
   '': ['全部', 'primary'],
@@ -212,7 +219,7 @@ onMounted(loadQueue)
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
           <div class="pt115-kpi-label">下载盘剩余空间</div>
-          <div class="pt115-kpi-value mt-1" :class="bp.disk_ok === false ? 'text-error' : 'text-success'">
+          <div class="pt115-kpi-value mt-1" :class="diskClass">
             {{ Number(bp.disk_free_gb || 0).toFixed(1) }} GB
           </div>
           <div class="pt115-meta-text text-medium-emphasis mt-1">
@@ -270,7 +277,7 @@ onMounted(loadQueue)
             prepend-icon="mdi-play"
             class="pt115-action-btn"
             :loading="toggling"
-            @click="toggleScheduler(true, false)"
+            title="开启后持续按设置调度队列" @click="toggleScheduler(true, false)"
           >开启自动追片</v-btn>
           <v-btn
             v-else
@@ -281,20 +288,16 @@ onMounted(loadQueue)
             :loading="toggling"
             @click="toggleScheduler(true, true)"
           >一键暂停</v-btn>
-          <v-btn color="primary" variant="tonal" prepend-icon="mdi-skip-next-circle-outline" class="pt115-action-btn" :loading="ticking" @click="runTick">
+          <v-btn color="primary" variant="tonal" prepend-icon="mdi-skip-next-circle-outline" class="pt115-action-btn" :loading="ticking" title="只执行一次调度" @click="runTick">
             立即提交一批
           </v-btn>
-          <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" @click="loadQueue">刷新</v-btn>
+          <v-btn variant="outlined" prepend-icon="mdi-refresh" class="pt115-action-btn" :loading="loading" title="只重新读取状态，不会提交下载" @click="loadQueue">刷新</v-btn>
           <v-btn variant="tonal" color="primary" :prepend-icon="settingsOpen ? 'mdi-chevron-up' : 'mdi-tune'" class="pt115-action-btn" @click="settingsOpen = !settingsOpen">
             {{ settingsOpen ? '收起追片设置' : '追片设置' }}
           </v-btn>
         </div>
       </div>
     </v-card>
-
-    <v-alert type="info" variant="tonal" density="compact" class="mb-3">
-      <strong>按钮说明</strong>　开启自动追片会持续按设置调度队列；立即提交一批只执行一次调度；刷新只重新读取状态，不会提交下载。
-    </v-alert>
 
     <v-expand-transition>
       <v-card v-if="settingsOpen" variant="outlined" rounded="lg" class="pa-4 mb-3">
@@ -321,7 +324,7 @@ onMounted(loadQueue)
           导入豆瓣热门剧集
         </v-btn>
       </div>
-      <v-row dense align="center">
+      <v-row dense align="stretch" class="schedule-add-row">
         <v-col cols="12" sm="3">
           <v-select
             v-model="manualMediaType"
@@ -343,7 +346,7 @@ onMounted(loadQueue)
           />
         </v-col>
         <v-col cols="12" sm="2">
-          <v-btn block color="primary" variant="flat" class="pt115-action-btn" :loading="importing" @click="importManual">加入片单</v-btn>
+          <v-btn block color="primary" variant="flat" class="pt115-action-btn h-100" :loading="importing" @click="importManual">加入片单</v-btn>
         </v-col>
       </v-row>
     </v-card>
@@ -361,7 +364,7 @@ onMounted(loadQueue)
       >
         {{ label }}
         <span v-if="key === ''" class="ml-1">({{ queueData.total || 0 }})</span>
-        <span v-else-if="counts[key]" class="ml-1">({{ counts[key] }})</span>
+        <span v-else-if="counts[key] && !(key === 'QUEUED' && counts[key] === (queueData.total || 0))" class="ml-1">({{ counts[key] }})</span>
       </v-btn>
     </div>
 
@@ -397,3 +400,8 @@ onMounted(loadQueue)
     />
   </div>
 </template>
+
+<style scoped>
+.schedule-add-row :deep(.v-field) { min-height: 100%; }
+.schedule-add-row :deep(textarea) { line-height: 1.45; }
+</style>

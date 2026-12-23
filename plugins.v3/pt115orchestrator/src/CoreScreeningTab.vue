@@ -28,6 +28,7 @@ const batchProbeJob = ref(null)
 const decisionFilter = ref('')
 const grouped = ref(true)
 const expandedGroups = ref({})
+const expandedReasonGroups = ref({})
 const result = ref(null)
 const selectedIds = ref([])
 
@@ -72,6 +73,86 @@ function decisionMeta(item) {
 
 const visibleItems = computed(() => filterScreenedItems(result.value?.items || [], decisionFilter.value))
 const displayCards = computed(() => groupScreenedItems(visibleItems.value, { grouped: grouped.value }))
+// 第二期展示层：KPI 已承担全部/新增/洗版/已执行筛选，筛选行只保留「留在原大包」子类
+const keepFilters = computed(() => DECISION_FILTERS.filter(opt => opt.value.startsWith('KEEP_')))
+// 展示层分区：待处理 → 缺失/重复/不优于现库 → 已执行 → 未识别/规则排除（留在原大包）
+const PARTITION_LABELS = ['待处理（待新增 / 待洗版）', '库内缺失 / 重复 / 不优于现库', '已执行', '留在原大包（未识别 / 规则排除）']
+function cardRank(item) {
+  if (item?.executed) return 2
+  if (item?.decision === 'ADD' || item?.decision === 'UPGRADE') return 0
+  if (item?.decision === 'KEEP_IN_PACKAGE' && resolveKeepReasonCode(item) === 'unrecognized_or_excluded') return 3
+  return 1
+}
+function cardFileCount(item) {
+  return item?.is_series_group ? Number(item.episode_count || item.episodes?.length || 1) : 1
+}
+function sectionCountText(items) {
+  const files = items.reduce((acc, item) => acc + cardFileCount(item), 0)
+  return files === items.length ? `${items.length} 项` : `${items.length} 部/项 · 共 ${files} 个文件`
+}
+// 相同原因的留在原大包条目（>=3 张卡，含剧集作品组）折叠成组；
+// 「全部」视图按分区排序并把已执行折叠成组。纯展示层，勾选/筛选/全选语义不变。
+const displaySections = computed(() => {
+  const allView = decisionFilter.value === ''
+  const counts = {}
+  for (const item of displayCards.value) {
+    if (!item.executed && item.decision === 'KEEP_IN_PACKAGE' && item.reason) {
+      counts[item.reason] = (counts[item.reason] || 0) + 1
+    }
+  }
+  const sections = []
+  const byReason = {}
+  let executedSection = null
+  for (const item of displayCards.value) {
+    if (allView && item.executed) {
+      if (!executedSection) {
+        executedSection = { key: 'executed:all', grouped: true, kind: 'executed', reason: '', items: [] }
+        sections.push(executedSection)
+      }
+      executedSection.items.push(item)
+      continue
+    }
+    const reason = !item.executed && item.decision === 'KEEP_IN_PACKAGE' ? item.reason : ''
+    if (reason && counts[reason] >= 3) {
+      if (!byReason[reason]) {
+        byReason[reason] = { key: `reason:${reason}`, grouped: true, kind: 'reason', reason, items: [] }
+        sections.push(byReason[reason])
+      }
+      byReason[reason].items.push(item)
+    } else {
+      sections.push({ key: item.is_series_group ? item.group_key : item.object_id, grouped: false, kind: 'single', reason: '', items: [item] })
+    }
+  }
+  for (const [index, section] of sections.entries()) {
+    section.index = index
+    section.rank = cardRank(section.items[0])
+    section.countText = sectionCountText(section.items)
+  }
+  // 全部视图按分区排序；同分区内折叠组在前、单卡在后；其余保持原顺序（稳定排序）
+  sections.sort((a, b) => (
+    ((allView ? a.rank : 0) - (allView ? b.rank : 0))
+    || ((a.grouped ? 0 : 1) - (b.grouped ? 0 : 1))
+    || (a.index - b.index)
+  ))
+  if (allView) {
+    const byRank = {}
+    for (const section of sections) {
+      byRank[section.rank] = byRank[section.rank] || []
+      byRank[section.rank].push(...section.items)
+    }
+    let lastRank = -1
+    for (const section of sections) {
+      section.showPartitionHead = section.rank !== lastRank
+      section.partitionLabel = PARTITION_LABELS[section.rank]
+      section.partitionCountText = sectionCountText(byRank[section.rank])
+      lastRank = section.rank
+    }
+  }
+  return sections
+})
+function toggleReasonGroup(key) {
+  expandedReasonGroups.value = { ...expandedReasonGroups.value, [key]: !expandedReasonGroups.value[key] }
+}
 const missingUnmatchedCount = computed(() => filterScreenedItems(result.value?.items || [], 'KEEP_MISSING_NO_RULE').length)
 const visibleSelectableIds = computed(() => visibleItems.value.filter(isSelectable).map(row => row.object_id))
 
@@ -542,26 +623,15 @@ onUnmounted(stopPolling)
 
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
-    <div class="d-flex flex-wrap align-center justify-space-between ga-3 mb-4">
-      <div class="d-flex align-center ga-3">
-        <v-avatar color="primary" variant="tonal" size="42" rounded="lg">
-          <v-icon icon="mdi-radar" size="24" />
-        </v-avatar>
-        <div>
-          <h2 class="text-h6 font-weight-bold mb-0">大包扫描与三态筛选</h2>
-          <p class="text-body-2 text-medium-emphasis mb-0">
-            细分「留在原大包」4 类原因并支持对已识别条目手动勾选强行迁移，已执行条目自动锁定防重复。
-          </p>
-        </div>
-      </div>
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <h2 class="pt115-section-title">大包扫描与三态筛选</h2>
       <div class="d-flex flex-wrap ga-2">
-        <v-btn class="pt115-action-btn" color="primary" variant="tonal" prepend-icon="mdi-radar" :loading="loading && recomputingKey !== '__all__'" @click="runScreen">
+        <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-radar" :loading="loading && recomputingKey !== '__all__'" @click="runScreen">
           开始扫描筛选
         </v-btn>
         <v-btn
           class="pt115-action-btn"
-          color="info"
-          variant="tonal"
+          variant="outlined"
           prepend-icon="mdi-calculator-variant-outline"
           :disabled="!result || loading || executing || batchProbing"
           :loading="recomputingKey === '__all__'"
@@ -570,46 +640,24 @@ onUnmounted(stopPolling)
         >
           仅重算规则/路径
         </v-btn>
-        <v-btn
-          class="pt115-action-btn"
-          color="secondary"
-          variant="tonal"
-          prepend-icon="mdi-play-box-outline"
-          :disabled="!selectedTasks.length || loading || executing"
-          :loading="executing && execJob?.status === 'running'"
-          @click="runExecute(false)"
-        >
-          沙箱演练已选 ({{ selectedTasks.length }})
-        </v-btn>
-        <v-btn
-          class="pt115-action-btn"
-          color="error"
-          variant="flat"
-          prepend-icon="mdi-rocket-launch-outline"
-          :disabled="!realWriteEnabled || !selectedTasks.length || loading || executing"
-          :loading="executing && execJob?.status === 'running'"
-          :title="realWriteEnabled ? '对所选文件执行真实 115 移动、STRM 生成与 MP 刮削' : '请先在「4. 通用配置」中开启「启用真实 115 执行」开关并保存'"
-          @click="openLiveConfirm"
-        >
-          真实执行已选 ({{ selectedTasks.length }})
-        </v-btn>
       </div>
     </div>
 
-    <v-alert v-if="!realWriteEnabled" type="info" variant="tonal" density="comfortable" rounded="lg" class="mb-3">
-      当前「启用真实 115 执行」开关未开启，「真实执行已选」按钮已禁用。如需真实移动 115 文件，请先在「4. 通用配置」开启并保存。
-    </v-alert>
+    <div v-if="!realWriteEnabled" class="pt115-inline-note mb-2">当前「启用真实 115 执行」开关未开启，「真实执行已选」按钮已禁用。如需真实移动 115 文件，请先在「4. 通用配置」开启并保存。</div>
 
-    <v-card v-if="activeJob && (loading || activeJob.status === 'running')" variant="tonal" color="primary" rounded="lg" class="pa-3 mb-3">
-      <v-progress-linear indeterminate color="primary" rounded class="mb-2" />
+    <div v-if="activeJob && (loading || activeJob.status === 'running')" class="mb-3">
       <div class="d-flex flex-wrap align-center ga-2 mb-1">
         <v-chip size="small" color="primary" variant="flat">{{ jobStatusLabel }}</v-chip>
-        <v-chip size="small" variant="outlined">已扫目录 {{ jobProgress.scanned_dirs || 0 }}</v-chip>
-        <v-chip size="small" variant="outlined">发现视频 {{ jobProgress.video_files || 0 }}</v-chip>
-        <v-chip size="small" variant="outlined">已识别 {{ jobProgress.recognized || 0 }}</v-chip>
+        <span v-if="jobProgress.total_files" class="text-body-2 font-weight-bold">{{ Math.min(100, Math.round(((jobProgress.processed_files || 0) / jobProgress.total_files) * 100)) }}%</span>
+        <span class="pt115-meta-text text-medium-emphasis">已扫目录 {{ jobProgress.scanned_dirs || 0 }} · 发现视频 {{ jobProgress.video_files || jobProgress.total_files || 0 }} · 已识别 {{ jobProgress.recognized || 0 }}</span>
+        <span class="pt115-meta-text text-medium-emphasis pt115-wrap">{{ jobProgress.message || '后台正在递归扫描 115 大包目录并匹配优先级规则组（每 2 秒刷新进度）…' }}</span>
       </div>
-      <p class="text-body-2 mb-0 pt115-wrap">{{ jobProgress.message || '后台正在递归扫描 115 大包目录并匹配优先级规则组（每 2 秒刷新进度）…' }}</p>
-    </v-card>
+      <v-progress-linear
+        :indeterminate="!jobProgress.total_files"
+        :model-value="jobProgress.total_files ? Math.min(100, ((jobProgress.processed_files || 0) / jobProgress.total_files) * 100) : 0"
+        color="primary" rounded height="6"
+      />
+    </div>
 
     <v-card v-if="executing && execJob" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3">
       <v-progress-linear indeterminate color="warning" rounded class="mb-1" />
@@ -635,21 +683,24 @@ onUnmounted(stopPolling)
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
-    <div v-if="result" class="pt115-kpi-grid mb-4">
-      <v-card variant="tonal" rounded="lg" class="pa-3">
+    <div v-if="result && activeJob && (loading || activeJob.status === 'running')" class="pt115-inline-note mb-2">以下为上次扫描结果，扫描完成后自动更新。</div>
+    <div v-if="result" class="pt115-kpi-grid mb-3">
+      <v-card variant="tonal" rounded="lg" class="pa-3 pt115-kpi-clickable" :class="{ 'pt115-kpi-active': decisionFilter === '' }" role="button" tabindex="0" @click="decisionFilter = ''" @keydown.enter="decisionFilter = ''">
         <div class="pt115-kpi-label">总计视频</div>
-        <div class="pt115-kpi-value">{{ summaryStats.total }}</div>
-        <div v-if="result.scan" class="text-body-2 text-medium-emphasis">已扫 {{ result.scan.scanned_dirs || 0 }} 目录</div>
+        <div class="d-flex align-baseline ga-2">
+          <span class="pt115-kpi-value">{{ summaryStats.total }}</span>
+          <span v-if="result.scan" class="pt115-kpi-sub text-medium-emphasis">已扫 {{ result.scan.scanned_dirs || 0 }} 目录</span>
+        </div>
       </v-card>
-      <v-card variant="tonal" color="primary" rounded="lg" class="pa-3">
+      <v-card variant="tonal" rounded="lg" class="pa-3 pt115-kpi-clickable" :class="{ 'pt115-kpi-active': decisionFilter === 'ADD' }" role="button" tabindex="0" @click="decisionFilter = 'ADD'" @keydown.enter="decisionFilter = 'ADD'">
         <div class="pt115-kpi-label">待新增入库</div>
         <div class="pt115-kpi-value">{{ summaryStats.add }}</div>
       </v-card>
-      <v-card variant="tonal" color="info" rounded="lg" class="pa-3">
+      <v-card variant="tonal" rounded="lg" class="pa-3 pt115-kpi-clickable" :class="{ 'pt115-kpi-active': decisionFilter === 'UPGRADE' }" role="button" tabindex="0" @click="decisionFilter = 'UPGRADE'" @keydown.enter="decisionFilter = 'UPGRADE'">
         <div class="pt115-kpi-label">待洗版替换</div>
         <div class="pt115-kpi-value">{{ summaryStats.upgrade }}</div>
       </v-card>
-      <v-card variant="tonal" color="success" rounded="lg" class="pa-3">
+      <v-card variant="tonal" rounded="lg" class="pa-3 pt115-kpi-clickable" :class="{ 'pt115-kpi-active': decisionFilter === 'EXECUTED' }" role="button" tabindex="0" @click="decisionFilter = 'EXECUTED'" @keydown.enter="decisionFilter = 'EXECUTED'">
         <div class="pt115-kpi-label">已执行完成</div>
         <div class="pt115-kpi-value">{{ summaryStats.executed }}</div>
       </v-card>
@@ -659,10 +710,10 @@ onUnmounted(stopPolling)
       </v-card>
     </div>
 
-    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-4">
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
       <div class="d-flex flex-wrap align-center ga-2">
         <v-btn
-          v-for="opt in DECISION_FILTERS"
+          v-for="opt in keepFilters"
           :key="opt.value || 'all'"
           class="pt115-pill-btn"
           rounded="pill"
@@ -723,9 +774,54 @@ onUnmounted(stopPolling)
       </div>
     </div>
 
+    <div v-if="selectedTasks.length" class="pt115-selection-bar d-flex flex-wrap align-center ga-2 mb-3">
+      <strong class="text-body-2">已选 {{ selectedTasks.length }} 项</strong>
+        <v-btn
+          class="pt115-action-btn"
+          color="secondary"
+          variant="tonal"
+          prepend-icon="mdi-play-box-outline"
+          :disabled="!selectedTasks.length || loading || executing"
+          :loading="executing && execJob?.status === 'running'"
+          @click="runExecute(false)"
+        >
+          沙箱演练已选 ({{ selectedTasks.length }})
+        </v-btn>
+        <v-btn
+          class="pt115-action-btn"
+          color="error"
+          variant="flat"
+          prepend-icon="mdi-rocket-launch-outline"
+          :disabled="!realWriteEnabled || !selectedTasks.length || loading || executing"
+          :loading="executing && execJob?.status === 'running'"
+          :title="realWriteEnabled ? '对所选文件执行真实 115 移动、STRM 生成与 MP 刮削' : '请先在「4. 通用配置」中开启「启用真实 115 执行」开关并保存'"
+          @click="openLiveConfirm"
+        >
+          真实执行已选 ({{ selectedTasks.length }})
+        </v-btn>
+    </div>
+
     <div v-if="displayCards.length" class="d-flex flex-column ga-2">
+      <template v-for="section in displaySections" :key="section.key">
+      <div v-if="section.showPartitionHead" class="pt115-partition-head d-flex flex-wrap align-center ga-2">
+        <strong class="text-body-2">{{ section.partitionLabel }}</strong>
+        <span class="pt115-meta-text text-medium-emphasis">{{ section.partitionCountText }}</span>
+      </div>
+      <div
+        v-if="section.grouped"
+        class="pt115-reason-group-head d-flex flex-wrap align-center ga-2 cursor-pointer"
+        role="button" tabindex="0"
+        @click="toggleReasonGroup(section.key)"
+        @keydown.enter="toggleReasonGroup(section.key)"
+      >
+        <v-icon size="18" :icon="expandedReasonGroups[section.key] ? 'mdi-chevron-down' : 'mdi-chevron-right'" />
+        <strong class="text-body-2">{{ section.kind === 'executed' ? '已执行' : '留在原大包' }} · {{ section.countText }}</strong>
+        <span class="pt115-meta-text text-medium-emphasis pt115-wrap">{{ section.kind === 'executed' ? '已真实迁移入库' : section.reason }}</span>
+        <span class="pt115-meta-text text-medium-emphasis">{{ expandedReasonGroups[section.key] ? '收起' : '展开查看' }}</span>
+      </div>
       <v-card
-        v-for="item in displayCards"
+        v-for="item in section.items"
+        v-show="!section.grouped || expandedReasonGroups[section.key]"
         :key="item.is_series_group ? item.group_key : item.object_id"
         variant="outlined"
         rounded="lg"
@@ -789,7 +885,7 @@ onUnmounted(stopPolling)
                   重算本项
                 </v-btn>
               </div>
-              <div class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
+              <div v-if="item.executed || !section.grouped" class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
                 {{ item.executed ? `共 ${item.episode_count} 集已真实迁移入库（已锁定防重复执行）` : item.reason }}
               </div>
               <div v-if="item.common_target_dir" class="pt115-path-text pt115-path-line pt115-wrap">
@@ -905,7 +1001,7 @@ onUnmounted(stopPolling)
                 重算本项
               </v-btn>
             </div>
-            <div class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
+            <div v-if="item.executed || !section.grouped" class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
               {{ item.executed ? `已于批次 ${item.executed_run_id || ''} 完成真实迁移入库与 STRM 生成（已锁定防重复执行）` : item.reason }}
             </div>
             <div v-if="item.executed_target_path || item.target?.target_path || item.manual_target?.target_path" class="pt115-path-text pt115-path-line pt115-wrap">
@@ -917,6 +1013,7 @@ onUnmounted(stopPolling)
           </div>
         </div>
       </v-card>
+      </template>
     </div>
     <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center">
       <v-icon size="38" color="medium-emphasis" icon="mdi-folder-search-outline" class="mb-2" />
