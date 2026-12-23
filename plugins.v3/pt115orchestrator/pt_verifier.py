@@ -858,6 +858,27 @@ def verify_pipeline_task(
             "real_115_writes": 0,
         }
 
+    valid_ids = [
+        (str(f.get("cloud_fileid") or "").strip(), str(f.get("cloud_pickcode") or "").strip())
+        for f in file_rows
+    ]
+    duplicate_evidence = (
+        len(file_rows) > 1
+        and all(int(f.get("cloud_size") or 0) > 0 for f in file_rows)
+        and all(str(f.get("upload_status") or "").upper() not in {"WAITING", "PENDING"} for f in file_rows)
+        and all(str(f.get("verify_status") or "").upper() != "PENDING" for f in file_rows)
+        and any(value and valid_ids.count(value) > 1 for value in valid_ids)
+    )
+    if duplicate_evidence:
+        with store.write() as db:
+            for f in file_rows:
+                db.execute(
+                    "UPDATE pt_pipeline_files SET cloud_fileid='', cloud_pickcode='', cloud_size=0, cloud_sha1='', verify_status='PENDING', verify_detail_json=? WHERE id=?",
+                    (json.dumps({"needs_reverify": True, "reasons": ["检测到重复云端证据，已清除旧投影"]}, ensure_ascii=False), int(f["id"])),
+                )
+        for f in file_rows:
+            f.update(cloud_fileid="", cloud_pickcode="", cloud_size=0, cloud_sha1="", verify_status="PENDING")
+
     results: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     circuit_broken = False
     circuit_reason = ""
@@ -1008,6 +1029,9 @@ def verify_pipeline_task(
         next_task_state = str(task["state"])
         task_error = ""
 
+    if all_verified:
+        for _fid, _orig, vr in results:
+            vr["detail"]["needs_reverify"] = False
     updated_files: list[dict[str, Any]] = []
     with store.write() as db:
         for fid, orig, vr in results:

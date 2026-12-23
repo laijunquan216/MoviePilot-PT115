@@ -1336,14 +1336,6 @@ def list_pipeline_tasks(
     filtered: list[dict[str, Any]] = []
     for r in rows:
         st = str(r.get("state") or "").upper()
-        if st_filter and st != st_filter:
-            continue
-        if site_filter and str(r.get("site_name") or "") != site_filter:
-            continue
-        if q_lower:
-            hay = f"{r.get('title','')} {r.get('info_hash','')} {r.get('tmdb_id','')} {r.get('site_name','')}".lower()
-            if q_lower not in hay:
-                continue
         files = files_by_pid.get(r["pipeline_id"], [])
         r["files"] = files
         r["total_files"] = len(files)
@@ -1380,8 +1372,13 @@ def list_pipeline_tasks(
             for f in files
         ]
         source_paths = {str(f.get("local_src_path") or "").strip() for f in files if f.get("local_src_path")}
-        duplicated_projection = len(files) > 1 and len(source_paths) > 1 and any(
-            value and projection_ids.count(value) > 1 for value in projection_ids
+        upload_pending = any(str(f.get("upload_status") or "").upper() in {"WAITING", "PENDING", "UNKNOWN", ""} for f in files)
+        verify_pending = any(str(f.get("verify_status") or "").upper() == "PENDING" for f in files)
+        duplicated_projection = (
+            not qb_active and len(files) > 1 and len(source_paths) > 1
+            and not upload_pending and not verify_pending
+            and all(int(f.get("cloud_size") or 0) > 0 for f in files)
+            and any(value and projection_ids.count(value) > 1 for value in projection_ids)
         )
         r["needs_reverify"] = bool(duplicated_projection)
         r["data_quality_reason"] = (
@@ -1398,6 +1395,15 @@ def list_pipeline_tasks(
             grp = "done_seeding"
         elif len(files) > 0 and (qb_missing or st in ("FAILED", "BLOCKED") or r["ready_files"] == 0):
             grp = "abnormal"
+        group_counts[grp] = group_counts.get(grp, 0) + 1
+        if st_filter and st != st_filter:
+            continue
+        if site_filter and str(r.get("site_name") or "") != site_filter:
+            continue
+        if q_lower:
+            hay = f"{r.get('title','')} {r.get('info_hash','')} {r.get('tmdb_id','')} {r.get('site_name','')}".lower()
+            if q_lower not in hay:
+                continue
         if grp_filter and grp_filter != "all" and grp != grp_filter:
             continue
         r["friendly_group"] = grp
@@ -1423,7 +1429,6 @@ def list_pipeline_tasks(
         else:
             r["friendly_error"] = ""
         filtered.append(r)
-        group_counts[grp] = group_counts.get(grp, 0) + 1
 
     total = len(filtered)
     total_pages = (total + page_size - 1) // page_size if total > 0 else 0

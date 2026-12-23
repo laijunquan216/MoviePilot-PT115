@@ -440,6 +440,24 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.assertEqual(len(item["files"]), 24)
         self.assertEqual({f["file_key"] for f in item["files"]}, {f"id:{i}" for i in range(24)})
 
+    def test_empty_cloud_ids_do_not_trigger_duplicate_or_change_category_totals(self):
+        pid = self._seed_real_fixture(hash_suffix="e")
+        with self.store.write() as db:
+            tid = db.execute("SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()[0]
+            rev = db.execute("SELECT max(revision) FROM task_files WHERE task_id=?", (tid,)).fetchone()[0]
+            db.execute("DELETE FROM task_files WHERE task_id=?", (tid,))
+            db.execute("DELETE FROM pt_pipeline_files WHERE pipeline_id=?", (pid,))
+            for idx in range(2):
+                key = f"id:{idx}"
+                path = str(self.root / f"empty-{idx}.mkv")
+                db.execute("INSERT INTO task_files(task_id,file_key,revision,name,full_path,size,selected,complete) VALUES (?,?,?,?,?,10,1,1)", (tid, key, rev, key, path))
+                db.execute("INSERT INTO pt_pipeline_files(pipeline_id,task_id,file_key,local_src_path,upload_status,verify_status,verify_detail_json,state,updated_at) VALUES (?,?,?,?, 'PENDING','PENDING','{}','DOWNLOADED',1)", (pid, tid, key, path))
+        all_rows = pt_pipeline.list_pipeline_tasks(self.store)
+        pending_rows = pt_pipeline.list_pipeline_tasks(self.store, group="pending_verify")
+        self.assertEqual(all_rows["group_counts"], pending_rows["group_counts"])
+        item = next(x for x in all_rows["items"] if x["pipeline_id"] == pid)
+        self.assertFalse(item["needs_reverify"])
+
 
 if __name__ == "__main__":
     unittest.main()
