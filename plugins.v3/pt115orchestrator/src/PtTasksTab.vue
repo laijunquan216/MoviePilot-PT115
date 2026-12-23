@@ -13,6 +13,7 @@ const batchVerifying = ref(false)
 const verifyingId = ref('')
 const retryingId = ref('')
 const dismissingId = ref('')
+const batchDismissing = ref(false)
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
@@ -207,6 +208,24 @@ async function dismissOne(item) {
   }
 }
 
+async function dismissAbnormalAll() {
+  batchDismissing.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.post(url('/pt/tasks/dismiss-abnormal'), {}, { feedback: 'silent' })
+    const count = Number(res?.dismissed_count ?? 0)
+    notice.value = count > 0
+      ? `已一键忽略 ${count} 条已删种/缺失异常任务`
+      : '当前没有可一键忽略的已删种/缺失异常任务'
+    await loadTasks()
+  } catch (err) {
+    error.value = failure(err, '批量忽略异常失败')
+  } finally {
+    batchDismissing.value = false
+  }
+}
+
 function selectGroup(key) {
   activeGroup.value = key
   page.value = 1
@@ -253,17 +272,31 @@ onMounted(loadTasks)
     </div>
 
     <!-- 5 个通俗状态标签 -->
-    <div class="d-flex flex-wrap ga-2 mb-3">
+    <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+      <div class="d-flex flex-wrap ga-2">
+        <v-btn
+          v-for="tab in groupTabs"
+          :key="tab.key"
+          :color="activeGroup === tab.key ? tab.color : 'default'"
+          :variant="activeGroup === tab.key ? 'flat' : 'tonal'"
+          rounded="pill"
+          class="pt115-pill-btn"
+          @click="selectGroup(tab.key)"
+        >
+          {{ tab.label }} ({{ groupCounts[tab.key] || 0 }})
+        </v-btn>
+      </div>
       <v-btn
-        v-for="tab in groupTabs"
-        :key="tab.key"
-        :color="activeGroup === tab.key ? tab.color : 'default'"
-        :variant="activeGroup === tab.key ? 'flat' : 'tonal'"
-        rounded="pill"
-        class="pt115-pill-btn"
-        @click="selectGroup(tab.key)"
+        v-if="activeGroup === 'abnormal'"
+        color="error"
+        variant="tonal"
+        prepend-icon="mdi-broom"
+        class="pt115-action-btn"
+        :loading="batchDismissing"
+        :disabled="!(groupCounts.abnormal > 0)"
+        @click="dismissAbnormalAll"
       >
-        {{ tab.label }} ({{ groupCounts[tab.key] || 0 }})
+        一键忽略全部已删种/缺失异常
       </v-btn>
     </div>
 
@@ -309,7 +342,6 @@ onMounted(loadTasks)
               @click="retryOne(item)"
             >重试</v-btn>
             <v-btn
-              v-if="!['TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED'].includes(item.state)"
               size="small"
               color="secondary"
               variant="tonal"

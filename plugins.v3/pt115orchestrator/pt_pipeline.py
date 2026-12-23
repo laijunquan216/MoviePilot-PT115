@@ -62,6 +62,39 @@ _BUILTIN_TRACKER_SITES: dict[str, str] = {
 }
 
 _DEV_TEST_PATTERNS = ("%自动化清理测试%", "%pt115-index-fixture-%")
+_SE_RE = re.compile(r"(?<![a-z0-9])S(\d{1,2})[ ._-]?E(\d{1,3})(?![0-9])", re.IGNORECASE)
+_QB_ACTIVE_STATES = frozenset({
+    "DOWNLOADING", "QUEUED", "WAITING", "PAUSED", "CHECKING",
+    "ALLOCATING", "STALLED", "METADATA", "FETCHING_METADATA",
+})
+_ARCHIVED_STATES = frozenset({"TORRENT_CLEANED", "DISMISSED", "ARCHIVED"})
+
+
+def _extract_season_episode(name: str) -> tuple[int, int] | None:
+    m = _SE_RE.search(str(name or ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _extract_file_se(file_row: dict[str, Any]) -> tuple[int, int] | None:
+    for field in ("local_src_path", "file_key", "transfer_dest_path", "cloud_path"):
+        val = str(file_row.get(field) or "").strip()
+        if not val:
+            continue
+        se = _extract_season_episode(PurePosixPath(val).name or val)
+        if se is not None:
+            return se
+    return None
+
+
+def _se_matches(candidate_path: str, expected_se: tuple[int, int] | None) -> bool:
+    if expected_se is None:
+        return True
+    cand = str(candidate_path or "").strip()
+    if not cand:
+        return False
+    return _extract_season_episode(PurePosixPath(cand).name or cand) == expected_se
 
 VALID_PIPELINE_STATES = (
     "SUBSCRIBED",
@@ -411,45 +444,59 @@ def _fallback_uploaded_from_ledger_or_strm(
                 return f"{sroot}/{PurePosixPath(rel).with_suffix('.strm').as_posix()}"
         return ""
 
-    # 1. 查 core_library_ledger（按 work_key 或原始文件名/云端文件名匹配）
+    # 1. 查 core_library_ledger（剧集严格按 season+episode 匹配，严禁跨集回退）
+    expected_se = (int(season), int(episode)) if (season is not None and episode is not None) else _extract_season_episode(fname or tr_dest)
+    is_tv = str(media_type or "").lower() == "tv" or expected_se is not None
     if _table_exists(db, "core_library_ledger"):
         row = None
-        if work_key:
+        if work_key and not is_tv:
             row = db.execute(
-                "SELECT * FROM core_library_ledger WHERE work_key=? LIMIT 1",
+                "SELECT * FROM core_library_ledger WHERE work_key=? ORDER BY updated_at DESC LIMIT 1",
                 (work_key,),
             ).fetchone()
         if row is None and fname:
-            row = db.execute(
-                "SELECT * FROM core_library_ledger WHERE original_name=? OR cloud_path LIKE ? LIMIT 1",
+            cand_row = db.execute(
+                "SELECT * FROM core_library_ledger WHERE original_name=? OR cloud_path LIKE ? ORDER BY updated_at DESC LIMIT 1",
                 (fname, f"%/{fname}"),
             ).fetchone()
-        if row is None and dest_stem:
-            row = db.execute(
-                "SELECT * FROM core_library_ledger WHERE cloud_path LIKE ? LIMIT 1",
+            if cand_row is not None and _se_matches(str(cand_row["cloud_path"] or cand_row["strm_path"] or ""), expected_se):
+                row = cand_row
+        if row is None and dest_stem and _se_matches(tr_dest, expected_se):
+            cand_row = db.execute(
+                "SELECT * FROM core_library_ledger WHERE cloud_path LIKE ? ORDER BY updated_at DESC LIMIT 1",
                 (f"%/{dest_stem}.%",),
             ).fetchone()
-        # MP 整理或洗版后文件名可能完全变化，优先使用稳定的 TMDB/季集身份回退。
+            if cand_row is not None and _se_matches(str(cand_row["cloud_path"] or cand_row["strm_path"] or ""), expected_se):
+                row = cand_row
+        # MP 整理或洗版后文件名可能完全变化，优先使用稳定的 TMDB/季集身份回退；剧集严禁不带季集回退。
         if row is None and tmdb_id:
-            if str(media_type or "").lower() == "tv" and season is not None and episode is not None:
-                row = db.execute(
-                    "SELECT * FROM core_library_ledger WHERE tmdb_id=? AND season=? AND episode=? ORDER BY updated_at DESC LIMIT 1",
-                    (str(tmdb_id), int(season), int(episode)),
-                ).fetchone()
+            if is_tv:
+                if expected_se is not None:
+                    row = db.execute(
+                        "SELECT * FROM core_library_ledger WHERE tmdb_id=? AND season=? AND episode=? ORDER BY updated_at DESC LIMIT 1",
+                        (str(tmdb_id), expected_se[0], expected_se[1]),
+                    ).fetchone()
             else:
                 row = db.execute(
                     "SELECT * FROM core_library_ledger WHERE tmdb_id=? ORDER BY updated_at DESC LIMIT 1",
                     (str(tmdb_id),),
                 ).fetchone()
         if row is None and title:
-            row = db.execute(
-                "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) ORDER BY updated_at DESC LIMIT 1",
-                (str(title).strip(),),
-            ).fetchone()
+            if is_tv:
+                if expected_se is not None:
+                    row = db.execute(
+                        "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND season=? AND episode=? ORDER BY updated_at DESC LIMIT 1",
+                        (str(title).strip(), expected_se[0], expected_se[1]),
+                    ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) ORDER BY updated_at DESC LIMIT 1",
+                    (str(title).strip(),),
+                ).fetchone()
         if row is not None:
             cpath = str(row["cloud_path"] or "")
             spath = str(row["strm_path"] or "") or _derive_strm(cpath)
-            if cpath and spath and Path(spath).is_file():
+            if cpath and spath and Path(spath).is_file() and _se_matches(cpath, expected_se) and _se_matches(spath, expected_se):
                 return {
                     "cloud_path": cpath,
                     "strm_path": spath,
@@ -506,6 +553,36 @@ def _table_exists(db, name: str) -> bool:
     return db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
     ).fetchone() is not None
+
+
+def _load_dismissed_ids(db) -> set[str]:
+    if not _table_exists(db, "pt_pipeline_config"):
+        return set()
+    row = db.execute(
+        "SELECT value_json FROM pt_pipeline_config WHERE key='dismissed_pipeline_ids'"
+    ).fetchone()
+    if not row or not row["value_json"]:
+        return set()
+    try:
+        data = json.loads(row["value_json"])
+        if isinstance(data, list):
+            return {str(x) for x in data if x}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_dismissed_ids(db, ids: set[str], stamp: int) -> None:
+    if not _table_exists(db, "pt_pipeline_config"):
+        return
+    db.execute(
+        """
+        INSERT INTO pt_pipeline_config(key, value_json, updated_at)
+        VALUES ('dismissed_pipeline_ids', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+        """,
+        (json.dumps(sorted(ids), ensure_ascii=False), stamp),
+    )
 
 
 def load_pt_config(store) -> PtAutomationConfig:
@@ -728,6 +805,7 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                 fb_csha1 = ""
 
                 # 修复老片因 p115strmhelper 日志轮转查不到 upload_attempts：回退核对 115 账本/云端索引 + 本地 STRM
+                file_se = _extract_season_episode(fname or local_src)
                 if upload_status != "SUCCESS" and f["complete"]:
                     fb = _fallback_uploaded_from_ledger_or_strm(
                         db,
@@ -739,10 +817,8 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                         tmdb_id=tmdb_id,
                         media_type=media_type,
                         title=title,
-                        season=(int(re.search(r"S(\d{1,2})", fname, re.I).group(1))
-                                if re.search(r"S(\d{1,2})", fname, re.I) else None),
-                        episode=(int(re.search(r"S\d{1,2}E(\d{1,3})", fname, re.I).group(1))
-                                 if re.search(r"S\d{1,2}E(\d{1,3})", fname, re.I) else None),
+                        season=file_se[0] if file_se is not None else None,
+                        episode=file_se[1] if file_se is not None else None,
                     )
                     if fb is not None:
                         upload_status = "SUCCESS"
@@ -756,15 +832,24 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                     "SELECT * FROM pt_pipeline_files WHERE pipeline_id=? AND file_key=?",
                     (pipeline_id, fkey),
                 ).fetchone()
-                verify_status = str(old_pf["verify_status"]) if old_pf else "PENDING"
+                old_cpath = str(old_pf["cloud_path"] or "") if old_pf else ""
+                old_spath = str(old_pf["strm_path"] or "") if old_pf else ""
+                old_cross_mismatch = bool(
+                    file_se is not None
+                    and (
+                        (old_cpath and not _se_matches(old_cpath, file_se))
+                        or (old_spath and not _se_matches(old_spath, file_se))
+                    )
+                )
+                verify_status = "PENDING" if old_cross_mismatch else (str(old_pf["verify_status"]) if old_pf else "PENDING")
                 local_cleaned = int(old_pf["local_cleaned"]) if old_pf else 0
-                # 观察表轮转或暂时为空时，不得用 PENDING 覆盖已经确认的最终成功状态。
-                if attempt is None and old_pf and str(old_pf["upload_status"] or "") in {
+                # 观察表轮转或暂时为空时，不得用 PENDING 覆盖已经确认的最终成功状态（跨集污染除外）。
+                if attempt is None and old_pf and not old_cross_mismatch and str(old_pf["upload_status"] or "") in {
                     "SUCCESS", "ALL_OBSERVED_SUCCESS"
                 }:
                     upload_status = str(old_pf["upload_status"])
                     if not cloud_path:
-                        cloud_path = str(old_pf["cloud_path"] or "")
+                        cloud_path = old_cpath
 
                 if local_cleaned:
                     f_state = "LOCAL_CLEANED"
@@ -1285,7 +1370,19 @@ def build_progress_steps(state: str, *, cleanup_eligible: bool = False) -> list[
 
 
 def _task_replacement_evidence(store, task: dict[str, Any], files: list[dict[str, Any]]) -> dict[str, Any]:
-    """任务进度页只读识别资源库中的新版洗版记录，不改变空间清理门禁。"""
+    """任务进度页只读识别资源库中的新版洗版记录，不改变空间清理门禁。
+
+    规则：
+    1. DOWNLOADING / SUBSCRIBED 或 qB 活跃下载中任务严禁触发洗版归档；
+    2. 必须确实存在对应的旧文件记录；
+    3. 剧集必须按 (tmdb_id, season, episode) 逐集精确匹配，禁止按整剧 tmdb_id 跨季误判。
+    """
+    task_state = str(task.get("state") or "").upper()
+    qb_status = str(task.get("qb_status") or "").upper()
+    if task_state in {"DOWNLOADING", "SUBSCRIBED"} or qb_status in _QB_ACTIVE_STATES:
+        return {"matched": False}
+    if not files:
+        return {"matched": False}
     try:
         with store.read() as db:
             exists = db.execute(
@@ -1294,10 +1391,55 @@ def _task_replacement_evidence(store, task: dict[str, Any], files: list[dict[str
             if exists is None:
                 return {"matched": False}
             work_key = str(task.get("work_key") or "").strip()
-            media_type = str(task.get("media_type") or "").strip()
+            media_type = str(task.get("media_type") or "").strip().lower()
             tmdb_id = str(task.get("tmdb_id") or "").strip()
             title = str(task.get("title") or "").strip()
             year = str(task.get("year") or "").strip()
+            file_ses = [(f, _extract_file_se(f)) for f in files]
+            is_tv = media_type == "tv" or any(se is not None for _, se in file_ses)
+
+            if is_tv:
+                ep_files = [(f, se) for f, se in file_ses if se is not None]
+                if not ep_files:
+                    return {"matched": False}
+                matched_cloud_path = ""
+                for f, se in ep_files:
+                    old_cpath = str(f.get("cloud_path") or "").strip()
+                    if tmdb_id:
+                        rows = db.execute(
+                            "SELECT * FROM core_library_ledger WHERE media_type='tv' AND tmdb_id=? AND season=? AND episode=? ORDER BY updated_at DESC",
+                            (tmdb_id, se[0], se[1]),
+                        ).fetchall()
+                    elif title:
+                        rows = db.execute(
+                            "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND season=? AND episode=? ORDER BY updated_at DESC",
+                            (title, se[0], se[1]),
+                        ).fetchall()
+                    else:
+                        rows = []
+                    ep_replaced = ""
+                    for row in rows:
+                        cloud_path = str(row["cloud_path"] or "").strip()
+                        strm_st = str(row["strm_status"] or "").lower()
+                        if (
+                            cloud_path
+                            and cloud_path != old_cpath
+                            and strm_st in {"present", "valid"}
+                            and _se_matches(cloud_path, se)
+                        ):
+                            ep_replaced = cloud_path
+                            break
+                    if not ep_replaced:
+                        return {"matched": False}
+                    if not matched_cloud_path:
+                        matched_cloud_path = ep_replaced
+                return {
+                    "matched": True,
+                    "cloud_path": matched_cloud_path,
+                    "work_key": work_key,
+                    "reason": "同作品对应季集已有新版资源库和 STRM 记录，旧 PT 任务按洗版归档",
+                }
+
             rows = []
             if work_key:
                 rows = db.execute("SELECT * FROM core_library_ledger WHERE work_key=? ORDER BY updated_at DESC", (work_key,)).fetchall()
@@ -1311,8 +1453,13 @@ def _task_replacement_evidence(store, task: dict[str, Any], files: list[dict[str
             old_paths = {str(f.get("cloud_path") or "").strip() for f in files}
             for row in rows:
                 cloud_path = str(row["cloud_path"] or "").strip()
-                if cloud_path and cloud_path not in old_paths and str(row["strm_status"] or "").lower() == "present":
-                    return {"matched": True, "cloud_path": cloud_path, "work_key": str(row["work_key"] or work_key), "reason": "同作品已有新版资源库和 STRM 记录，旧 PT 任务按洗版归档"}
+                if cloud_path and cloud_path not in old_paths and str(row["strm_status"] or "").lower() in {"present", "valid"}:
+                    return {
+                        "matched": True,
+                        "cloud_path": cloud_path,
+                        "work_key": str(row["work_key"] or work_key),
+                        "reason": "同作品已有新版资源库和 STRM 记录，旧 PT 任务按洗版归档",
+                    }
     except Exception:
         pass
     return {"matched": False}
@@ -1356,6 +1503,7 @@ def list_pipeline_tasks(
             except Exception:
                 fd["verify_detail"] = {}
             files_by_pid.setdefault(fd["pipeline_id"], []).append(fd)
+        dismissed_ids = _load_dismissed_ids(db)
 
     state_counts: dict[str, int] = {}
     group_counts = {"all": len(rows), "in_progress": 0, "pending_verify": 0, "done_seeding": 0, "abnormal": 0}
@@ -1398,26 +1546,44 @@ def list_pipeline_tasks(
         r["failed_count"] = int(cleanup_eval.get("failed_count") or 0)
         qb_missing = str(r.get("qb_status") or "").upper() in {"MISSING", "UNKNOWN", "ERROR"}
         qb_status = str(r.get("qb_status") or "").upper()
-        qb_active = qb_status in {
-            "DOWNLOADING", "QUEUED", "WAITING", "PAUSED", "CHECKING",
-            "ALLOCATING", "STALLED", "METADATA", "FETCHING_METADATA",
-        }
+        qb_active = qb_status in _QB_ACTIVE_STATES or st in {"DOWNLOADING", "SUBSCRIBED"}
+        is_archived_state = (st in {"DISMISSED", "ARCHIVED"}) or (str(r["pipeline_id"]) in dismissed_ids)
         projection_ids = [
             (str(f.get("cloud_fileid") or "").strip(), str(f.get("cloud_pickcode") or "").strip())
             for f in files
         ]
         file_ids = [item[0] for item in projection_ids]
         pickcodes = [item[1] for item in projection_ids]
+        strm_paths_nonempty = [str(f.get("strm_path") or "").strip() for f in files if str(f.get("strm_path") or "").strip()]
+        cloud_paths_nonempty = [str(f.get("cloud_path") or "").strip() for f in files if str(f.get("cloud_path") or "").strip()]
         source_paths = {str(f.get("local_src_path") or "").strip() for f in files if f.get("local_src_path")}
         upload_pending = any(str(f.get("upload_status") or "").upper() in {"WAITING", "PENDING", "UNKNOWN", ""} for f in files)
         verify_pending = any(str(f.get("verify_status") or "").upper() == "PENDING" for f in files)
-        duplicated_projection = (
+        cross_episode_polluted = any(
+            (
+                (str(f.get("strm_path") or "").strip() and not _se_matches(str(f.get("strm_path") or ""), _extract_file_se(f)))
+                or (str(f.get("cloud_path") or "").strip() and not _se_matches(str(f.get("cloud_path") or ""), _extract_file_se(f)))
+            )
+            for f in files
+        )
+        duplicated_paths = (
             not qb_active and len(files) > 1 and len(source_paths) > 1
-            and not upload_pending and not verify_pending
-            and all(int(f.get("cloud_size") or 0) > 0 for f in files)
             and (
-                any(value and file_ids.count(value) > 1 for value in file_ids)
-                or any(value and pickcodes.count(value) > 1 for value in pickcodes)
+                (len(strm_paths_nonempty) > len(set(strm_paths_nonempty)))
+                or (len(cloud_paths_nonempty) > len(set(cloud_paths_nonempty)))
+            )
+        )
+        duplicated_projection = (
+            (not qb_active and cross_episode_polluted)
+            or duplicated_paths
+            or (
+                not qb_active and len(files) > 1 and len(source_paths) > 1
+                and not upload_pending and not verify_pending
+                and all(int(f.get("cloud_size") or 0) > 0 for f in files)
+                and (
+                    any(value and file_ids.count(value) > 1 for value in file_ids)
+                    or any(value and pickcodes.count(value) > 1 for value in pickcodes)
+                )
             )
         )
         if duplicated_projection:
@@ -1433,10 +1599,12 @@ def list_pipeline_tasks(
             "检测到多个文件复用同一云端文件证据，必须重新核验"
             if duplicated_projection else ""
         )
-        replacement = _task_replacement_evidence(store, r, files)
+        replacement = {"matched": False} if (qb_active or is_archived_state) else _task_replacement_evidence(store, r, files)
         r["replacement_evidence"] = replacement
         r["replacement_archived"] = bool(replacement.get("matched"))
-        task_converged = bool(files) and r["ready_files"] == len(files) and not duplicated_projection
+        if r["replacement_archived"]:
+            r["last_error"] = ""
+        task_converged = bool(files) and r["ready_files"] == len(files) and not duplicated_projection and not qb_active and not is_archived_state
         if task_converged:
             r["needs_reverify"] = False
             r["data_quality_reason"] = ""
@@ -1453,7 +1621,7 @@ def list_pipeline_tasks(
                     for f in files:
                         detail = f.get("verify_detail") if isinstance(f.get("verify_detail"), dict) else {}
                         detail = {**detail, "needs_reverify": False}
-                        reasons = [x for x in (detail.get("reasons") or []) if "重复云端证据" not in str(x)]
+                        reasons = [x for x in (detail.get("reasons") or []) if "重复" not in str(x) and "跨集" not in str(x)]
                         detail["reasons"] = reasons
                         f["verify_detail"] = detail
                         db.execute(
@@ -1467,6 +1635,9 @@ def list_pipeline_tasks(
         if qb_active:
             # 下载状态优先于上传/核验计数，下载未完成绝不归入异常。
             grp = "in_progress"
+        elif is_archived_state:
+            # 已忽略/已清理归档任务不再被 qb_missing 拉回「有异常」。
+            grp = "done_seeding"
         elif duplicated_projection:
             grp = "pending_verify"
         elif r["cleanup_eligible"] or task_converged:
@@ -1487,14 +1658,12 @@ def list_pipeline_tasks(
         if grp_filter and grp_filter != "all" and grp != grp_filter:
             continue
         r["friendly_group"] = grp
-        r["progress_steps"] = build_progress_steps(st, cleanup_eligible=r["cleanup_eligible"] or r["replacement_archived"] or task_converged)
+        r["progress_steps"] = build_progress_steps(r["state"], cleanup_eligible=r["cleanup_eligible"] or r["replacement_archived"] or task_converged)
         if grp == "abnormal":
             r["progress_steps"] = build_progress_steps("FAILED")
         local_paths = [str(f.get("local_src_path") or "") for f in files if f.get("local_src_path")]
-        if task_converged:
+        if task_converged or is_archived_state or r["replacement_archived"]:
             r["friendly_error"] = ""
-        elif r["replacement_archived"]:
-            r["friendly_error"] = replacement.get("reason") or "旧 PT 任务已由新版资源替换并归档"
         elif r["needs_reverify"]:
             r["friendly_error"] = r["data_quality_reason"]
         elif grp == "abnormal":
@@ -1570,6 +1739,10 @@ def retry_pipeline_task(store, pipeline_id: str, *, now: int | None = None) -> d
             """,
             (next_state, stamp, pid),
         )
+        dismissed_ids = _load_dismissed_ids(db)
+        if pid in dismissed_ids:
+            dismissed_ids.discard(pid)
+            _save_dismissed_ids(db, dismissed_ids, stamp)
         updated = dict(db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone())
     return {"task": updated, "real_115_writes": 0}
 
@@ -1592,5 +1765,54 @@ def dismiss_pipeline_task(store, pipeline_id: str, *, now: int | None = None) ->
             """,
             (stamp, pid),
         )
+        dismissed_ids = _load_dismissed_ids(db)
+        dismissed_ids.add(pid)
+        _save_dismissed_ids(db, dismissed_ids, stamp)
         updated = dict(db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone())
     return {"task": updated, "dismissed": True, "real_115_writes": 0}
+
+
+def dismiss_abnormal_tasks(store, *, now: int | None = None) -> dict[str, Any]:
+    """一键忽略全部已删种/本地文件缺失类异常任务，移出「有异常」列表。"""
+    stamp = int(time() * 1000) if now is None else int(now)
+    abnormal = list_pipeline_tasks(store, group="abnormal", page=1, page_size=10000)
+    missing_markers = ("missingfiles", "missing_files", "已不存在", "不存在", "已删除", "任务状态异常 (error)")
+    target_ids: list[str] = []
+    for item in abnormal.get("items") or []:
+        st = str(item.get("state") or "").upper()
+        qb_st = str(item.get("qb_status") or "").upper()
+        if st in {"DISMISSED", "ARCHIVED", "DOWNLOADING", "SUBSCRIBED"} or qb_st in _QB_ACTIVE_STATES:
+            continue
+        files = item.get("files") or []
+        local_paths = [str(f.get("local_src_path") or "").strip() for f in files if str(f.get("local_src_path") or "").strip()]
+        all_local_missing = bool(local_paths) and all(not Path(p).exists() for p in local_paths)
+        err_text = f"{item.get('last_error') or ''} {item.get('friendly_error') or ''}".lower()
+        is_deleted_or_missing = (
+            qb_st in {"MISSING", "UNKNOWN", "ERROR"}
+            or st == "TORRENT_CLEANED"
+            or item.get("torrent_task_id") is None
+            or all_local_missing
+            or any(m in err_text for m in missing_markers)
+        )
+        if is_deleted_or_missing:
+            target_ids.append(str(item["pipeline_id"]))
+
+    if target_ids:
+        with store.write() as db:
+            for pid in target_ids:
+                db.execute(
+                    """
+                    UPDATE pt_pipeline_tasks
+                    SET state='TORRENT_CLEANED', last_error='', updated_at=?
+                    WHERE pipeline_id=?
+                    """,
+                    (stamp, pid),
+                )
+            dismissed_ids = _load_dismissed_ids(db)
+            dismissed_ids.update(target_ids)
+            _save_dismissed_ids(db, dismissed_ids, stamp)
+    return {
+        "dismissed_count": len(target_ids),
+        "pipeline_ids": target_ids,
+        "real_115_writes": 0,
+    }

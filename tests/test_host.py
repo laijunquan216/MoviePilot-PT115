@@ -47,6 +47,7 @@ class HostContractTests(unittest.TestCase):
             ("/pt/sites/stats", "GET"), ("/pt/sites/stats/reset", "POST"),
             ("/pt/tasks", "GET"), ("/pt/tasks/sync", "POST"),
             ("/pt/tasks/failed", "GET"), ("/pt/tasks/{pipeline_id}/retry", "POST"),
+            ("/pt/tasks/dismiss-abnormal", "POST"),
             ("/pt/tasks/{pipeline_id}/dismiss", "POST"),
             ("/pt/tasks/{pipeline_id}/verify", "POST"), ("/pt/tasks/verify-pending", "POST"),
             ("/pt/cleanup/preview", "GET"), ("/pt/cleanup/run", "POST"), ("/pt/cleanup/runs", "GET"),

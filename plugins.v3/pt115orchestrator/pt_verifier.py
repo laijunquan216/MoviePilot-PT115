@@ -67,6 +67,48 @@ def extract_season_episode(name: str) -> tuple[int, int] | None:
     return int(m.group(1)), int(m.group(2))
 
 
+def _extract_file_se(file_row: dict[str, Any]) -> tuple[int, int] | None:
+    """优先从本地源文件名与 file_key 提取本集 SxxExx，避免被污染的 cloud_path/strm_path 误导。"""
+    for field in ("local_src_path", "file_key", "transfer_dest_path", "cloud_path"):
+        val = str(file_row.get(field) or "").strip()
+        if not val:
+            continue
+        se = extract_season_episode(PurePosixPath(val).name or val)
+        if se is not None:
+            return se
+    return None
+
+
+def _se_matches(candidate_path: str, expected_se: tuple[int, int] | None) -> bool:
+    """当本文件带有 SxxExx 时，候选路径必须严格匹配同一季同一集，严禁跨集复用。"""
+    if expected_se is None:
+        return True
+    cand = str(candidate_path or "").strip()
+    if not cand:
+        return False
+    cand_se = extract_season_episode(PurePosixPath(cand).name or cand)
+    return cand_se == expected_se
+
+
+def _derive_cloud_path_from_strm(
+    strm_path: str,
+    library_roots: list[str],
+    strm_root: str,
+    *,
+    suffix: str = ".mkv",
+) -> str:
+    sp = str(strm_path or "").strip()
+    sroot = str(strm_root or "").strip().rstrip("/")
+    if not sp or not sroot:
+        return ""
+    try:
+        rel = Path(sp).relative_to(Path(sroot)).with_suffix(suffix or ".mkv").as_posix()
+    except Exception:
+        return ""
+    lroot = str(library_roots[0]).strip().rstrip("/") if library_roots else ""
+    return f"{lroot}/{rel}" if lroot else f"/{rel}"
+
+
 def _is_valid_strm(path_str: str | Path) -> bool:
     p = Path(str(path_str or ""))
     if not str(path_str or "").strip() or not p.is_file():
@@ -93,42 +135,49 @@ def _find_local_strm_for_file(
     2. 查 core_library_ledger（按 tmdb_id+SxxExx、片名+SxxExx、原始文件名多路匹配）；
     3. 查本地 /网盘/STRM 目录内存索引（兼容电影片名目录任意有效 .strm 与剧集 SxxExx 匹配）。
     """
-    existing_strm = str(file_row.get("strm_path") or "").strip()
-    if existing_strm and _is_valid_strm(existing_strm):
-        return existing_strm
-    cloud_path = str(file_row.get("cloud_path") or "").strip()
-    if cloud_path and strm_root:
-        derived = derive_strm_path(cloud_path, library_roots, strm_root)
-        if derived and _is_valid_strm(derived):
-            return derived
-
     local_src = str(file_row.get("local_src_path") or "").strip()
     tr_dest = str(file_row.get("transfer_dest_path") or "").strip()
     src_name = PurePosixPath(local_src).name if local_src else ""
     dest_name = PurePosixPath(tr_dest).name if tr_dest else ""
-    fname = dest_name or src_name or (PurePosixPath(cloud_path).name if cloud_path else "")
-    se = extract_season_episode(fname) or extract_season_episode(src_name)
-    media_type = str(task.get("media_type") or ("tv" if se else "movie")).lower()
+    cloud_path = str(file_row.get("cloud_path") or "").strip()
+    se = _extract_file_se(file_row)
+    is_tv = str(task.get("media_type") or "").lower() == "tv" or se is not None
+    media_type = "tv" if is_tv else str(task.get("media_type") or "movie").lower()
+    fname = (
+        (dest_name if _se_matches(dest_name, se) else "")
+        or src_name
+        or (PurePosixPath(cloud_path).name if cloud_path and _se_matches(cloud_path, se) else "")
+    )
     tmdb_id = str(task.get("tmdb_id") or "").strip()
     title = str(task.get("title") or "").strip()
+
+    existing_strm = str(file_row.get("strm_path") or "").strip()
+    if existing_strm and _is_valid_strm(existing_strm) and _se_matches(existing_strm, se):
+        return existing_strm
+    if cloud_path and strm_root and _se_matches(cloud_path, se):
+        derived = derive_strm_path(cloud_path, library_roots, strm_root)
+        if derived and _is_valid_strm(derived) and _se_matches(derived, se):
+            return derived
 
     # 1. 尝试从本地 mp_observations 或 MP TransferHistory 补全整理后目标路径、中文片名与 TMDB ID
     candidate_titles: list[str] = []
     if title:
         candidate_titles.append(title)
-    if tr_dest and strm_root:
+    if tr_dest and strm_root and _se_matches(tr_dest, se):
         d_derived = derive_strm_path(tr_dest, library_roots, strm_root)
-        if d_derived and _is_valid_strm(d_derived):
+        if d_derived and _is_valid_strm(d_derived) and _se_matches(d_derived, se):
             return d_derived
 
     try:
         with store.read() as db:
             tr_row = None
+            matched_by_src = False
             if local_src:
                 tr_row = db.execute(
                     "SELECT dest, title, media_id, media_type FROM mp_observations WHERE kind='transfer' AND src=? ORDER BY first_observed DESC LIMIT 1",
                     (local_src,),
                 ).fetchone()
+                matched_by_src = tr_row is not None
             if tr_row is None and task.get("info_hash"):
                 tr_row = db.execute(
                     "SELECT dest, title, media_id, media_type FROM mp_observations WHERE kind='transfer' AND info_hash=? ORDER BY first_observed DESC LIMIT 1",
@@ -139,9 +188,11 @@ def _find_local_strm_for_file(
                     candidate_titles.append(str(tr_row["title"]))
                 if not tmdb_id and tr_row["media_id"]:
                     tmdb_id = str(tr_row["media_id"])
-                if tr_row["dest"] and strm_root:
-                    obs_strm = derive_strm_path(str(tr_row["dest"]), library_roots, strm_root)
-                    if obs_strm and _is_valid_strm(obs_strm):
+                # 多集剧集按 info_hash 回退时严禁跨集复用其他集的整理目标路径
+                obs_dest = str(tr_row["dest"] or "")
+                if obs_dest and strm_root and (matched_by_src or (not is_tv) or (se is not None and _se_matches(obs_dest, se))):
+                    obs_strm = derive_strm_path(obs_dest, library_roots, strm_root)
+                    if obs_strm and _is_valid_strm(obs_strm) and _se_matches(obs_strm, se):
                         return obs_strm
     except Exception:
         pass
@@ -149,15 +200,16 @@ def _find_local_strm_for_file(
     # 若注入或可加载 MP TransferHistory 索引，按源文件名反查中文片名与 tmdb_id
     if transfer_index is not None:
         by_src = transfer_index.get("by_src_name") or {}
-        hit = by_src.get(src_name.lower()) or by_src.get(dest_name.lower())
+        hit = by_src.get(src_name.lower()) or (by_src.get(dest_name.lower()) if _se_matches(dest_name, se) else None)
         if isinstance(hit, dict):
             if hit.get("title"):
                 candidate_titles.append(str(hit["title"]))
             if not tmdb_id and hit.get("tmdbid"):
                 tmdb_id = str(hit["tmdbid"])
-            if hit.get("dest") and strm_root:
-                h_strm = derive_strm_path(str(hit["dest"]), library_roots, strm_root)
-                if h_strm and _is_valid_strm(h_strm):
+            h_dest = str(hit.get("dest") or "")
+            if h_dest and strm_root and _se_matches(h_dest, se):
+                h_strm = derive_strm_path(h_dest, library_roots, strm_root)
+                if h_strm and _is_valid_strm(h_strm) and _se_matches(h_strm, se):
                     return h_strm
 
     # 从文件名本身提取候选片名（如《逐玉》S01E07 / 支离破碎.2022）
@@ -166,7 +218,7 @@ def _find_local_strm_for_file(
         if nk and nk not in [c.lower() for c in candidate_titles]:
             candidate_titles.append(nk)
 
-    # 2. 查本地 core_library_ledger（按 tmdb_id / 片名 / 原始文件名多路匹配，兼容洗版后新版本）
+    # 2. 查本地 core_library_ledger（按 tmdb_id / 片名 / 原始文件名多路匹配，剧集严格按季集隔离）
     try:
         with store.read() as db:
             has_ledger = db.execute(
@@ -175,45 +227,51 @@ def _find_local_strm_for_file(
             if has_ledger:
                 row = None
                 if tmdb_id:
-                    if media_type == "tv" and se is not None:
-                        row = db.execute(
-                            "SELECT strm_path, cloud_path FROM core_library_ledger WHERE media_type='tv' AND tmdb_id=? AND season=? AND episode=? LIMIT 1",
-                            (tmdb_id, se[0], se[1]),
-                        ).fetchone()
+                    if is_tv:
+                        if se is not None:
+                            row = db.execute(
+                                "SELECT strm_path, cloud_path FROM core_library_ledger WHERE media_type='tv' AND tmdb_id=? AND season=? AND episode=? ORDER BY updated_at DESC LIMIT 1",
+                                (tmdb_id, se[0], se[1]),
+                            ).fetchone()
                     else:
                         row = db.execute(
-                            "SELECT strm_path, cloud_path FROM core_library_ledger WHERE media_type=? AND tmdb_id=? LIMIT 1",
+                            "SELECT strm_path, cloud_path FROM core_library_ledger WHERE media_type=? AND tmdb_id=? ORDER BY updated_at DESC LIMIT 1",
                             (media_type, tmdb_id),
                         ).fetchone()
                 if row is None and src_name:
-                    row = db.execute(
-                        "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(original_name)=LOWER(?) LIMIT 1",
+                    cand_row = db.execute(
+                        "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(original_name)=LOWER(?) ORDER BY updated_at DESC LIMIT 1",
                         (src_name,),
                     ).fetchone()
+                    if cand_row is not None:
+                        cand_sp = str(cand_row["strm_path"] or "") or derive_strm_path(str(cand_row["cloud_path"] or ""), library_roots, strm_root)
+                        if _se_matches(cand_sp or str(cand_row["cloud_path"] or ""), se):
+                            row = cand_row
                 if row is None:
                     for ct in candidate_titles:
                         if not ct or len(ct) < 2:
                             continue
-                        if media_type == "tv" and se is not None:
-                            row = db.execute(
-                                "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND season=? AND episode=? LIMIT 1",
-                                (ct, se[0], se[1]),
-                            ).fetchone()
+                        if is_tv:
+                            if se is not None:
+                                row = db.execute(
+                                    "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND season=? AND episode=? ORDER BY updated_at DESC LIMIT 1",
+                                    (ct, se[0], se[1]),
+                                ).fetchone()
                         else:
                             row = db.execute(
-                                "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(title)=LOWER(?) LIMIT 1",
+                                "SELECT strm_path, cloud_path FROM core_library_ledger WHERE LOWER(title)=LOWER(?) ORDER BY updated_at DESC LIMIT 1",
                                 (ct,),
                             ).fetchone()
                         if row is not None:
                             break
                 if row is not None:
                     sp = str(row["strm_path"] or "") or derive_strm_path(str(row["cloud_path"] or ""), library_roots, strm_root)
-                    if sp and _is_valid_strm(sp):
+                    if sp and _is_valid_strm(sp) and _se_matches(sp, se):
                         return sp
     except Exception:
         pass
 
-    # 3. 查本地 STRM 根目录内存索引（兼容任意二级分类目录与洗版重命名差异）
+    # 3. 查本地 STRM 根目录内存索引（兼容任意二级分类目录与洗版重命名差异，剧集严格按 SxxExx 匹配）
     entries = strm_index if strm_index is not None else _build_strm_index(strm_root)
     if not entries:
         return ""
@@ -221,7 +279,7 @@ def _find_local_strm_for_file(
     stem_low = PurePosixPath(fname).stem.lower() if fname else ""
     if stem_low:
         for e in entries:
-            if e["stem_low"] == stem_low:
+            if e["stem_low"] == stem_low and _se_matches(e["path"], se):
                 return e["path"]
 
     norm_keys = [k for k in (_normalize_title_key(c) for c in candidate_titles) if len(k) >= 2]
@@ -229,8 +287,8 @@ def _find_local_strm_for_file(
         for e in entries:
             if nk not in e["parent_low"] and nk not in e["grand_low"] and nk not in e["name_low"]:
                 continue
-            if media_type == "tv" and se is not None:
-                if e["se"] == se:
+            if is_tv:
+                if se is not None and e["se"] == se:
                     return e["path"]
             else:
                 return e["path"]
@@ -251,7 +309,13 @@ def verify_pipeline_file_local_fast(
     纯本地毫秒级核对（0 次 115 API 请求、不算 SHA1、不跑 ffprobe、兼容洗版换文件大小）：
     只要满足「P115StrmHelper 日志记录上传/秒传成功」或「本地 STRM 对应作品目录存在有效 .strm」即计为已就绪。
     """
-    upload_ok = str(file_row.get("upload_status") or "").upper() == "SUCCESS"
+    se = _extract_file_se(file_row)
+    existing_cloud = str(file_row.get("cloud_path") or "").strip()
+    existing_strm = str(file_row.get("strm_path") or "").strip()
+    cloud_mismatched = bool(existing_cloud and not _se_matches(existing_cloud, se))
+    strm_mismatched = bool(existing_strm and not _se_matches(existing_strm, se))
+
+    upload_ok = str(file_row.get("upload_status") or "").upper() == "SUCCESS" and not cloud_mismatched
     matched_strm = _find_local_strm_for_file(
         store,
         task,
@@ -267,14 +331,23 @@ def verify_pipeline_file_local_fast(
     if not ready:
         reasons.append("尚未检测到 115 上传成功记录或本地对应 .strm")
 
+    src_suffix = PurePosixPath(str(file_row.get("local_src_path") or file_row.get("file_key") or "video.mkv")).suffix or ".mkv"
+    resolved_cloud_path = "" if cloud_mismatched else existing_cloud
+    if not resolved_cloud_path and matched_strm:
+        resolved_cloud_path = _derive_cloud_path_from_strm(
+            matched_strm, library_roots or [], strm_root, suffix=src_suffix,
+        )
+    resolved_strm = matched_strm or ("" if strm_mismatched else existing_strm)
+
     return {
         "verify_status": "VERIFIED" if ready else "PENDING",
         "local_sha1": str(file_row.get("local_sha1") or ""),
-        "cloud_file_id": str(file_row.get("cloud_fileid") or ""),
-        "cloud_pickcode": str(file_row.get("cloud_pickcode") or ""),
-        "cloud_size": int(file_row.get("cloud_size") or file_row.get("size") or 0),
-        "cloud_sha1": str(file_row.get("cloud_sha1") or ""),
-        "strm_path": matched_strm or str(file_row.get("strm_path") or ""),
+        "cloud_path": resolved_cloud_path,
+        "cloud_file_id": "" if cloud_mismatched else str(file_row.get("cloud_fileid") or ""),
+        "cloud_pickcode": "" if cloud_mismatched else str(file_row.get("cloud_pickcode") or ""),
+        "cloud_size": int(file_row.get("size") or 0) if cloud_mismatched else int(file_row.get("cloud_size") or file_row.get("size") or 0),
+        "cloud_sha1": "" if cloud_mismatched else str(file_row.get("cloud_sha1") or ""),
+        "strm_path": resolved_strm,
         "reasons": reasons,
         "detail": {
             "mode": "local_fast",
@@ -715,7 +788,13 @@ def _sync_verified_task_to_ledger(
         cloud_path = str(f.get("cloud_path") or "").strip()
         if not cloud_path:
             continue
-        wk = work_key if len(verified_files) == 1 else f"{work_key}:f{idx + 1}"
+        se = _extract_file_se(f)
+        season_val = se[0] if (media_type == "tv" and se is not None) else None
+        episode_val = se[1] if (media_type == "tv" and se is not None) else None
+        if media_type == "tv" and se is not None:
+            wk = f"{work_key}:S{se[0]:02d}E{se[1]:02d}"
+        else:
+            wk = work_key if len(verified_files) == 1 else f"{work_key}:f{idx + 1}"
         orig_name = PurePosixPath(str(f.get("local_src_path") or cloud_path)).name
         top_cat, sub_cat = _derive_categories_from_cloud_path(cloud_path, library_roots, str(task.get("title") or ""))
 
@@ -744,8 +823,8 @@ def _sync_verified_task_to_ledger(
             "tmdb_id": tmdb_id,
             "title": str(task.get("title") or ""),
             "year": str(task.get("year") or ""),
-            "season": None,
-            "episode": None,
+            "season": season_val,
+            "episode": episode_val,
             "object_id": str(f.get("cloud_file_id") or f.get("cloud_fileid") or ""),
             "provider_id": str(f.get("cloud_file_id") or f.get("cloud_fileid") or ""),
             "pickcode": str(f.get("cloud_pickcode") or ""),
@@ -862,22 +941,42 @@ def verify_pipeline_task(
         (str(f.get("cloud_fileid") or "").strip(), str(f.get("cloud_pickcode") or "").strip())
         for f in file_rows
     ]
-    duplicate_evidence = (
+    non_empty_strms = [str(f.get("strm_path") or "").strip() for f in file_rows if str(f.get("strm_path") or "").strip()]
+    non_empty_clouds = [str(f.get("cloud_path") or "").strip() for f in file_rows if str(f.get("cloud_path") or "").strip()]
+    cross_episode_mismatch = any(
+        (
+            (str(f.get("strm_path") or "").strip() and not _se_matches(str(f.get("strm_path") or ""), _extract_file_se(f)))
+            or (str(f.get("cloud_path") or "").strip() and not _se_matches(str(f.get("cloud_path") or ""), _extract_file_se(f)))
+        )
+        for f in file_rows
+    )
+    duplicate_paths = (
         len(file_rows) > 1
-        and all(int(f.get("cloud_size") or 0) > 0 for f in file_rows)
-        and all(str(f.get("upload_status") or "").upper() not in {"WAITING", "PENDING"} for f in file_rows)
-        and all(str(f.get("verify_status") or "").upper() != "PENDING" for f in file_rows)
-        and any(value and valid_ids.count(value) > 1 for value in valid_ids)
+        and (
+            (len(non_empty_strms) > len(set(non_empty_strms)))
+            or (len(non_empty_clouds) > len(set(non_empty_clouds)))
+        )
+    )
+    duplicate_evidence = (
+        cross_episode_mismatch
+        or duplicate_paths
+        or (
+            len(file_rows) > 1
+            and all(int(f.get("cloud_size") or 0) > 0 for f in file_rows)
+            and all(str(f.get("upload_status") or "").upper() not in {"WAITING", "PENDING"} for f in file_rows)
+            and all(str(f.get("verify_status") or "").upper() != "PENDING" for f in file_rows)
+            and any((fid or pc) and valid_ids.count((fid, pc)) > 1 for fid, pc in valid_ids)
+        )
     )
     if duplicate_evidence:
         with store.write() as db:
             for f in file_rows:
                 db.execute(
-                    "UPDATE pt_pipeline_files SET cloud_fileid='', cloud_pickcode='', cloud_size=0, cloud_sha1='', verify_status='PENDING', verify_detail_json=? WHERE id=?",
-                    (json.dumps({"needs_reverify": True, "reasons": ["检测到重复云端证据，已清除旧投影"]}, ensure_ascii=False), int(f["id"])),
+                    "UPDATE pt_pipeline_files SET cloud_path='', strm_path='', cloud_fileid='', cloud_pickcode='', cloud_size=0, cloud_sha1='', verify_status='PENDING', verify_detail_json=? WHERE id=?",
+                    (json.dumps({"needs_reverify": True, "reasons": ["检测到重复或跨集云端证据，已清除旧投影并重新按集核验"]}, ensure_ascii=False), int(f["id"])),
                 )
         for f in file_rows:
-            f.update(cloud_fileid="", cloud_pickcode="", cloud_size=0, cloud_sha1="", verify_status="PENDING")
+            f.update(cloud_path="", strm_path="", cloud_fileid="", cloud_pickcode="", cloud_size=0, cloud_sha1="", verify_status="PENDING")
 
     results: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     circuit_broken = False
@@ -898,17 +997,18 @@ def verify_pipeline_task(
             "VERIFIED" if vr["verify_status"] == "VERIFIED"
             else ("FAILED" if vr["verify_status"] == "FAILED" else str(orig.get("state") or "UPLOADED"))
         )
+        resolved_cpath = str(vr.get("cloud_path") if "cloud_path" in vr else (orig.get("cloud_path") or ""))
         with store.write() as db:
             db.execute(
                 """
                 UPDATE pt_pipeline_files
-                SET local_sha1=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
+                SET local_sha1=?, cloud_path=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
                     cloud_sha1=?, strm_path=?, verify_status=?, verify_detail_json=?,
                     strm_ok=?, ffprobe_ok=?, meta_ok=?, state=?, updated_at=?
                 WHERE id=?
                 """,
                 (
-                    vr["local_sha1"], vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
+                    vr["local_sha1"], resolved_cpath, vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
                     vr["cloud_sha1"], vr["strm_path"], vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),
                     1 if (vr["detail"].get("strm") or {}).get("matches_cloud") else 0,
@@ -957,10 +1057,16 @@ def verify_pipeline_task(
                 )
             )
         )
-        if (use_local_fast and str(f.get("verify_status") or "") == "VERIFIED") or (not use_local_fast and cloud_ready):
+        file_se = _extract_file_se(f)
+        file_se_consistent = (
+            (not str(f.get("strm_path") or "").strip() or _se_matches(str(f.get("strm_path") or ""), file_se))
+            and (not str(f.get("cloud_path") or "").strip() or _se_matches(str(f.get("cloud_path") or ""), file_se))
+        )
+        if file_se_consistent and ((use_local_fast and str(f.get("verify_status") or "") == "VERIFIED") or (not use_local_fast and cloud_ready)):
             results.append((int(f["id"]), f, {
                 "verify_status": "VERIFIED",
                 "local_sha1": str(f.get("local_sha1") or ""),
+                "cloud_path": str(f.get("cloud_path") or ""),
                 "cloud_file_id": str(f.get("cloud_fileid") or ""),
                 "cloud_pickcode": str(f.get("cloud_pickcode") or ""),
                 "cloud_size": int(f.get("cloud_size") or 0),
@@ -1032,6 +1138,10 @@ def verify_pipeline_task(
     if all_verified:
         for _fid, _orig, vr in results:
             vr["detail"]["needs_reverify"] = False
+            vr["detail"]["reasons"] = [
+                x for x in (vr["detail"].get("reasons") or [])
+                if "重复" not in str(x) and "跨集" not in str(x)
+            ]
     updated_files: list[dict[str, Any]] = []
     with store.write() as db:
         for fid, orig, vr in results:
@@ -1039,16 +1149,17 @@ def verify_pipeline_task(
                 "VERIFIED" if vr["verify_status"] == "VERIFIED"
                 else ("FAILED" if vr["verify_status"] == "FAILED" else str(orig.get("state") or "UPLOADED"))
             )
+            resolved_cpath = str(vr.get("cloud_path") if "cloud_path" in vr else (orig.get("cloud_path") or ""))
             db.execute(
                 """
                 UPDATE pt_pipeline_files
-                SET local_sha1=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
+                SET local_sha1=?, cloud_path=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
                     cloud_sha1=?, strm_path=?, verify_status=?, verify_detail_json=?,
                     strm_ok=?, ffprobe_ok=?, meta_ok=?, state=?, updated_at=?
                 WHERE id=?
                 """,
                 (
-                    vr["local_sha1"], vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
+                    vr["local_sha1"], resolved_cpath, vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
                     vr["cloud_sha1"], vr["strm_path"], vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),
                     1 if (vr["detail"].get("strm") or {}).get("matches_cloud") else 0,
@@ -1057,7 +1168,7 @@ def verify_pipeline_task(
                     f_state, stamp, fid,
                 ),
             )
-            merged = {**orig, **vr, "state": f_state}
+            merged = {**orig, **vr, "cloud_path": resolved_cpath, "state": f_state}
             updated_files.append(merged)
         db.execute(
             """

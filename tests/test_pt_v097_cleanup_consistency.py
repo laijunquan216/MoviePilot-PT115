@@ -460,7 +460,8 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
 
     def test_task_progress_api_and_button_contract_use_file_keys_and_all_unarchived_states(self):
         source = (Path(__file__).parents[1] / "plugins.v3/pt115orchestrator/src/PtTasksTab.vue").read_text(encoding="utf-8")
-        self.assertIn("!['TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED'].includes(item.state)", source)
+        self.assertIn("忽略/移除", source)
+        self.assertNotIn("!['TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED'].includes(item.state)", source)
         pid = self._seed_real_fixture(hash_suffix="api")
         with self.store.write() as db:
             tid = db.execute("SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()[0]

@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.23"
+    plugin_version = "0.9.24"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -466,6 +466,7 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/sites/stats/reset", self.reset_pt_site_stats, "重置 PT 站点与流量统计起点"),
             ("/pt/tasks/sync", self.sync_pt_tasks, "同步 PT 流水线统一任务状态机"),
             ("/pt/tasks/{pipeline_id}/retry", self.retry_pt_task, "重试失败的 PT 流水线任务"),
+            ("/pt/tasks/dismiss-abnormal", self.dismiss_abnormal_pt_tasks, "一键忽略全部已删种/缺失异常任务"),
             ("/pt/tasks/{pipeline_id}/dismiss", self.dismiss_pt_task, "手动清除/忽略已处理的异常任务记录"),
             ("/pt/tasks/{pipeline_id}/verify", self.verify_pt_task, "对单条 PT 流水线任务执行 SHA1/115/STRM/ffprobe 校验"),
             ("/pt/tasks/verify-pending", self.verify_pending_pt_tasks, "批量校验待核验的 PT 流水线任务并回写账本"),
@@ -1937,6 +1938,13 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(404, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"清除异常任务失败：{exc}") from exc
+
+    def dismiss_abnormal_pt_tasks(self) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                return pt_pipeline.dismiss_abnormal_tasks(store, now=now_ms())
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"批量忽略异常任务失败：{exc}") from exc
 
     def verify_pt_task(self, pipeline_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = body if isinstance(body, dict) else {}
