@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from . import core_config
 from .presentation import VIDEO
+from .store import StoreError
 
 _cleanup_evaluator = None
 
@@ -1443,21 +1444,25 @@ def list_pipeline_tasks(
             r["state"] = "VERIFIED"
             # 旧版本可能只回写文件行，任务行仍停留在 UPLOADED/待核验。
             # 在当前文件集合全部通过后收敛任务状态并清除旧错误提示。
-            with store.write() as db:
-                db.execute(
-                    "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error='', updated_at=? WHERE pipeline_id=?",
-                    (int(time() * 1000), str(r["pipeline_id"])),
-                )
-                for f in files:
-                    detail = f.get("verify_detail") if isinstance(f.get("verify_detail"), dict) else {}
-                    detail = {**detail, "needs_reverify": False}
-                    reasons = [x for x in (detail.get("reasons") or []) if "重复云端证据" not in str(x)]
-                    detail["reasons"] = reasons
-                    f["verify_detail"] = detail
+            try:
+                with store.write() as db:
                     db.execute(
-                        "UPDATE pt_pipeline_files SET verify_detail_json=?, verify_status=CASE WHEN verify_status='VERIFIED' THEN verify_status ELSE 'VERIFIED' END WHERE id=?",
-                        (json.dumps(detail, ensure_ascii=False), int(f["id"])),
+                        "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error='', updated_at=? WHERE pipeline_id=?",
+                        (int(time() * 1000), str(r["pipeline_id"])),
                     )
+                    for f in files:
+                        detail = f.get("verify_detail") if isinstance(f.get("verify_detail"), dict) else {}
+                        detail = {**detail, "needs_reverify": False}
+                        reasons = [x for x in (detail.get("reasons") or []) if "重复云端证据" not in str(x)]
+                        detail["reasons"] = reasons
+                        f["verify_detail"] = detail
+                        db.execute(
+                            "UPDATE pt_pipeline_files SET verify_detail_json=?, verify_status=CASE WHEN verify_status='VERIFIED' THEN verify_status ELSE 'VERIFIED' END WHERE id=?",
+                            (json.dumps(detail, ensure_ascii=False), int(f["id"])),
+                        )
+            except StoreError:
+                # GET 查询在只读运行时仍返回基于当前行计算出的状态，稍后由可写周期补回数据库。
+                pass
         grp = _state_to_group(st)
         if qb_active:
             # 下载状态优先于上传/核验计数，下载未完成绝不归入异常。

@@ -504,6 +504,23 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.assertEqual(row["state"], "VERIFIED")
         self.assertEqual(row["last_error"], "")
 
+    def test_list_tasks_read_only_runtime_survives_disabled_writer(self):
+        pid = self._seed_real_fixture(hash_suffix="readonly")
+
+        class ReadOnlyStore:
+            def __init__(self, base):
+                self.base = base
+
+            def read(self):
+                return self.base.read()
+
+            def write(self):
+                raise plugin.StoreError("插件数据库写入器未启用")
+
+        result = pt_pipeline.list_pipeline_tasks(ReadOnlyStore(self.store))
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["items"][0]["pipeline_id"], pid)
+
 
 if __name__ == "__main__":
     unittest.main()
