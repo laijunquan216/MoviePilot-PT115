@@ -890,9 +890,9 @@ def verify_pipeline_task(
                     vr["local_sha1"], vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
                     vr["cloud_sha1"], vr["strm_path"], vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),
-                    1 if vr["detail"]["strm"].get("matches_cloud") else 0,
-                    1 if vr["detail"]["ffprobe"].get("ok") else 0,
-                    1 if vr["detail"]["metadata"].get("ok") else 0,
+                    1 if (vr["detail"].get("strm") or {}).get("matches_cloud") else 0,
+                    1 if (vr["detail"].get("ffprobe") or {}).get("ok") else 0,
+                    1 if (vr["detail"].get("metadata") or {}).get("ok") else 0,
                     f_state, stamp, fid,
                 ),
             )
@@ -917,7 +917,6 @@ def verify_pipeline_task(
             detail = {}
         cloud_ready = bool(
             str(f.get("verify_status") or "") == "VERIFIED"
-            and detail.get("mode") != "local_fast"
             and detail.get("cloud_exists")
             and detail.get("size_ok")
             and int(f.get("cloud_size") or 0) > 0
@@ -926,7 +925,10 @@ def verify_pipeline_task(
             and bool((detail.get("strm") or {}).get("readable"))
             and bool((detail.get("strm") or {}).get("matches_cloud"))
             and (
-                (detail.get("sha1_mode") == "size_fallback" and bool(detail.get("sha1_ok")))
+                (
+                    detail.get("sha1_mode") in ("size_fallback", "local_fast_skipped")
+                    and bool(detail.get("sha1_ok"))
+                )
                 or (
                     bool(f.get("local_sha1")) and bool(f.get("cloud_sha1"))
                     and str(f.get("local_sha1")).lower() == str(f.get("cloud_sha1")).lower()
@@ -1025,9 +1027,9 @@ def verify_pipeline_task(
                     vr["local_sha1"], vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
                     vr["cloud_sha1"], vr["strm_path"], vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),
-                    1 if vr["detail"]["strm"].get("matches_cloud") else 0,
-                    1 if vr["detail"]["ffprobe"].get("ok") else 0,
-                    1 if vr["detail"]["metadata"].get("ok") else 0,
+                    1 if (vr["detail"].get("strm") or {}).get("matches_cloud") else 0,
+                    1 if (vr["detail"].get("ffprobe") or {}).get("ok") else 0,
+                    1 if (vr["detail"].get("metadata") or {}).get("ok") else 0,
                     f_state, stamp, fid,
                 ),
             )

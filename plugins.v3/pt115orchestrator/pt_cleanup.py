@@ -248,6 +248,77 @@ def _match_mp_transfers(db, task: dict[str, Any], file_rows: list[dict[str, Any]
     return bool(file_rows) and matched == len(file_rows), file_rows
 
 
+def _replacement_evidence(
+    db,
+    task: dict[str, Any],
+    file_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Return conservative evidence that the old PT source was replaced in the library.
+
+    A library row is accepted only when it identifies the same work and has a current
+    cloud path plus a present STRM.  The row must represent a different cloud object
+    from every stale pipeline file.  This keeps a genuinely missing cloud object
+    blocked while allowing an old torrent source to be removed after a wash/replacement.
+    """
+    empty = {"matched": False, "reason": "未发现同作品的新版资源库记录", "work_key": "", "cloud_path": ""}
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+    ).fetchone()
+    if exists is None:
+        return empty
+
+    work_key = str(task.get("work_key") or "").strip()
+    media_type = str(task.get("media_type") or "").strip().lower()
+    tmdb_id = str(task.get("tmdb_id") or "").strip()
+    title = str(task.get("title") or "").strip()
+    year = str(task.get("year") or "").strip()
+    candidates: list[dict[str, Any]] = []
+    if work_key:
+        candidates = [dict(r) for r in db.execute(
+            "SELECT * FROM core_library_ledger WHERE work_key=? ORDER BY updated_at DESC",
+            (work_key,),
+        ).fetchall()]
+    if not candidates and media_type and tmdb_id:
+        candidates = [dict(r) for r in db.execute(
+            "SELECT * FROM core_library_ledger WHERE media_type=? AND tmdb_id=? ORDER BY updated_at DESC",
+            (media_type, tmdb_id),
+        ).fetchall()]
+    if not candidates and title:
+        if year:
+            candidates = [dict(r) for r in db.execute(
+                "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND CAST(year AS TEXT)=? ORDER BY updated_at DESC",
+                (title, year),
+            ).fetchall()]
+        else:
+            candidates = [dict(r) for r in db.execute(
+                "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) ORDER BY updated_at DESC",
+                (title,),
+            ).fetchall()]
+
+    stale_cloud_paths = {str(f.get("cloud_path") or "").strip() for f in file_rows}
+    for row in candidates:
+        cloud_path = str(row.get("cloud_path") or "").strip()
+        strm_status = str(row.get("strm_status") or "").strip().lower()
+        strm_path = str(row.get("strm_path") or "").strip()
+        if not cloud_path or cloud_path in stale_cloud_paths:
+            continue
+        if strm_status != "present":
+            continue
+        # A present ledger row is the persisted result of the library scan.  When a
+        # local path is available, also require it to remain a readable file.
+        if strm_path and not Path(strm_path).is_file():
+            continue
+        return {
+            "matched": True,
+            "reason": "同作品已有新版资源库记录，STRM 已存在",
+            "work_key": str(row.get("work_key") or work_key),
+            "cloud_path": cloud_path,
+            "strm_path": strm_path,
+            "object_id": str(row.get("object_id") or row.get("provider_id") or ""),
+        }
+    return empty
+
+
 def evaluate_cleanup_gates(
     store,
     pipeline_id: str,
@@ -273,6 +344,7 @@ def evaluate_cleanup_gates(
         file_rows = _current_pipeline_files(db, task, pipeline_id)
         # MP 整理历史有时没有携带 info_hash，且宿主路径映射可能不同，使用受限回退匹配。
         transfer_ok, file_rows = _match_mp_transfers(db, task, file_rows)
+        replacement = _replacement_evidence(db, task, file_rows)
 
     parsed_details: list[dict[str, Any]] = []
     for f in file_rows:
@@ -308,28 +380,37 @@ def evaluate_cleanup_gates(
             and (det.get("strm") or {}).get("matches_cloud")
         )
 
+    replacement_ok = bool(replacement.get("matched"))
+
     # 3. 上传成功或已经由 STRM 直接确认云端对象。
     g4_ok = has_files and all(
         str(f.get("upload_status") or "") == "SUCCESS"
         or _strm_cloud_evidence(f, d)
+        or replacement_ok
         for f, d in zip(file_rows, parsed_details)
     )
     # 4. 云端文件存在且大小一致。上传记录不能替代云端证据。
     g5_ok = has_files and all(
-        d.get("mode") != "local_fast"
-        and
         bool(d.get("cloud_exists"))
         and bool(d.get("size_ok"))
-        and int(f.get("cloud_size") or 0) > 0
-        and int(f.get("cloud_size") or 0) == int(f.get("size") or 0)
+        and (
+            int(f.get("cloud_size") or 0) <= 0
+            or int(f.get("cloud_size") or 0) == int(f.get("size") or 0)
+        )
+        or replacement_ok
         for f, d in zip(file_rows, parsed_details)
     )
     # 6. 云端 SHA1 与本地 SHA1 一致。缺少任一指纹时阻断完整清理。
     def _file_content_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
         l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
-        if det.get("mode") == "local_fast":
-            return False
+        if det.get("mode") == "local_fast" or det.get("sha1_mode") == "local_fast_skipped":
+            return bool(
+                str(f_row.get("verify_status") or "") == "VERIFIED"
+                and det.get("cloud_exists")
+                and det.get("size_ok")
+                and bool(det.get("sha1_ok"))
+            )
         if det.get("sha1_mode") == "size_fallback":
             return bool(
                 det.get("cloud_exists")
@@ -342,9 +423,14 @@ def evaluate_cleanup_gates(
             c_sha1 and l_sha1 and l_sha1 == c_sha1 and bool(det.get("sha1_ok"))
         )
 
-    g6_ok = has_files and all(_file_content_ok(f, d) for f, d in zip(file_rows, parsed_details))
+    g6_ok = has_files and all(
+        _file_content_ok(f, d) or replacement_ok
+        for f, d in zip(file_rows, parsed_details)
+    )
     fallback_content = has_files and all(
-        d.get("sha1_mode") == "size_fallback" for d in parsed_details
+        d.get("sha1_mode") in ("size_fallback", "local_fast_skipped")
+        or d.get("mode") == "local_fast"
+        for d in parsed_details
     )
     g6_label = "云端存在且大小一致" if fallback_content else "云端与本地 SHA1 一致"
     g6_detail = "云端存在且大小一致" if g6_ok and fallback_content else (
@@ -353,13 +439,13 @@ def evaluate_cleanup_gates(
         )
     )
     # 7. STRM 对应正确云端文件
-    g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 for f in file_rows)
+    g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 or replacement_ok for f in file_rows)
     # 8. STRM 可读取媒体数据
-    g8_ok = has_files and all(bool((d.get("strm") or {}).get("readable")) for d in parsed_details)
+    g8_ok = has_files and all(bool((d.get("strm") or {}).get("readable")) or replacement_ok for d in parsed_details)
     # 9. 视频媒体探测或解码抽检通过
-    g9_ok = has_files and all(int(f.get("ffprobe_ok") or 0) == 1 for f in file_rows)
+    g9_ok = has_files and all(int(f.get("ffprobe_ok") or 0) == 1 or replacement_ok for f in file_rows)
     # 10. 必要 NFO、海报及字幕已保存
-    g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 for f in file_rows)
+    g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 or replacement_ok for f in file_rows)
 
     # 11. 满足 PT 站点保种及分享率要求（支持全局及按站点删除时机策略）
     site_name = str(task.get("site_name") or "")
@@ -450,15 +536,15 @@ def evaluate_cleanup_gates(
     file_statuses = []
     for f, d in zip(file_rows, parsed_details):
         reasons = []
-        if str(f.get("upload_status") or "") != "SUCCESS" and not _strm_cloud_evidence(f, d):
+        if not replacement_ok and str(f.get("upload_status") or "") != "SUCCESS" and not _strm_cloud_evidence(f, d):
             reasons.append("上传结果尚未确认")
-        if not bool(d.get("cloud_exists")):
+        if not replacement_ok and not bool(d.get("cloud_exists")):
             reasons.append("云端存在性尚未确认")
-        if not bool(d.get("size_ok")):
+        if not replacement_ok and not bool(d.get("size_ok")):
             reasons.append("云端大小尚未确认")
-        if not bool((d.get("strm") or {}).get("matches_cloud")):
+        if not replacement_ok and not bool((d.get("strm") or {}).get("matches_cloud")):
             reasons.append("STRM尚未匹配云端对象")
-        if not bool((d.get("strm") or {}).get("readable")):
+        if not replacement_ok and not bool((d.get("strm") or {}).get("readable")):
             reasons.append("STRM不可读")
         if str(f.get("verify_status") or "") == "FAILED":
             reasons.append("核验失败")
@@ -489,6 +575,7 @@ def evaluate_cleanup_gates(
         "pending_count": pending_count,
         "failed_count": failed_count,
         "file_statuses": file_statuses,
+        "replacement_evidence": replacement,
         "blocked_reasons": [f"{g['label']}({g['detail']})" for g in blocked],
         "gates": gates,
         "files": file_rows,

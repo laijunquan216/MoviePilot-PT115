@@ -109,6 +109,78 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.assertNotIn("上传结果尚未确认", result["summary_reason"])
         self.assertNotIn("SHA1 不一致", result["summary_reason"])
 
+    def test_local_fast_verified_cloud_evidence_ignores_pending_upload_and_missing_fileid(self):
+        pid = self._seed_real_fixture()
+        detail = {
+            "mode": "local_fast",
+            "cloud_exists": True,
+            "size_ok": True,
+            "sha1_ok": True,
+            "sha1_mode": "local_fast_skipped",
+            "strm": {"exists": True, "readable": True, "matches_cloud": True},
+        }
+        with self.store.write() as db:
+            db.execute(
+                """
+                UPDATE pt_pipeline_files
+                SET upload_status='PENDING', cloud_fileid='', verify_status='VERIFIED',
+                    verify_detail_json=?
+                WHERE pipeline_id=?
+                """,
+                (json.dumps(detail, ensure_ascii=False), pid),
+            )
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full")
+        gates = {g["key"]: g for g in result["gates"]}
+        self.assertTrue(gates["all_media_uploaded"]["passed"], result["blocked_reasons"])
+        self.assertTrue(gates["cloud_exists_and_size_match"]["passed"], result["blocked_reasons"])
+        self.assertTrue(gates["sha1_match"]["passed"], result["blocked_reasons"])
+        self.assertTrue(result["eligible"], result["blocked_reasons"])
+
+    def test_replaced_old_pt_task_uses_current_library_evidence_only(self):
+        pid = self._seed_real_fixture()
+        replacement_strm = self.root / "library" / "我和我的家乡 (2020).strm"
+        replacement_strm.parent.mkdir(parents=True, exist_ok=True)
+        replacement_strm.write_text("http://mp/redirect?pickcode=new-quality", encoding="utf-8")
+        old_detail = {
+            "cloud_exists": False,
+            "size_ok": False,
+            "sha1_ok": False,
+            "strm": {"exists": False, "readable": False, "matches_cloud": False},
+        }
+        with self.store.write() as db:
+            plugin.core_ledger.ensure_ledger_schema(db)
+            db.execute(
+                """
+                UPDATE pt_pipeline_tasks
+                SET work_key='movie:999', title='我和我的家乡', tmdb_id='999', year='2020'
+                WHERE pipeline_id=?
+                """, (pid,),
+            )
+            db.execute(
+                """
+                UPDATE pt_pipeline_files
+                SET cloud_path='', cloud_fileid='', upload_status='PENDING',
+                    verify_status='FAILED', verify_detail_json=?
+                WHERE pipeline_id=?
+                """, (json.dumps(old_detail, ensure_ascii=False), pid),
+            )
+            db.execute(
+                """
+                INSERT INTO core_library_ledger(
+                    work_key, media_type, tmdb_id, title, year, object_id, provider_id,
+                    pickcode, size, cloud_path, strm_path, strm_status, updated_at
+                ) VALUES ('movie:999', 'movie', '999', '我和我的家乡', 2020,
+                          'new-object', 'new-provider', 'new-quality', 128,
+                          '/影视资源/电影/我和我的家乡 (2020)/2160p.mkv', ?, 'present', ?)
+                """, (str(replacement_strm), 1796865000000),
+            )
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full")
+        self.assertTrue(result["replacement_evidence"]["matched"])
+        self.assertTrue(result["eligible"], result["blocked_reasons"])
+        self.assertTrue(all(g["passed"] for g in result["gates"]), result["blocked_reasons"])
+
     def test_old_revision_rows_do_not_block_current_pipeline(self):
         pid = self._seed_real_fixture(stale_row=True)
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
@@ -171,6 +243,35 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.assertEqual(result["total_files"], 1)
         self.assertEqual(calls, [])
         self.assertEqual(result["skipped_files"], 1)
+
+    def test_strict_verification_skips_complete_local_fast_cloud_evidence(self):
+        pid = self._seed_real_fixture()
+        detail = {
+            "mode": "local_fast",
+            "cloud_exists": True,
+            "size_ok": True,
+            "sha1_ok": True,
+            "sha1_mode": "local_fast_skipped",
+            "strm": {"exists": True, "readable": True, "matches_cloud": True},
+        }
+        with self.store.write() as db:
+            db.execute(
+                "UPDATE pt_pipeline_files SET upload_status='PENDING', cloud_fileid='', verify_status='VERIFIED', verify_detail_json=? WHERE pipeline_id=?",
+                (json.dumps(detail, ensure_ascii=False), pid),
+            )
+        calls = []
+
+        def unexpected_lookup(_path):
+            calls.append(_path)
+            raise AssertionError("完整 local_fast 云端证据不应重复远程查询")
+
+        result = plugin.pt_verifier.verify_pipeline_task(
+            self.store, pid, local_fast=False, enable_ffprobe=False,
+            cloud_lookup=unexpected_lookup, sync_ledger=False,
+        )
+        self.assertEqual(result["verified_files"], 1)
+        self.assertEqual(result["skipped_files"], 1)
+        self.assertEqual(calls, [])
 
     def test_cleanup_reports_verified_pending_failed_counts(self):
         pid = self._seed_real_fixture()

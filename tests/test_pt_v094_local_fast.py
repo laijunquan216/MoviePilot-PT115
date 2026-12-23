@@ -81,9 +81,16 @@ class PtV094LocalFastTests(unittest.TestCase):
         self.assertEqual(res["verified_files"], 1)
         self.assertEqual(res["total_files"], 1)
 
-        # local_fast 只完成本地快速观察，缺少云端证据时不得进入完整清理。
+        # 真正缺少云端存在、大小和 STRM 匹配证据时不得进入完整清理。
         with self.store.write() as db:
-            db.execute("UPDATE pt_pipeline_files SET upload_status='SUCCESS' WHERE pipeline_id=?", (pid,))
+            db.execute(
+                """
+                UPDATE pt_pipeline_files
+                SET upload_status='SUCCESS', verify_detail_json=?
+                WHERE pipeline_id=?
+                """,
+                ('{"mode":"local_fast","cloud_exists":false,"size_ok":false,"sha1_ok":false,"sha1_mode":"local_fast_skipped","strm":{"exists":true,"readable":true,"matches_cloud":false}}', pid),
+            )
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=now + 4_000_000)
         self.assertFalse(ev["eligible"], ev["blocked_reasons"])
