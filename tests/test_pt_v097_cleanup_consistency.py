@@ -22,9 +22,9 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.store.start()
         self.addCleanup(self.store.stop)
 
-    def _seed_real_fixture(self, *, stale_row: bool = False, mapped_upload: bool = False):
+    def _seed_real_fixture(self, *, stale_row: bool = False, mapped_upload: bool = False, hash_suffix: str = ""):
         now = 1796865000000
-        info_hash = "d1934d59f18d50139a0fca85b2c5dda29faab6bf"
+        info_hash = ("d1934d59f18d50139a0fca85b2c5dda29faab6b" + (hash_suffix or "f"))[:40]
         pid = f"pt:qb:{info_hash}"
         src = self.root / "Dear.You.2026.1080p.WEB-DL.AAC2.0.H.264.mkv"
         src.write_bytes(b"D" * 64)
@@ -353,6 +353,59 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.assertEqual(partial["verified_count"], 20)
         self.assertEqual(partial["pending_count"], 4)
         self.assertFalse(partial["eligible"])
+
+    def test_task_progress_reuses_cleanup_eligibility_for_final_verified_task(self):
+        pid = self._seed_real_fixture()
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        item = next(x for x in pt_pipeline.list_pipeline_tasks(self.store)["items"] if x["pipeline_id"] == pid)
+        self.assertTrue(item["cleanup_eligible"])
+        self.assertEqual(item["friendly_group"], "done_seeding")
+        self.assertEqual([s["status"] for s in item["progress_steps"]], ["done", "done", "done", "done"])
+
+    def test_task_progress_marks_deleted_qb_without_upload_or_strm_abnormal(self):
+        for title in ("The Case Book of Arne", "HaHaHaHaHa"):
+            pid = self._seed_real_fixture(hash_suffix=str(len(title)))
+            with self.store.write() as db:
+                tid = db.execute(
+                    "SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)
+                ).fetchone()[0]
+                db.execute("UPDATE torrent_tasks SET status='MISSING' WHERE id=?", (tid,))
+                db.execute(
+                    "UPDATE pt_pipeline_tasks SET title=?, state='VERIFIED' WHERE pipeline_id=?",
+                    (title, pid),
+                )
+                db.execute(
+                    """
+                    UPDATE pt_pipeline_files
+                    SET upload_status='PENDING', verify_status='PENDING', verify_detail_json='{}',
+                        cloud_path='', cloud_size=0, cloud_fileid='', strm_ok=0
+                    WHERE pipeline_id=?
+                    """, (pid,),
+                )
+            item = next(x for x in pt_pipeline.list_pipeline_tasks(self.store)["items"] if x["pipeline_id"] == pid)
+            self.assertFalse(item["cleanup_eligible"], title)
+            self.assertEqual(item["friendly_group"], "abnormal", title)
+            self.assertNotEqual(item["progress_steps"][-1]["status"], "done", title)
+
+    def test_task_progress_keeps_wash_replaced_old_task_archivable(self):
+        pid = self._seed_real_fixture()
+        replacement_strm = self.root / "library" / "替换版.strm"
+        replacement_strm.parent.mkdir(parents=True, exist_ok=True)
+        replacement_strm.write_text("http://mp/redirect?pickcode=upgrade", encoding="utf-8")
+        with self.store.write() as db:
+            plugin.core_ledger.ensure_ledger_schema(db)
+            db.execute("UPDATE pt_pipeline_tasks SET work_key='movie:999', tmdb_id='999', title='替换电影', year='2020' WHERE pipeline_id=?", (pid,))
+            db.execute("UPDATE pt_pipeline_files SET upload_status='PENDING', verify_status='FAILED', cloud_path='', verify_detail_json='{}' WHERE pipeline_id=?", (pid,))
+            db.execute(
+                """
+                INSERT INTO core_library_ledger(work_key,media_type,tmdb_id,title,year,object_id,provider_id,cloud_path,strm_path,strm_status,updated_at)
+                VALUES ('movie:999','movie','999','替换电影',2020,'new','new','/影视资源/电影/替换电影/2160p.mkv',?,'present',1796865000000)
+                """, (str(replacement_strm),),
+            )
+        pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
+        item = next(x for x in pt_pipeline.list_pipeline_tasks(self.store)["items"] if x["pipeline_id"] == pid)
+        self.assertTrue(item["cleanup_eligible"])
+        self.assertEqual(item["friendly_group"], "done_seeding")
 
 
 if __name__ == "__main__":

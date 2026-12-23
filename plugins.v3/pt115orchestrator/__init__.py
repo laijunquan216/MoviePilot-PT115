@@ -22,6 +22,9 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.security import oauth2_scheme_manual_error
 
 from . import package_sealed, package_duplicates, package_recognition, package_host, cloud_index, package_discovery, package_manifest, package_root_source, package_readonly_plan, package_preflight, package_execution_gate, core_config, core_mp_adapter, core_ledger, core_executor, core_jobs, core_probe, pt_pipeline, pt_verifier, pt_cleanup, pt_scheduler
+
+# 任务进度页复用清理门禁的最终评估器，避免维护第二套资格判断。
+pt_pipeline._cleanup_evaluator = pt_cleanup.evaluate_cleanup_gates
 from .cloud_provider import BrowseUnavailable, MoviePilotReader, browse, configured_storages
 from .cloud_queries import media_row, object_detail, query_index, scan_overview
 from .cloud_verify import MEDIA_TYPES, save_checks, validate_strm
@@ -53,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "只读观察 MoviePilot 下载、整理和 115 上传，统一管理 115 云端索引"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.17"
+    plugin_version = "0.9.18"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1

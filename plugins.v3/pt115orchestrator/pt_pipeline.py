@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from . import core_config
 from .presentation import VIDEO
 
+_cleanup_evaluator = None
+
 # 清理策略只保留三种用户可理解的模式。fast_replenish 是旧版本别名，读取时归一化为 after_verified。
 VALID_TIMING_POLICIES = ("after_verified", "after_seed", "manual_only")
 
@@ -1259,7 +1261,7 @@ def _state_to_group(state: str) -> str:
     return "in_progress"
 
 
-def build_progress_steps(state: str) -> list[dict[str, str]]:
+def build_progress_steps(state: str, *, cleanup_eligible: bool = False) -> list[dict[str, str]]:
     """生成 4 步直观进度条：下载 -> 传 115 -> 核验完整 -> 可清理。"""
     st = str(state or "").upper()
     if st == "DOWNLOADING":
@@ -1269,7 +1271,7 @@ def build_progress_steps(state: str) -> list[dict[str, str]]:
     elif st == "UPLOADED":
         statuses = ("done", "done", "active", "pending")
     elif st == "VERIFIED":
-        statuses = ("done", "done", "done", "active")
+        statuses = ("done", "done", "done", "done" if cleanup_eligible else "active")
     elif st in ("LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED"):
         statuses = ("done", "done", "done", "done")
     elif st in ("FAILED", "BLOCKED"):
@@ -1352,10 +1354,42 @@ def list_pipeline_tasks(
         r["total_files"] = len(files)
         r["ready_files"] = sum(1 for f in files if str(f.get("verify_status") or "") == "VERIFIED")
         r["seeding_hours"] = round(int(r.get("seeding_time_sec") or 0) / 3600.0, 1)
+        # 任务进度页复用空间清理的最终门禁，避免两套状态逻辑产生冲突。
+        try:
+            evaluator = globals().get("_cleanup_evaluator")
+            if not callable(evaluator):
+                raise RuntimeError("清理门禁模块尚未加载")
+            cleanup_eval = evaluator(store, str(r["pipeline_id"]), phase="full")
+        except Exception as exc:
+            cleanup_eval = {
+                "eligible": False,
+                "summary_reason": f"清理资格暂不可用：{exc}",
+                "quick_action": "none",
+                "blocked_reasons": [str(exc)],
+            }
+        r["cleanup_eligible"] = bool(cleanup_eval.get("eligible"))
+        r["cleanup_summary_reason"] = str(cleanup_eval.get("summary_reason") or "")
+        r["cleanup_blocked_reasons"] = list(cleanup_eval.get("blocked_reasons") or [])
+        r["cleanup_gates"] = cleanup_eval.get("gates") or []
+        r["verified_count"] = int(cleanup_eval.get("verified_count") or r["ready_files"] or 0)
+        r["pending_count"] = int(cleanup_eval.get("pending_count") or 0)
+        r["failed_count"] = int(cleanup_eval.get("failed_count") or 0)
+        qb_missing = str(r.get("qb_status") or "").upper() in {"MISSING", "UNKNOWN", "ERROR"}
+        if r["cleanup_eligible"]:
+            grp = "done_seeding"
+        elif len(files) > 0 and (qb_missing or st in ("FAILED", "BLOCKED") or r["ready_files"] == 0):
+            grp = "abnormal"
         r["friendly_group"] = grp
-        r["progress_steps"] = build_progress_steps(st)
+        r["progress_steps"] = build_progress_steps(st, cleanup_eligible=r["cleanup_eligible"])
         local_paths = [str(f.get("local_src_path") or "") for f in files if f.get("local_src_path")]
-        if st in ("FAILED", "BLOCKED") or r.get("last_error"):
+        if grp == "abnormal":
+            translated = translate_error_message(
+                str(r.get("last_error") or ""),
+                str(r.get("qb_status") or ""),
+                local_paths,
+            ) if (r.get("last_error") or local_paths) else ""
+            r["friendly_error"] = translated or r["cleanup_summary_reason"] or "任务异常，尚未满足清理资格"
+        elif st in ("FAILED", "BLOCKED") or r.get("last_error"):
             r["friendly_error"] = translate_error_message(
                 str(r.get("last_error") or ""),
                 str(r.get("qb_status") or ""),
