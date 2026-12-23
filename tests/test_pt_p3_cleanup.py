@@ -103,7 +103,7 @@ class PhaseP3CleanupTests(unittest.TestCase):
         # STRM 已提供完整云端证据时，upload_attempts 缺失或 PENDING 不应单独阻断。
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="local_temp", now=t0 + 60_000)
         self.assertTrue(ev["eligible"], ev["blocked_reasons"])
-        self.assertEqual(ev["total_gates"], 8)
+        self.assertEqual(ev["total_gates"], 9)
         blocked_keys = {g["key"] for g in ev["gates"] if not g["passed"]}
         self.assertNotIn("all_media_uploaded", blocked_keys)
         self.assertNotIn("delay_cleanup_elapsed", blocked_keys)

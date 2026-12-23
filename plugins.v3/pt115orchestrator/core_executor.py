@@ -112,13 +112,13 @@ _MEDIA_KEEP_EXTS = frozenset({".strm", ".mkv", ".mp4", ".avi", ".ts", ".m2ts", "
 
 
 def cleanup_local_strm_artifacts(strm_path: str, local_strm_root: str = "") -> list[str]:
-    """删除本地 .strm、关联刮削产生的 .nfo/图片，并在目录无其他媒体文件时向上清理空目录。"""
-    if not strm_path:
+    """删除本地 .strm、关联刮削产生的 .nfo/图片，并在目录（含子目录）无其他媒体文件时向上清理空目录。"""
+    if not strm_path or not str(local_strm_root or "").strip():
         return []
     removed: list[str] = []
     target = Path(strm_path).resolve()
-    root = Path(local_strm_root).resolve() if local_strm_root else None
-    if root is not None and not target.is_relative_to(root):
+    root = Path(local_strm_root).resolve()
+    if not target.is_relative_to(root):
         return []
 
     parent = target.parent
@@ -141,10 +141,10 @@ def cleanup_local_strm_artifacts(strm_path: str, local_strm_root: str = "") -> l
                 child.unlink(missing_ok=True)
                 removed.append(str(child))
 
-        # 2. 若目录内已无任何其他 .strm 或视频文件，一并清理目录级刮削产物（movie.nfo / poster.jpg / .actors 等）
+        # 2. 递归检查目录及子目录内是否仍有其他 .strm 或视频文件，防止误删剧集根目录刮削文件
         has_other_media = any(
             c.is_file() and c.suffix.lower() in _MEDIA_KEEP_EXTS
-            for c in parent.iterdir()
+            for c in parent.rglob("*")
         )
         if not has_other_media:
             for child in list(parent.iterdir()):
@@ -445,6 +445,16 @@ class MPStorageAdapter:
         rename_fn = getattr(client, "rename", None)
         if callable(request_api) and callable(rename_fn) and dest_cid:
             # 拆步限速调用 U115Pan，避免 U115Pan.move_item 内部连续 6 次无间隔请求触发 115 非 VIP 账号 QPS 风控。
+            orig_name = str(getattr(source, "name", "") or PurePosixPath(src).name)
+            orig_parent_path = str(PurePosixPath(src).parent)
+            orig_parent_item = None
+            try:
+                orig_parent_item = client.get_item_strict(Path(orig_parent_path))
+            except Exception:
+                orig_parent_item = None
+            orig_parent_cid = getattr(orig_parent_item, "fileid", None) if orig_parent_item is not None else None
+            intermediate_path = f"{str(dst_posix.parent).rstrip('/')}/{orig_name}"
+
             self._pace()
             if client.get_item_strict(Path(dst_norm)) is not None:
                 raise FileExistsError(f"115 目标文件已存在: {dst_norm}")
@@ -457,13 +467,57 @@ class MPStorageAdapter:
             )
             if not isinstance(resp, dict) or not resp.get("state"):
                 raise RuntimeError(f"115 移动失败: {src} -> {dst_norm}")
-            if str(getattr(source, "name", "")) != dst_posix.name:
+
+            def _compensate_move(renamed: bool) -> str:
+                notes: list[str] = []
+                if renamed and orig_name:
+                    try:
+                        self._pace()
+                        if rename_fn(source, orig_name):
+                            notes.append("rename_reverted")
+                    except Exception:
+                        notes.append("rename_revert_failed")
+                if orig_parent_cid:
+                    try:
+                        self._pace()
+                        back = request_api(
+                            "POST",
+                            "/open/ufile/move",
+                            retry_limit=0,
+                            data={"file_ids": int(source.fileid), "to_cid": int(orig_parent_cid)},
+                        )
+                        if isinstance(back, dict) and back.get("state"):
+                            notes.append("moved_back")
+                        else:
+                            notes.append("move_back_failed")
+                    except Exception:
+                        notes.append("move_back_failed")
+                else:
+                    notes.append("orig_parent_cid_unknown")
+                return ",".join(notes)
+
+            renamed = False
+            if orig_name != dst_posix.name:
                 self._pace()
-                if not rename_fn(source, dst_posix.name):
-                    raise RuntimeError(f"115 移动后重命名失败: {src} -> {dst_norm}")
+                try:
+                    ok_rename = bool(rename_fn(source, dst_posix.name))
+                except Exception as exc:
+                    comp = _compensate_move(False)
+                    raise RuntimeError(
+                        f"115 移动后重命名异常: {src} -> {dst_norm} (intermediate={intermediate_path}, compensate={comp}): {exc}"
+                    ) from exc
+                if not ok_rename:
+                    comp = _compensate_move(False)
+                    raise RuntimeError(
+                        f"115 移动后重命名失败: {src} -> {dst_norm} (intermediate={intermediate_path}, compensate={comp})"
+                    )
+                renamed = True
             moved = self._verify_moved_target(client, dest_dir, dst_posix, str(source.fileid))
             if moved is None:
-                raise RuntimeError(f"115 移动目标身份核验失败: {dst_norm}")
+                comp = _compensate_move(renamed)
+                raise RuntimeError(
+                    f"115 移动目标身份核验失败: {dst_norm} (intermediate={intermediate_path}, compensate={comp})"
+                )
         else:
             self._pace()
             moved = client.move_item(source, Path(str(dst_posix.parent)), dst_posix.name)
@@ -706,6 +760,25 @@ def execute_core_tasks(
             error_msg = ""
             new_ledger_entry = None
 
+            # 预写意图日志（intent log）：移动前落盘，崩溃重启后可识别中断任务
+            with store.write() as db:
+                cur = db.execute(
+                    """
+                    INSERT INTO core_execution_steps(
+                        run_id, step_order, object_id, work_key, decision, status,
+                        source_path, target_path, staging_path, old_cloud_path,
+                        strm_path, scraped, error, old_ledger_json, new_ledger_json,
+                        old_strm_path, old_strm_content, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        run_id, idx, str(task.get("object_id") or ""), work_key, decision, "pending_move",
+                        source_path, target_path, staging_path, old_cloud_path,
+                        "", 0, "", old_ledger_json, "", "", "", stamp,
+                    ),
+                )
+                intent_step_id = cur.lastrowid
+
             try:
                 # 0. 洗版真实执行前备份旧版 .strm 内容（供失败或事后回滚恢复）
                 if not dry_run and decision == "UPGRADE" and old_cloud_path and config.local_strm_root:
@@ -841,18 +914,15 @@ def execute_core_tasks(
             with store.write() as db:
                 db.execute(
                     """
-                    INSERT INTO core_execution_steps(
-                        run_id, step_order, object_id, work_key, decision, status,
-                        source_path, target_path, staging_path, old_cloud_path,
-                        strm_path, scraped, error, old_ledger_json, new_ledger_json,
-                        old_strm_path, old_strm_content, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    UPDATE core_execution_steps
+                    SET status=?, strm_path=?, scraped=?, error=?,
+                        new_ledger_json=?, old_strm_path=?, old_strm_content=?, updated_at=?
+                    WHERE id=?
                     """,
                     (
-                        run_id, idx, str(task.get("object_id") or ""), work_key, decision, step_status,
-                        source_path, target_path, staging_path, old_cloud_path,
-                        strm_path, int(scraped), error_msg, old_ledger_json, new_ledger_json,
-                        old_strm_path, old_strm_content, stamp,
+                        step_status, strm_path, int(scraped), error_msg,
+                        new_ledger_json, old_strm_path, old_strm_content, int(time() * 1000),
+                        intent_step_id,
                     ),
                 )
                 db.execute(
@@ -909,6 +979,28 @@ def execute_core_tasks(
         },
         "steps": step_results,
     }
+
+
+def list_interrupted_execution_steps(store) -> list[dict]:
+    """列出因崩溃或重启遗留的 pending_move 意图日志步骤，便于人工排查或补偿恢复。"""
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_execution_steps'"
+        ).fetchone()
+        if not exists:
+            return []
+        rows = db.execute(
+            """
+            SELECT s.id, s.run_id, s.step_order, s.work_key, s.decision, s.status,
+                   s.source_path, s.target_path, s.staging_path, s.old_cloud_path, s.updated_at,
+                   r.mode AS run_mode, r.status AS run_status
+            FROM core_execution_steps s
+            LEFT JOIN core_execution_runs r ON r.run_id = s.run_id
+            WHERE s.status = 'pending_move'
+            ORDER BY s.updated_at DESC
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def rollback_execution_run(

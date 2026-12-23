@@ -136,7 +136,20 @@ async function saveConfig() {
     return
   }
   try {
-    const payload = { ...cfg, site_seed_rules: parsedRules, tracker_site_aliases: parsedAliases }
+    const payload = {
+      observe_all_qb_torrents: cfg.observe_all_qb_torrents,
+      count_ordinary_1x: cfg.count_ordinary_1x,
+      min_seed_hours: cfg.min_seed_hours,
+      min_ratio: cfg.min_ratio,
+      delay_cleanup_minutes: cfg.delay_cleanup_minutes,
+      min_free_disk_gb: cfg.min_free_disk_gb,
+      max_concurrent_downloads: cfg.max_concurrent_downloads,
+      max_inflight_tasks: cfg.max_inflight_tasks,
+      pt_monthly_budget_gb: cfg.pt_monthly_budget_gb,
+      batch_submit_size: cfg.batch_submit_size,
+      site_seed_rules: parsedRules,
+      tracker_site_aliases: parsedAliases,
+    }
     await api.post(url('/pt/config'), payload, { feedback: 'silent' })
     notice.value = '保种与流量策略已保存'
     await loadAll()

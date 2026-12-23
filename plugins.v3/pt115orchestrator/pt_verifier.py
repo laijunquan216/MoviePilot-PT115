@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import core_config, core_executor, core_ledger, core_mp_adapter, core_probe, pt_cleanup
 from .cloud_provider import configured_storages
+from .presentation import VIDEO
 
 SHA1_CHUNK_BYTES = 4 * 1024 * 1024
 DEFAULT_VERIFY_THROTTLE_SECONDS = 2.5
@@ -32,6 +33,10 @@ def _normalize_title_key(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).lower()
 
 
+def _extract_years(text: str) -> set[str]:
+    return set(re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", str(text or "")))
+
+
 def _build_strm_index(strm_root: str) -> list[dict[str, Any]]:
     """一次性遍历本地 STRM 根目录构建轻量内存索引，避免 30 集剧集重复扫盘。"""
     sroot = Path(strm_root) if str(strm_root or "").strip() else None
@@ -47,9 +52,13 @@ def _build_strm_index(strm_root: str) -> list[dict[str, Any]]:
             entries.append({
                 "path": str(cand),
                 "stem_low": cand.stem.lower(),
+                "stem_norm": _normalize_title_key(cand.stem),
                 "name_low": cand.name.lower(),
                 "parent_low": str(parent).lower(),
+                "parent_name_norm": _normalize_title_key(parent.name),
                 "grand_low": str(grand).lower(),
+                "grand_name_norm": _normalize_title_key(grand.name),
+                "years": _extract_years(f"{grand.name} {parent.name} {cand.stem}"),
                 "se": extract_season_episode(cand.name),
             })
     except OSError:
@@ -271,27 +280,44 @@ def _find_local_strm_for_file(
     except Exception:
         pass
 
-    # 3. 查本地 STRM 根目录内存索引（兼容任意二级分类目录与洗版重命名差异，剧集严格按 SxxExx 匹配）
+    # 3. 查本地 STRM 根目录内存索引（完整片名 + 年份 + 季集精确唯一匹配，杜绝短片名子串误匹配）
     entries = strm_index if strm_index is not None else _build_strm_index(strm_root)
     if not entries:
         return ""
 
     stem_low = PurePosixPath(fname).stem.lower() if fname else ""
     if stem_low:
-        for e in entries:
-            if e["stem_low"] == stem_low and _se_matches(e["path"], se):
-                return e["path"]
+        stem_hits = [e["path"] for e in entries if e["stem_low"] == stem_low and _se_matches(e["path"], se)]
+        if len(stem_hits) == 1:
+            return stem_hits[0]
 
-    norm_keys = [k for k in (_normalize_title_key(c) for c in candidate_titles) if len(k) >= 2]
+    task_year = str(task.get("year") or "").strip()
+    if not task_year:
+        y_set = _extract_years(f"{title} {src_name} {dest_name}")
+        if len(y_set) == 1:
+            task_year = next(iter(y_set))
+
+    norm_keys = list(dict.fromkeys(k for k in (_normalize_title_key(c) for c in candidate_titles) if len(k) >= 2))
     for nk in norm_keys:
+        matched_paths: list[str] = []
         for e in entries:
-            if nk not in e["parent_low"] and nk not in e["grand_low"] and nk not in e["name_low"]:
+            name_exact = (
+                nk == e.get("parent_name_norm")
+                or nk == e.get("grand_name_norm")
+                or nk == e.get("stem_norm")
+            )
+            if not name_exact:
+                continue
+            cand_years = e.get("years") or set()
+            if task_year and cand_years and task_year not in cand_years:
                 continue
             if is_tv:
                 if se is not None and e["se"] == se:
-                    return e["path"]
+                    matched_paths.append(e["path"])
             else:
-                return e["path"]
+                matched_paths.append(e["path"])
+        if len(matched_paths) == 1:
+            return matched_paths[0]
     return ""
 
 
@@ -352,11 +378,14 @@ def verify_pipeline_file_local_fast(
         "detail": {
             "mode": "local_fast",
             "upload_ok": upload_ok,
-            "cloud_exists": ready,
-            "size_ok": ready,
-            "sha1_ok": ready,
-            "sha1_mode": "local_fast_skipped",
-            "sha1_note": "纯本地毫秒级核对模式（已跳过 115 API 与 SHA1）",
+            "local_fast_ready": ready,
+            # 纯本地快检未访问 115 API，严禁伪造云端存在/大小/SHA1 为 True；
+            # 自动清理门禁必须要求真实云端核验证据或同季集洗版证据。
+            "cloud_exists": False,
+            "size_ok": False,
+            "sha1_ok": False,
+            "sha1_mode": "local_fast_unverified",
+            "sha1_note": "纯本地毫秒级快检（零 115 请求，未核验云端大小与 SHA1；清理前需云端核验）",
             "strm": {
                 "exists": strm_ok,
                 "readable": strm_ok,
@@ -874,6 +903,8 @@ def verify_pipeline_task(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     cancel_event=None,
     now: int | None = None,
+    max_verify_age_seconds: int = 86400 * 7,
+    force_reverify: bool = False,
 ) -> dict[str, Any]:
     """
     按文件逐项校验整条 PT 流水线任务：
@@ -918,9 +949,7 @@ def verify_pipeline_task(
                     "SELECT file_key,name FROM task_files WHERE task_id=? AND revision=? AND selected=1",
                     (task_id, int(revision_row["revision"])),
                 ).fetchall()
-                if PurePosixPath(str(r["name"] or "")).suffix.lower() in {
-                    ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".wmv", ".flv"
-                }
+                if PurePosixPath(str(r["name"] or "")).suffix.lower() in VIDEO
             }
             file_rows = [
                 f for f in all_file_rows
@@ -1090,7 +1119,16 @@ def verify_pipeline_task(
             (not str(f.get("strm_path") or "").strip() or _se_matches(str(f.get("strm_path") or ""), file_se))
             and (not str(f.get("cloud_path") or "").strip() or _se_matches(str(f.get("cloud_path") or ""), file_se))
         )
-        if file_se_consistent and ((use_local_fast and str(f.get("verify_status") or "") == "VERIFIED") or (not use_local_fast and cloud_ready)):
+        verified_ts = int(task.get("verified_at") or 0)
+        verify_fresh = (
+            not force_reverify
+            and (
+                max_verify_age_seconds <= 0
+                or verified_ts <= 0
+                or (stamp - verified_ts) <= int(max_verify_age_seconds) * 1000
+            )
+        )
+        if verify_fresh and file_se_consistent and ((use_local_fast and str(f.get("verify_status") or "") == "VERIFIED") or (not use_local_fast and cloud_ready)):
             results.append((int(f["id"]), f, {
                 "verify_status": "VERIFIED",
                 "local_sha1": str(f.get("local_sha1") or ""),
@@ -1252,6 +1290,8 @@ def verify_pending_tasks(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     cancel_event=None,
     now: int | None = None,
+    max_verify_age_seconds: int = 86400 * 7,
+    force_reverify: bool = False,
 ) -> dict[str, Any]:
     """批量核对待核验任务（默认纯本地毫秒级核对 0 次 115 请求；开启抽检时自动串行限速+熔断）。"""
     use_local_fast = (cloud_lookup is None and not enable_ffprobe) if local_fast is None else bool(local_fast)

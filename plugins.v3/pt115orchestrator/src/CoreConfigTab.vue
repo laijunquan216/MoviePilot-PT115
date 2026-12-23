@@ -1,6 +1,5 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
 import {
   appendUniquePath,
@@ -11,6 +10,7 @@ import {
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const loading = ref(false)
+const loaded = ref(false)
 const saving = ref(false)
 const importing = ref(false)
 const feedback = ref(null)
@@ -80,6 +80,7 @@ async function loadConfig() {
       strm_url_format: cfg.strm_url_format || 'pickcode',
       real_115_write_enabled: Boolean(cfg.real_115_write_enabled),
     }
+    loaded.value = true
   } catch (error) {
     feedback.value = { type: 'error', text: failure(error, '加载通用配置') }
   } finally {
@@ -179,6 +180,10 @@ function confirmPickerPath() {
 }
 
 async function saveConfig() {
+  if (!loaded.value) {
+    feedback.value = { type: 'warning', text: '配置尚未加载完成，禁止保存以防默认值覆盖' }
+    return
+  }
   saving.value = true
   feedback.value = null
   try {
@@ -222,7 +227,7 @@ onMounted(loadConfig)
     </div>
 
     <div class="pt115-sticky-save">
-        <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-content-save-outline" :loading="saving" @click="saveConfig">
+        <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-content-save-outline" :loading="saving" :disabled="saving || !loaded" @click="saveConfig">
           保存配置
         </v-btn>
     </div>

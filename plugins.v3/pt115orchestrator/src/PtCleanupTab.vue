@@ -205,7 +205,7 @@ async function quickVerify(item) {
     const refreshed = (preview.value?.items || []).find(x => x.pipeline_id === item.pipeline_id)
     const complete = Number(res?.verified_files || 0) === Number(res?.total_files || 0) && Number(res?.total_files || 0) > 0
     if (res?.circuit_broken || res?.state === 'FAILED') {
-      notice.value = `「${item.title}」核验失败：${res?.last_error || '存在核验失败文件'}`
+      error.value = `「${item.title}」核验失败：${res?.last_error || '存在核验失败文件'}`
     } else if (res?.mode === 'strict' && complete) {
       notice.value = `「${item.title}」云端完整核验通过，清理状态已刷新`
     } else if (res?.mode === 'strict') {

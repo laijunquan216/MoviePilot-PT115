@@ -137,6 +137,8 @@ class PtAutomationConfig:
     observe_all_qb_torrents: bool = True
     count_ordinary_1x: bool = True
     delay_cleanup_minutes: int = 30
+    require_ffprobe_for_cleanup: bool = False
+    require_metadata_for_cleanup: bool = False
     site_whitelist: list[str] = field(default_factory=list)
     batch_submit_size: int = 3
     stats_since_ms: int = 0
@@ -202,6 +204,8 @@ class PtAutomationConfig:
             observe_all_qb_torrents=bool(raw.get("observe_all_qb_torrents", True)),
             count_ordinary_1x=bool(raw.get("count_ordinary_1x", True)),
             delay_cleanup_minutes=max(0, int(raw.get("delay_cleanup_minutes", 30) or 0)),
+            require_ffprobe_for_cleanup=bool(raw.get("require_ffprobe_for_cleanup", False)),
+            require_metadata_for_cleanup=bool(raw.get("require_metadata_for_cleanup", False)),
             site_whitelist=whitelist,
             batch_submit_size=max(1, min(20, int(raw.get("batch_submit_size", 3) or 3))),
             stats_since_ms=max(0, int(raw.get("stats_since_ms", 0) or 0)),

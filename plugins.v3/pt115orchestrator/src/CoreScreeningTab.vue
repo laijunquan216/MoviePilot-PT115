@@ -249,19 +249,31 @@ function toggleAllVisible() {
   }
 }
 
-function stopPolling() {
+function stopScreenPolling() {
   if (pollTimer !== null) {
     clearTimeout(pollTimer)
     pollTimer = null
   }
+}
+
+function stopExecPolling() {
   if (execPollTimer !== null) {
     clearTimeout(execPollTimer)
     execPollTimer = null
   }
+}
+
+function stopBatchProbePolling() {
   if (batchProbePollTimer !== null) {
     clearTimeout(batchProbePollTimer)
     batchProbePollTimer = null
   }
+}
+
+function stopAllPolling() {
+  stopScreenPolling()
+  stopExecPolling()
+  stopBatchProbePolling()
 }
 
 async function loadCoreConfigFlag() {
@@ -273,7 +285,7 @@ async function loadCoreConfigFlag() {
 
 function applyFinishedJob(job, { silentSuccess = false } = {}) {
   loading.value = false
-  stopPolling()
+  stopScreenPolling()
   if (!job) return
   if (job.status === 'failed') {
     feedback.value = { type: 'error', text: `大包扫描筛选失败：${job.error || '未知错误'}` }
@@ -305,7 +317,7 @@ function applyFinishedJob(job, { silentSuccess = false } = {}) {
 }
 
 async function pollJob(jobId) {
-  stopPolling()
+  stopScreenPolling()
   try {
     const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
     activeJob.value = job
@@ -317,7 +329,7 @@ async function pollJob(jobId) {
     applyFinishedJob(job)
   } catch (error) {
     loading.value = false
-    stopPolling()
+    stopScreenPolling()
     feedback.value = { type: 'error', text: failure(error, '查询大包扫描筛选进度') }
   }
 }
@@ -618,7 +630,7 @@ onMounted(async () => {
   await restoreLatestJob()
   await restoreLatestBatchProbeJob()
 })
-onUnmounted(stopPolling)
+onUnmounted(stopAllPolling)
 </script>
 
 <template>

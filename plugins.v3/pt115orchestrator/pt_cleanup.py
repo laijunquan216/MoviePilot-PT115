@@ -10,6 +10,7 @@ from typing import Any, Callable
 import uuid
 
 from . import pt_pipeline
+from .presentation import VIDEO
 
 
 def _effective_site_rule(config: pt_pipeline.PtAutomationConfig, site_name: str) -> tuple[float, float]:
@@ -51,9 +52,7 @@ def _current_pipeline_files(db, task: dict[str, Any], pipeline_id: str) -> list[
             """,
             (task_id, current_revision),
         ).fetchall()
-        if PurePosixPath(str(r["name"] or "")).suffix.lower() in {
-            ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".wmv", ".flv"
-        }
+        if PurePosixPath(str(r["name"] or "")).suffix.lower() in VIDEO
     }
     if not current_keys:
         return all_rows
@@ -83,8 +82,11 @@ def _discover_hardlink_targets(src_path: str, known_dest: str = "") -> list[str]
     if not exists or nlink <= 1:
         return []
     targets: set[str] = set()
-    if known_dest and known_dest != source and _inode_info(known_dest)[0]:
-        targets.add(known_dest)
+    if known_dest and known_dest != source:
+        d_ok, d_dev, d_ino, _dn, _ds = _inode_info(known_dest)
+        # 必须校验 dev + ino 硬链一致，绝不把独立副本或无关文件误作硬链删除
+        if d_ok and d_dev == dev and d_ino == ino:
+            targets.add(known_dest)
     roots: set[Path] = set()
     for candidate in ("/media/link", "/media"):
         path = Path(candidate)
@@ -116,10 +118,7 @@ def _discover_hardlink_targets(src_path: str, known_dest: str = "") -> list[str]
     return sorted(targets)
 
 
-_MEDIA_SUFFIXES = {
-    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".webm",
-    ".ts", ".m2ts", ".mts", ".iso", ".rmvb", ".mpg", ".mpeg",
-}
+_MEDIA_SUFFIXES = set(VIDEO) | {".mts"}
 
 
 def _remove_scraped_folders(
@@ -255,14 +254,12 @@ def _replacement_evidence(
 ) -> dict[str, Any]:
     """Return conservative evidence that the old PT source was replaced in the library.
 
-    A library row is accepted only when it identifies the same work and has a current
-    cloud path plus a present STRM.  The row must represent a different cloud object
-    from every stale pipeline file: either a different cloud path, or the same path
-    with a different size (in-place wash replacement).  This keeps a genuinely
-    missing cloud object blocked while allowing an old torrent source to be removed
-    after a wash/replacement.
+    对剧集必须按每个文件自身的 (season, episode) 逐集校验，严禁单集洗版记录放行整部剧；
+    对电影允许按同作品 work_key / (media_type, tmdb_id) / title+year 校验不同云端对象或原地换大小。
     """
     empty = {"matched": False, "reason": "未发现同作品的新版资源库记录", "work_key": "", "cloud_path": ""}
+    if not file_rows:
+        return empty
     exists = db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
     ).fetchone()
@@ -274,6 +271,63 @@ def _replacement_evidence(
     tmdb_id = str(task.get("tmdb_id") or "").strip()
     title = str(task.get("title") or "").strip()
     year = str(task.get("year") or "").strip()
+
+    def _row_replaces_file(row: dict[str, Any], f_row: dict[str, Any]) -> bool:
+        cloud_path = str(row.get("cloud_path") or "").strip()
+        strm_status = str(row.get("strm_status") or "").strip().lower()
+        strm_path = str(row.get("strm_path") or "").strip()
+        if not cloud_path or strm_status not in {"present", "valid"}:
+            return False
+        if strm_path and not Path(strm_path).is_file():
+            return False
+        old_cpath = str(f_row.get("cloud_path") or "").strip()
+        if cloud_path == old_cpath:
+            ledger_size = int(row.get("size") or 0)
+            old_size = int(f_row.get("size") or 0)
+            if ledger_size <= 0 or ledger_size == old_size:
+                return False
+        return True
+
+    file_ses = [(f, pt_pipeline._extract_file_se(f)) for f in file_rows]
+    is_tv = media_type == "tv" or any(se is not None for _, se in file_ses)
+
+    if is_tv:
+        ep_files = [(f, se) for f, se in file_ses if se is not None]
+        # 剧集多文件必须每个文件都有明确季集并各自在账本存在对应新版，禁止单集放行整部剧
+        if len(ep_files) != len(file_rows):
+            return empty
+        first_hit: dict[str, Any] | None = None
+        for f_row, se in ep_files:
+            if tmdb_id:
+                ep_rows = [dict(r) for r in db.execute(
+                    "SELECT * FROM core_library_ledger WHERE media_type='tv' AND tmdb_id=? AND season=? AND episode=? ORDER BY updated_at DESC",
+                    (tmdb_id, se[0], se[1]),
+                ).fetchall()]
+            elif title:
+                ep_rows = [dict(r) for r in db.execute(
+                    "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND season=? AND episode=? ORDER BY updated_at DESC",
+                    (title, se[0], se[1]),
+                ).fetchall()]
+            else:
+                ep_rows = []
+            matched_row = next(
+                (r for r in ep_rows if _row_replaces_file(r, f_row) and pt_pipeline._se_matches(str(r.get("cloud_path") or ""), se)),
+                None,
+            )
+            if matched_row is None:
+                return empty
+            if first_hit is None:
+                first_hit = matched_row
+        assert first_hit is not None
+        return {
+            "matched": True,
+            "reason": "同作品全部对应季集均已有新版资源库记录，STRM 已存在",
+            "work_key": str(first_hit.get("work_key") or work_key),
+            "cloud_path": str(first_hit.get("cloud_path") or ""),
+            "strm_path": str(first_hit.get("strm_path") or ""),
+            "object_id": str(first_hit.get("object_id") or first_hit.get("provider_id") or ""),
+        }
+
     candidates: list[dict[str, Any]] = []
     if work_key:
         candidates = [dict(r) for r in db.execute(
@@ -297,39 +351,16 @@ def _replacement_evidence(
                 (title,),
             ).fetchall()]
 
-    stale_cloud_paths = {str(f.get("cloud_path") or "").strip() for f in file_rows}
     for row in candidates:
-        cloud_path = str(row.get("cloud_path") or "").strip()
-        strm_status = str(row.get("strm_status") or "").strip().lower()
-        strm_path = str(row.get("strm_path") or "").strip()
-        if not cloud_path:
-            continue
-        if cloud_path in stale_cloud_paths:
-            # 同路径但账本大小与旧种子文件大小不同，说明云端对象已被洗版
-            # 原地替换，仍是新版证据；大小相同/未知则可能是本任务自己的
-            # 核验回写，不能自证，保守跳过。
-            ledger_size = int(row.get("size") or 0)
-            same_path_sizes = {
-                int(f.get("size") or 0)
-                for f in file_rows
-                if str(f.get("cloud_path") or "").strip() == cloud_path
+        if all(_row_replaces_file(row, f) for f in file_rows):
+            return {
+                "matched": True,
+                "reason": "同作品已有新版资源库记录，STRM 已存在",
+                "work_key": str(row.get("work_key") or work_key),
+                "cloud_path": str(row.get("cloud_path") or ""),
+                "strm_path": str(row.get("strm_path") or ""),
+                "object_id": str(row.get("object_id") or row.get("provider_id") or ""),
             }
-            if ledger_size <= 0 or ledger_size in same_path_sizes:
-                continue
-        if strm_status != "present":
-            continue
-        # A present ledger row is the persisted result of the library scan.  When a
-        # local path is available, also require it to remain a readable file.
-        if strm_path and not Path(strm_path).is_file():
-            continue
-        return {
-            "matched": True,
-            "reason": "同作品已有新版资源库记录，STRM 已存在",
-            "work_key": str(row.get("work_key") or work_key),
-            "cloud_path": cloud_path,
-            "strm_path": strm_path,
-            "object_id": str(row.get("object_id") or row.get("provider_id") or ""),
-        }
     return empty
 
 
@@ -359,6 +390,11 @@ def evaluate_cleanup_gates(
         # MP 整理历史有时没有携带 info_hash，且宿主路径映射可能不同，使用受限回退匹配。
         transfer_ok, file_rows = _match_mp_transfers(db, task, file_rows)
         replacement = _replacement_evidence(db, task, file_rows)
+        shared_paths = _cross_torrent_shared_paths(
+            db,
+            task.get("torrent_task_id"),
+            [str(f.get("local_src_path") or "") for f in file_rows],
+        )
 
     parsed_details: list[dict[str, Any]] = []
     for f in file_rows:
@@ -496,6 +532,23 @@ def evaluate_cleanup_gates(
             f"保种 {seed_hours:.1f}h / 要求 {req_hours:.1f}h，分享率 {cur_ratio:.2f} / 要求 {req_ratio:.2f}"
         )
 
+    # 12. 不影响其他种子共享的文件（跨种子共享保护）
+    g12_ok = len(shared_paths) == 0
+    g12_detail = "无跨种子共享冲突" if g12_ok else f"与其他种子共享文件：{shared_paths[0]}"
+
+    # 13. 达到配置的延迟清理时间（核验后立即删模式除外；verified_at 缺失时兼容历史记录）
+    delay_min = max(0, int(getattr(cfg, "delay_cleanup_minutes", 0) or 0))
+    verified_at = int(task.get("verified_at") or 0)
+    if delay_min <= 0 or verified_at <= 0 or timing_policy == "after_verified":
+        g13_ok = True
+        g13_detail = "已满足延迟要求"
+    else:
+        elapsed_min = max(0.0, (stamp - verified_at) / 60000.0)
+        g13_ok = elapsed_min >= delay_min
+        g13_detail = (
+            f"核验后已过 {elapsed_min:.1f} 分钟 / 要求 {delay_min} 分钟"
+        )
+
     gates = [
         {"key": "download_complete", "label": "下载任务已完成", "passed": g1_ok, "detail": f"qB状态: {qb_status}"},
         {"key": "plugin_managed_scope", "label": "属于插件管理范围", "passed": g2_ok, "detail": task.get("downloader") or "缺失"},
@@ -505,7 +558,29 @@ def evaluate_cleanup_gates(
         {"key": "strm_matches_cloud", "label": "STRM指向正确云端对象", "passed": g7_ok, "detail": "已匹配" if g7_ok else "STRM未核验通过"},
         {"key": "strm_readable", "label": "STRM可读取媒体链接", "passed": g8_ok, "detail": "可读" if g8_ok else "STRM不可读"},
         {"key": "pt_seeding_rule_met", "label": "满足PT站点保种与分享率", "passed": g11_ok, "detail": g11_msg},
+        {"key": "no_cross_torrent_shared_files", "label": "无其他做种任务共享文件", "passed": g12_ok, "detail": g12_detail},
     ]
+    if delay_min > 0 and verified_at > 0 and timing_policy != "after_verified":
+        gates.append({
+            "key": "cleanup_delay_elapsed",
+            "label": "达到延迟清理缓冲时间",
+            "passed": g13_ok,
+            "detail": g13_detail,
+        })
+    if bool(getattr(cfg, "require_ffprobe_for_cleanup", False)):
+        gates.append({
+            "key": "ffprobe_passed",
+            "label": "视频媒体探测通过",
+            "passed": g9_ok,
+            "detail": "已通过" if g9_ok else "尚未通过媒体探测",
+        })
+    if bool(getattr(cfg, "require_metadata_for_cleanup", False)):
+        gates.append({
+            "key": "metadata_saved",
+            "label": "必要NFO与海报元数据已保存",
+            "passed": g10_ok,
+            "detail": "已保存" if g10_ok else "缺少NFO或海报元数据",
+        })
 
     blocked = [g for g in gates if not g["passed"]]
     blocked_keys = {g["key"] for g in blocked}
@@ -828,6 +903,9 @@ def execute_cleanup(
                         item_freed += d_sz
                         seen_inodes[(d_dev, d_ino)] = (-999, d_sz)
             if is_live:
+                # 先成功调用 qB 删种，再清理整理目录硬链与刮削目录，防止删种失败留下断链
+                deleter = qb_deleter or _default_qb_deleter
+                deleter(str(task["downloader"]), str(task["info_hash"]), True)
                 for p in dest_to_unlink:
                     try:
                         if os.path.exists(p):
@@ -840,8 +918,6 @@ def execute_cleanup(
                 deleted_paths.extend(folder_paths)
                 item_logical += folder_logical
                 item_freed += folder_freed
-                deleter = qb_deleter or _default_qb_deleter
-                deleter(str(task["downloader"]), str(task["info_hash"]), True)
                 with store.write() as db:
                     db.execute(
                         "UPDATE pt_pipeline_files SET local_cleaned=1, state='LOCAL_CLEANED', updated_at=? WHERE pipeline_id=?",
