@@ -1327,8 +1327,6 @@ def list_pipeline_tasks(
     for r in rows:
         st = str(r.get("state") or "UNKNOWN")
         state_counts[st] = state_counts.get(st, 0) + 1
-        grp = _state_to_group(st)
-        group_counts[grp] = group_counts.get(grp, 0) + 1
 
     st_filter = str(state or "").strip().upper()
     grp_filter = str(group or "").strip().lower()
@@ -1338,9 +1336,6 @@ def list_pipeline_tasks(
     filtered: list[dict[str, Any]] = []
     for r in rows:
         st = str(r.get("state") or "").upper()
-        grp = _state_to_group(st)
-        if grp_filter and grp_filter != "all" and grp != grp_filter:
-            continue
         if st_filter and st != st_filter:
             continue
         if site_filter and str(r.get("site_name") or "") != site_filter:
@@ -1375,14 +1370,44 @@ def list_pipeline_tasks(
         r["pending_count"] = int(cleanup_eval.get("pending_count") or 0)
         r["failed_count"] = int(cleanup_eval.get("failed_count") or 0)
         qb_missing = str(r.get("qb_status") or "").upper() in {"MISSING", "UNKNOWN", "ERROR"}
-        if r["cleanup_eligible"]:
+        qb_status = str(r.get("qb_status") or "").upper()
+        qb_active = qb_status in {
+            "DOWNLOADING", "QUEUED", "WAITING", "PAUSED", "CHECKING",
+            "ALLOCATING", "STALLED", "METADATA", "FETCHING_METADATA",
+        }
+        projection_ids = [
+            (str(f.get("cloud_fileid") or "").strip(), str(f.get("cloud_pickcode") or "").strip())
+            for f in files
+        ]
+        source_paths = {str(f.get("local_src_path") or "").strip() for f in files if f.get("local_src_path")}
+        duplicated_projection = len(files) > 1 and len(source_paths) > 1 and any(
+            value and projection_ids.count(value) > 1 for value in projection_ids
+        )
+        r["needs_reverify"] = bool(duplicated_projection)
+        r["data_quality_reason"] = (
+            "检测到多个文件复用同一云端文件证据，必须重新核验"
+            if duplicated_projection else ""
+        )
+        grp = _state_to_group(st)
+        if qb_active:
+            # 下载状态优先于上传/核验计数，下载未完成绝不归入异常。
+            grp = "in_progress"
+        elif duplicated_projection:
+            grp = "pending_verify"
+        elif r["cleanup_eligible"]:
             grp = "done_seeding"
         elif len(files) > 0 and (qb_missing or st in ("FAILED", "BLOCKED") or r["ready_files"] == 0):
             grp = "abnormal"
+        if grp_filter and grp_filter != "all" and grp != grp_filter:
+            continue
         r["friendly_group"] = grp
         r["progress_steps"] = build_progress_steps(st, cleanup_eligible=r["cleanup_eligible"])
-        local_paths = [str(f.get("local_src_path") or "") for f in files if f.get("local_src_path")]
         if grp == "abnormal":
+            r["progress_steps"] = build_progress_steps("FAILED")
+        local_paths = [str(f.get("local_src_path") or "") for f in files if f.get("local_src_path")]
+        if r["needs_reverify"]:
+            r["friendly_error"] = r["data_quality_reason"]
+        elif grp == "abnormal":
             translated = translate_error_message(
                 str(r.get("last_error") or ""),
                 str(r.get("qb_status") or ""),
@@ -1398,6 +1423,7 @@ def list_pipeline_tasks(
         else:
             r["friendly_error"] = ""
         filtered.append(r)
+        group_counts[grp] = group_counts.get(grp, 0) + 1
 
     total = len(filtered)
     total_pages = (total + page_size - 1) // page_size if total > 0 else 0

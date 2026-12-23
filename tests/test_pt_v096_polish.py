@@ -101,7 +101,7 @@ class PtV096PolishTests(unittest.TestCase):
         pt_pipeline.sync_pipeline_state(self.store, now=now)
         res = pt_pipeline.list_pipeline_tasks(self.store)
         self.assertEqual(res["group_counts"]["in_progress"], 0)
-        self.assertEqual(res["group_counts"]["abnormal"], 0)
+        self.assertEqual(res["group_counts"]["abnormal"], 1)
         self.assertEqual(res["items"][0]["state"], "TORRENT_CLEANED")
 
     def test_4_renamed_tv_file_fallback_matches_ledger_by_tmdb_and_episode(self):

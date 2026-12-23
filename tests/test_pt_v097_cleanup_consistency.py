@@ -407,6 +407,39 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         self.assertTrue(item["cleanup_eligible"])
         self.assertEqual(item["friendly_group"], "done_seeding")
 
+    def test_task_progress_download_states_are_always_in_progress(self):
+        for idx, qb_state in enumerate(("DOWNLOADING", "QUEUED", "WAITING")):
+            pid = self._seed_real_fixture(hash_suffix=str(idx))
+            with self.store.write() as db:
+                tid = db.execute("SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()[0]
+                db.execute("UPDATE torrent_tasks SET status=? WHERE id=?", (qb_state, tid))
+                db.execute("UPDATE pt_pipeline_tasks SET state='DOWNLOADING' WHERE pipeline_id=?", (pid,))
+                db.execute("UPDATE pt_pipeline_files SET upload_status='PENDING', verify_status='PENDING', verify_detail_json='{}' WHERE pipeline_id=?", (pid,))
+            item = next(x for x in pt_pipeline.list_pipeline_tasks(self.store)["items"] if x["pipeline_id"] == pid)
+            self.assertEqual(item["friendly_group"], "in_progress", qb_state)
+
+    def test_task_progress_detects_24_file_reused_cloud_projection(self):
+        pid = self._seed_real_fixture(hash_suffix="z")
+        with self.store.write() as db:
+            tid = db.execute("SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()[0]
+            revision = db.execute("SELECT max(revision) FROM task_files WHERE task_id=?", (tid,)).fetchone()[0]
+            db.execute("DELETE FROM task_files WHERE task_id=?", (tid,))
+            db.execute("DELETE FROM pt_pipeline_files WHERE pipeline_id=?", (pid,))
+            for idx in range(24):
+                key = f"id:{idx}"
+                path = str(self.root / f"episode-{idx}.mkv")
+                db.execute("INSERT INTO task_files(task_id,file_key,revision,name,full_path,size,selected,complete) VALUES (?,?,?,?,?,100,1,1)", (tid, key, revision, f"E{idx:02d}.mkv", path))
+                db.execute(
+                    """INSERT INTO pt_pipeline_files(pipeline_id,task_id,file_key,local_src_path,cloud_fileid,cloud_pickcode,cloud_size,size,upload_status,verify_status,verify_detail_json,state,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?, 'SUCCESS','VERIFIED',?,'VERIFIED',1)""",
+                    (pid, tid, key, path, "cloud-23", "pick-23", 939432347, 100, json.dumps({"cloud_exists": True, "size_ok": True, "sha1_ok": True, "strm": {"exists": True, "readable": True, "matches_cloud": True}})),
+                )
+        item = next(x for x in pt_pipeline.list_pipeline_tasks(self.store)["items"] if x["pipeline_id"] == pid)
+        self.assertTrue(item["needs_reverify"])
+        self.assertEqual(item["friendly_group"], "pending_verify")
+        self.assertEqual(len(item["files"]), 24)
+        self.assertEqual({f["file_key"] for f in item["files"]}, {f"id:{i}" for i in range(24)})
+
 
 if __name__ == "__main__":
     unittest.main()
