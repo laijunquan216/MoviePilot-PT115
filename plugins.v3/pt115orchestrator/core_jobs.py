@@ -14,6 +14,23 @@ VALID_JOB_KINDS = (
     "pt_verify", "pt_cleanup", "pt_import", "pt_schedule",
 )
 
+MUTEX_WRITE_KINDS = frozenset({
+    "core_execute",
+    "core_rollback",
+    "library_scan",
+    "library_strm_repair",
+    "pt_cleanup",
+})
+
+
+class JobConflictError(RuntimeError):
+    """跨类型写任务互斥冲突（HTTP 409）。"""
+
+    def __init__(self, message: str, *, active_kind: str = "", active_job_id: str = "") -> None:
+        super().__init__(message)
+        self.active_kind = active_kind
+        self.active_job_id = active_job_id
+
 _JOBS_DDL = (
     """
     CREATE TABLE IF NOT EXISTS core_jobs (
@@ -223,6 +240,47 @@ def get_latest_done_job(store, kind: str = "") -> dict[str, Any] | None:
     return _row_to_job(row) if row is not None else None
 
 
+def mark_stale_running_jobs_interrupted(
+    store,
+    *,
+    exclude_kinds: tuple[str, ...] = (),
+    now: int | None = None,
+) -> int:
+    """插件启动/重启时将遗留的 running 僵尸任务自动标记为 interrupted。"""
+    stamp = int(time() * 1000) if now is None else int(now)
+    excluded = {str(k).strip() for k in exclude_kinds if str(k).strip()}
+    with store.write() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_jobs'"
+        ).fetchone()
+        if not exists:
+            return 0
+        rows = db.execute("SELECT job_id, kind, progress_json FROM core_jobs WHERE status='running'").fetchall()
+        count = 0
+        for r in rows:
+            if str(r["kind"]) in excluded:
+                continue
+            prog = default_progress("插件重启，上次未完成的后台任务已标记为中断")
+            try:
+                parsed = json.loads(r["progress_json"] or "{}")
+                if isinstance(parsed, dict):
+                    prog.update(parsed)
+                    prog["message"] = "插件重启，上次未完成的后台任务已标记为中断"
+            except Exception:
+                pass
+            db.execute(
+                """
+                UPDATE core_jobs
+                SET status='interrupted', phase='interrupted', progress_json=?,
+                    error='插件重启导致后台任务中断', updated_at=?, finished_at=?
+                WHERE job_id=?
+                """,
+                (json.dumps(prog, ensure_ascii=False), stamp, stamp, str(r["job_id"])),
+            )
+            count += 1
+    return count
+
+
 def update_job_result(store, job_id: str, result: dict[str, Any], *, now: int | None = None) -> None:
     stamp = int(time() * 1000) if now is None else int(now)
     with store.write() as db:
@@ -267,6 +325,15 @@ class CoreJobManager:
                 return {"stopped": True, "job_id": entry[0], "kind": kind, "real_115_writes": 0}
         return {"stopped": False, "job_id": "", "kind": kind, "real_115_writes": 0}
 
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        jid = str(job_id or "").strip()
+        with self._lock:
+            for kind, entry in list(self._active.items()):
+                if entry[0] == jid and entry[1].is_alive():
+                    entry[2].set()
+                    return {"stopped": True, "job_id": jid, "kind": kind, "real_115_writes": 0}
+        return {"stopped": False, "job_id": jid, "kind": "", "real_115_writes": 0}
+
     def submit(
         self,
         kind: str,
@@ -284,6 +351,14 @@ class CoreJobManager:
                 if job:
                     return {**job, "already_running": True}
                 return {"job_id": existing_id, "kind": kind, "status": "running", "already_running": True, "real_115_writes": 0}
+            if kind in MUTEX_WRITE_KINDS:
+                for other_kind, entry in self._active.items():
+                    if other_kind in MUTEX_WRITE_KINDS and other_kind != kind and entry[1].is_alive():
+                        raise JobConflictError(
+                            f"后台已有互斥写任务 {other_kind} ({entry[0]}) 正在运行，请等待完成后再试",
+                            active_kind=other_kind,
+                            active_job_id=entry[0],
+                        )
 
             self._cancel.clear()
             job_cancel = Event()

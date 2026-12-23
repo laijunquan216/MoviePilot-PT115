@@ -11,7 +11,8 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
-from time import sleep, time
+from threading import Lock
+from time import monotonic, sleep, time
 from typing import Final
 from urllib.parse import quote
 from uuid import uuid4
@@ -277,6 +278,39 @@ class SandboxCloudStorage:
         return meta
 
 
+class U115RateLimiter:
+    """进程级统一 115 请求限流器，跨模块共享节流窗口与风控冷却退避。"""
+
+    def __init__(self, *, min_interval_seconds: float = 1.2) -> None:
+        self._lock = Lock()
+        self._min_interval = max(0.0, float(min_interval_seconds))
+        self._last_call = 0.0
+        self._cooldown_until = 0.0
+
+    def pace(self, min_interval: float | None = None) -> float:
+        interval = self._min_interval if min_interval is None else max(0.0, float(min_interval))
+        with self._lock:
+            now_m = monotonic()
+            target = max(self._last_call + interval, self._cooldown_until)
+            wait = max(0.0, target - now_m)
+            if wait > 0:
+                sleep(wait)
+            self._last_call = monotonic()
+            return wait
+
+    def notify_rate_limited(self, cooldown_seconds: float = 30.0) -> None:
+        with self._lock:
+            self._cooldown_until = max(self._cooldown_until, monotonic() + max(0.0, float(cooldown_seconds)))
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last_call = 0.0
+            self._cooldown_until = 0.0
+
+
+GLOBAL_115_RATE_LIMITER = U115RateLimiter(min_interval_seconds=1.2)
+
+
 class MPStorageAdapter:
     """复用 MoviePilot 原生 U115Pan / StorageChain 的真实 115 存储适配层。"""
 
@@ -294,10 +328,7 @@ class MPStorageAdapter:
     def _pace(self) -> None:
         if self._min_interval <= 0:
             return
-        now_t = time()
-        wait = self._min_interval - (now_t - self._last_call)
-        if wait > 0:
-            sleep(wait)
+        GLOBAL_115_RATE_LIMITER.pace(self._min_interval)
         self._last_call = time()
 
     def _resolve_storage_id(self) -> str:

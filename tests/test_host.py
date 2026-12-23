@@ -42,6 +42,7 @@ class HostContractTests(unittest.TestCase):
             ("/core/screen/recompute", "POST"), ("/core/screen/probe", "POST"),
             ("/core/screen/probe-batch", "POST"), ("/core/screen/probe-batch/stop", "POST"),
             ("/core/jobs/latest", "GET"), ("/core/jobs/{job_id}", "GET"),
+            ("/core/jobs/{job_id}/cancel", "POST"),
             ("/core/executions", "GET"), ("/core/execute", "POST"),
             ("/core/executions/{run_id}/rollback", "POST"),
             ("/pt/config", "GET"), ("/pt/config", "POST"),

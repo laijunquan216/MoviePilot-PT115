@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
+from threading import Lock
 from time import time
 from typing import Any, Callable
 import uuid
@@ -763,7 +764,38 @@ def _default_qb_deleter(downloader: str, info_hash: str, delete_files: bool = Tr
     return True
 
 
+_CLEANUP_EXEC_LOCK = Lock()
+
+
 def execute_cleanup(
+    store,
+    *,
+    phase: str = "full",
+    dry_run: bool = True,
+    confirmed: bool = False,
+    allow_auto: bool = False,
+    pipeline_ids: list[str] | None = None,
+    qb_deleter: Callable[[str, str, bool], bool] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    if not _CLEANUP_EXEC_LOCK.acquire(blocking=False):
+        raise RuntimeError("已有空间清理任务正在执行，请勿并发重入")
+    try:
+        return _execute_cleanup_locked(
+            store,
+            phase=phase,
+            dry_run=dry_run,
+            confirmed=confirmed,
+            allow_auto=allow_auto,
+            pipeline_ids=pipeline_ids,
+            qb_deleter=qb_deleter,
+            now=now,
+        )
+    finally:
+        _CLEANUP_EXEC_LOCK.release()
+
+
+def _execute_cleanup_locked(
     store,
     *,
     phase: str = "full",

@@ -113,6 +113,51 @@ VALID_PIPELINE_STATES = (
 )
 
 
+def _parse_bool(raw: Any, default: bool) -> bool:
+    if raw is None:
+        return default
+    if type(raw) is bool:
+        return raw
+    if type(raw) is int and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+        raise ValueError(f"无效的布尔配置值: {raw!r}")
+    raise ValueError(f"无效的布尔配置值: {raw!r}")
+
+
+def _parse_int(raw: Any, default: int, *, min_val: int | None = None, max_val: int | None = None) -> int:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        val = int(default)
+    elif type(raw) is bool:
+        raise ValueError("数值配置不能传入布尔值")
+    else:
+        val = int(raw)
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
+def _parse_float(raw: Any, default: float, *, min_val: float | None = None, max_val: float | None = None) -> float:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        val = float(default)
+    elif type(raw) is bool:
+        raise ValueError("数值配置不能传入布尔值")
+    else:
+        val = float(raw)
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
 @dataclass(frozen=True)
 class PtAutomationConfig:
     """PT 自动化全链路默认配置（所有危险操作默认关闭 / Dry-Run / 暂停）。"""
@@ -185,30 +230,30 @@ class PtAutomationConfig:
                     aliases[dk] = dv
 
         return cls(
-            cleanup_enabled=bool(raw.get("cleanup_enabled", False)),
-            cleanup_dry_run=bool(raw.get("cleanup_dry_run", True)),
+            cleanup_enabled=_parse_bool(raw.get("cleanup_enabled"), False),
+            cleanup_dry_run=_parse_bool(raw.get("cleanup_dry_run"), True),
             cleanup_timing_policy=timing,
-            auto_cleanup_enabled=bool(raw.get("auto_cleanup_enabled", False)),
-            auto_cleanup_interval_minutes=max(5, min(1440, int(raw.get("auto_cleanup_interval_minutes", 60) or 60))),
-            schedule_enabled=bool(raw.get("schedule_enabled", False)),
-            schedule_paused=bool(raw.get("schedule_paused", True)),
-            min_seed_hours=max(0.0, float(raw.get("min_seed_hours", 168.0) or 0.0)),
-            seed_buffer_hours=max(0.0, float(raw.get("seed_buffer_hours", 0.0) or 0.0)),
-            min_ratio=max(0.0, float(raw.get("min_ratio", 0.0) or 0.0)),
+            auto_cleanup_enabled=_parse_bool(raw.get("auto_cleanup_enabled"), False),
+            auto_cleanup_interval_minutes=_parse_int(raw.get("auto_cleanup_interval_minutes"), 60, min_val=5, max_val=1440),
+            schedule_enabled=_parse_bool(raw.get("schedule_enabled"), False),
+            schedule_paused=_parse_bool(raw.get("schedule_paused"), True),
+            min_seed_hours=_parse_float(raw.get("min_seed_hours"), 168.0, min_val=0.0),
+            seed_buffer_hours=_parse_float(raw.get("seed_buffer_hours"), 0.0, min_val=0.0),
+            min_ratio=_parse_float(raw.get("min_ratio"), 0.0, min_val=0.0),
             site_seed_rules=site_rules,
-            min_free_disk_gb=max(1.0, float(raw.get("min_free_disk_gb", 150.0) or 150.0)),
-            max_concurrent_downloads=max(1, min(50, int(raw.get("max_concurrent_downloads", 5) or 5))),
-            max_inflight_tasks=max(1, min(200, int(raw.get("max_inflight_tasks", 10) or 10))),
-            pt_monthly_budget_gb=max(0.0, float(raw.get("pt_monthly_budget_gb", 0.0) or 0.0)),
+            min_free_disk_gb=_parse_float(raw.get("min_free_disk_gb"), 150.0, min_val=1.0),
+            max_concurrent_downloads=_parse_int(raw.get("max_concurrent_downloads"), 5, min_val=1, max_val=50),
+            max_inflight_tasks=_parse_int(raw.get("max_inflight_tasks"), 10, min_val=1, max_val=200),
+            pt_monthly_budget_gb=_parse_float(raw.get("pt_monthly_budget_gb"), 0.0, min_val=0.0),
             download_root_path=str(raw.get("download_root_path") or "").strip(),
-            observe_all_qb_torrents=bool(raw.get("observe_all_qb_torrents", True)),
-            count_ordinary_1x=bool(raw.get("count_ordinary_1x", True)),
-            delay_cleanup_minutes=max(0, int(raw.get("delay_cleanup_minutes", 30) or 0)),
-            require_ffprobe_for_cleanup=bool(raw.get("require_ffprobe_for_cleanup", False)),
-            require_metadata_for_cleanup=bool(raw.get("require_metadata_for_cleanup", False)),
+            observe_all_qb_torrents=_parse_bool(raw.get("observe_all_qb_torrents"), True),
+            count_ordinary_1x=_parse_bool(raw.get("count_ordinary_1x"), True),
+            delay_cleanup_minutes=_parse_int(raw.get("delay_cleanup_minutes"), 30, min_val=0),
+            require_ffprobe_for_cleanup=_parse_bool(raw.get("require_ffprobe_for_cleanup"), False),
+            require_metadata_for_cleanup=_parse_bool(raw.get("require_metadata_for_cleanup"), False),
             site_whitelist=whitelist,
-            batch_submit_size=max(1, min(20, int(raw.get("batch_submit_size", 3) or 3))),
-            stats_since_ms=max(0, int(raw.get("stats_since_ms", 0) or 0)),
+            batch_submit_size=_parse_int(raw.get("batch_submit_size"), 3, min_val=1, max_val=20),
+            stats_since_ms=_parse_int(raw.get("stats_since_ms"), 0, min_val=0),
             tracker_site_aliases=aliases,
         )
 
@@ -701,6 +746,7 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
         if not _table_exists(db, "pt_pipeline_tasks"):
             return {"synced_tasks": 0, "synced_files": 0, "real_115_writes": 0}
 
+        dismissed_ids = _load_dismissed_ids(db)
         tasks = db.execute(
             """
             SELECT t.*, s.revision, s.total_bytes, s.selected_bytes, s.completed_bytes, s.downloaded_bytes
@@ -910,10 +956,11 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
             qb_status = str(t["status"] or "UNKNOWN")
             missing_cnt = int(t["missing_count"] or 0)
             # 已在 qB 中手动删种（MISSING 或 missing_count >= 1）的刷流/历史残留自动归档为 TORRENT_CLEANED，移出「进行中」与「有异常」
-            if qb_status == "MISSING" or missing_cnt >= 1:
-                task_state = "TORRENT_CLEANED"
+            if pipeline_id in dismissed_ids or prev_state in ("TORRENT_CLEANED", "DISMISSED", "ARCHIVED"):
+                # 保护用户手工忽略/归档/已清理状态，绝不被周期同步覆盖回滚
+                task_state = prev_state if prev_state in ("TORRENT_CLEANED", "DISMISSED", "ARCHIVED") else "TORRENT_CLEANED"
                 last_error = ""
-            elif prev_state == "TORRENT_CLEANED":
+            elif qb_status == "MISSING" or missing_cnt >= 1:
                 task_state = "TORRENT_CLEANED"
                 last_error = ""
             elif qb_status == "ERROR":

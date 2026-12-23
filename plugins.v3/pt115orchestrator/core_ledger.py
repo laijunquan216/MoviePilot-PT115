@@ -1044,9 +1044,11 @@ def persist_library_ledger_entries(
         if not is_ghost_tv_entry(entry)
     }
     pruned = 0
+    # 当存在未识别条目（例如 TMDB 临时失败/限流）时，保守跳过 prune_missing，防止误删已有正常账本记录
+    effective_prune = bool(prune_missing) and int(unrecognized or 0) == 0
     with store.write() as db:
         ensure_ledger_schema(db)
-        if prune_missing:
+        if effective_prune:
             existing_keys = {
                 row[0] for row in db.execute("SELECT work_key FROM core_library_ledger").fetchall()
             }

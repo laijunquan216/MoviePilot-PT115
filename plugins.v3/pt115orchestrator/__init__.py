@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.28"
+    plugin_version = "0.9.29"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -81,6 +81,7 @@ class PT115Orchestrator(_PluginBase):
         self._last_request = {"browse": 0.0, "probe": 0.0}
         self._active_write_store: Store | None = None
         self._write_store_depth = 0
+        self._initialized = False
         self._core_jobs = core_jobs.CoreJobManager(
             write_store_factory=self._writable_store,
             read_store_factory=self._read_store,
@@ -95,6 +96,7 @@ class PT115Orchestrator(_PluginBase):
             self._configure(config)
 
     def _configure(self, config: dict[str, Any] | None) -> None:
+        self._initialized = True
         try:
             self._cloud = CloudSettings.load(config)
             self._public_settings = package_recognition.public_settings(config)
@@ -149,6 +151,10 @@ class PT115Orchestrator(_PluginBase):
             return
         self._collector = collector
         self._status = "configured"
+        try:
+            core_jobs.mark_stale_running_jobs_interrupted(store, exclude_kinds=("pt_verify",))
+        except Exception:
+            pass
         self._resume_pt_verify_job(store)
 
     def _resume_pt_verify_job(self, store: Store) -> None:
@@ -402,6 +408,10 @@ class PT115Orchestrator(_PluginBase):
         return [{"nav_key": "packages", "title": "PT115 资源包",
                  "section": "organize", "permission": "admin", "icon": "mdi-package-variant-closed"}]
 
+    def _require_enabled_api(self) -> None:
+        if not self.get_state():
+            raise HTTPException(403, "PT115 插件当前未启用，已拒绝写入操作")
+
     def get_api(self) -> list[dict[str, Any]]:
         return [{
             "path": path,
@@ -447,13 +457,25 @@ class PT115Orchestrator(_PluginBase):
             ("/upload-events", self.read_upload_events, "PT115 上传日志证据"),
         )] + [{
             "path": path, "endpoint": endpoint, "methods": ["POST"], "auth": "bear",
-            "dependencies": [Depends(require_bearer), Depends(get_current_active_superuser_async)],
+            "dependencies": (
+                [Depends(require_bearer), Depends(get_current_active_superuser_async)]
+                if path in (
+                    "/settings/validate", "/settings/test-log", "/settings/test-downloader",
+                    "/cloud/items/{object_id}/verify", "/cloud/verify", "/cloud/scans", "/sources/replay",
+                )
+                else [
+                    Depends(require_bearer),
+                    Depends(get_current_active_superuser_async),
+                    Depends(self._require_enabled_api),
+                ]
+            ),
             "summary": summary,
         } for path, endpoint, summary in (
             ("/packages/sealed", self.package_sealed_case, "隔离封存识别与模拟"),
             ("/packages/readonly-plan/review", self.review_readonly_plan, "保存只读索引计划本地人工复核状态"),
             ("/packages/checkpoints/dry-run", self.run_plan_dry_run, "运行内存模拟Dry-Run与逆序回滚演练"),
             ("/core/config", self.write_core_config, "保存 V0.6 通用核心配置"),
+            ("/core/jobs/{job_id}/cancel", self.cancel_core_job, "取消指定运行中的后台任务"),
             ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
             ("/core/library/repair-strm", self.repair_core_library_strm, "后台异步补齐缺失本地 STRM 并触发 MP 原生刮削"),
             ("/core/screen", self.run_core_screen, "实时递归扫描 115 大包目录并运行三态筛选"),
@@ -688,6 +710,8 @@ class PT115Orchestrator(_PluginBase):
 
     @contextmanager
     def _writable_store(self) -> Iterator[Store]:
+        if self._initialized and not self.get_state():
+            raise HTTPException(403, "PT115 插件当前未启用，已拒绝写入操作")
         with self._lifecycle:
             if self._collector is not None:
                 store = self._collector.store
@@ -822,6 +846,8 @@ class PT115Orchestrator(_PluginBase):
                 res, _ = _runner(lambda *_a, **_kw: None, ThreadEvent())
                 return res
             return self._core_jobs.submit("library_strm_repair", _runner)
+        except core_jobs.JobConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except HTTPException:
             raise
         except ValueError as exc:
@@ -856,6 +882,9 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, str(exc)) from exc
         except sqlite3.Error:
             raise HTTPException(503, "PT115 后台任务状态暂不可读") from None
+
+    def cancel_core_job(self, job_id: str) -> dict[str, Any]:
+        return self._core_jobs.cancel_job(job_id)
 
     def read_core_job(self, job_id: str) -> dict[str, Any]:
         store = self._read_store()
@@ -922,6 +951,7 @@ class PT115Orchestrator(_PluginBase):
                 )
                 can_prune = (
                     not cancel.is_set()
+                    and unrecognized == 0
                     and not scan_stats.get("failed_dirs")
                     and not scan_stats.get("missing_roots")
                     and not scan_stats.get("truncated")
@@ -958,6 +988,8 @@ class PT115Orchestrator(_PluginBase):
                 return {**sync_res, "scan": scan_stats}, final_progress
 
             return self._core_jobs.submit("library_scan", _runner)
+        except core_jobs.JobConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except HTTPException:
             raise
         except ValueError as exc:
@@ -1225,6 +1257,8 @@ class PT115Orchestrator(_PluginBase):
                 return res, final_progress
 
             return self._core_jobs.submit("core_execute", _runner)
+        except core_jobs.JobConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except HTTPException:
             raise
         except PermissionError as exc:
@@ -1256,6 +1290,8 @@ class PT115Orchestrator(_PluginBase):
                 return res, final_progress
 
             return self._core_jobs.submit("core_rollback", _runner)
+        except core_jobs.JobConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except HTTPException:
             raise
         except ValueError as exc:
@@ -2168,6 +2204,8 @@ class PT115Orchestrator(_PluginBase):
                 return res, {"processed_files": res.get("cleaned_count", 0), "total_files": res.get("eligible_count", 0), "message": msg}
             try:
                 return self._core_jobs.submit("pt_cleanup", _runner)
+            except core_jobs.JobConflictError as exc:
+                raise HTTPException(409, str(exc)) from exc
             except (StoreError, sqlite3.Error, OSError) as exc:
                 raise HTTPException(503, f"提交后台清理任务失败：{exc}") from exc
         try:
