@@ -309,7 +309,7 @@ onMounted(loadTasks)
               @click="retryOne(item)"
             >重试</v-btn>
             <v-btn
-              v-if="item.state !== 'TORRENT_CLEANED'"
+              v-if="!['TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED'].includes(item.state)"
               size="small"
               color="secondary"
               variant="tonal"

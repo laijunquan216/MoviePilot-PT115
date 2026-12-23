@@ -458,6 +458,26 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         item = next(x for x in all_rows["items"] if x["pipeline_id"] == pid)
         self.assertFalse(item["needs_reverify"])
 
+    def test_task_progress_api_and_button_contract_use_file_keys_and_all_unarchived_states(self):
+        source = (Path(__file__).parents[1] / "plugins.v3/pt115orchestrator/src/PtTasksTab.vue").read_text(encoding="utf-8")
+        self.assertIn("!['TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED'].includes(item.state)", source)
+        pid = self._seed_real_fixture(hash_suffix="api")
+        with self.store.write() as db:
+            tid = db.execute("SELECT torrent_task_id FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()[0]
+            rev = db.execute("SELECT max(revision) FROM task_files WHERE task_id=?", (tid,)).fetchone()[0]
+            db.execute("DELETE FROM task_files WHERE task_id=?", (tid,))
+            db.execute("DELETE FROM pt_pipeline_files WHERE pipeline_id=?", (pid,))
+            for idx in range(24):
+                key = f"id:{idx}"
+                path = str(self.root / f"api-{idx}.mkv")
+                db.execute("INSERT INTO task_files(task_id,file_key,revision,name,full_path,size,selected,complete) VALUES (?,?,?,?,?,100,1,1)", (tid, key, rev, key, path))
+                db.execute("INSERT INTO pt_pipeline_files(pipeline_id,task_id,file_key,local_src_path,cloud_fileid,cloud_pickcode,cloud_size,upload_status,verify_status,verify_detail_json,state,updated_at) VALUES (?,?,?,?,?,?,?,'SUCCESS','VERIFIED',?,'VERIFIED',1)", (pid, tid, key, path, f"file-{idx}", f"pick-{idx}", 100, json.dumps({"file_key": key})))
+        response = pt_pipeline.list_pipeline_tasks(self.store)
+        item = next(x for x in response["items"] if x["pipeline_id"] == pid)
+        self.assertEqual(len(item["files"]), 24)
+        self.assertEqual({f["file_key"] for f in item["files"]}, {f"id:{i}" for i in range(24)})
+        self.assertEqual({f["cloud_pickcode"] for f in item["files"]}, {f"pick-{i}" for i in range(24)})
+
 
 if __name__ == "__main__":
     unittest.main()

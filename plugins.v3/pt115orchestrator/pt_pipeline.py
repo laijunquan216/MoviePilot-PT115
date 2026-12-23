@@ -1283,6 +1283,40 @@ def build_progress_steps(state: str, *, cleanup_eligible: bool = False) -> list[
     return [{"key": k, "label": l, "status": s} for k, l, s in zip(keys, labels, statuses)]
 
 
+def _task_replacement_evidence(store, task: dict[str, Any], files: list[dict[str, Any]]) -> dict[str, Any]:
+    """任务进度页只读识别资源库中的新版洗版记录，不改变空间清理门禁。"""
+    try:
+        with store.read() as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+            ).fetchone()
+            if exists is None:
+                return {"matched": False}
+            work_key = str(task.get("work_key") or "").strip()
+            media_type = str(task.get("media_type") or "").strip()
+            tmdb_id = str(task.get("tmdb_id") or "").strip()
+            title = str(task.get("title") or "").strip()
+            year = str(task.get("year") or "").strip()
+            rows = []
+            if work_key:
+                rows = db.execute("SELECT * FROM core_library_ledger WHERE work_key=? ORDER BY updated_at DESC", (work_key,)).fetchall()
+            if not rows and media_type and tmdb_id:
+                rows = db.execute("SELECT * FROM core_library_ledger WHERE media_type=? AND tmdb_id=? ORDER BY updated_at DESC", (media_type, tmdb_id)).fetchall()
+            if not rows and title:
+                rows = db.execute(
+                    "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) AND (?='' OR CAST(year AS TEXT)=?) ORDER BY updated_at DESC",
+                    (title, year, year),
+                ).fetchall()
+            old_paths = {str(f.get("cloud_path") or "").strip() for f in files}
+            for row in rows:
+                cloud_path = str(row["cloud_path"] or "").strip()
+                if cloud_path and cloud_path not in old_paths and str(row["strm_status"] or "").lower() == "present":
+                    return {"matched": True, "cloud_path": cloud_path, "work_key": str(row["work_key"] or work_key), "reason": "同作品已有新版资源库和 STRM 记录，旧 PT 任务按洗版归档"}
+    except Exception:
+        pass
+    return {"matched": False}
+
+
 def list_pipeline_tasks(
     store,
     *,
@@ -1371,6 +1405,8 @@ def list_pipeline_tasks(
             (str(f.get("cloud_fileid") or "").strip(), str(f.get("cloud_pickcode") or "").strip())
             for f in files
         ]
+        file_ids = [item[0] for item in projection_ids]
+        pickcodes = [item[1] for item in projection_ids]
         source_paths = {str(f.get("local_src_path") or "").strip() for f in files if f.get("local_src_path")}
         upload_pending = any(str(f.get("upload_status") or "").upper() in {"WAITING", "PENDING", "UNKNOWN", ""} for f in files)
         verify_pending = any(str(f.get("verify_status") or "").upper() == "PENDING" for f in files)
@@ -1378,13 +1414,27 @@ def list_pipeline_tasks(
             not qb_active and len(files) > 1 and len(source_paths) > 1
             and not upload_pending and not verify_pending
             and all(int(f.get("cloud_size") or 0) > 0 for f in files)
-            and any(value and projection_ids.count(value) > 1 for value in projection_ids)
+            and (
+                any(value and file_ids.count(value) > 1 for value in file_ids)
+                or any(value and pickcodes.count(value) > 1 for value in pickcodes)
+            )
         )
+        if duplicated_projection:
+            for f in files:
+                f["cloud_fileid"] = ""
+                f["cloud_pickcode"] = ""
+                f["cloud_size"] = 0
+                f["cloud_sha1"] = ""
+                detail = f.get("verify_detail") if isinstance(f.get("verify_detail"), dict) else {}
+                f["verify_detail"] = {**detail, "needs_reverify": True}
         r["needs_reverify"] = bool(duplicated_projection)
         r["data_quality_reason"] = (
             "检测到多个文件复用同一云端文件证据，必须重新核验"
             if duplicated_projection else ""
         )
+        replacement = _task_replacement_evidence(store, r, files)
+        r["replacement_evidence"] = replacement
+        r["replacement_archived"] = bool(replacement.get("matched"))
         grp = _state_to_group(st)
         if qb_active:
             # 下载状态优先于上传/核验计数，下载未完成绝不归入异常。
@@ -1392,6 +1442,8 @@ def list_pipeline_tasks(
         elif duplicated_projection:
             grp = "pending_verify"
         elif r["cleanup_eligible"]:
+            grp = "done_seeding"
+        elif r["replacement_archived"]:
             grp = "done_seeding"
         elif len(files) > 0 and (qb_missing or st in ("FAILED", "BLOCKED") or r["ready_files"] == 0):
             grp = "abnormal"
@@ -1407,11 +1459,13 @@ def list_pipeline_tasks(
         if grp_filter and grp_filter != "all" and grp != grp_filter:
             continue
         r["friendly_group"] = grp
-        r["progress_steps"] = build_progress_steps(st, cleanup_eligible=r["cleanup_eligible"])
+        r["progress_steps"] = build_progress_steps(st, cleanup_eligible=r["cleanup_eligible"] or r["replacement_archived"])
         if grp == "abnormal":
             r["progress_steps"] = build_progress_steps("FAILED")
         local_paths = [str(f.get("local_src_path") or "") for f in files if f.get("local_src_path")]
-        if r["needs_reverify"]:
+        if r["replacement_archived"]:
+            r["friendly_error"] = replacement.get("reason") or "旧 PT 任务已由新版资源替换并归档"
+        elif r["needs_reverify"]:
             r["friendly_error"] = r["data_quality_reason"]
         elif grp == "abnormal":
             translated = translate_error_message(
