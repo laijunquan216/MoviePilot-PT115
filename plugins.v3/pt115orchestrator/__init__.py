@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.29"
+    plugin_version = "0.9.30"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -915,12 +915,16 @@ class PT115Orchestrator(_PluginBase):
 
             def _runner(report, cancel):
                 report("scanning", {"message": f"正在递归扫描 115 资源库目录（{mode_label}）…"})
-                lib_files, scan_stats = core_ledger.scan_115_roots_live(
-                    cfg.u115_storage,
-                    cfg.u115_library_roots,
-                    on_progress=lambda p: report("scanning", p),
-                    cancel_event=cancel,
-                )
+                with self._writable_store() as ckpt_store:
+                    lib_files, scan_stats = core_ledger.scan_115_roots_live(
+                        cfg.u115_storage,
+                        cfg.u115_library_roots,
+                        on_progress=lambda p: report("scanning", p),
+                        cancel_event=cancel,
+                        checkpoint_store=ckpt_store,
+                        checkpoint_key="library_scan",
+                        resume=not full_rescan,
+                    )
                 if cancel.is_set():
                     return {"indexed": 0, "unrecognized": 0, "scan": scan_stats, "real_115_writes": 0}, {
                         "scanned_dirs": scan_stats["scanned_dirs"],
@@ -1008,12 +1012,16 @@ class PT115Orchestrator(_PluginBase):
 
             def _runner(report, cancel):
                 report("scanning", {"message": "正在递归扫描 115 大包目录…"})
-                pkg_files, scan_stats = core_ledger.scan_115_roots_live(
-                    cfg.u115_storage,
-                    cfg.u115_package_roots,
-                    on_progress=lambda p: report("scanning", p),
-                    cancel_event=cancel,
-                )
+                with self._writable_store() as ckpt_store:
+                    pkg_files, scan_stats = core_ledger.scan_115_roots_live(
+                        cfg.u115_storage,
+                        cfg.u115_package_roots,
+                        on_progress=lambda p: report("scanning", p),
+                        cancel_event=cancel,
+                        checkpoint_store=ckpt_store,
+                        checkpoint_key="package_screen",
+                        resume=True,
+                    )
                 if cancel.is_set():
                     return {
                         "schema": "core-screening:v1",

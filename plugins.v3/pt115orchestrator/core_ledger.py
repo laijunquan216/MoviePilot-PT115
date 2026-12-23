@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+import json
 from pathlib import Path, PurePosixPath
 import re
 import sys
@@ -536,6 +537,113 @@ def _resolve_u115_storage_id(storage: str) -> str:
     return by_id.get(clean) or by_name.get(clean) or clean
 
 
+_SCAN_CHECKPOINT_DDL = """
+CREATE TABLE IF NOT EXISTS core_scan_checkpoints (
+    checkpoint_key TEXT PRIMARY KEY,
+    storage TEXT NOT NULL DEFAULT '',
+    roots_json TEXT NOT NULL DEFAULT '[]',
+    pending_dirs_json TEXT NOT NULL DEFAULT '[]',
+    seen_dirs_json TEXT NOT NULL DEFAULT '[]',
+    videos_json TEXT NOT NULL DEFAULT '[]',
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'in_progress',
+    updated_at INTEGER NOT NULL
+)
+"""
+
+
+def load_scan_checkpoint(store, checkpoint_key: str) -> dict | None:
+    if store is None or not str(checkpoint_key or "").strip():
+        return None
+    try:
+        with store.read() as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_scan_checkpoints'"
+            ).fetchone()
+            if not exists:
+                return None
+            row = db.execute(
+                "SELECT * FROM core_scan_checkpoints WHERE checkpoint_key=? AND status='in_progress'",
+                (str(checkpoint_key).strip(),),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "checkpoint_key": str(row["checkpoint_key"]),
+            "storage": str(row["storage"] or ""),
+            "roots": json.loads(row["roots_json"] or "[]"),
+            "pending_dirs": json.loads(row["pending_dirs_json"] or "[]"),
+            "seen_dirs": json.loads(row["seen_dirs_json"] or "[]"),
+            "videos": json.loads(row["videos_json"] or "[]"),
+            "stats": json.loads(row["stats_json"] or "{}"),
+            "updated_at": int(row["updated_at"] or 0),
+        }
+    except Exception:
+        return None
+
+
+def save_scan_checkpoint(
+    store,
+    checkpoint_key: str,
+    *,
+    storage: str,
+    roots: list[str],
+    pending_dirs: list[str],
+    seen_dirs: set[str],
+    videos: list[dict],
+    stats: dict,
+    status: str = "in_progress",
+    now: int | None = None,
+) -> None:
+    if store is None or not str(checkpoint_key or "").strip():
+        return
+    stamp = int(time() * 1000) if now is None else int(now)
+    with store.write() as db:
+        db.execute(_SCAN_CHECKPOINT_DDL)
+        db.execute(
+            """
+            INSERT INTO core_scan_checkpoints(
+                checkpoint_key, storage, roots_json, pending_dirs_json,
+                seen_dirs_json, videos_json, stats_json, status, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(checkpoint_key) DO UPDATE SET
+                storage=excluded.storage,
+                roots_json=excluded.roots_json,
+                pending_dirs_json=excluded.pending_dirs_json,
+                seen_dirs_json=excluded.seen_dirs_json,
+                videos_json=excluded.videos_json,
+                stats_json=excluded.stats_json,
+                status=excluded.status,
+                updated_at=excluded.updated_at
+            """,
+            (
+                str(checkpoint_key).strip(),
+                str(storage or ""),
+                json.dumps(list(roots), ensure_ascii=False),
+                json.dumps(list(dict.fromkeys(pending_dirs)), ensure_ascii=False),
+                json.dumps(sorted(seen_dirs), ensure_ascii=False),
+                json.dumps(videos, ensure_ascii=False),
+                json.dumps(stats, ensure_ascii=False),
+                status,
+                stamp,
+            ),
+        )
+
+
+def clear_scan_checkpoint(store, checkpoint_key: str) -> None:
+    if store is None or not str(checkpoint_key or "").strip():
+        return
+    try:
+        with store.write() as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_scan_checkpoints'"
+            ).fetchone()
+            if exists:
+                db.execute("DELETE FROM core_scan_checkpoints WHERE checkpoint_key=?", (str(checkpoint_key).strip(),))
+    except Exception:
+        pass
+
+
 def scan_115_roots_live(
     storage: str,
     roots: tuple[str, ...] | list[str],
@@ -550,6 +658,10 @@ def scan_115_roots_live(
     sleep_fn: Callable[[float], None] = sleep,
     on_progress: Callable[[dict], None] | None = None,
     cancel_event=None,
+    checkpoint_store=None,
+    checkpoint_key: str = "",
+    resume: bool = True,
+    checkpoint_every: int = 10,
 ) -> tuple[list[dict], dict]:
     """通过 MP 原生 StorageChain 实时递归扫描 115 目录，带防风控节流、限流退避重试与明确诊断信息。"""
     clean_roots = [str(r).strip() for r in (roots or ()) if str(r).strip()]
@@ -603,6 +715,45 @@ def scan_115_roots_live(
     videos: list[dict] = []
     seen_dirs: set[str] = set()
     api_calls = 0
+    stats["resumed"] = False
+    pending_seed_paths: list[str] = list(clean_roots)
+
+    # 断点续扫：从 SQLite 恢复上次未完成的待扫目录、已扫集合与已发现视频
+    if checkpoint_store is not None and checkpoint_key and resume:
+        ckpt = load_scan_checkpoint(checkpoint_store, checkpoint_key)
+        if ckpt and ckpt.get("storage") == resolved_storage and ckpt.get("roots") == clean_roots:
+            pending_loaded = [str(p).strip() for p in (ckpt.get("pending_dirs") or []) if str(p).strip()]
+            if pending_loaded:
+                pending_seed_paths = pending_loaded
+                seen_dirs = set(str(x) for x in (ckpt.get("seen_dirs") or []))
+                videos = list(ckpt.get("videos") or [])
+                prev_stats = ckpt.get("stats") or {}
+                stats["scanned_dirs"] = int(prev_stats.get("scanned_dirs") or 0)
+                stats["scanned_files"] = int(prev_stats.get("scanned_files") or 0)
+                stats["video_files"] = len(videos)
+                stats["resumed"] = True
+
+    def _flush_checkpoint(remaining_queue: deque, remaining_seeds: list[str]) -> None:
+        if checkpoint_store is None or not checkpoint_key:
+            return
+        pending_paths = [
+            str(getattr(item, "path", "") or "").rstrip("/") or "/"
+            for item in remaining_queue
+        ] + list(remaining_seeds) + list(stats["failed_dirs"])
+        save_scan_checkpoint(
+            checkpoint_store,
+            checkpoint_key,
+            storage=resolved_storage,
+            roots=clean_roots,
+            pending_dirs=pending_paths,
+            seen_dirs=seen_dirs,
+            videos=videos,
+            stats={
+                "scanned_dirs": stats["scanned_dirs"],
+                "scanned_files": stats["scanned_files"],
+                "video_files": len(videos),
+            },
+        )
 
     def _pace() -> None:
         nonlocal api_calls
@@ -634,13 +785,16 @@ def scan_115_roots_live(
             return val, None
         return None, last_exc
 
-    for root_path in clean_roots:
+    for seed_idx, root_path in enumerate(pending_seed_paths):
+        remaining_seeds = pending_seed_paths[seed_idx + 1:]
         if cancel_event is not None and cancel_event.is_set():
+            _flush_checkpoint(deque(), pending_seed_paths[seed_idx:])
             break
         root_item, root_err = _call_with_retry(get_item_fn, resolved_storage, Path(root_path), require_list=False)
         if root_err is not None:
             stats["failed_dirs"].append(root_path)
             stats["errors"].append(f"读取目录 {root_path} 失败（已重试 {max_retries} 次）：{root_err}")
+            _flush_checkpoint(deque(), remaining_seeds)
             continue
         if root_item is None or getattr(root_item, "type", "") != "dir":
             stats["missing_roots"].append(root_path)
@@ -649,6 +803,7 @@ def scan_115_roots_live(
         queue: deque = deque([root_item])
         while queue:
             if cancel_event is not None and cancel_event.is_set():
+                _flush_checkpoint(queue, remaining_seeds)
                 break
             if stats["scanned_dirs"] >= max_dirs or len(videos) >= max_files:
                 stats["truncated"] = True
@@ -656,6 +811,7 @@ def scan_115_roots_live(
                     rem_path = str(getattr(remaining, "path", "") or "").rstrip("/") or "/"
                     if rem_path not in stats["failed_dirs"]:
                         stats["failed_dirs"].append(rem_path)
+                _flush_checkpoint(queue, remaining_seeds)
                 break
             current = queue.popleft()
             cur_path = str(getattr(current, "path", "") or "").rstrip("/") or "/"
@@ -668,6 +824,7 @@ def scan_115_roots_live(
             if list_err is not None or not isinstance(rows, list):
                 stats["failed_dirs"].append(cur_path)
                 stats["errors"].append(f"列举目录 {cur_path} 失败（已重试 {max_retries} 次）：{list_err}")
+                _flush_checkpoint(queue, remaining_seeds)
                 continue
             stats["scanned_dirs"] = int(stats["scanned_dirs"]) + 1
 
@@ -699,6 +856,8 @@ def scan_115_roots_live(
                             "vdi": vdi_val,
                         })
                         stats["video_files"] = len(videos)
+            if checkpoint_store is not None and checkpoint_key and checkpoint_every > 0 and (int(stats["scanned_dirs"]) % int(checkpoint_every) == 0):
+                _flush_checkpoint(queue, remaining_seeds)
             if on_progress is not None:
                 on_progress({
                     "scanned_dirs": stats["scanned_dirs"],
@@ -707,6 +866,14 @@ def scan_115_roots_live(
                     "current_path": cur_path,
                     "message": f"正在递归扫描 115 目录：{cur_path}（已扫 {stats['scanned_dirs']} 目录，发现 {stats['video_files']} 个视频）",
                 })
+    if (
+        checkpoint_store is not None
+        and checkpoint_key
+        and not stats["failed_dirs"]
+        and not stats["truncated"]
+        and not (cancel_event is not None and cancel_event.is_set())
+    ):
+        clear_scan_checkpoint(checkpoint_store, checkpoint_key)
 
     if len(videos) == 0:
         if stats["errors"]:

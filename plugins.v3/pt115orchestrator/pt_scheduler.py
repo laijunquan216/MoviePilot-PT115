@@ -12,6 +12,10 @@ import uuid
 from . import core_config, pt_pipeline
 
 
+INFLIGHT_ACTIVE_STATES = ("SUBSCRIBED", "DOWNLOADING", "UPLOADING", "VERIFYING")
+TERMINAL_OR_CLEANED_STATES = ("VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED", "DISMISSED", "ARCHIVED")
+
+
 class SubscriptionCheckUnavailable(RuntimeError):
     """MoviePilot 订阅去重查询不可用，必须阻断提交而不能按未订阅处理。"""
 
@@ -82,11 +86,12 @@ def _default_subscribe_checker(media_type: str, tmdb_id: str) -> bool:
                 return bool(oper.list_by_media_identity(media_source=source, media_id=ident))
             except TypeError:
                 pass
-    except ValueError:
+        # 严格 fail-closed：未成功调用到任何订阅去重接口时不得返回 False 放行重复订阅
+        raise SubscriptionCheckUnavailable("MoviePilot SubscribeOper 去重接口签名不兼容或不可用")
+    except (ValueError, SubscriptionCheckUnavailable):
         raise
     except Exception as exc:
         raise SubscriptionCheckUnavailable(str(exc) or exc.__class__.__name__) from exc
-    return False
 
 
 def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
@@ -389,21 +394,24 @@ def get_backpressure_status(
                 "SELECT COUNT(*) FROM pt_pipeline_tasks WHERE state='DOWNLOADING'"
             ).fetchone()[0]
         )
-        # 在途任务仅计正在下载/整理/上传中的活跃任务，绝不把已完成长时保种的老种子算进在途
+        # 在途任务与统一状态机对齐：计入活跃在途状态，排除已核验/已清理/保种终态
         inflight = int(
             db.execute(
                 """
                 SELECT COUNT(*) FROM pt_pipeline_tasks
-                WHERE state IN ('DOWNLOADING', 'UPLOADING')
+                WHERE state IN ('SUBSCRIBED', 'DOWNLOADING', 'UPLOADING', 'VERIFYING')
                    OR (state IN ('DOWNLOADED', 'TRANSFERRED') AND seeding_time_sec < 3600)
                 """
             ).fetchone()[0]
         )
+        # 按任务首次下载/创建时间统计近 30 天 PT 消耗，避免保种刷新 updated_at 导致月度预算永不衰减
         monthly_bytes = int(
             db.execute(
                 """
-                SELECT COALESCE(SUM(estimated_pt_bytes), 0)
-                FROM pt_pipeline_tasks WHERE updated_at >= ?
+                SELECT COALESCE(SUM(pt.estimated_pt_bytes), 0)
+                FROM pt_pipeline_tasks pt
+                LEFT JOIN torrent_tasks tt ON tt.id = pt.torrent_task_id
+                WHERE COALESCE(tt.added_at, pt.created_at) >= ?
                 """,
                 (month_cutoff,),
             ).fetchone()[0]
