@@ -12,10 +12,19 @@ import PtAutomationTab from './PtAutomationTab.vue'
 import Dashboard from './Dashboard.vue'
 import LogEvidence from './LogEvidence.vue'
 import { asDate, downloads, modes, progress, roles, uploadDisplay, uploads } from './presentation.js'
+import { useThemeAdapter } from './useThemeAdapter.js'
 import './workspace.css'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
+const { themeMode, isTransparent } = useThemeAdapter()
 const tab = ref('library')
+const tabLabels = {
+  library: '115 资源库清单与 STRM 账本',
+  screening: '大包扫描、规则筛选与执行回滚',
+  config: '115 存储、目录拓扑与执行模式配置',
+  pt_auto: 'PT 站点流量、任务进度、空间清理与自动追片',
+  observe: '只读观察总览、下载记录与日志诊断',
+}
 const observeTab = ref('dashboard')
 const screeningSegment = ref('screening')
 const executionsRef = ref(null)
@@ -173,22 +182,65 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="pt115-workspace" :aria-busy="loading">
+  <section
+    class="pt115-workspace"
+    :data-pt115-theme="themeMode"
+    :data-pt115-transparent="isTransparent ? 'true' : 'false'"
+    :aria-busy="loading"
+  >
+    <div class="pt115-aurora" />
     <Feedback :error="detailError || error" :notice="notice" :pending="!!(loading || detailLoading)" />
     <header class="workspace-header">
-      <h1>PT115</h1>
-      <v-chip :color="status?.status === 'configured' ? 'success' : 'secondary'" variant="tonal"
-              :prepend-icon="status?.status === 'configured' ? 'mdi-check-circle-outline' : 'mdi-information-outline'">
-        {{ collectionStates[status?.status] || '读取状态中' }}
-      </v-chip>
+      <div class="pt115-header-brand">
+        <div class="pt115-squircle-icon">
+          <v-icon icon="mdi-cloud-sync-outline" size="21" />
+        </div>
+        <div class="pt115-header-titles">
+          <div class="d-flex align-center ga-2">
+            <h1>PT115</h1>
+            <v-chip
+              size="small"
+              :color="status?.status === 'configured' ? 'success' : 'secondary'"
+              variant="tonal"
+              :prepend-icon="status?.status === 'configured' ? 'mdi-check-circle-outline' : 'mdi-information-outline'"
+            >
+              {{ collectionStates[status?.status] || '读取状态中' }}
+            </v-chip>
+          </div>
+          <div class="pt115-header-subtitle">{{ tabLabels[tab] || '115 云端影视库与 PT 自动化管理中心' }}</div>
+        </div>
+      </div>
+      <div class="pt115-header-actions">
+        <v-btn
+          size="small"
+          variant="outlined"
+          prepend-icon="mdi-refresh"
+          :loading="loading"
+          @click="load"
+        >
+          刷新状态
+        </v-btn>
+        <v-btn
+          v-if="tab !== 'config'"
+          size="small"
+          color="primary"
+          variant="flat"
+          prepend-icon="mdi-cog-outline"
+          @click="tab = 'config'"
+        >
+          配置中心
+        </v-btn>
+      </div>
     </header>
-    <v-tabs v-model="tab" color="primary" density="compact" aria-label="PT115 核心功能" class="pt115-main-tabs">
-      <v-tab value="library" prepend-icon="mdi-filmstrip-box-multiple">资源库清单</v-tab>
-      <v-tab value="screening" prepend-icon="mdi-package-variant-closed-check">大包筛选与执行</v-tab>
-      <v-tab value="config" prepend-icon="mdi-cog-outline">通用配置</v-tab>
-      <v-tab value="pt_auto" prepend-icon="mdi-rocket-launch-outline">PT 自动化</v-tab>
-      <v-tab value="observe" prepend-icon="mdi-eye-outline">辅助/观察</v-tab>
-    </v-tabs>
+    <div class="pt115-main-tabs-bar">
+      <v-tabs v-model="tab" color="primary" density="compact" aria-label="PT115 核心功能" class="pt115-main-tabs">
+        <v-tab value="library" prepend-icon="mdi-filmstrip-box-multiple">资源库清单</v-tab>
+        <v-tab value="screening" prepend-icon="mdi-package-variant-closed-check">大包筛选与执行</v-tab>
+        <v-tab value="config" prepend-icon="mdi-cog-outline">通用配置</v-tab>
+        <v-tab value="pt_auto" prepend-icon="mdi-rocket-launch-outline">PT 自动化</v-tab>
+        <v-tab value="observe" prepend-icon="mdi-eye-outline">辅助/观察</v-tab>
+      </v-tabs>
+    </div>
     <div class="pt115-tab-scroll">
     <CoreLibraryTab v-if="tab === 'library'" :key="`lib-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
     <template v-else-if="tab === 'screening'">
@@ -218,9 +270,9 @@ onBeforeUnmount(() => {
       <v-alert v-if="error" type="error" variant="tonal">
         {{ error }} <v-btn variant="text" size="small" @click="load">重试</v-btn>
       </v-alert>
-      <v-progress-linear v-if="loading && !overview" indeterminate color="primary" aria-label="加载观察数据" />
+      <v-skeleton-loader v-if="loading && !overview" type="article, actions" class="bg-transparent pt115-stage-placeholder" />
       <v-empty-state v-else-if="!error && !overview?.available" icon="mdi-database-outline"
-                     headline="尚无观察数据" text="在插件配置中启用观察并选择所需数据源。" />
+                     headline="尚无观察数据" text="在插件配置中启用观察并选择所需数据源。" class="pt115-stage-placeholder" />
       <Dashboard v-if="observeTab === 'dashboard' && summary" :summary="summary" :coverage="overview.coverage" :global-upload="overview.global_upload" />
       <template v-if="observeTab === 'downloads'">
         <v-card variant="outlined">
@@ -348,6 +400,19 @@ onBeforeUnmount(() => {
       </template>
     </template>
     </div>
+    <footer class="pt115-window-footer">
+      <div class="pt115-footer-meta">
+        <span class="pt115-badge" :class="status?.status === 'configured' ? 'pt115-badge--green' : 'pt115-badge--neutral'">
+          <span class="pt115-badge-dot" />
+          {{ collectionStates[status?.status] || '状态同步中' }}
+        </span>
+        <span class="d-none d-sm-inline">时区：{{ timezone }}</span>
+      </div>
+      <div class="d-flex align-center ga-2 flex-shrink-0">
+        <span class="pt115-badge pt115-badge--blue d-none d-md-inline-flex">PT115 自动化管理中心</span>
+        <span class="pt115-badge pt115-badge--pink">蓝白粉多主题</span>
+      </div>
+    </footer>
   </section>
 </template>
 

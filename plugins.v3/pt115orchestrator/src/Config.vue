@@ -2,12 +2,15 @@
 import Feedback from './Feedback.vue'
 import { apiFor, failure } from './feedback.js'
 import { computed, reactive, ref, watch } from 'vue'
+import { useThemeAdapter } from './useThemeAdapter.js'
 import './workspace.css'
 
 const props = defineProps({
   initialConfig: { type: Object, default: () => ({}) }, api: { required: true }, pluginId: String,
 })
 const emit = defineEmits(['save', 'close', 'switch'])
+const { themeMode, isTransparent } = useThemeAdapter()
+const activeGroup = ref('observe')
 const defaults = {
   enabled: false, history_enabled: true, qb_enabled: true, upload_enabled: true,
   downloaders: '', log_timezone: 'Asia/Shanghai', history_days: 7, poll_seconds: 60, path_maps: '', upload_logs: '',
@@ -197,133 +200,206 @@ function addSuggestions() {
 </script>
 
 <template>
-  <section class="pt115-workspace config-workspace">
+  <section
+    class="pt115-workspace config-workspace"
+    :data-pt115-theme="themeMode"
+    :data-pt115-transparent="isTransparent ? 'true' : 'false'"
+  >
+    <div class="pt115-aurora" />
     <Feedback :error="error" :notice="notice" :pending="!!(busy || browsing || discovering || refreshing)" />
     <header class="workspace-header">
-      <div><h1>PT115 设置</h1><p>配置 MoviePilot、下载器及 115 助手的只读观察范围</p></div>
-      <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="refreshing" @click="refresh">刷新数据源</v-btn>
-    </header>
-    <div v-if="discovered" class="health-chips">
-      <v-chip variant="tonal" :color="discovered.database?.status === 'readable' ? 'success' : 'secondary'"
-              prepend-icon="mdi-database-outline">
-        {{ ({ readable: '数据库可读', not_initialized: '数据库尚未初始化', unavailable: '数据库不可读' })[discovered.database?.status] }}
-        {{ discovered.database?.version ? ' · V' + discovered.database.version : '' }}
-      </v-chip>
-      <v-chip variant="tonal" :color="discovered.assistant_installed ? 'success' : 'secondary'" prepend-icon="mdi-cloud-outline">
-        {{ discovered.assistant_installed == null ? '助手安装状态未知' : discovered.assistant_installed ? 'P115StrmHelper 已安装' : '未发现 P115StrmHelper' }}
-      </v-chip>
-      <v-chip variant="tonal" prepend-icon="mdi-pulse" :color="collectorStates[discovered.collector]?.[1]">
-        {{ collectorStates[discovered.collector]?.[0] || '采集器未运行' }}
-      </v-chip>
-    </div>
-    <v-form class="config-form" @submit.prevent="save">
-      <v-card variant="outlined">
-        <v-card-title>观察开关</v-card-title>
-        <v-card-text>
-          <div v-if="discovered?.sources" class="health-chips">
-            <v-chip v-for="(label, name) in sourceLabels" :key="name" variant="outlined" size="small">
-              {{ label }} · {{ discovered.sources[name] ? '已配置' : '未接入' }}
-            </v-chip>
+      <div class="pt115-header-brand">
+        <div class="pt115-squircle-icon">
+          <v-icon icon="mdi-cog-outline" size="21" />
+        </div>
+        <div class="pt115-header-titles">
+          <div class="d-flex align-center ga-2">
+            <h1>PT115 设置</h1>
+            <span class="pt115-badge" :class="form.enabled ? 'pt115-badge--green' : 'pt115-badge--neutral'">
+              <span class="pt115-badge-dot" />
+              {{ form.enabled ? '已启用' : '已停用' }}
+            </span>
           </div>
-          <v-switch v-model="form.enabled" label="启用只读观察" color="primary" hide-details />
-          <div class="source-grid">
-            <v-switch v-model="form.history_enabled" label="MoviePilot 历史" :disabled="!form.enabled" hide-details />
-            <v-switch v-model="form.qb_enabled" label="qBittorrent 采集" :disabled="!form.enabled" hide-details />
-            <v-switch v-model="form.upload_enabled" label="115 助手日志" :disabled="!form.enabled" hide-details />
-          </div>
-        </v-card-text>
-      </v-card>
-      <v-card variant="outlined">
-        <v-card-title>MoviePilot 与下载器</v-card-title>
-        <v-card-text class="config-group">
-          <v-combobox v-model="selectedDownloaders" label="qBittorrent 实例" :items="discovered?.downloaders || []"
-                      multiple chips closable-chips hint="复用 MoviePilot 中已配置的连接。也可输入现有实例名称。" persistent-hint />
-          <div class="source-grid">
-            <v-text-field v-model.number="form.history_days" label="历史回补天数" type="number" min="1" max="90" />
-            <v-text-field v-model.number="form.poll_seconds" label="轮询间隔（秒）" type="number" min="15" max="3600" />
-          </div>
-          <div class="scope-hint">qB 采集范围沿用已知的 MoviePilot 下载记录和已观察任务。</div>
-          <div class="diagnose-row">
-            <v-select v-model="testName" :items="discovered?.downloaders || []" label="连接检查实例" hide-details />
-            <v-btn variant="tonal" :disabled="!testName" :loading="busy === 'test-downloader'"
-              @click="action('test-downloader', undefined, {name: testName}, result => {
-                notice = result.connected ? '下载器只读连接检查通过' : '下载器无法读取版本，请在 MoviePilot 中检查连接'
-              })">测试下载器</v-btn>
-          </div>
-          <v-textarea v-model="form.path_maps" label="路径映射" rows="2" hint="每行 /来源 => /目标" persistent-hint />
-          <v-btn v-if="discovered?.path_suggestions?.length" variant="text" size="small" @click="addSuggestions">填入 MoviePilot 路径映射建议</v-btn>
-        </v-card-text>
-      </v-card>
-      <v-card variant="outlined">
-        <v-card-title>115 助手日志</v-card-title>
-        <v-card-text class="config-group">
-          <v-text-field v-model="form.log_timezone" label="日志时区（IANA）" maxlength="80" />
-          <v-select v-if="logs.length" v-model="selectedLogs" label="发现的日志" :items="logs" multiple chips closable-chips />
-          <v-textarea v-model="form.upload_logs" rows="2" label="日志绝对路径" hint="每行一个当前日志。轮转文件由采集器自动处理。" persistent-hint />
-          <div class="diagnose-row">
-            <v-combobox v-model="testLog" :items="logs" label="可读性检查路径" hide-details />
-            <v-btn variant="tonal" :disabled="!testLog" :loading="busy === 'test-log'"
-              @click="action('test-log', undefined, {path: testLog}, result => {
-                notice = result.readable ? '日志可读' : '日志不可读或不是普通文件'
-              })">测试日志</v-btn>
-          </div>
-        </v-card-text>
-      </v-card>
-      <v-card variant="outlined">
-        <v-card-title>115 资源索引</v-card-title>
-        <v-card-text>
-          <v-switch v-model="form.package_tmdb_enabled" label="允许手动查询 TMDB（联网）" />
-          <v-textarea v-model="form.package_tmdb_titles" label="仅填已核实的公开片名，每行一项，禁止路径和隐私" />
-          <v-switch v-model="form.cloud_enabled" label="启用云端索引扫描" color="primary" />
-          <v-switch v-model="form.cloud_native" :disabled="!form.cloud_enabled" label="启用宿主增强索引" color="primary" />
-          <v-text-field v-if="form.cloud_native" v-model.number="form.cloud_native_rpm"
-                        label="增强索引每分钟请求上限" type="number" :min="3" :max="30" />
-          <div class="config-group">
-            <v-btn variant="tonal" :loading="discovering" @click="discoverStorages">读取已配置的 115 存储</v-btn>
-            <div v-if="storages.length" class="storage-picker">
-              <v-select v-model="storage" label="115 存储实例" :items="storages"
-                        item-title="name" item-value="id" hint="账号身份需独立验收；选择后可按需读取当前目录。" persistent-hint />
-            </div>
-            <v-btn v-if="storage" :loading="browsing" variant="text" @click="loadFolder()">打开根目录</v-btn>
-            <template v-if="directory">
-              <strong class="folder-path">{{ directory.path }}</strong>
-              <v-list v-if="folders.length" density="compact" class="folder-list">
-                <v-list-item v-for="folder in folders" :key="folder.id" :title="folder.path"
-                             :disabled="browsing" prepend-icon="mdi-folder-outline" @click="loadFolder(folder.path, 0, folder.id)" />
-              </v-list>
-              <v-btn v-if="nextFolderOffset !== null" variant="text" :loading="browsing"
-                     @click="loadFolder(directory.path, nextFolderOffset, directory.id)">更多子目录</v-btn>
-              <v-select v-model="rootRole" label="索引目录用途" :items="storageRoles" hide-details />
-              <v-text-field v-model="strmRoot" label="对应 NAS 本地 STRM 根路径" maxlength="1024" hide-details />
-              <v-btn variant="tonal" :disabled="browsing || directory.path === '/' || !visualRoots" @click="addRoot">加入当前目录</v-btn>
-            </template>
-            <v-list v-if="visualRoots?.length" density="compact">
-              <v-list-item v-for="(item, index) in visualRoots" :key="index">
-                <span class="folder-path">{{ item.storage }} · {{ item.path }}</span>
-                <template #append><v-btn icon="mdi-close" variant="text" size="small" aria-label="移除索引根" @click="removeRoot(index)" /></template>
-              </v-list-item>
-            </v-list>
-            <v-expansion-panels>
-              <v-expansion-panel title="高级 JSON 配置">
-                <v-expansion-panel-text>
-                  <v-textarea v-model="form.cloud_roots_json" label="云端索引根（JSON 数组）" rows="3" maxlength="16384" />
-                </v-expansion-panel-text>
-              </v-expansion-panel>
-            </v-expansion-panels>
-          </div>
-          <v-text-field v-model.trim="form.cloud_strm_origin" label="STRM 跳转源站" type="url" maxlength="1024" />
-          <v-alert type="info" variant="tonal">r2 已停用远程字节校验。助手跳转可能创建和清理副本。仍可本地校验 STRM，历史结果保留。</v-alert>
-          <v-switch v-if="form.cloud_strm_probe" v-model="form.cloud_strm_probe" color="warning"
-                    label="旧版网络校验开关（当前无效，可关闭后保存）" />
-        </v-card-text>
-      </v-card>
-      <v-alert v-if="error" type="error" variant="tonal" density="comfortable">{{ error }}</v-alert>
-      <div class="action-row">
-        <v-btn type="button" variant="text" @click="emit('switch')">查看数据</v-btn>
-        <v-btn type="button" variant="text" @click="emit('close')">取消</v-btn>
-        <v-btn type="submit" color="primary" :loading="busy === 'validate'">验证并保存</v-btn>
+          <div class="pt115-header-subtitle">配置 MoviePilot、下载器及 115 助手的只读观察范围</div>
+        </div>
       </div>
-    </v-form>
+      <div class="pt115-header-actions">
+        <v-btn size="small" variant="outlined" prepend-icon="mdi-refresh" :loading="refreshing" @click="refresh">刷新数据源</v-btn>
+        <v-btn size="small" variant="tonal" color="primary" prepend-icon="mdi-arrow-left" @click="emit('switch')">查看数据</v-btn>
+      </div>
+    </header>
+
+    <div class="pt115-tab-scroll">
+      <div v-if="discovered" class="health-chips mb-3">
+        <v-chip variant="tonal" :color="discovered.database?.status === 'readable' ? 'success' : 'secondary'"
+                prepend-icon="mdi-database-outline">
+          {{ ({ readable: '数据库可读', not_initialized: '数据库尚未初始化', unavailable: '数据库不可读' })[discovered.database?.status] }}
+          {{ discovered.database?.version ? ' · V' + discovered.database.version : '' }}
+        </v-chip>
+        <v-chip variant="tonal" :color="discovered.assistant_installed ? 'success' : 'secondary'" prepend-icon="mdi-cloud-outline">
+          {{ discovered.assistant_installed == null ? '助手安装状态未知' : discovered.assistant_installed ? 'P115StrmHelper 已安装' : '未发现 P115StrmHelper' }}
+        </v-chip>
+        <v-chip variant="tonal" prepend-icon="mdi-pulse" :color="collectorStates[discovered.collector]?.[1]">
+          {{ collectorStates[discovered.collector]?.[0] || '采集器未运行' }}
+        </v-chip>
+      </div>
+
+      <v-form id="pt115-plugin-config-form" class="pt115-config-split" @submit.prevent="save">
+        <aside class="pt115-config-rail" aria-label="设置分组导航">
+          <div class="pt115-rail-title">设置分组</div>
+          <button type="button" class="pt115-rail-item" :class="{ 'pt115-rail-item--active': activeGroup === 'observe' }" @click="activeGroup = 'observe'">
+            <span class="pt115-icon-badge pt115-icon-badge--green"><v-icon size="16" icon="mdi-eye-outline" /></span>
+            <span class="pt115-rail-label">观察开关</span>
+            <span class="pt115-badge" :class="form.enabled ? 'pt115-badge--green' : 'pt115-badge--neutral'">{{ form.enabled ? '开' : '关' }}</span>
+          </button>
+          <button type="button" class="pt115-rail-item" :class="{ 'pt115-rail-item--active': activeGroup === 'downloader' }" @click="activeGroup = 'downloader'">
+            <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-download-network-outline" /></span>
+            <span class="pt115-rail-label">下载器与路径</span>
+            <span class="pt115-badge pt115-badge--blue">{{ selectedDownloaders.length || 0 }}</span>
+          </button>
+          <button type="button" class="pt115-rail-item" :class="{ 'pt115-rail-item--active': activeGroup === 'logs' }" @click="activeGroup = 'logs'">
+            <span class="pt115-icon-badge pt115-icon-badge--amber"><v-icon size="16" icon="mdi-text-box-search-outline" /></span>
+            <span class="pt115-rail-label">115 助手日志</span>
+            <span class="pt115-badge pt115-badge--amber">{{ selectedLogs.length || 0 }}</span>
+          </button>
+          <button type="button" class="pt115-rail-item" :class="{ 'pt115-rail-item--active': activeGroup === 'cloud' }" @click="activeGroup = 'cloud'">
+            <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-cloud-search-outline" /></span>
+            <span class="pt115-rail-label">115 资源索引</span>
+            <span class="pt115-badge" :class="form.cloud_enabled ? 'pt115-badge--pink' : 'pt115-badge--neutral'">{{ form.cloud_enabled ? '开' : '关' }}</span>
+          </button>
+        </aside>
+
+        <div class="pt115-config-main">
+          <v-card v-show="activeGroup === 'observe'" variant="outlined">
+            <v-card-title class="d-flex align-center ga-2">
+              <span class="pt115-icon-badge pt115-icon-badge--green"><v-icon size="16" icon="mdi-eye-outline" /></span>
+              <span>观察开关</span>
+            </v-card-title>
+            <v-card-text>
+              <div v-if="discovered?.sources" class="health-chips mb-3">
+                <v-chip v-for="(label, name) in sourceLabels" :key="name" variant="outlined" size="small">
+                  {{ label }} · {{ discovered.sources[name] ? '已配置' : '未接入' }}
+                </v-chip>
+              </div>
+              <v-switch v-model="form.enabled" label="启用只读观察" color="primary" hide-details />
+              <div class="source-grid mt-2">
+                <v-switch v-model="form.history_enabled" label="MoviePilot 历史" :disabled="!form.enabled" color="primary" hide-details />
+                <v-switch v-model="form.qb_enabled" label="qBittorrent 采集" :disabled="!form.enabled" color="primary" hide-details />
+                <v-switch v-model="form.upload_enabled" label="115 助手日志" :disabled="!form.enabled" color="primary" hide-details />
+              </div>
+            </v-card-text>
+          </v-card>
+
+          <v-card v-show="activeGroup === 'downloader'" variant="outlined">
+            <v-card-title class="d-flex align-center ga-2">
+              <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-download-network-outline" /></span>
+              <span>MoviePilot 与下载器</span>
+            </v-card-title>
+            <v-card-text class="config-group">
+              <v-combobox v-model="selectedDownloaders" label="qBittorrent 实例" :items="discovered?.downloaders || []"
+                          multiple chips closable-chips hint="复用 MoviePilot 中已配置的连接。也可输入现有实例名称。" persistent-hint />
+              <div class="source-grid">
+                <v-text-field v-model.number="form.history_days" label="历史回补天数" type="number" min="1" max="90" />
+                <v-text-field v-model.number="form.poll_seconds" label="轮询间隔（秒）" type="number" min="15" max="3600" />
+              </div>
+              <div class="scope-hint">qB 采集范围沿用已知的 MoviePilot 下载记录和已观察任务。</div>
+              <div class="diagnose-row">
+                <v-select v-model="testName" :items="discovered?.downloaders || []" label="连接检查实例" hide-details />
+                <v-btn variant="tonal" :disabled="!testName" :loading="busy === 'test-downloader'"
+                  @click="action('test-downloader', undefined, {name: testName}, result => {
+                    notice = result.connected ? '下载器只读连接检查通过' : '下载器无法读取版本，请在 MoviePilot 中检查连接'
+                  })">测试下载器</v-btn>
+              </div>
+              <v-textarea v-model="form.path_maps" label="路径映射" rows="2" hint="每行 /来源 => /目标" persistent-hint />
+              <v-btn v-if="discovered?.path_suggestions?.length" variant="text" size="small" @click="addSuggestions">填入 MoviePilot 路径映射建议</v-btn>
+            </v-card-text>
+          </v-card>
+
+          <v-card v-show="activeGroup === 'logs'" variant="outlined">
+            <v-card-title class="d-flex align-center ga-2">
+              <span class="pt115-icon-badge pt115-icon-badge--amber"><v-icon size="16" icon="mdi-text-box-search-outline" /></span>
+              <span>115 助手日志</span>
+            </v-card-title>
+            <v-card-text class="config-group">
+              <v-text-field v-model="form.log_timezone" label="日志时区（IANA）" maxlength="80" />
+              <v-select v-if="logs.length" v-model="selectedLogs" label="发现的日志" :items="logs" multiple chips closable-chips />
+              <v-textarea v-model="form.upload_logs" rows="2" label="日志绝对路径" hint="每行一个当前日志。轮转文件由采集器自动处理。" persistent-hint />
+              <div class="diagnose-row">
+                <v-combobox v-model="testLog" :items="logs" label="可读性检查路径" hide-details />
+                <v-btn variant="tonal" :disabled="!testLog" :loading="busy === 'test-log'"
+                  @click="action('test-log', undefined, {path: testLog}, result => {
+                    notice = result.readable ? '日志可读' : '日志不可读或不是普通文件'
+                  })">测试日志</v-btn>
+              </div>
+            </v-card-text>
+          </v-card>
+
+          <v-card v-show="activeGroup === 'cloud'" variant="outlined">
+            <v-card-title class="d-flex align-center ga-2">
+              <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-cloud-search-outline" /></span>
+              <span>115 资源索引</span>
+            </v-card-title>
+            <v-card-text>
+              <v-switch v-model="form.package_tmdb_enabled" label="允许手动查询 TMDB（联网）" color="primary" />
+              <v-textarea v-model="form.package_tmdb_titles" label="仅填已核实的公开片名，每行一项，禁止路径和隐私" />
+              <v-switch v-model="form.cloud_enabled" label="启用云端索引扫描" color="primary" />
+              <v-switch v-model="form.cloud_native" :disabled="!form.cloud_enabled" label="启用宿主增强索引" color="primary" />
+              <v-text-field v-if="form.cloud_native" v-model.number="form.cloud_native_rpm"
+                            label="增强索引每分钟请求上限" type="number" :min="3" :max="30" />
+              <div class="config-group">
+                <v-btn variant="tonal" :loading="discovering" @click="discoverStorages">读取已配置的 115 存储</v-btn>
+                <div v-if="storages.length" class="storage-picker">
+                  <v-select v-model="storage" label="115 存储实例" :items="storages"
+                            item-title="name" item-value="id" hint="账号身份需独立验收；选择后可按需读取当前目录。" persistent-hint />
+                </div>
+                <v-btn v-if="storage" :loading="browsing" variant="text" @click="loadFolder()">打开根目录</v-btn>
+                <template v-if="directory">
+                  <strong class="folder-path">{{ directory.path }}</strong>
+                  <v-list v-if="folders.length" density="compact" class="folder-list">
+                    <v-list-item v-for="folder in folders" :key="folder.id" :title="folder.path"
+                                 :disabled="browsing" prepend-icon="mdi-folder-outline" @click="loadFolder(folder.path, 0, folder.id)" />
+                  </v-list>
+                  <v-btn v-if="nextFolderOffset !== null" variant="text" :loading="browsing"
+                         @click="loadFolder(directory.path, nextFolderOffset, directory.id)">更多子目录</v-btn>
+                  <v-select v-model="rootRole" label="索引目录用途" :items="storageRoles" hide-details />
+                  <v-text-field v-model="strmRoot" label="对应 NAS 本地 STRM 根路径" maxlength="1024" hide-details />
+                  <v-btn variant="tonal" :disabled="browsing || directory.path === '/' || !visualRoots" @click="addRoot">加入当前目录</v-btn>
+                </template>
+                <v-list v-if="visualRoots?.length" density="compact">
+                  <v-list-item v-for="(item, index) in visualRoots" :key="index">
+                    <span class="folder-path">{{ item.storage }} · {{ item.path }}</span>
+                    <template #append><v-btn icon="mdi-close" variant="text" size="small" aria-label="移除索引根" @click="removeRoot(index)" /></template>
+                  </v-list-item>
+                </v-list>
+                <v-expansion-panels>
+                  <v-expansion-panel title="高级 JSON 配置">
+                    <v-expansion-panel-text>
+                      <v-textarea v-model="form.cloud_roots_json" label="云端索引根（JSON 数组）" rows="3" maxlength="16384" />
+                    </v-expansion-panel-text>
+                  </v-expansion-panel>
+                </v-expansion-panels>
+              </div>
+              <v-text-field v-model.trim="form.cloud_strm_origin" label="STRM 跳转源站" type="url" maxlength="1024" class="mt-3" />
+              <v-alert type="info" variant="tonal" class="mt-2">r2 已停用远程字节校验。助手跳转可能创建和清理副本。仍可本地校验 STRM，历史结果保留。</v-alert>
+              <v-switch v-if="form.cloud_strm_probe" v-model="form.cloud_strm_probe" color="warning"
+                        label="旧版网络校验开关（当前无效，可关闭后保存）" />
+            </v-card-text>
+          </v-card>
+
+          <v-alert v-if="error" type="error" variant="tonal" density="comfortable">{{ error }}</v-alert>
+        </div>
+      </v-form>
+    </div>
+
+    <footer class="pt115-window-footer">
+      <div class="pt115-footer-meta">
+        <span>修改后请点击右侧「验证并保存」生效</span>
+      </div>
+      <div class="action-row">
+        <v-btn type="button" size="small" variant="outlined" @click="emit('close')">取消</v-btn>
+        <v-btn type="submit" form="pt115-plugin-config-form" size="small" color="primary" variant="flat" :loading="busy === 'validate'">验证并保存</v-btn>
+      </div>
+    </footer>
   </section>
 </template>
 

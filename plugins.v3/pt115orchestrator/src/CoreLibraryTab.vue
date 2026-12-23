@@ -370,7 +370,10 @@ onUnmounted(stopAllPolling)
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
     <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <h2 class="pt115-section-title">115 资源库清单（账本）</h2>
+      <h2 class="pt115-section-title">
+        <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-filmstrip-box-multiple" /></span>
+        <span>115 资源库清单（账本）</span>
+      </h2>
       <div class="d-flex flex-wrap ga-2">
         <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-cloud-sync-outline" :loading="scanning" @click="scanLibrary(false)">
           一键增量同步 115 资源库
@@ -523,8 +526,11 @@ onUnmounted(stopAllPolling)
       </v-btn>
     </div>
 
-    <!-- 对标 MP「媒体整理」风格的紧凑海报卡片列表 -->
-    <div v-if="items.length" class="d-flex flex-column ga-2">
+    <!-- 对标 MP「媒体整理」风格的紧凑海报卡片列表（加载态骨架屏防抖动） -->
+    <v-card v-if="loading && !items.length" variant="tonal" rounded="lg" class="pa-5 pt115-stage-placeholder">
+      <v-skeleton-loader type="list-item-avatar-two-line, list-item-avatar-two-line, list-item-avatar-two-line" class="bg-transparent" />
+    </v-card>
+    <div v-else-if="items.length" class="d-flex flex-column ga-2">
       <v-card v-for="row in items" :key="row.work_key" variant="outlined" rounded="lg" class="pa-3">
         <div class="d-flex align-start ga-3">
           <div class="pt115-poster-box flex-shrink-0">
@@ -607,7 +613,7 @@ onUnmounted(stopAllPolling)
         </div>
       </v-card>
     </div>
-    <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center">
+    <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center pt115-stage-placeholder">
       <v-icon size="38" color="medium-emphasis" icon="mdi-database-search-outline" class="mb-2" />
       <p class="text-body-1 text-medium-emphasis mb-0">资源库账本暂无记录，请点击右上角「一键增量同步 115 资源库」。</p>
     </v-card>

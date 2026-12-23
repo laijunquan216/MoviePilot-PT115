@@ -326,7 +326,10 @@ onMounted(loadTasks)
       </v-btn>
     </div>
 
-    <v-card v-if="!items.length && !loading" variant="outlined" rounded="lg" class="pa-8 text-center text-medium-emphasis">
+    <v-card v-if="!items.length && loading" variant="outlined" rounded="lg" class="pa-5 pt115-stage-placeholder">
+      <v-skeleton-loader type="list-item-two-line, list-item-two-line, list-item-two-line" class="bg-transparent" />
+    </v-card>
+    <v-card v-else-if="!items.length && !loading" variant="outlined" rounded="lg" class="pa-8 text-center text-medium-emphasis pt115-stage-placeholder">
       该分类下暂无任务。
     </v-card>
 

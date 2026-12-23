@@ -125,7 +125,12 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
     <v-alert v-if="error" type="error" variant="tonal" role="alert">{{ error }}</v-alert>
     <Feedback :error="error" :notice="notice" :pending="!!busy || reading" />
     <v-card variant="outlined">
-      <v-card-title class="text-subtitle-1 font-weight-bold">115 日志采集诊断</v-card-title>
+      <v-card-title>
+        <span class="pt115-section-title">
+          <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-text-box-search-outline" /></span>
+          <span>115 日志采集诊断</span>
+        </span>
+      </v-card-title>
       <v-card-text>
         <v-form class="log-filters" @submit.prevent="apply">
           <v-text-field v-model="dates.from_day" label="日志起始日期" type="date" variant="outlined" density="compact" hide-details />
@@ -175,7 +180,12 @@ onBeforeUnmount(() => { request?.abort(); window.clearInterval(refreshTimer) })
       </v-card-text>
     </v-card>
     <v-card variant="outlined">
-      <v-card-title class="text-subtitle-1 font-weight-bold">助手日志证据</v-card-title>
+      <v-card-title>
+        <span class="pt115-section-title">
+          <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-file-document-outline" /></span>
+          <span>助手日志证据</span>
+        </span>
+      </v-card-title>
       <v-card-text>包含上传、辅助操作和播放地址解析。日志条数不能代表上传文件数。</v-card-text>
       <v-card-text><v-switch v-model="unassigned" label="仅显示未归属证据" hide-details color="primary" /></v-card-text>
       <v-empty-state v-if="!items.length && !error" compact headline="当前范围没有日志证据" />

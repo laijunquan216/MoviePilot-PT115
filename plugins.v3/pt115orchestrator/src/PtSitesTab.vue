@@ -208,11 +208,14 @@ onMounted(loadAll)
       </v-chip>
     </div>
 
-    <v-card v-if="!sites.length && !loading" variant="outlined" rounded="lg" class="pa-6 text-center mb-3">
+    <v-card v-if="!sites.length && loading" variant="outlined" rounded="lg" class="pa-5 mb-3 pt115-stage-placeholder">
+      <v-skeleton-loader type="heading, list-item-two-line, list-item-two-line" class="bg-transparent" />
+    </v-card>
+    <v-card v-else-if="!sites.length && !loading" variant="outlined" rounded="lg" class="pa-6 text-center mb-3 pt115-stage-placeholder">
       <v-icon icon="mdi-chart-bar" size="36" color="primary" class="mb-2" />
       <div class="text-subtitle-1 font-weight-bold mb-1">暂无站点统计数据</div>
       <div class="pt115-meta-text text-medium-emphasis mb-3">请确认已启用 qBittorrent 观察，然后同步最新数据。<span v-if="summary.actual_freed_bytes">已累计腾出本地空间 {{ fmtBytes(summary.actual_freed_bytes) }}。</span></div>
-      <v-btn color="primary" variant="flat" prepend-icon="mdi-sync" class="pt115-action-btn" :loading="syncing" @click="syncPipeline">同步最新数据</v-btn>
+      <div><v-btn color="primary" variant="flat" prepend-icon="mdi-sync" class="pt115-action-btn" :loading="syncing" @click="syncPipeline">同步最新数据</v-btn></div>
     </v-card>
 
     <!-- KPI 概览卡片 -->
@@ -326,7 +329,10 @@ onMounted(loadAll)
     <!-- PT 站点贡献排行 -->
     <v-card v-if="sites.length || loading" variant="outlined" rounded="lg">
       <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
-        <span class="text-subtitle-1 font-weight-bold">PT 站点下载 / 上传 / 分享率 / 保种排行</span>
+        <span class="pt115-section-title">
+          <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-chart-bar" /></span>
+          <span>PT 站点下载 / 上传 / 分享率 / 保种排行</span>
+        </span>
         <v-chip size="small" color="primary" variant="tonal">{{ sites.length }} 个站点</v-chip>
       </v-card-title>
       <v-divider />

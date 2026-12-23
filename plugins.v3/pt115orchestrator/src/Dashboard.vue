@@ -41,7 +41,12 @@ const breakdown = [
   </div>
   <div class="summary-columns">
     <v-card variant="outlined">
-      <v-card-title>PT 关联上传观察</v-card-title>
+      <v-card-title>
+        <span class="pt115-section-title">
+          <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-cloud-upload-outline" /></span>
+          <span>PT 关联上传观察</span>
+        </span>
+      </v-card-title>
       <v-card-text>
         <div class="ratio-row">
           <div><small>视频上传成功率</small><strong>{{ ratio(summary.video_upload_rate) }}</strong></div>
@@ -64,7 +69,12 @@ const breakdown = [
       </v-card-text>
     </v-card>
     <v-card variant="outlined">
-      <v-card-title>观察覆盖</v-card-title>
+      <v-card-title>
+        <span class="pt115-section-title">
+          <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-radar" /></span>
+          <span>观察覆盖</span>
+        </span>
+      </v-card-title>
       <v-card-text>
         <v-list density="compact" class="coverage-list">
           <v-list-item title="待 qB 观察" :subtitle="`${summary.pending_qb} 个任务`" prepend-icon="mdi-cloud-download-outline" />

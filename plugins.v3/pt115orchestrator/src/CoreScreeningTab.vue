@@ -636,7 +636,10 @@ onUnmounted(stopAllPolling)
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
     <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <h2 class="pt115-section-title">大包扫描与三态筛选</h2>
+      <h2 class="pt115-section-title">
+        <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-package-variant-closed-check" /></span>
+        <span>大包扫描与三态筛选</span>
+      </h2>
       <div class="d-flex flex-wrap ga-2">
         <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-radar" :loading="loading && recomputingKey !== '__all__'" @click="runScreen">
           开始扫描筛选

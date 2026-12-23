@@ -362,6 +362,7 @@ onMounted(loadAll)
     <v-card variant="outlined" rounded="lg" class="mb-3">
       <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
         <div class="d-flex align-center ga-2">
+          <span class="pt115-icon-badge pt115-icon-badge--green"><v-icon size="16" icon="mdi-check-decagram-outline" /></span>
           <span class="text-subtitle-1 font-weight-bold text-success">可安全清理</span>
           <span class="pt115-meta-text text-medium-emphasis">全部已通过安全检查，可放心清理</span>
           <v-chip size="small" color="success" variant="flat">{{ eligibleItems.length }} 项</v-chip>
@@ -428,7 +429,10 @@ onMounted(loadAll)
     <!-- 分组 2：暂不能清理 -->
     <v-card variant="outlined" rounded="lg" class="mb-3">
       <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
-        <span class="text-subtitle-1 font-weight-bold">暂不能清理（安全保护中）</span>
+        <span class="pt115-section-title">
+          <span class="pt115-icon-badge pt115-icon-badge--amber"><v-icon size="16" icon="mdi-shield-alert-outline" /></span>
+          <span>暂不能清理（安全保护中）</span>
+        </span>
         <v-chip size="small" color="warning" variant="tonal">{{ blockedItems.length }} 项</v-chip>
       </v-card-title>
       <v-divider />
@@ -473,7 +477,12 @@ onMounted(loadAll)
 
     <!-- 清理历史记录 -->
     <v-card variant="outlined" rounded="lg">
-      <v-card-title class="py-3 px-4 text-subtitle-1 font-weight-bold">清理记录</v-card-title>
+      <v-card-title class="py-3 px-4">
+        <span class="pt115-section-title">
+          <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-history" /></span>
+          <span>清理记录</span>
+        </span>
+      </v-card-title>
       <v-divider />
       <v-card-text v-if="!runs.length" class="text-center py-5 text-medium-emphasis">暂无清理记录。</v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">

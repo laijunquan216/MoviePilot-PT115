@@ -144,8 +144,11 @@ onUnmounted(stopPolling)
 <template>
   <v-card rounded="lg" variant="outlined" class="pa-3 pa-sm-4">
     <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-      <h2 class="pt115-section-title">执行记录与一键逆序回滚</h2>
-      <v-btn class="pt115-action-btn" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadRuns">刷新记录</v-btn>
+      <h2 class="pt115-section-title">
+        <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-history" /></span>
+        <span>执行记录与一键逆序回滚</span>
+      </h2>
+      <v-btn class="pt115-action-btn" variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadRuns">刷新记录</v-btn>
     </div>
 
     <div class="pt115-kpi-grid mb-4">
@@ -174,7 +177,10 @@ onUnmounted(stopPolling)
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
-    <div v-if="runs.length" class="d-flex flex-column ga-2">
+    <v-card v-if="loading && !runs.length" variant="tonal" rounded="lg" class="pa-5 pt115-stage-placeholder">
+      <v-skeleton-loader type="list-item-two-line, list-item-two-line" class="bg-transparent" />
+    </v-card>
+    <div v-else-if="runs.length" class="d-flex flex-column ga-2">
       <v-card v-for="run in runs" :key="run.run_id" variant="outlined" rounded="lg" class="pa-3">
         <div class="d-flex flex-wrap align-center justify-space-between ga-2">
           <div class="d-flex flex-wrap align-center ga-2 cursor-pointer" @click="toggleRun(run.run_id)">
@@ -233,7 +239,7 @@ onUnmounted(stopPolling)
         </div>
       </v-card>
     </div>
-    <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center">
+    <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center pt115-stage-placeholder">
       <v-icon size="38" color="medium-emphasis" icon="mdi-history" class="mb-2" />
       <p class="text-body-1 text-medium-emphasis mb-0">暂无执行记录。</p>
     </v-card>

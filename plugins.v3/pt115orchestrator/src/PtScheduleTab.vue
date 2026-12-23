@@ -315,7 +315,10 @@ onMounted(loadQueue)
 
     <!-- 片单导入 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
-      <div class="text-subtitle-1 font-weight-bold mb-2">添加想看的片单（自动跳过 115 已有和已订阅影片）</div>
+      <div class="pt115-section-title mb-2">
+        <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-movie-search-outline" /></span>
+        <span>添加想看的片单（自动跳过 115 已有和已订阅影片）</span>
+      </div>
       <div class="d-flex flex-wrap ga-2 mb-3">
         <v-btn color="primary" variant="tonal" prepend-icon="mdi-movie-star-outline" class="pt115-action-btn" :loading="importing" @click="importDouban('douban_top250')">
           导入豆瓣电影 Top250
@@ -368,7 +371,10 @@ onMounted(loadQueue)
       </v-btn>
     </div>
 
-    <v-card v-if="!items.length" variant="outlined" rounded="lg" class="pa-8 text-center text-medium-emphasis">
+    <v-card v-if="!items.length && loading" variant="outlined" rounded="lg" class="pa-5 pt115-stage-placeholder">
+      <v-skeleton-loader type="list-item-two-line, list-item-two-line" class="bg-transparent" />
+    </v-card>
+    <v-card v-else-if="!items.length" variant="outlined" rounded="lg" class="pa-8 text-center text-medium-emphasis pt115-stage-placeholder">
       当前分类下暂无片单条目。
     </v-card>
     <div v-else class="d-flex flex-column ga-2">
