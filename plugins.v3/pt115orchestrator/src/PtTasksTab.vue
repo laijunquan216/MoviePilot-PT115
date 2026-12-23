@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiFor, failure } from './feedback.js'
 import { pollPtJob } from './ptJobPoll.js'
 
@@ -17,6 +17,27 @@ const batchDismissing = ref(false)
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
+let noticeTimer = null
+
+watch(notice, value => {
+  if (noticeTimer) {
+    clearTimeout(noticeTimer)
+    noticeTimer = null
+  }
+  if (value) {
+    noticeTimer = setTimeout(() => {
+      notice.value = ''
+      noticeTimer = null
+    }, 5000)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (noticeTimer) {
+    clearTimeout(noticeTimer)
+    noticeTimer = null
+  }
+})
 
 const activeGroup = ref('all')
 const searchText = ref('')
@@ -306,24 +327,48 @@ onMounted(loadTasks)
 
     <div v-else class="d-flex flex-column ga-2">
       <v-card v-for="item in items" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3">
-        <!-- 标题与操作 -->
-        <div class="d-flex flex-wrap align-center justify-space-between ga-2">
-          <div class="d-flex flex-wrap align-center ga-2" style="min-width: 0;">
-            <v-chip :color="(groupBadgeMap[item.friendly_group] || ['', 'secondary'])[1]" size="small" variant="flat">
-              {{ (groupBadgeMap[item.friendly_group] || ['进行中'])[0] }}
-            </v-chip>
-            <strong class="text-body-1 pt-wrap-text">{{ item.title || item.info_hash }}</strong>
-            <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
-            <v-chip
-              v-if="item.total_files > 0"
-              size="small"
-              :color="item.ready_files === item.total_files ? 'success' : 'warning'"
-              variant="tonal"
-            >
-              已就绪 {{ item.ready_files || 0 }}/{{ item.total_files }} {{ item.media_type === 'tv' ? '集' : '个' }}
-            </v-chip>
+        <!-- 第 1 行：仅放状态徽章 + 片名 + 站点 + 集数/洗版归档徽章 -->
+        <div class="d-flex flex-wrap align-center ga-2 pt-task-row-1" style="min-width: 0;">
+          <v-chip :color="(groupBadgeMap[item.friendly_group] || ['', 'secondary'])[1]" size="small" variant="flat">
+            {{ (groupBadgeMap[item.friendly_group] || ['进行中'])[0] }}
+          </v-chip>
+          <strong class="text-body-1 pt-wrap-text">{{ item.title || item.info_hash }}</strong>
+          <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
+          <v-chip
+            v-if="item.replacement_archived"
+            size="small"
+            color="info"
+            variant="tonal"
+            prepend-icon="mdi-archive-check-outline"
+          >
+            已洗版归档
+          </v-chip>
+          <v-chip
+            v-else-if="item.total_files > 0"
+            size="small"
+            :color="item.ready_files === item.total_files ? 'success' : 'warning'"
+            variant="tonal"
+          >
+            已就绪 {{ item.ready_files || 0 }}/{{ item.total_files }} {{ item.media_type === 'tv' ? '集' : '个' }}
+          </v-chip>
+        </div>
+
+        <!-- 第 2 行：左侧 4 步进度条，右侧固定右对齐操作按钮 -->
+        <div class="d-flex flex-wrap align-center justify-space-between ga-2 mt-3 mb-2 pt-task-row-2">
+          <div class="d-flex flex-wrap align-center ga-1">
+            <template v-for="(step, idx) in (item.progress_steps || [])" :key="step.key">
+              <v-chip
+                size="small"
+                :color="stepColor(step.status)"
+                :variant="step.status === 'done' || step.status === 'active' || step.status === 'error' ? 'tonal' : 'outlined'"
+                :prepend-icon="stepIcon(step.status)"
+              >
+                {{ step.label }}
+              </v-chip>
+              <v-icon v-if="idx < (item.progress_steps || []).length - 1" icon="mdi-arrow-right" size="16" class="text-medium-emphasis" />
+            </template>
           </div>
-          <div class="d-flex flex-wrap align-center ga-2">
+          <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
             <v-btn
               size="small"
               color="primary"
@@ -358,22 +403,8 @@ onMounted(loadTasks)
           </div>
         </div>
 
-        <!-- 4 步直观进度条：下载 → 传115 → 核验完整 → 可清理 -->
-        <div class="d-flex flex-wrap align-center ga-2 mt-3 mb-2">
-          <template v-for="(step, idx) in (item.progress_steps || [])" :key="step.key">
-            <v-chip
-              size="small"
-              :color="stepColor(step.status)"
-              :variant="step.status === 'done' || step.status === 'active' || step.status === 'error' ? 'tonal' : 'outlined'"
-              :prepend-icon="stepIcon(step.status)"
-            >
-              {{ step.label }}
-            </v-chip>
-            <v-icon v-if="idx < (item.progress_steps || []).length - 1" icon="mdi-arrow-right" size="16" class="text-medium-emphasis" />
-          </template>
-        </div>
-
-        <div class="d-flex flex-wrap ga-4 pt115-meta-text text-medium-emphasis">
+        <!-- 第 3 行：大小 / 上传 / 保种指标 -->
+        <div class="d-flex flex-wrap ga-4 pt115-meta-text text-medium-emphasis pt-task-row-3">
           <span>大小：{{ fmtBytes(item.total_bytes) }}</span>
           <span>已上传：{{ fmtBytes(item.uploaded_bytes) }}（分享率 {{ Number(item.ratio || 0).toFixed(2) }}）</span>
           <span>已保种：{{ item.seeding_hours || 0 }} 小时</span>
@@ -394,7 +425,12 @@ onMounted(loadTasks)
                   <div class="pt115-path-text font-weight-medium">
                     {{ f.cloud_path || f.transfer_dest_path || f.local_src_path || f.file_key }}
                   </div>
-                  <div class="d-flex flex-wrap ga-1">
+                  <div v-if="item.replacement_archived || f.verify_detail?.replacement_archived" class="d-flex flex-wrap ga-1">
+                    <v-chip size="x-small" color="info" variant="tonal" prepend-icon="mdi-archive-check-outline">
+                      已洗版归档
+                    </v-chip>
+                  </div>
+                  <div v-else class="d-flex flex-wrap ga-1">
                     <v-chip size="x-small" :color="f.verify_detail?.sha1_ok ? 'success' : 'default'" variant="tonal">
                       指纹 {{ f.verify_detail?.sha1_ok ? '一致' : '待核' }}
                     </v-chip>
@@ -406,7 +442,13 @@ onMounted(loadTasks)
                     </v-chip>
                   </div>
                 </div>
-                <div v-if="f.verify_detail?.reasons?.length" class="pt115-meta-text text-error mt-1">
+                <div
+                  v-if="item.replacement_archived || f.verify_detail?.replacement_archived"
+                  class="pt115-meta-text text-info mt-1"
+                >
+                  {{ f.verify_detail?.replacement_note || '该作品已被更高版本洗版替换，资源库与STRM已指向新版，旧PT记录已自动归档' }}
+                </div>
+                <div v-else-if="f.verify_detail?.reasons?.length" class="pt115-meta-text text-error mt-1">
                   {{ f.verify_detail.reasons.join('；') }}
                 </div>
               </v-card>

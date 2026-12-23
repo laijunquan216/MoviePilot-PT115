@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { apiFor, failure } from './feedback.js'
 import { pollPtJob } from './ptJobPoll.js'
 
@@ -16,6 +16,27 @@ const settingsOpen = ref(false)
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
+let noticeTimer = null
+
+watch(notice, value => {
+  if (noticeTimer) {
+    clearTimeout(noticeTimer)
+    noticeTimer = null
+  }
+  if (value) {
+    noticeTimer = setTimeout(() => {
+      notice.value = ''
+      noticeTimer = null
+    }, 5000)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (noticeTimer) {
+    clearTimeout(noticeTimer)
+    noticeTimer = null
+  }
+})
 
 const preview = ref({
   items: [],
@@ -281,14 +302,16 @@ onMounted(loadAll)
           <v-alert v-else-if="cfg.cleanup_timing_policy === 'after_verified'" type="warning" variant="tonal" density="comfortable" class="mb-3">
             核验完成后立即允许清理，仍会保留上传、MP 整理、云端/STRM 完整性、元数据和共享文件保护。
           </v-alert>
-          <v-row dense>
+          <v-row v-if="cfg.cleanup_timing_policy === 'after_seed'" dense class="mb-2">
             <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.min_seed_hours" type="number" label="最低保种时长（小时）" :disabled="cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
+              <v-text-field v-model.number="cfg.min_seed_hours" type="number" label="最低保种时长（小时）" variant="outlined" density="comfortable" hide-details />
             </v-col>
             <v-col cols="12" sm="6" md="3">
-              <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" :disabled="cfg.cleanup_timing_policy === 'manual_only'" variant="outlined" density="comfortable" hide-details />
+              <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" variant="outlined" density="comfortable" hide-details />
             </v-col>
-            <v-col cols="12" class="d-flex flex-wrap align-center justify-space-between ga-3">
+          </v-row>
+          <div class="d-flex flex-wrap align-center justify-space-between ga-3 mt-2 pt-3 pt-cleanup-settings-footer" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .08);">
+            <div style="min-width: 0; flex: 1;">
               <v-switch
                 v-if="cfg.cleanup_timing_policy === 'after_seed'"
                 v-model="cfg.auto_cleanup_enabled"
@@ -297,13 +320,19 @@ onMounted(loadAll)
                 hide-details
                 density="comfortable"
               />
-              <div>
-                <v-btn color="primary" variant="flat" prepend-icon="mdi-content-save" class="pt115-action-btn" :loading="savingConfig" @click="saveCleanupSettings">
-                  保存保种与清理设置
-                </v-btn>
-              </div>
-            </v-col>
-          </v-row>
+              <span v-else-if="cfg.cleanup_timing_policy === 'after_verified'" class="pt115-meta-text text-medium-emphasis">
+                已选择核验完成后立即删，无需配置保种时长与分享率门槛。
+              </span>
+              <span v-else class="pt115-meta-text text-medium-emphasis">
+                已选择仅手动删，所有清理均需在下方手动勾选执行。
+              </span>
+            </div>
+            <div class="ms-auto">
+              <v-btn color="primary" variant="flat" prepend-icon="mdi-content-save" class="pt115-action-btn" :loading="savingConfig" @click="saveCleanupSettings">
+                保存保种与清理设置
+              </v-btn>
+            </div>
+          </div>
         </div>
       </v-expand-transition>
     </v-card>
@@ -342,7 +371,7 @@ onMounted(loadAll)
       </v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
         <v-card v-for="item in eligibleItems" :key="item.pipeline_id" variant="tonal" color="success" rounded="lg" class="pa-3">
-          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+          <div class="d-flex flex-wrap align-center justify-space-between ga-3 pt-cleanup-row">
             <div class="d-flex align-center ga-3" style="min-width: 0; flex: 1;">
               <input
                 type="checkbox"
@@ -351,17 +380,17 @@ onMounted(loadAll)
                 @change="toggleSelect(item.pipeline_id)"
               />
               <div style="min-width: 0;">
-                <div class="d-flex flex-wrap align-center ga-2">
-                  <strong class="text-body-1 pt-wrap-text">{{ item.title }}</strong>
-                  <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
-                  <v-chip size="small" color="info" variant="flat">预计腾出 {{ fmtBytes(item.estimated_freed_bytes) }}</v-chip>
-                </div>
+                <strong class="text-body-1 pt-wrap-text d-block">{{ item.title }}</strong>
                 <div class="pt115-meta-text mt-1">{{ item.summary_reason }}</div>
               </div>
             </div>
-            <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">
-              技术详情
-            </v-btn>
+            <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
+              <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
+              <v-chip size="small" color="info" variant="flat">预计腾出 {{ fmtBytes(item.estimated_freed_bytes) }}</v-chip>
+              <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">
+                技术详情
+              </v-btn>
+            </div>
           </div>
           <v-expand-transition>
             <div v-if="expandedIds.has(item.pipeline_id)" class="mt-2 pt-2 d-flex flex-wrap ga-2" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .12);">
@@ -386,17 +415,15 @@ onMounted(loadAll)
       </v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
         <v-card v-for="item in blockedItems" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3">
-          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+          <div class="d-flex flex-wrap align-center justify-space-between ga-3 pt-cleanup-row">
             <div style="min-width: 0; flex: 1;">
-              <div class="d-flex flex-wrap align-center ga-2">
-                <strong class="text-body-1 pt-wrap-text">{{ item.title }}</strong>
-                <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
-              </div>
+              <strong class="text-body-1 pt-wrap-text d-block">{{ item.title }}</strong>
               <div class="pt115-meta-text text-warning mt-1">
                 原因：{{ item.summary_reason }}
               </div>
             </div>
-            <div class="d-flex flex-wrap align-center ga-2">
+            <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
+              <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
               <v-btn
                 v-if="item.quick_action === 'verify'"
                 size="small"

@@ -1604,6 +1604,15 @@ def list_pipeline_tasks(
         r["replacement_archived"] = bool(replacement.get("matched"))
         if r["replacement_archived"]:
             r["last_error"] = ""
+            archive_note = "该作品已被更高版本洗版替换，资源库与STRM已指向新版，旧PT记录已自动归档"
+            for f in files:
+                detail = f.get("verify_detail") if isinstance(f.get("verify_detail"), dict) else {}
+                f["verify_detail"] = {
+                    **detail,
+                    "replacement_archived": True,
+                    "replacement_note": archive_note,
+                    "reasons": [],
+                }
         task_converged = bool(files) and r["ready_files"] == len(files) and not duplicated_projection and not qb_active and not is_archived_state
         if task_converged:
             r["needs_reverify"] = False
