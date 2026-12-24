@@ -20,6 +20,7 @@ const verifySummary = ref(null)
 const nowTick = ref(Date.now())
 const confirmLiveDialog = ref(false)
 const settingsOpen = ref(false)
+const diagOpen = ref(false)
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
@@ -68,6 +69,7 @@ const selectedIds = ref(new Set())
 const cfg = reactive({
   min_seed_hours: 168,
   min_ratio: 0,
+  delay_cleanup_minutes: 30,
   cleanup_timing_policy: 'after_seed',
   auto_cleanup_enabled: false,
 })
@@ -90,11 +92,9 @@ const samplePathAlreadyMounted = computed(() => {
 const completedItems = computed(() => preview.value.completed_items || [])
 const eligiblePage = ref(1)
 const blockedPage = ref(1)
-const completedPage = ref(1)
 const runsPage = ref(1)
 const pagedEligible = computed(() => paginateRows(displayEligibleItems.value, eligiblePage.value, 50))
 const pagedBlocked = computed(() => paginateRows(blockedItems.value, blockedPage.value, 50))
-const pagedCompleted = computed(() => paginateRows(completedItems.value, completedPage.value, 20))
 const pagedRuns = computed(() => paginateRows(runs.value, runsPage.value, 20))
 const selectedEligibleItems = computed(() => eligibleItems.value.filter(i => selectedIds.value.has(i.pipeline_id)))
 
@@ -192,6 +192,7 @@ const savedAutomaticCleanupActive = computed(() =>
 const configDirty = computed(() =>
   Number(cfg.min_seed_hours) !== Number(savedCfg.value.min_seed_hours)
   || Number(cfg.min_ratio) !== Number(savedCfg.value.min_ratio)
+  || Number(cfg.delay_cleanup_minutes) !== Number(savedCfg.value.delay_cleanup_minutes)
   || cfg.cleanup_timing_policy !== savedCfg.value.cleanup_timing_policy
   || Boolean(cfg.auto_cleanup_enabled) !== Boolean(savedCfg.value.auto_cleanup_enabled),
 )
@@ -253,6 +254,7 @@ async function loadAll() {
     if (pRes?.config) {
       cfg.min_seed_hours = Number(pRes.config.min_seed_hours ?? 168)
       cfg.min_ratio = Number(pRes.config.min_ratio ?? 0)
+      cfg.delay_cleanup_minutes = Number(pRes.config.delay_cleanup_minutes ?? 30)
       cfg.cleanup_timing_policy = String(pRes.config.cleanup_timing_policy || 'after_seed')
       cfg.auto_cleanup_enabled = Boolean(pRes.config.auto_cleanup_enabled)
       if (cfg.cleanup_timing_policy !== 'after_seed') cfg.auto_cleanup_enabled = false
@@ -276,6 +278,7 @@ async function saveCleanupSettings() {
     await api.post(url('/pt/config'), {
       min_seed_hours: cfg.min_seed_hours,
       min_ratio: cfg.min_ratio,
+      delay_cleanup_minutes: Math.max(0, Number(cfg.delay_cleanup_minutes ?? 0)),
       cleanup_timing_policy: cfg.cleanup_timing_policy,
       auto_cleanup_enabled: cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled,
     }, { feedback: 'silent' })
@@ -576,12 +579,15 @@ onMounted(async () => {
           <v-alert v-else-if="cfg.cleanup_timing_policy === 'after_verified'" type="warning" variant="tonal" density="comfortable" class="mb-3">
             核验完成后立即允许清理，仍会保留上传、MP 整理、云端/STRM 完整性、元数据和共享文件保护。
           </v-alert>
-          <v-row v-if="cfg.cleanup_timing_policy === 'after_seed'" dense class="mb-2">
-            <v-col cols="12" sm="6" md="3">
+          <v-row dense class="mb-2">
+            <v-col v-if="cfg.cleanup_timing_policy === 'after_seed'" cols="12" sm="6" md="3">
               <v-text-field v-model.number="cfg.min_seed_hours" type="number" label="最低保种时长（小时）" variant="outlined" density="comfortable" hide-details />
             </v-col>
-            <v-col cols="12" sm="6" md="3">
+            <v-col v-if="cfg.cleanup_timing_policy === 'after_seed'" cols="12" sm="6" md="3">
               <v-text-field v-model.number="cfg.min_ratio" type="number" step="0.1" label="最低分享率（0=不限）" variant="outlined" density="comfortable" hide-details />
+            </v-col>
+            <v-col cols="12" sm="6" md="3">
+              <v-text-field v-model.number="cfg.delay_cleanup_minutes" type="number" min="0" label="核验后冷却期（分钟，0=不等待）" variant="outlined" density="comfortable" hide-details />
             </v-col>
           </v-row>
           <div class="d-flex flex-wrap align-center justify-space-between ga-3 mt-2 pt-3 pt-cleanup-settings-footer" style="border-top: 1px solid rgba(var(--v-theme-on-surface), .08);">
@@ -640,8 +646,8 @@ onMounted(async () => {
         <v-btn size="small" color="primary" variant="tonal" prepend-icon="mdi-timer-sand" @click="scrollToSection('pt-cleanup-blocked-sec')">
           通过但等延迟缓冲 ({{ verifySummary.waitingDelayCount }}<span v-if="verifySummary.minDelayMin"> · 最短还差 {{ verifySummary.minDelayMin }} 分钟</span>)
         </v-btn>
-        <v-btn size="small" color="secondary" variant="tonal" prepend-icon="mdi-archive-check-outline" @click="scrollToSection('pt-cleanup-completed-sec')">
-          已清理 / 已完成 ({{ completedItems.length }})
+        <v-btn size="small" color="secondary" variant="tonal" prepend-icon="mdi-history" @click="scrollToSection('pt-cleanup-runs-sec')">
+          清理记录 ({{ runs.length }})
         </v-btn>
         <v-btn size="small" color="warning" variant="tonal" prepend-icon="mdi-shield-alert-outline" @click="scrollToSection('pt-cleanup-blocked-sec')">
           失败 / 其他保护 ({{ verifySummary.otherBlockedCount }})
@@ -829,80 +835,39 @@ onMounted(async () => {
       </div>
     </v-card>
 
-    <!-- 分组 3：已清理 / 已完成（TORRENT_CLEANED / ARCHIVED / DISMISSED） -->
-    <v-card id="pt-cleanup-completed-sec" variant="outlined" rounded="lg" class="mb-3">
+    <!-- 清理历史记录（含折叠的对账诊断入口） -->
+    <v-card id="pt-cleanup-runs-sec" variant="outlined" rounded="lg">
       <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
-        <span class="pt115-section-title">
-          <span class="pt115-icon-badge pt115-icon-badge--green"><v-icon size="16" icon="mdi-archive-check-outline" /></span>
-          <span>已清理 / 已完成</span>
-        </span>
-        <div class="d-flex flex-wrap align-center ga-2">
-          <span
-            v-if="reconcileDiagnostics && reconcileDiagnostics.checked_tasks > 0"
-            class="pt115-meta-text text-medium-emphasis pt-reconcile-diag"
-          >
-            对账检查 {{ reconcileDiagnostics.checked_tasks }} 项：磁盘存在 {{ reconcileDiagnostics.exists_on_disk_count || 0 }} · 整理目录残留 {{ reconcileDiagnostics.mp_library_hit_count || 0 }} · qB仍在 {{ reconcileDiagnostics.qb_exists_count || 0 }} · 路径为空 {{ reconcileDiagnostics.empty_path_count || 0 }} · 容器不可见 {{ reconcileDiagnostics.container_invisible_count || 0 }}
-          </span>
-          <v-chip size="small" color="success" variant="tonal">{{ completedItems.length }} 项</v-chip>
-        </div>
-      </v-card-title>
-      <div
-        v-if="reconcileDiagnostics && reconcileDiagnostics.container_invisible_count > 0 && (reconcileDiagnostics.sample_invisible_paths || []).length"
-        class="px-4 pb-2 pt115-meta-text text-medium-emphasis pt-reconcile-sample"
-      >
-        <div>
-          不可见路径样本：<code>{{ reconcileDiagnostics.sample_invisible_paths[0] }}</code>
-          <span v-if="samplePathAlreadyMounted">
-            （该目录已在容器内挂载，当前文件不存在——已被 qB/整理/其他程序删除或移走，无需配置 path_maps）
-          </span>
-          <span v-else-if="!(reconcileDiagnostics.configured_path_maps || []).length">
-            （当前未配置路径映射 <code>path_maps</code>，若此路径为 qB 容器或宿主机路径，请在插件配置页补充「/来源 => /目标」映射）
-          </span>
-          <span v-else>
-            （已配置映射：{{ reconcileDiagnostics.configured_path_maps.join('；') }}）
-          </span>
-        </div>
-        <div v-if="(reconcileDiagnostics.detected_local_dirs || []).length">
-          容器内已探测本地目录：<code>{{ reconcileDiagnostics.detected_local_dirs.join('、') }}</code>
-        </div>
-      </div>
-      <v-divider />
-      <v-card-text v-if="!completedItems.length" class="text-center py-5 text-medium-emphasis">
-        暂无已清理或已归档的完成记录。
-      </v-card-text>
-      <div v-else class="pa-3 d-flex flex-column ga-2">
-        <v-card v-for="item in pagedCompleted.items" :key="item.pipeline_id" variant="tonal" rounded="lg" class="pa-3">
-          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
-            <div style="min-width: 0; flex: 1;">
-              <strong class="text-body-2 pt-wrap-text d-block">{{ item.title }}</strong>
-              <div class="pt115-meta-text text-medium-emphasis">
-                完成时间：{{ fmtTime(item.cleaned_at) }}
-              </div>
-            </div>
-            <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
-              <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
-              <v-chip size="small" :color="item.state === 'TORRENT_CLEANED' ? 'success' : 'info'" variant="tonal">
-                {{ completedStateLabel(item.state) }}
-              </v-chip>
-              <span class="pt115-meta-text">空间 <strong>{{ fmtBytes(item.freed_bytes) }}</strong></span>
-            </div>
-          </div>
-        </v-card>
-        <div v-if="pagedCompleted.totalPages > 1" class="pt115-list-pager">
-          <span class="pt115-meta-text text-medium-emphasis">第 {{ pagedCompleted.page }} / {{ pagedCompleted.totalPages }} 页（共 {{ pagedCompleted.total }} 项）</span>
-          <v-pagination v-model="completedPage" :length="pagedCompleted.totalPages" :total-visible="5" density="compact" />
-        </div>
-      </div>
-    </v-card>
-
-    <!-- 清理历史记录 -->
-    <v-card variant="outlined" rounded="lg">
-      <v-card-title class="py-3 px-4">
         <span class="pt115-section-title">
           <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-history" /></span>
           <span>清理记录</span>
         </span>
+        <v-btn
+          v-if="reconcileDiagnostics && reconcileDiagnostics.checked_tasks > 0"
+          size="x-small"
+          variant="text"
+          class="text-medium-emphasis"
+          :prepend-icon="diagOpen ? 'mdi-chevron-up' : 'mdi-chevron-down'"
+          @click="diagOpen = !diagOpen"
+        >
+          对账诊断（检查 {{ reconcileDiagnostics.checked_tasks }} · 残留 {{ (reconcileDiagnostics.exists_on_disk_count || 0) + (reconcileDiagnostics.mp_library_hit_count || 0) }}）
+        </v-btn>
       </v-card-title>
+      <v-expand-transition>
+        <div
+          v-if="diagOpen && reconcileDiagnostics && reconcileDiagnostics.checked_tasks > 0"
+          class="px-4 pb-2 pt115-meta-text text-medium-emphasis pt-reconcile-diag"
+        >
+          <div>
+            对账检查 {{ reconcileDiagnostics.checked_tasks }} 项：磁盘存在 {{ reconcileDiagnostics.exists_on_disk_count || 0 }} · 整理目录残留 {{ reconcileDiagnostics.mp_library_hit_count || 0 }} · qB仍在 {{ reconcileDiagnostics.qb_exists_count || 0 }} · 路径为空 {{ reconcileDiagnostics.empty_path_count || 0 }} · 容器不可见 {{ reconcileDiagnostics.container_invisible_count || 0 }}
+          </div>
+          <div v-if="reconcileDiagnostics.container_invisible_count > 0 && (reconcileDiagnostics.sample_invisible_paths || []).length" class="mt-1 pt-reconcile-sample">
+            不可见路径样本：<code>{{ reconcileDiagnostics.sample_invisible_paths[0] }}</code>
+            <span v-if="samplePathAlreadyMounted">（该目录已在容器内挂载，文件当前不存在，无需配置 path_maps）</span>
+            <span v-else-if="!(reconcileDiagnostics.configured_path_maps || []).length">（未配置 path_maps，如为宿主机/qB路径请补充映射）</span>
+          </div>
+        </div>
+      </v-expand-transition>
       <v-divider />
       <v-card-text v-if="!runs.length" class="text-center py-5 text-medium-emphasis">暂无清理记录。</v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">

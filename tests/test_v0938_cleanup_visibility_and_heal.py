@@ -185,9 +185,10 @@ class V0938CleanupVisibilityAndHealTests(unittest.TestCase):
         self.assertIn("pt-verify-summary", text)
         self.assertIn("通过且可清理", text)
         self.assertIn("通过但等延迟缓冲", text)
-        self.assertIn("pt-cleanup-completed-sec", text)
-        self.assertIn("已清理 / 已完成", text)
-        self.assertIn("pagedCompleted.items", text)
+        self.assertNotIn("pt-cleanup-completed-sec", text)
+        self.assertIn("pt-cleanup-runs-sec", text)
+        self.assertIn("delay_cleanup_minutes", text)
+        self.assertIn("pagedRuns.items", text)
         self.assertIn("冷静期剩余", text)
         self.assertIn("syncCountdownTimer", text)
 
