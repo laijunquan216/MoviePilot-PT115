@@ -1013,7 +1013,10 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                 task_state = "UPLOADED"
             elif video_file_states and any(s == "UPLOADING" for s in video_file_states):
                 task_state = "UPLOADING"
-            elif (video_file_states and all(s in ("TRANSFERRED", "UPLOADING", "UPLOADED", "VERIFIED", "LOCAL_CLEANED") for s in video_file_states)) or (tr_obs and tr_obs["success"] == 1):
+            elif (
+                (video_file_states and all(s in ("TRANSFERRED", "UPLOADING", "UPLOADED", "VERIFIED", "LOCAL_CLEANED") for s in video_file_states))
+                or (not video_file_states and tr_obs and tr_obs["success"] == 1)
+            ):
                 task_state = "TRANSFERRED"
             elif qb_status in ("COMPLETE", "SELECTION_COMPLETE"):
                 task_state = "DOWNLOADED"
@@ -1907,6 +1910,23 @@ def list_pipeline_tasks(
         if grp == "abnormal":
             r["progress_steps"] = build_progress_steps("FAILED")
         local_paths = [str(f.get("local_src_path") or "") for f in files if f.get("local_src_path")]
+        r["untransferred_files"] = _detect_untransferred_files(r, files, now_ms=int(time() * 1000))
+        r["untransferred_count"] = len(r["untransferred_files"])
+        if r["untransferred_count"] > 0:
+            sample_names = [u["name"] for u in r["untransferred_files"][:3]]
+            more_tip = f" 等 {r['untransferred_count']} 个文件" if r["untransferred_count"] > 3 else ""
+            r["untransferred_warning"] = (
+                f"检测到 {r['untransferred_count']} 个已下载视频文件未被 MP 整理/上传（可能漏整理）："
+                f"{'、'.join(sample_names)}{more_tip}"
+            )
+            untr_map = {u["file_key"]: u["reason"] for u in r["untransferred_files"]}
+            for f in files:
+                fk = str(f.get("file_key") or "")
+                if fk in untr_map:
+                    f["untransferred"] = True
+                    f["untransferred_reason"] = untr_map[fk]
+        else:
+            r["untransferred_warning"] = ""
         if task_converged or is_archived_state or r["replacement_archived"]:
             r["friendly_error"] = ""
         elif r["needs_reverify"]:
@@ -2073,5 +2093,216 @@ def dismiss_abnormal_tasks(store, *, now: int | None = None) -> dict[str, Any]:
     return {
         "dismissed_count": len(target_ids),
         "pipeline_ids": target_ids,
+        "real_115_writes": 0,
+    }
+
+
+def _detect_untransferred_files(
+    task: dict[str, Any],
+    files: list[dict[str, Any]],
+    *,
+    now_ms: int | None = None,
+    stale_seconds: int = 600,
+) -> list[dict[str, Any]]:
+    """检测已完成下载但未被 MP 整理且未上传的视频文件（如西部世界 S03E04 源文件存在 nlink=1 但 link/115 均缺失）。"""
+    st = str(task.get("state") or "").upper()
+    if st in {"VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED", "DISMISSED", "ARCHIVED", "DOWNLOADING", "SUBSCRIBED"}:
+        return []
+    qb_status = str(task.get("qb_status") or "").upper()
+    total_bytes = int(task.get("total_bytes") or 0)
+    downloaded_bytes = int(task.get("downloaded_bytes") or 0)
+    dl_complete = (
+        qb_status in {"COMPLETE", "SELECTION_COMPLETE"}
+        or (total_bytes > 0 and downloaded_bytes >= total_bytes)
+        or st in {"DOWNLOADED", "TRANSFERRED", "UPLOADING", "UPLOADED"}
+    )
+    if not dl_complete or not files:
+        return []
+
+    has_sibling_progressed = any(
+        bool(str(f.get("transfer_dest_path") or "").strip())
+        or bool(str(f.get("cloud_path") or "").strip())
+        or str(f.get("upload_status") or "").upper() == "SUCCESS"
+        or str(f.get("verify_status") or "").upper() == "VERIFIED"
+        for f in files
+    )
+    now_val = int(time() * 1000) if now_ms is None else int(now_ms)
+    updated_at = int(task.get("updated_at") or task.get("created_at") or 0)
+    is_stale = updated_at > 0 and (now_val - updated_at) >= max(0, int(stale_seconds)) * 1000
+
+    untransferred: list[dict[str, Any]] = []
+    for f in files:
+        if str(f.get("upload_status") or "").upper() == "SUCCESS":
+            continue
+        if str(f.get("verify_status") or "").upper() == "VERIFIED":
+            continue
+        if int(f.get("local_cleaned") or 0) == 1:
+            continue
+        if str(f.get("transfer_dest_path") or "").strip():
+            continue
+        if str(f.get("cloud_path") or "").strip():
+            continue
+        if str(f.get("strm_path") or "").strip():
+            continue
+        src_path = str(f.get("local_src_path") or "").strip()
+        src_exists = False
+        nlink: int | None = None
+        if src_path:
+            try:
+                p = Path(src_path)
+                if p.is_file():
+                    src_exists = True
+                    nlink = int(p.stat().st_nlink)
+            except OSError:
+                pass
+        # 强证据：(1) 源文件存在且 nlink==1（未被硬链整理）；或 (2) 同任务其他文件已整理/上传而此文件无任何整理/上传记录；或 (3) 已完成超阈值仍无整理记录
+        if (src_exists and nlink == 1) or has_sibling_progressed or is_stale:
+            fname = PurePosixPath(src_path or str(f.get("file_key") or "")).name
+            if src_exists and nlink == 1:
+                reason = "源文件已下载完成(nlink=1)，但未被 MP 硬链整理且未上传 115"
+            elif has_sibling_progressed:
+                reason = "同任务其他文件已整理/上传，但此文件无 MP 整理与 115 上传记录"
+            else:
+                reason = "下载完成超过 10 分钟仍无 MP 整理记录"
+            untransferred.append({
+                "file_id": int(f.get("id") or 0),
+                "file_key": str(f.get("file_key") or ""),
+                "name": fname,
+                "local_src_path": src_path,
+                "exists": src_exists,
+                "nlink": nlink,
+                "size": int(f.get("size") or 0),
+                "reason": reason,
+            })
+    return untransferred
+
+
+def _default_mp_transfer_runner(task: dict[str, Any], file_info: dict[str, Any]) -> tuple[bool, str]:
+    """调用 MoviePilot 原生 TransferChain().manual_transfer 对漏整理的单个本地源文件执行补整理。"""
+    src_path = str(file_info.get("local_src_path") or "").strip()
+    if not src_path or not Path(src_path).is_file():
+        return False, f"本地源文件不存在或不可访问: {src_path or '(空)'}"
+    try:
+        from app.chain.transfer.facade import TransferChain
+        from app.schemas.file import FileItem
+        from app.schemas.types import MediaSource, MediaType
+    except Exception as exc:
+        return False, f"MoviePilot 原生 TransferChain 不可用: {exc}"
+
+    p = Path(src_path)
+    try:
+        fsize = int(p.stat().st_size)
+    except OSError:
+        fsize = int(file_info.get("size") or 0)
+    fileitem = FileItem(
+        storage="local",
+        type="file",
+        path=src_path,
+        name=p.name,
+        basename=p.stem,
+        extension=p.suffix.lstrip("."),
+        size=fsize,
+    )
+    tmdb_id = str(task.get("tmdb_id") or "").strip()
+    media_type_raw = str(task.get("media_type") or "").strip().lower()
+    mtype = None
+    if media_type_raw == "tv":
+        mtype = getattr(MediaType, "TV", None)
+    elif media_type_raw == "movie":
+        mtype = getattr(MediaType, "MOVIE", None)
+    se = _extract_season_episode(p.name)
+    season = se[0] if (se is not None and media_type_raw == "tv") else None
+    try:
+        chain = TransferChain()
+        ok, msg = chain.manual_transfer(
+            fileitem=fileitem,
+            media_source=MediaSource.TMDB if tmdb_id else None,
+            media_id=tmdb_id or None,
+            mtype=mtype,
+            season=season,
+            force=True,
+            background=False,
+            downloader=str(task.get("downloader") or "") or None,
+            download_hash=str(task.get("info_hash") or "") or None,
+        )
+        return bool(ok), str(msg or "")
+    except Exception as exc:
+        return False, f"调用 MP 补整理异常: {exc}"
+
+
+def retransfer_untransferred_files(
+    store,
+    pipeline_id: str,
+    *,
+    transfer_runner=None,
+    file_keys: list[str] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """检测并触发 MoviePilot 原生补整理，解决已下载完成但被 MP 漏整理的单个视频文件。"""
+    pid = str(pipeline_id or "").strip()
+    if not pid:
+        raise ValueError("缺少 pipeline_id")
+    stamp = int(time() * 1000) if now is None else int(now)
+    with store.read() as db:
+        row = db.execute(
+            """
+            SELECT t.*, tt.status AS qb_status
+            FROM pt_pipeline_tasks t
+            LEFT JOIN torrent_tasks tt ON tt.id = t.torrent_task_id
+            WHERE t.pipeline_id=?
+            """,
+            (pid,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"未找到任务: {pid}")
+        task = dict(row)
+        files = [
+            dict(r)
+            for r in db.execute(
+                "SELECT * FROM pt_pipeline_files WHERE pipeline_id=? ORDER BY id ASC",
+                (pid,),
+            ).fetchall()
+        ]
+
+    untransferred = _detect_untransferred_files(task, files, now_ms=stamp, stale_seconds=0)
+    if file_keys:
+        allowed = {str(k) for k in file_keys}
+        untransferred = [u for u in untransferred if u["file_key"] in allowed]
+
+    runner = transfer_runner or _default_mp_transfer_runner
+    results: list[dict[str, Any]] = []
+    succeeded = 0
+    failed = 0
+    for u in untransferred:
+        ok, msg = runner(task, u)
+        if ok:
+            succeeded += 1
+        else:
+            failed += 1
+        results.append({
+            "file_key": u["file_key"],
+            "name": u["name"],
+            "local_src_path": u["local_src_path"],
+            "ok": bool(ok),
+            "message": str(msg or ("补整理已触发完成" if ok else "补整理失败")),
+        })
+
+    if succeeded > 0:
+        try:
+            with store.write() as db:
+                db.execute(
+                    "UPDATE pt_pipeline_tasks SET updated_at=? WHERE pipeline_id=?",
+                    (stamp, pid),
+                )
+        except StoreError:
+            pass
+
+    return {
+        "pipeline_id": pid,
+        "detected": len(untransferred),
+        "triggered": len(results),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
         "real_115_writes": 0,
     }

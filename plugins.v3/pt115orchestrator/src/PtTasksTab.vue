@@ -12,6 +12,7 @@ const syncing = ref(false)
 const batchVerifying = ref(false)
 const verifyingId = ref('')
 const retryingId = ref('')
+const retransferringId = ref('')
 const dismissingId = ref('')
 const batchDismissing = ref(false)
 const error = ref('')
@@ -232,6 +233,30 @@ async function retryOne(item) {
   }
 }
 
+async function retransferOne(item) {
+  retransferringId.value = item.pipeline_id
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.post(url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/retransfer`), {}, { feedback: 'silent' })
+    const okCount = Number(res?.succeeded ?? 0)
+    const failCount = Number(res?.failed ?? 0)
+    if (failCount > 0 && okCount === 0) {
+      const firstMsg = res?.results?.[0]?.message || '补整理未成功'
+      error.value = `「${item.title || item.info_hash}」补整理失败：${firstMsg}`
+    } else if (okCount > 0) {
+      notice.value = `「${item.title || item.info_hash}」已触发 MP 补整理（成功 ${okCount} / 失败 ${failCount}），请稍候同步上传`
+    } else {
+      notice.value = `「${item.title || item.info_hash}」当前未发现待补整理文件`
+    }
+    await loadTasks()
+  } catch (err) {
+    error.value = failure(err, '触发补整理失败')
+  } finally {
+    retransferringId.value = ''
+  }
+}
+
 async function dismissOne(item) {
   dismissingId.value = item.pipeline_id
   error.value = ''
@@ -375,6 +400,15 @@ onMounted(loadTasks)
           >
             已就绪 {{ item.ready_files || 0 }}/{{ item.total_files }} {{ item.media_type === 'tv' ? '集' : '个' }}
           </v-chip>
+          <v-chip
+            v-if="item.untransferred_count > 0"
+            size="small"
+            color="warning"
+            variant="flat"
+            prepend-icon="mdi-file-alert-outline"
+          >
+            漏整理 {{ item.untransferred_count }} 个
+          </v-chip>
         </div>
 
         <!-- 第 2 行：左侧 4 步进度条，右侧固定右对齐操作按钮 -->
@@ -393,6 +427,15 @@ onMounted(loadTasks)
             </template>
           </div>
           <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
+            <v-btn
+              v-if="item.untransferred_count > 0"
+              size="small"
+              color="warning"
+              variant="flat"
+              prepend-icon="mdi-folder-move-outline"
+              :loading="retransferringId === item.pipeline_id"
+              @click="retransferOne(item)"
+            >补整理 ({{ item.untransferred_count }})</v-btn>
             <v-btn
               v-if="item.friendly_group !== 'done_seeding'"
               size="small"
@@ -435,6 +478,11 @@ onMounted(loadTasks)
           <span>已保种：{{ item.seeding_hours || 0 }} 小时</span>
         </div>
 
+        <!-- 漏整理告警提示 -->
+        <v-alert v-if="item.untransferred_warning" type="warning" variant="tonal" density="compact" class="mt-2">
+          <span class="pt-wrap-text">{{ item.untransferred_warning }}</span>
+        </v-alert>
+
         <!-- 大白话异常提示 -->
         <v-alert v-if="item.friendly_error" type="error" variant="tonal" density="compact" class="mt-2">
           <span class="pt-wrap-text">{{ formatFriendlyError(item.friendly_error) }}</span>
@@ -456,6 +504,9 @@ onMounted(loadTasks)
                     </v-chip>
                   </div>
                   <div v-else class="d-flex flex-wrap ga-1">
+                    <v-chip v-if="f.untransferred" size="x-small" color="warning" variant="flat">
+                      未整理
+                    </v-chip>
                     <v-chip size="x-small" :color="f.verify_detail?.sha1_ok ? 'success' : 'default'" variant="tonal">
                       指纹 {{ f.verify_detail?.sha1_ok ? '一致' : '待核' }}
                     </v-chip>
@@ -472,6 +523,9 @@ onMounted(loadTasks)
                   class="pt115-meta-text text-info mt-1"
                 >
                   {{ f.verify_detail?.replacement_note || '该作品已被更高版本洗版替换，资源库与STRM已指向新版，旧PT记录已自动归档' }}
+                </div>
+                <div v-else-if="f.untransferred_reason" class="pt115-meta-text text-warning mt-1">
+                  {{ f.untransferred_reason }}
                 </div>
                 <div v-else-if="f.verify_detail?.reasons?.length" class="pt115-meta-text text-error mt-1">
                   {{ f.verify_detail.reasons.join('；') }}

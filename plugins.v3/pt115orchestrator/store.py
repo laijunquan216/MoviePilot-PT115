@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
+from threading import RLock
+from time import sleep
 from .cloud_schema import SCHEMA_V5, SCHEMA_V6, SCHEMA_V7
 from .package_schema import SCHEMA_V8, SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16, SCHEMA_V17, SCHEMA_V18, SCHEMA_V19, SCHEMA_V20, SCHEMA_V21, SCHEMA_V22, SCHEMA_V23, SCHEMA_V24, SCHEMA_V25, SCHEMA_V26, SCHEMA_V27, SCHEMA_V28, SCHEMA_V29, SCHEMA_V30
 from .pt_schema import SCHEMA_V31, SCHEMA_V32, SCHEMA_V33
@@ -190,6 +192,7 @@ class Store:
         self.path = path
         self._lock_fd: int | None = None
         self._session: object | None = None
+        self._write_lock = RLock()
 
     def start(self) -> None:
         if self._lock_fd is not None:
@@ -238,10 +241,10 @@ class Store:
 
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         uri = f"{self.path.absolute().as_uri()}?mode={'ro' if read_only else 'rw'}"
-        db = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
+        db = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)
         try:
             db.row_factory = sqlite3.Row
-            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA busy_timeout=30000")
             db.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             db.close()
@@ -279,13 +282,28 @@ class Store:
             db.rollback()
             raise
 
+    @staticmethod
+    def _is_transient_lock_error(exc: BaseException) -> bool:
+        if not isinstance(exc, sqlite3.OperationalError):
+            return False
+        text = str(exc).lower()
+        return "locked" in text or "busy" in text
+
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
         if self._lock_fd is None:
             raise StoreError("插件数据库写入器未启用")
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
+        with self._write_lock:
+            with closing(self._connect()) as db, db:
+                for attempt in range(5):
+                    try:
+                        db.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not self._is_transient_lock_error(exc) or attempt >= 4:
+                            raise
+                        sleep(0.1 * (2 ** attempt))
+                yield db
 
     @contextmanager
     def watch_changes(self) -> Iterator[sqlite3.Connection]:

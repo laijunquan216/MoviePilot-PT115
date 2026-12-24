@@ -781,6 +781,7 @@ def verify_pipeline_file(
     strm_root: str = "",
     storage_id: str = "",
     p115_helper_url: str = "",
+    strm_url_format: str = "pickcode",
     cloud_lookup: Callable[[str], dict[str, Any] | None] | None = None,
     cloud_cache: dict[str, dict[str, Any]] | None = None,
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
@@ -883,8 +884,58 @@ def verify_pipeline_file(
         sha1_note = "云端文件不存在或大小不一致"
 
     strm_path = str(file_row.get("strm_path") or "").strip()
+    strm_healed = False
+    # 三级 STRM 路径自愈：解决 upload_status=SUCCESS 但 strm_path 为空或 P115StrmHelper 漏生 .strm 导致核验卡死
+    if (not strm_path or not Path(strm_path).is_file()) and cloud_exists:
+        # 一级：按 cloud_path / pickcode 反查 core_library_ledger 已记录的本地 .strm
+        try:
+            with store.read() as db:
+                has_ledger = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+                ).fetchone()
+                if has_ledger:
+                    lrow = None
+                    if cloud_path:
+                        lrow = db.execute(
+                            "SELECT strm_path FROM core_library_ledger WHERE cloud_path=? AND strm_path<>'' ORDER BY updated_at DESC LIMIT 1",
+                            (cloud_path,),
+                        ).fetchone()
+                    if lrow is None and cloud_pickcode:
+                        lrow = db.execute(
+                            "SELECT strm_path FROM core_library_ledger WHERE pickcode=? AND strm_path<>'' ORDER BY updated_at DESC LIMIT 1",
+                            (cloud_pickcode,),
+                        ).fetchone()
+                    if lrow is not None and str(lrow["strm_path"] or "").strip():
+                        cand = str(lrow["strm_path"]).strip()
+                        if Path(cand).is_file():
+                            strm_path = cand
+        except Exception:
+            pass
+    # 二级：根据 cloud_path + library_roots + strm_root 推导规范本地 .strm 路径
     if not strm_path and cloud_path and strm_root:
         strm_path = derive_strm_path(cloud_path, library_roots or [], strm_root)
+    # 三级：若 115 云端对象与大小均已实锤确认、具备有效 pickcode 与 STRM 源站配置，但本地 .strm 仍不存在，
+    # 自动补生兼容 P115StrmHelper 格式的 .strm 文件，避免因 P115StrmHelper 漏生导致任务永久停滞。
+    if (
+        cloud_exists
+        and size_ok
+        and cloud_pickcode
+        and strm_path
+        and strm_root
+        and p115_helper_url
+        and not Path(strm_path).is_file()
+    ):
+        try:
+            strm_url = core_executor.build_p115_strm_url(
+                p115_helper_url,
+                cloud_pickcode,
+                PurePosixPath(cloud_path or strm_path).name,
+                url_format=strm_url_format or "pickcode",
+            )
+            core_executor.write_local_strm(strm_path, strm_root, strm_url)
+            strm_healed = True
+        except Exception as exc:
+            logger.warning("PT115 自动补生本地 STRM 失败(%s): %s", strm_path, exc)
 
     strm_res = verify_strm_file(
         strm_path,
@@ -892,6 +943,8 @@ def verify_pipeline_file(
         expected_cloud_path=cloud_path,
         cloud_unavailable=(cloud_info is None),
     ) if strm_path else {"exists": False, "readable": False, "matches_cloud": False, "url": "", "reason": "未配置或未定位到 STRM 路径"}
+    if strm_healed and isinstance(strm_res, dict):
+        strm_res = {**strm_res, "healed": True}
 
     meta_res = check_companion_metadata(strm_path) if strm_path else {"nfo": False, "poster": False, "subtitles": [], "ok": False}
 
@@ -1122,7 +1175,12 @@ def verify_pipeline_task(
     library_roots = list(getattr(core_cfg, "u115_library_roots", None) or [])
     strm_root = str(core_cfg.local_strm_root or "")
     storage_id = str(getattr(core_cfg, "u115_storage", "") or "")
-    p115_helper_url = str(getattr(core_cfg, "p115_helper_url", "") or "")
+    p115_helper_url = str(
+        getattr(core_cfg, "strm_helper_origin", "")
+        or getattr(core_cfg, "p115_helper_url", "")
+        or ""
+    )
+    strm_url_format = str(getattr(core_cfg, "strm_url_format", "") or "pickcode")
 
     with store.read() as db:
         task_row = db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()
@@ -1432,6 +1490,7 @@ def verify_pipeline_task(
                 strm_root=strm_root,
                 storage_id=storage_id,
                 p115_helper_url=p115_helper_url,
+                strm_url_format=strm_url_format,
                 cloud_lookup=cloud_lookup,
                 cloud_cache=shared_cloud_cache,
                 ffprobe_runner=ffprobe_runner,

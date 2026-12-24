@@ -14,6 +14,7 @@ from .moviepilot import backfill, record, scoped
 from . import pt_scheduler
 from . import pt_cleanup
 from . import pt_verifier
+from . import pt_pipeline
 from .pt_pipeline import load_pt_config, sync_pipeline_state
 from .qb import poll as poll_qb
 from .store import Store
@@ -46,6 +47,7 @@ class Collector:
         self._last_auto_verify_error: str = ""
         self._last_auto_cleanup_mono: float | None = None
         self._last_auto_cleanup_ms: int = 0
+        self._retransfer_attempts: dict[str, tuple[int, float]] = {}
 
     def start(self) -> None:
         self.thread.start()
@@ -204,6 +206,11 @@ class Collector:
             sync_pipeline_state(self.store, now=now)
         except (OSError, sqlite3.Error):
             pass
+        # 自动检测同任务已有其他集成功整理/上传但个别集漏整理（nlink==1）的已下载文件，按冷却与次数上限触发 MP 原生补整理
+        try:
+            self._maybe_auto_retransfer_untransferred(now)
+        except (OSError, sqlite3.Error, RuntimeError):
+            pass
         # 后台同步后对账检查已标 TORRENT_CLEANED 但 qB/本地文件仍在的误标任务，只恢复状态绝不删除
         try:
             pt_cleanup.reconcile_false_cleaned_tasks(
@@ -234,6 +241,100 @@ class Collector:
         if self.dropped.is_set():
             self.dropped.clear()
             self._gap("mp_events", "event_queue_full", now)
+
+    def _maybe_auto_retransfer_untransferred(
+        self,
+        now: int,
+        *,
+        cooldown_seconds: float = 1800.0,
+        max_attempts_per_file: int = 2,
+        stale_seconds: int = 600,
+        transfer_runner=None,
+    ) -> dict[str, object]:
+        """自动检测「已下载完成且同任务已有其他集整理/上传，但个别文件仍 nlink=1 未整理」的漏整理文件，
+        在冷却期（30 分钟）与单文件最多 2 次保护下调用 MP 原生补整理，防止永久卡死。
+        """
+        current = monotonic()
+        triggered = 0
+        succeeded = 0
+        failed = 0
+        with self.store.read() as db:
+            has_tbl = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pt_pipeline_tasks'"
+            ).fetchone()
+            if not has_tbl:
+                return {"status": "empty", "triggered": 0, "succeeded": 0, "failed": 0}
+            tasks = [
+                dict(r)
+                for r in db.execute(
+                    """
+                    SELECT t.*, tt.status AS qb_status
+                    FROM pt_pipeline_tasks t
+                    LEFT JOIN torrent_tasks tt ON tt.id = t.torrent_task_id
+                    WHERE t.state IN ('DOWNLOADED', 'TRANSFERRED', 'UPLOADING', 'UPLOADED')
+                    ORDER BY t.updated_at DESC
+                    LIMIT 50
+                    """
+                ).fetchall()
+            ]
+            files_by_pid: dict[str, list[dict]] = {}
+            if tasks:
+                pids = [str(t["pipeline_id"]) for t in tasks]
+                placeholders = ",".join("?" for _ in pids)
+                for frow in db.execute(
+                    f"SELECT * FROM pt_pipeline_files WHERE pipeline_id IN ({placeholders}) ORDER BY id ASC",
+                    pids,
+                ).fetchall():
+                    files_by_pid.setdefault(str(frow["pipeline_id"]), []).append(dict(frow))
+
+        for t in tasks:
+            if self.stopping.is_set():
+                break
+            pid = str(t["pipeline_id"])
+            files = files_by_pid.get(pid) or []
+            has_sibling = any(
+                bool(str(f.get("transfer_dest_path") or "").strip())
+                or bool(str(f.get("cloud_path") or "").strip())
+                or str(f.get("upload_status") or "").upper() == "SUCCESS"
+                for f in files
+            )
+            if not has_sibling:
+                continue
+            untransferred = pt_pipeline._detect_untransferred_files(
+                t, files, now_ms=now, stale_seconds=stale_seconds,
+            )
+            eligible_keys: list[str] = []
+            for u in untransferred:
+                if not u.get("exists") or u.get("nlink") != 1:
+                    continue
+                key = f"{pid}:{u['file_key']}"
+                cnt, last_ts = self._retransfer_attempts.get(key, (0, 0.0))
+                if cnt >= max_attempts_per_file:
+                    continue
+                if last_ts > 0 and (current - last_ts) < cooldown_seconds:
+                    continue
+                eligible_keys.append(u["file_key"])
+                self._retransfer_attempts[key] = (cnt + 1, current)
+            if not eligible_keys:
+                continue
+            res = pt_pipeline.retransfer_untransferred_files(
+                self.store,
+                pid,
+                transfer_runner=transfer_runner,
+                file_keys=eligible_keys,
+                now=now,
+            )
+            triggered += int(res.get("triggered") or 0)
+            succeeded += int(res.get("succeeded") or 0)
+            failed += int(res.get("failed") or 0)
+            if int(res.get("failed") or 0) > 0:
+                self._gap("pt_retransfer", f"retransfer_failed:{pid[:24]}", now)
+        return {
+            "status": "ok" if failed == 0 else "partial_failed",
+            "triggered": triggered,
+            "succeeded": succeeded,
+            "failed": failed,
+        }
 
     def _maybe_auto_verify_uploaded(
         self,

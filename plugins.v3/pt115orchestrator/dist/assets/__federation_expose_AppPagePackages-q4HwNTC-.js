@@ -1,0 +1,1 @@
+import{importShared as r}from"./__federation_fn_import-E6wRZccp.js";import i from"./__federation_expose_Page-b_cwrRVh.js";const{openBlock:t,createBlock:a}=await r("vue"),c={__name:"Packages",props:{api:{required:!0},pluginId:{type:String,required:!0}},setup(e){return(p,n)=>(t(),a(i,{api:e.api,"plugin-id":e.pluginId},null,8,["api","plugin-id"]))}};export{c as default};

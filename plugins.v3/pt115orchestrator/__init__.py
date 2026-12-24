@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.49"
+    plugin_version = "0.9.50"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -507,6 +507,7 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/sites/stats/reset", self.reset_pt_site_stats, "重置 PT 站点与流量统计起点"),
             ("/pt/tasks/sync", self.sync_pt_tasks, "同步 PT 流水线统一任务状态机"),
             ("/pt/tasks/{pipeline_id}/retry", self.retry_pt_task, "重试失败的 PT 流水线任务"),
+            ("/pt/tasks/{pipeline_id}/retransfer", self.retransfer_pt_task, "对已下载但漏整理的视频文件触发 MP 原生补整理"),
             ("/pt/tasks/dismiss-abnormal", self.dismiss_abnormal_pt_tasks, "一键忽略全部已删种/缺失异常任务"),
             ("/pt/tasks/{pipeline_id}/dismiss", self.dismiss_pt_task, "手动清除/忽略已处理的异常任务记录"),
             ("/pt/tasks/{pipeline_id}/verify", self.verify_pt_task, "对单条 PT 流水线任务执行 SHA1/115/STRM/ffprobe 校验"),
@@ -2193,6 +2194,15 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(404, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"重试任务失败：{exc}") from exc
+
+    def retransfer_pt_task(self, pipeline_id: str) -> dict[str, Any]:
+        try:
+            with self._writable_store() as store:
+                return pt_pipeline.retransfer_untransferred_files(store, pipeline_id, now=now_ms())
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"补整理失败：{exc}") from exc
 
     def dismiss_pt_task(self, pipeline_id: str) -> dict[str, Any]:
         try:

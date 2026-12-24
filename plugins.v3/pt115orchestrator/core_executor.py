@@ -11,6 +11,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sqlite3
 from threading import Lock
 from time import monotonic, sleep, time
 from typing import Final
@@ -630,6 +631,30 @@ def _ensure_tables(db) -> None:
             db.execute(f"ALTER TABLE core_execution_steps ADD COLUMN {col_name} {col_def}")
 
 
+def _is_sqlite_lock_error(exc: BaseException) -> bool:
+    if isinstance(exc, sqlite3.OperationalError):
+        text = str(exc).lower()
+        return "locked" in text or "busy" in text
+    text = str(exc).lower()
+    return "database is locked" in text or "database table is locked" in text
+
+
+def _write_with_lock_retry(store, fn, *, max_attempts: int = 5, base_delay: float = 0.1):
+    """对瞬时 SQLite 写锁竞争自动退避重试，避免偶发 database is locked 导致已移动文件无谓回滚。"""
+    last_exc: BaseException | None = None
+    for attempt in range(max(1, int(max_attempts))):
+        try:
+            with store.write() as db:
+                return fn(db)
+        except Exception as exc:
+            if not _is_sqlite_lock_error(exc) or attempt >= max_attempts - 1:
+                raise
+            last_exc = exc
+            sleep(base_delay * (2 ** attempt))
+    if last_exc is not None:
+        raise last_exc
+
+
 def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
     ensure_ledger_schema(db)
     if old_ledger_json:
@@ -701,7 +726,7 @@ def execute_core_tasks(
     real_writes = 0
     stamp = int(time() * 1000) if now is None else int(now)
     run_id = f"run-{stamp}-{uuid4().hex[:6]}"
-    with store.write() as db:
+    def _insert_run(db) -> None:
         _ensure_tables(db)
         db.execute(
             """
@@ -712,6 +737,8 @@ def execute_core_tasks(
             """,
             (run_id, "live" if is_real else "dry_run", "running", len(tasks), 0, 0, 0, 0, stamp, stamp),
         )
+
+    _write_with_lock_retry(store, _insert_run)
 
     done_count = failed_count = rolled_count = 0
     step_results: list[dict] = []
@@ -795,7 +822,7 @@ def execute_core_tasks(
             new_ledger_entry = None
 
             # 预写意图日志（intent log）：移动前落盘，崩溃重启后可识别中断任务
-            with store.write() as db:
+            def _insert_intent(db):
                 cur = db.execute(
                     """
                     INSERT INTO core_execution_steps(
@@ -811,7 +838,9 @@ def execute_core_tasks(
                         "", 0, "", old_ledger_json, "", "", "", stamp,
                     ),
                 )
-                intent_step_id = cur.lastrowid
+                return cur.lastrowid
+
+            intent_step_id = _write_with_lock_retry(store, _insert_intent)
 
             try:
                 # 0. 洗版真实执行前备份旧版 .strm 内容（供失败或事后回滚恢复）
@@ -922,8 +951,10 @@ def execute_core_tasks(
                         "original_name": PurePosixPath(source_path).name,
                         "updated_at": stamp,
                     }
-                    with store.write() as db:
-                        _restore_ledger_row(db, work_key, json.dumps(new_ledger_entry, ensure_ascii=False))
+                    _write_with_lock_retry(
+                        store,
+                        lambda db: _restore_ledger_row(db, work_key, json.dumps(new_ledger_entry, ensure_ascii=False)),
+                    )
                 step_status = "done"
                 done_count += 1
             except Exception as exc:
@@ -938,14 +969,18 @@ def execute_core_tasks(
                 if staged_old and staging_path and storage.exists(staging_path):
                     storage.move_and_rename(staging_path, old_cloud_path)
                 if not dry_run:
-                    with store.write() as db:
-                        _restore_ledger_row(db, work_key, old_ledger_json)
+                    _write_with_lock_retry(
+                        store,
+                        lambda db: _restore_ledger_row(db, work_key, old_ledger_json),
+                    )
                 step_status = "rolled_back"
                 failed_count += 1
                 rolled_count += 1
 
             new_ledger_json = json.dumps(new_ledger_entry, ensure_ascii=False) if new_ledger_entry and step_status == "done" else ""
-            with store.write() as db:
+
+            def _update_step_and_run(db) -> None:
+                now_ts = int(time() * 1000)
                 db.execute(
                     """
                     UPDATE core_execution_steps
@@ -955,7 +990,7 @@ def execute_core_tasks(
                     """,
                     (
                         step_status, strm_path, int(scraped), error_msg,
-                        new_ledger_json, old_strm_path, old_strm_content, int(time() * 1000),
+                        new_ledger_json, old_strm_path, old_strm_content, now_ts,
                         intent_step_id,
                     ),
                 )
@@ -965,8 +1000,10 @@ def execute_core_tasks(
                     SET done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=?
                     WHERE run_id=?
                     """,
-                    (done_count, failed_count, rolled_count, real_writes, int(time() * 1000), run_id),
+                    (done_count, failed_count, rolled_count, real_writes, now_ts, run_id),
                 )
+
+            _write_with_lock_retry(store, _update_step_and_run)
             step_results.append({
                 "step_order": idx,
                 "object_id": str(task.get("object_id") or ""),
@@ -991,15 +1028,17 @@ def execute_core_tasks(
                 })
     finally:
         run_status = "completed" if (failed_count == 0 and done_count == len(tasks)) else ("partial" if done_count > 0 else "rolled_back")
-        with store.write() as db:
-            db.execute(
+        _write_with_lock_retry(
+            store,
+            lambda db: db.execute(
                 """
                 UPDATE core_execution_runs
                 SET status=?, done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=?
                 WHERE run_id=?
                 """,
                 (run_status, done_count, failed_count, rolled_count, real_writes, int(time() * 1000), run_id),
-            )
+            ),
+        )
     return {
         "run_id": run_id,
         "mode": "live" if is_real else "dry_run",
