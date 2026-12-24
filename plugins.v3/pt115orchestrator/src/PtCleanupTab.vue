@@ -19,8 +19,14 @@ const batchVerifyProgress = ref({ processed: 0, total: 0, verified: 0, failed: 0
 const verifySummary = ref(null)
 const nowTick = ref(Date.now())
 const confirmLiveDialog = ref(false)
+const confirmOrphanDialog = ref(false)
 const settingsOpen = ref(false)
 const diagOpen = ref(false)
+const scanningOrphans = ref(false)
+const cleaningOrphans = ref(false)
+const orphanScan = ref(null)
+const selectedOrphanVideos = ref(new Set())
+const selectedOrphanDirs = ref(new Set())
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
@@ -239,6 +245,61 @@ function selectAllEligible() {
 
 function clearSelection() {
   selectedIds.value = new Set()
+}
+
+function toggleOrphanVideo(path) {
+  const next = new Set(selectedOrphanVideos.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  selectedOrphanVideos.value = next
+}
+
+function toggleOrphanDir(path) {
+  const next = new Set(selectedOrphanDirs.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  selectedOrphanDirs.value = next
+}
+
+async function scanOrphans() {
+  scanningOrphans.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.get(url('/pt/cleanup/orphans'), { feedback: 'silent' })
+    orphanScan.value = res || { orphan_videos: [], sidecar_dirs: [], safe_video_count: 0, sidecar_dir_count: 0 }
+    selectedOrphanVideos.value = new Set((orphanScan.value.orphan_videos || []).filter(v => v.safe_to_clean).map(v => v.path))
+    selectedOrphanDirs.value = new Set((orphanScan.value.sidecar_dirs || []).map(d => d.path))
+    const totalFound = (orphanScan.value.orphan_videos || []).length + (orphanScan.value.sidecar_dirs || []).length
+    notice.value = totalFound
+      ? `整理目录存量扫描完成：发现 ${orphanScan.value.safe_video_count || 0} 个已核验存量视频、${orphanScan.value.sidecar_dir_count || 0} 个无视频刮削目录`
+      : '整理目录干净，未发现存量孤立视频或残留刮削目录'
+  } catch (err) {
+    error.value = failure(err, '扫描整理目录存量残留失败')
+  } finally {
+    scanningOrphans.value = false
+  }
+}
+
+async function cleanSelectedOrphans() {
+  confirmOrphanDialog.value = false
+  cleaningOrphans.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.post(url('/pt/cleanup/orphans/clean'), {
+      video_paths: [...selectedOrphanVideos.value],
+      dir_paths: [...selectedOrphanDirs.value],
+      dry_run: false,
+      confirmed: true,
+    }, { feedback: 'silent' })
+    notice.value = `存量残留清理完成：处理 ${res?.cleaned_count ?? 0} 项，实际腾出 ${fmtBytes(res?.freed_bytes)}`
+    await Promise.all([scanOrphans(), loadAll()])
+  } catch (err) {
+    error.value = failure(err, '清理整理目录存量残留失败')
+  } finally {
+    cleaningOrphans.value = false
+  }
 }
 
 async function loadAll() {
@@ -548,6 +609,14 @@ onMounted(async () => {
         <div class="d-flex flex-wrap ga-2">
           <v-btn
             variant="tonal"
+            color="secondary"
+            prepend-icon="mdi-folder-search-outline"
+            class="pt115-action-btn"
+            :loading="scanningOrphans"
+            @click="scanOrphans"
+          >扫描整理目录存量残留</v-btn>
+          <v-btn
+            variant="tonal"
             color="primary"
             :prepend-icon="settingsOpen ? 'mdi-chevron-up' : 'mdi-tune'"
             class="pt115-action-btn"
@@ -652,6 +721,79 @@ onMounted(async () => {
         <v-btn size="small" color="warning" variant="tonal" prepend-icon="mdi-shield-alert-outline" @click="scrollToSection('pt-cleanup-blocked-sec')">
           失败 / 其他保护 ({{ verifySummary.otherBlockedCount }})
         </v-btn>
+      </div>
+    </v-card>
+
+    <!-- 整理目录存量残留（插件启用前/非订阅资源 & 无视频空刮削目录） -->
+    <v-card v-if="orphanScan" variant="outlined" rounded="lg" class="mb-3 pt-orphan-card">
+      <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
+        <div class="d-flex align-center ga-2">
+          <span class="pt115-icon-badge pt115-icon-badge--blue"><v-icon size="16" icon="mdi-folder-search-outline" /></span>
+          <span class="text-subtitle-1 font-weight-bold">整理目录存量残留</span>
+          <v-chip size="small" color="success" variant="tonal">可安全清理视频 {{ orphanScan.safe_video_count || 0 }}</v-chip>
+          <v-chip size="small" color="warning" variant="tonal">空刮削目录 {{ orphanScan.sidecar_dir_count || 0 }}</v-chip>
+        </div>
+        <div class="d-flex flex-wrap ga-2">
+          <v-btn
+            size="small"
+            color="error"
+            variant="flat"
+            prepend-icon="mdi-broom"
+            :loading="cleaningOrphans"
+            :disabled="!(selectedOrphanVideos.size + selectedOrphanDirs.size)"
+            @click="confirmOrphanDialog = true"
+          >清理已选存量残留 ({{ selectedOrphanVideos.size + selectedOrphanDirs.size }})</v-btn>
+          <v-btn size="x-small" variant="text" icon="mdi-close" @click="orphanScan = null" />
+        </div>
+      </v-card-title>
+      <v-divider />
+      <v-card-text v-if="!(orphanScan.orphan_videos || []).length && !(orphanScan.sidecar_dirs || []).length" class="text-center py-4 text-medium-emphasis">
+        整理目录干净，未发现存量孤立视频或无视频刮削目录。
+      </v-card-text>
+      <div v-else class="pa-3 d-flex flex-column ga-2">
+        <v-card v-for="v in (orphanScan.orphan_videos || [])" :key="v.path" variant="outlined" rounded="lg" class="pa-3">
+          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+            <div class="d-flex align-center ga-3" style="min-width: 0; flex: 1;">
+              <input
+                type="checkbox"
+                class="pt115-checkbox"
+                :disabled="!v.safe_to_clean"
+                :checked="selectedOrphanVideos.has(v.path)"
+                @change="toggleOrphanVideo(v.path)"
+              />
+              <div style="min-width: 0;">
+                <strong class="text-body-2 pt-wrap-text d-block">{{ v.name }}</strong>
+                <div class="pt115-meta-text" :class="v.safe_to_clean ? 'text-success' : 'text-warning'">{{ v.reason }}</div>
+                <div class="pt115-meta-text text-medium-emphasis pt-wrap-text">{{ v.path }}</div>
+              </div>
+            </div>
+            <div class="d-flex align-center ga-2 ms-auto">
+              <v-chip size="x-small" :color="v.safe_to_clean ? 'success' : 'warning'" variant="tonal">
+                {{ v.safe_to_clean ? '已核验115+STRM' : '保护中' }}
+              </v-chip>
+              <span class="pt115-meta-text"><strong>{{ fmtBytes(v.size) }}</strong></span>
+            </div>
+          </div>
+        </v-card>
+        <v-card v-for="d in (orphanScan.sidecar_dirs || [])" :key="d.path" variant="tonal" rounded="lg" class="pa-3">
+          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+            <div class="d-flex align-center ga-3" style="min-width: 0; flex: 1;">
+              <input
+                type="checkbox"
+                class="pt115-checkbox"
+                :checked="selectedOrphanDirs.has(d.path)"
+                @change="toggleOrphanDir(d.path)"
+              />
+              <div style="min-width: 0;">
+                <strong class="text-body-2 pt-wrap-text d-block">空刮削目录：{{ d.name }}</strong>
+                <div class="pt115-meta-text text-medium-emphasis pt-wrap-text">
+                  含 {{ d.file_count }} 个伴随文件（{{ (d.sample_files || []).join('、') }}）· {{ d.path }}
+                </div>
+              </div>
+            </div>
+            <span class="pt115-meta-text ms-auto">{{ fmtBytes(d.size) }}</span>
+          </div>
+        </v-card>
       </div>
     </v-card>
 
@@ -921,6 +1063,20 @@ onMounted(async () => {
         </div>
       </div>
     </v-card>
+
+    <!-- 二次确认弹窗：存量残留清理 -->
+    <v-dialog v-model="confirmOrphanDialog" max-width="480">
+      <v-card rounded="lg">
+        <v-card-title class="text-error font-weight-bold">确认清理已选 {{ selectedOrphanVideos.size + selectedOrphanDirs.size }} 项存量残留？</v-card-title>
+        <v-card-text class="pt115-meta-text text-medium-emphasis">
+          将删除已核验 115+STRM 的存量视频（{{ selectedOrphanVideos.size }} 个）及无视频刮削目录（{{ selectedOrphanDirs.size }} 个），绝不影响 115 云端与本地 STRM 文件。
+        </v-card-text>
+        <v-card-actions class="justify-end">
+          <v-btn variant="text" @click="confirmOrphanDialog = false">取消</v-btn>
+          <v-btn color="error" variant="flat" @click="cleanSelectedOrphans">确认清理</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
 
     <!-- 二次确认弹窗：展示将删除的片名与预计释放空间 -->
     <v-dialog v-model="confirmLiveDialog" max-width="540">

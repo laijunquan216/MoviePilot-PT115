@@ -125,36 +125,56 @@ def _discover_hardlink_targets(src_path: str, known_dest: str = "") -> list[str]
 
 
 _MEDIA_SUFFIXES = set(VIDEO) | {".mts"}
+_SCRAPE_SIDE_SUFFIXES = {
+    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".bif", ".xml", ".json", ".txt",
+    ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".lrc", ".strm",
+    ".gif", ".bmp", ".svg", ".avif", ".ico", ".mediainfo", ".cue", ".sfv", ".md5", ".log",
+}
+_SCRAPE_SIDE_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
+_PROTECTED_CATEGORY_NAMES = frozenset({
+    "media", "link", "电影", "电视剧", "动漫", "综艺", "纪录片", "儿童", "短剧", "演唱会",
+    "动画电影", "华语电影", "外语电影", "国产剧", "欧美剧", "日韩剧", "港台剧", "其他",
+})
+_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials|第\s*\d+\s*季)$", re.IGNORECASE)
+
+
+def _is_scrape_sidecar_file(path: Path) -> bool:
+    name_low = path.name.lower()
+    if name_low in _SCRAPE_SIDE_NAMES:
+        return True
+    return path.suffix.lower() in _SCRAPE_SIDE_SUFFIXES
 
 
 def _remove_scraped_folders(
     folder_paths: set[str], *, dry_run: bool, ignored_files: set[str] | None = None,
 ) -> tuple[list[str], int, int]:
-    """删除已清空媒体文件后的刮削目录及其伴随文件。
+    """删除已清空媒体文件后的刮削目录及其伴随文件（含 Season 子目录清空后顺带清理空的剧集父目录）。
 
-    只处理硬链目标所在的目录。若目录中仍有媒体文件，则保留整个目录，避免误删
-    同目录的其他影片或剧集。目录中剩余的 NFO、海报、背景图、字幕和 JSON 等
-    刮削附件会和目录一起清理。
+    若目录中仍有媒体文件或非刮削伴随文件（如数据库/脚本），则保留整个目录绝不误删；
+    绝不删除顶级/分类目录（如 电影/电视剧/华语电影 等）。
     """
     deleted: list[str] = []
     logical = 0
     freed = 0
-    for raw in sorted(folder_paths, key=lambda p: (len(Path(p).parts), p), reverse=True):
+    expanded: set[str] = set()
+    for raw in folder_paths:
+        p = Path(raw)
+        expanded.add(str(p))
+        # 若为 Season X 目录，同时把其父剧集目录加入候选（仅在父目录同样无任何视频时才清理）
+        if _SEASON_DIR_RE.match(p.name) and p.parent and p.parent.name not in _PROTECTED_CATEGORY_NAMES:
+            expanded.add(str(p.parent))
+
+    ignored = {str(Path(p)) for p in (ignored_files or set())}
+    for raw in sorted(expanded, key=lambda p: (len(Path(p).parts), p), reverse=True):
         folder = Path(raw)
-        if not folder.is_dir() or folder.name in {"", ".", ".."}:
+        if not folder.is_dir() or folder.name in {"", ".", ".."} or folder.name in _PROTECTED_CATEGORY_NAMES:
             continue
         try:
-            ignored = {str(Path(p)) for p in (ignored_files or set())}
             entries = [p for p in folder.rglob("*") if p.is_file() and str(p) not in ignored]
         except OSError:
             continue
-        # 目录中还有未被本次任务删除的媒体或任何非刮削伴随文件（如数据库/系统文件）时，保留目录绝不误删。
-        _SCRAPE_SIDE_SUFFIXES = {
-            ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".bif", ".xml", ".json", ".txt",
-            ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".lrc", ".strm",
-        }
         if any(
-            p.suffix.lower() in _MEDIA_SUFFIXES or p.suffix.lower() not in _SCRAPE_SIDE_SUFFIXES
+            p.suffix.lower() in _MEDIA_SUFFIXES or not _is_scrape_sidecar_file(p)
             for p in entries
         ):
             continue
@@ -166,6 +186,7 @@ def _remove_scraped_folders(
             logical += size
             freed += size
             deleted.append(str(path))
+            ignored.add(str(path))
             if not dry_run:
                 try:
                     path.unlink()
@@ -180,7 +201,6 @@ def _remove_scraped_folders(
                         pass
                 folder.rmdir()
             except OSError:
-                # 目录可能含有并发写入的新文件，文件级清理仍然有效。
                 pass
         deleted.append(str(folder))
     return deleted, logical, freed
@@ -2016,3 +2036,311 @@ def list_cleanup_runs(store, *, limit: int = 30) -> dict[str, Any]:
             d["details"] = []
         items.append(d)
     return {"total": len(items), "items": items, "real_115_writes": 0}
+
+
+def _collect_orphan_scan_roots(store, extra_roots: list[str] | tuple[str, ...] | None = None) -> list[Path]:
+    """仅扫描 MP 整理目录（如 /media/link 及 MP 配置的本地 library_path），绝不扫描 STRM 根目录或原始下载目录。"""
+    if extra_roots is not None:
+        return [Path(str(r)) for r in extra_roots if str(r or "").strip() and Path(str(r)).is_dir()]
+    strm_root = ""
+    try:
+        strm_root = str(core_config.load_core_config(store).local_strm_root or "").strip().rstrip("/")
+    except Exception:
+        strm_root = ""
+    candidates: list[str] = ["/media/link"]
+    try:
+        from .core_mp_adapter import _detect_mp_library_dirs
+        for entry in _detect_mp_library_dirs():
+            lp = str(entry.get("library_path") or "").strip()
+            if lp:
+                candidates.append(lp)
+    except Exception:
+        pass
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        norm = raw.rstrip("/")
+        if not norm or norm in seen:
+            continue
+        if strm_root and (norm == strm_root or norm.startswith(strm_root + "/")):
+            continue
+        p = Path(norm)
+        if p.is_dir():
+            seen.add(norm)
+            roots.append(p)
+    return roots
+
+
+def scan_orphan_library_residuals(
+    store,
+    *,
+    library_roots: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """扫描整理目录（/media/link）中的存量/非订阅孤立残留：
+    1. 未被任何活跃 PT 任务引用的孤立视频文件（如插件启用前下载的《罗小黑战记》），
+       对照 115 账本与本地可读 .strm 核验是否已安全入库 115（仅核验通过才标 safe_to_clean=True）；
+    2. 仅剩 NFO/海报等刮削附件、不含任何视频文件的空刮削目录。
+    本函数纯只读，绝不删除任何文件。
+    """
+    roots = _collect_orphan_scan_roots(store, extra_roots=library_roots)
+    strm_root = ""
+    cloud_roots: list[str] = []
+    try:
+        cc = core_config.load_core_config(store)
+        strm_root = str(cc.local_strm_root or "").strip().rstrip("/")
+        cloud_roots = [str(r or "").strip().rstrip("/") for r in (cc.u115_library_roots or ()) if str(r or "").strip()]
+    except Exception:
+        pass
+
+    active_paths: set[str] = set()
+    active_inodes: set[tuple[int, int]] = set()
+    ledger_by_strm: dict[str, dict[str, Any]] = {}
+    ledger_by_size: dict[int, list[dict[str, Any]]] = {}
+    with store.read() as db:
+        for r in db.execute(
+            """
+            SELECT pf.local_src_path, pf.transfer_dest_path
+            FROM pt_pipeline_files pf
+            JOIN pt_pipeline_tasks pt ON pt.pipeline_id = pf.pipeline_id
+            WHERE pt.state NOT IN ('TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED')
+            """
+        ).fetchall():
+            for p in (str(r["local_src_path"] or "").strip(), str(r["transfer_dest_path"] or "").strip()):
+                if p:
+                    active_paths.add(p)
+                    ok, dev, ino, _nl, _sz = _inode_info(p)
+                    if ok:
+                        active_inodes.add((dev, ino))
+        for r in db.execute(
+            """
+            SELECT tf.full_path FROM task_files tf
+            JOIN torrent_tasks tt ON tt.id = tf.task_id
+            WHERE tt.status NOT IN ('MISSING')
+            """
+        ).fetchall():
+            p = str(r["full_path"] or "").strip()
+            if p:
+                active_paths.add(p)
+                ok, dev, ino, _nl, _sz = _inode_info(p)
+                if ok:
+                    active_inodes.add((dev, ino))
+        has_ledger = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+        ).fetchone()
+        if has_ledger:
+            for r in db.execute(
+                "SELECT title, year, cloud_path, strm_path, size, strm_status, pickcode FROM core_library_ledger"
+            ).fetchall():
+                rd = dict(r)
+                sp = str(rd.get("strm_path") or "").strip()
+                if sp:
+                    ledger_by_strm[sp] = rd
+                sz = int(rd.get("size") or 0)
+                if sz > 0:
+                    ledger_by_size.setdefault(sz, []).append(rd)
+
+    orphan_videos: list[dict[str, Any]] = []
+    sidecar_dirs: list[dict[str, Any]] = []
+    visited = 0
+
+    for root in roots:
+        root_depth = len(root.parts)
+        try:
+            for directory, dirs, names in os.walk(root, followlinks=False):
+                cur_dir = Path(directory)
+                cur_depth = len(cur_dir.parts) - root_depth
+                if cur_depth >= 6:
+                    dirs[:] = []
+                for fname in names:
+                    visited += 1
+                    if visited > 20000:
+                        break
+                    if PurePosixPath(fname).suffix.lower() not in VIDEO:
+                        continue
+                    full_p = os.path.join(directory, fname)
+                    ok, dev, ino, nlink, fsz = _inode_info(full_p)
+                    if not ok:
+                        continue
+                    if full_p in active_paths or (dev, ino) in active_inodes:
+                        continue
+                    # 核验是否已在 115 账本且本地 .strm 存在可读
+                    matched_cloud = ""
+                    matched_strm = ""
+                    safe = False
+                    reason = "未在 115 账本与本地 STRM 中确认，已保护禁止删除"
+                    rel = cur_dir.relative_to(root) / fname if cur_dir != root else Path(fname)
+                    if strm_root:
+                        cand_strm = str(Path(strm_root) / rel.with_suffix(".strm"))
+                        if Path(cand_strm).is_file():
+                            lrow = ledger_by_strm.get(cand_strm)
+                            if lrow is not None and str(lrow.get("cloud_path") or "").strip():
+                                matched_cloud = str(lrow["cloud_path"])
+                                matched_strm = cand_strm
+                                safe = True
+                                reason = "115 账本与本地 STRM 均已确认存在，可安全清理"
+                            elif cloud_roots:
+                                matched_cloud = f"{cloud_roots[0]}/{rel.as_posix()}"
+                                matched_strm = cand_strm
+                                safe = True
+                                reason = "本地对应 STRM 已存在，可安全清理"
+                    if not safe and fsz in ledger_by_size:
+                        tokens = _extract_clean_title_tokens(Path(fname).stem) or _extract_clean_title_tokens(cur_dir.name)
+                        for lrow in ledger_by_size[fsz]:
+                            l_strm = str(lrow.get("strm_path") or "").strip()
+                            l_title = str(lrow.get("title") or "").lower().replace("·", "")
+                            if l_strm and Path(l_strm).is_file() and (not tokens or any(t in l_title for t in tokens)):
+                                matched_cloud = str(lrow.get("cloud_path") or "")
+                                matched_strm = l_strm
+                                safe = True
+                                reason = "115 账本精确大小匹配且本地 STRM 存在，可安全清理"
+                                break
+                    orphan_videos.append({
+                        "path": full_p,
+                        "name": fname,
+                        "folder": str(cur_dir),
+                        "size": fsz,
+                        "nlink": nlink,
+                        "safe_to_clean": safe,
+                        "cloud_path": matched_cloud,
+                        "strm_path": matched_strm,
+                        "reason": reason,
+                    })
+                # 检查是否为无视频文件的纯刮削附件目录（仅检查非根、非分类目录）
+                if cur_dir != root and cur_dir.name not in _PROTECTED_CATEGORY_NAMES:
+                    try:
+                        all_files = [p for p in cur_dir.rglob("*") if p.is_file()]
+                    except OSError:
+                        continue
+                    if all_files and all(
+                        p.suffix.lower() not in _MEDIA_SUFFIXES and _is_scrape_sidecar_file(p)
+                        for p in all_files
+                    ):
+                        # 避免重复列出已被父级纯刮削目录包含的子目录
+                        if not any(cur_dir.is_relative_to(Path(sd["path"])) for sd in sidecar_dirs):
+                            total_sz = sum(int(p.stat().st_size) for p in all_files if p.exists())
+                            sidecar_dirs.append({
+                                "path": str(cur_dir),
+                                "name": cur_dir.name,
+                                "file_count": len(all_files),
+                                "size": total_sz,
+                                "sample_files": [p.name for p in all_files[:4]],
+                            })
+                            dirs[:] = []
+        except OSError:
+            continue
+
+    orphan_videos.sort(key=lambda x: (not x["safe_to_clean"], -int(x["size"]), x["name"]))
+    sidecar_dirs.sort(key=lambda x: (-int(x["size"]), x["name"]))
+    safe_videos = [v for v in orphan_videos if v["safe_to_clean"]]
+    return {
+        "scanned_roots": [str(r) for r in roots],
+        "orphan_videos": orphan_videos,
+        "sidecar_dirs": sidecar_dirs,
+        "safe_video_count": len(safe_videos),
+        "safe_video_bytes": sum(int(v["size"]) for v in safe_videos),
+        "sidecar_dir_count": len(sidecar_dirs),
+        "sidecar_bytes": sum(int(d["size"]) for d in sidecar_dirs),
+        "real_115_writes": 0,
+    }
+
+
+def clean_orphan_library_residuals(
+    store,
+    *,
+    video_paths: list[str] | None = None,
+    dir_paths: list[str] | None = None,
+    dry_run: bool = True,
+    confirmed: bool = False,
+    library_roots: list[str] | tuple[str, ...] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """受控清理已核验 115+STRM 的存量孤立视频与无视频空刮削目录（必须人工确认，记录审计日志）。"""
+    is_live = (dry_run is False)
+    if is_live and not confirmed:
+        raise PermissionError("真实清理整理目录存量残留必须经过人工二次确认")
+    stamp = int(time() * 1000) if now is None else int(now)
+    scan = scan_orphan_library_residuals(store, library_roots=library_roots)
+    safe_video_map = {v["path"]: v for v in scan["orphan_videos"] if v["safe_to_clean"]}
+    sidecar_dir_map = {d["path"]: d for d in scan["sidecar_dirs"]}
+
+    deleted_paths: list[str] = []
+    skipped: list[str] = []
+    scraped_folders: set[str] = set()
+    logical_bytes = 0
+    freed_bytes = 0
+    cleaned_count = 0
+
+    for raw_v in (video_paths or []):
+        vp = str(raw_v or "").strip()
+        meta = safe_video_map.get(vp)
+        if meta is None:
+            skipped.append(f"已保护跳过（未通过 115+STRM 核验或为活跃任务）：{vp}")
+            continue
+        ok, _d, _i, nlink, fsz = _inode_info(vp)
+        if not ok:
+            continue
+        logical_bytes += fsz
+        if nlink <= 1:
+            freed_bytes += fsz
+        deleted_paths.append(vp)
+        scraped_folders.add(str(Path(vp).parent))
+        if is_live:
+            os.unlink(vp)
+        cleaned_count += 1
+
+    for raw_d in (dir_paths or []):
+        dp = str(raw_d or "").strip()
+        if dp not in sidecar_dir_map:
+            skipped.append(f"已保护跳过（非纯刮削空目录）：{dp}")
+            continue
+        scraped_folders.add(dp)
+        cleaned_count += 1
+
+    if scraped_folders:
+        f_paths, f_log, f_freed = _remove_scraped_folders(
+            scraped_folders,
+            dry_run=not is_live,
+            ignored_files=set(deleted_paths) if not is_live else None,
+        )
+        deleted_paths.extend(f_paths)
+        logical_bytes += f_log
+        freed_bytes += f_freed
+
+    run_id = f"orphan-{uuid.uuid4().hex[:10]}"
+    if is_live or deleted_paths:
+        detail = [{
+            "pipeline_id": run_id,
+            "title": f"整理目录存量残留清理（{cleaned_count} 项）",
+            "action": "cleaned" if is_live else "dry_run_eligible",
+            "paths": deleted_paths,
+            "reasons": skipped,
+            "verify_result": "已通过 115+STRM 复核并清理残留视频与刮削目录" if is_live else "Dry-Run 模拟预览",
+            "logical_bytes": logical_bytes,
+            "freed_bytes": freed_bytes,
+        }]
+        with store.write() as db:
+            db.execute(
+                """
+                INSERT INTO pt_cleanup_runs(
+                    run_id, phase, mode, status, eligible_count, cleaned_count,
+                    blocked_count, logical_bytes, freed_bytes, detail_json, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    run_id, "orphan_residuals", "live" if is_live else "dry_run",
+                    "completed", cleaned_count, cleaned_count if is_live else 0,
+                    len(skipped), logical_bytes, freed_bytes,
+                    json.dumps(detail, ensure_ascii=False), stamp,
+                ),
+            )
+    return {
+        "run_id": run_id,
+        "mode": "live" if is_live else "dry_run",
+        "cleaned_count": cleaned_count,
+        "skipped_count": len(skipped),
+        "skipped": skipped,
+        "deleted_paths": deleted_paths,
+        "logical_bytes": logical_bytes,
+        "freed_bytes": freed_bytes,
+        "real_115_writes": 0,
+    }

@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.45"
+    plugin_version = "0.9.46"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -451,6 +451,7 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/tasks", self.read_pt_tasks, "PT115 统一流水线任务状态机列表"),
             ("/pt/tasks/failed", self.read_pt_failed_tasks, "PT115 失败任务聚合列表"),
             ("/pt/cleanup/preview", self.preview_pt_cleanup, "PT115 13项安全门禁清理预检"),
+            ("/pt/cleanup/orphans", self.scan_pt_orphan_residuals, "扫描整理目录存量孤立残留与空刮削目录"),
             ("/pt/cleanup/runs", self.read_pt_cleanup_runs, "PT115 清理演练与执行审计记录"),
             ("/pt/schedule/queue", self.read_pt_schedule_queue, "PT115 片单调度队列与背压水位"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
@@ -511,6 +512,7 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/tasks/{pipeline_id}/verify", self.verify_pt_task, "对单条 PT 流水线任务执行 SHA1/115/STRM/ffprobe 校验"),
             ("/pt/tasks/verify-pending", self.verify_pending_pt_tasks, "批量校验待核验的 PT 流水线任务并回写账本"),
             ("/pt/cleanup/run", self.run_pt_cleanup, "执行两阶段安全清理（默认 Dry-Run，真删需显式开启开关）"),
+            ("/pt/cleanup/orphans/clean", self.clean_pt_orphan_residuals, "受控清理已核验整理目录存量残留与空刮削目录"),
             ("/pt/schedule/import", self.import_pt_schedule_items, "导入豆瓣片单或批量 TMDB 并自动去重"),
             ("/pt/schedule/tick", self.run_pt_schedule_tick, "触发一轮背压感知分批自动订阅调度"),
             ("/pt/schedule/toggle", self.toggle_pt_scheduler, "开启/暂停/恢复自动片单调度"),
@@ -2003,6 +2005,7 @@ class PT115Orchestrator(_PluginBase):
         search: Search = "",
         page: Page = 1,
         page_size: PageSize = 20,
+        include_archived: bool = False,
     ) -> dict[str, Any]:
         store = self._collector.store if self._collector is not None else self._read_store()
         if store is None:
@@ -2020,6 +2023,7 @@ class PT115Orchestrator(_PluginBase):
                 search=search,
                 page=page,
                 page_size=page_size,
+                hide_archived=not include_archived,
             )
         except (OSError, sqlite3.Error) as exc:
             raise HTTPException(503, f"读取 PT 任务状态机失败：{exc}") from exc
@@ -2307,6 +2311,40 @@ class PT115Orchestrator(_PluginBase):
             return pt_cleanup.list_cleanup_runs(store, limit=limit)
         except (OSError, sqlite3.Error) as exc:
             raise HTTPException(503, f"读取清理审计记录失败：{exc}") from exc
+
+    def scan_pt_orphan_residuals(self) -> dict[str, Any]:
+        store = self._collector.store if self._collector is not None else self._read_store()
+        if store is None:
+            return {
+                "scanned_roots": [], "orphan_videos": [], "sidecar_dirs": [],
+                "safe_video_count": 0, "safe_video_bytes": 0,
+                "sidecar_dir_count": 0, "sidecar_bytes": 0, "real_115_writes": 0,
+            }
+        try:
+            return pt_cleanup.scan_orphan_library_residuals(store)
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"扫描整理目录存量残留失败：{exc}") from exc
+
+    def clean_pt_orphan_residuals(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = body if isinstance(body, dict) else {}
+        video_paths = opts.get("video_paths") if isinstance(opts.get("video_paths"), list) else []
+        dir_paths = opts.get("dir_paths") if isinstance(opts.get("dir_paths"), list) else []
+        dry_run = opts.get("dry_run", True) is not False
+        confirmed = opts.get("confirmed") is True
+        try:
+            with self._writable_store() as store:
+                return pt_cleanup.clean_orphan_library_residuals(
+                    store,
+                    video_paths=video_paths,
+                    dir_paths=dir_paths,
+                    dry_run=dry_run,
+                    confirmed=confirmed,
+                    now=now_ms(),
+                )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"清理整理目录存量残留失败：{exc}") from exc
 
     def read_pt_schedule_queue(self, status: str = "", page: Page = 1, page_size: PageSize = 30) -> dict[str, Any]:
         store = self._read_store()

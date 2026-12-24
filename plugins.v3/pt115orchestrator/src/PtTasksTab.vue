@@ -238,7 +238,7 @@ async function dismissOne(item) {
   notice.value = ''
   try {
     await api.post(url(`/pt/tasks/${encodeURIComponent(item.pipeline_id)}/dismiss`), {}, { feedback: 'silent' })
-    notice.value = `已忽略并移出异常列表：「${item.title || item.info_hash}」`
+    notice.value = `已忽略并移除任务记录：「${item.title || item.info_hash}」`
     await loadTasks()
   } catch (err) {
     error.value = failure(err, '清除异常失败')

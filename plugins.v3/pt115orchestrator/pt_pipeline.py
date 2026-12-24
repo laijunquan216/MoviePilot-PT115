@@ -1594,6 +1594,7 @@ def list_pipeline_tasks(
     search: str = "",
     page: int = 1,
     page_size: int = 50,
+    hide_archived: bool = False,
 ) -> dict[str, Any]:
     with store.read() as db:
         if not _table_exists(db, "pt_pipeline_tasks"):
@@ -1637,8 +1638,9 @@ def list_pipeline_tasks(
                         real_cleaned_pids.add(str(d["pipeline_id"]))
 
     state_counts: dict[str, int] = {}
-    group_counts = {"all": len(rows), "in_progress": 0, "pending_verify": 0, "done_seeding": 0, "abnormal": 0}
+    group_counts = {"all": 0, "in_progress": 0, "pending_verify": 0, "done_seeding": 0, "abnormal": 0}
     in_progress_breakdown: dict[str, int] = {}
+    archived_hidden_count = 0
     for r in rows:
         st = str(r.get("state") or "UNKNOWN")
         state_counts[st] = state_counts.get(st, 0) + 1
@@ -1871,6 +1873,22 @@ def list_pipeline_tasks(
         elif st in ("VERIFIED", "LOCAL_CLEANED", "SEEDING"):
             # 已核验/做种中任务不得仅因 ready_files==0 被误算进「有异常」
             grp = "done_seeding"
+        # hide_archived=True（前端任务进度默认）：已清理终态（TORRENT_CLEANED 且非异常）与已忽略/归档任务
+        # 彻底从「全部」与「保种中·已完成」隐藏，点「忽略/移除」后刷新不再出现。
+        is_hidden_archived = (
+            hide_archived
+            and grp != "abnormal"
+            and (
+                is_archived_state
+                or st in {"TORRENT_CLEANED", "DISMISSED", "ARCHIVED"}
+                or pid_str in dismissed_ids
+            )
+        )
+        if is_hidden_archived:
+            archived_hidden_count += 1
+            continue
+
+        group_counts["all"] = group_counts.get("all", 0) + 1
         group_counts[grp] = group_counts.get(grp, 0) + 1
         if grp == "in_progress":
             in_progress_breakdown[st] = in_progress_breakdown.get(st, 0) + 1
@@ -1934,6 +1952,7 @@ def list_pipeline_tasks(
         "state_counts": state_counts,
         "group_counts": group_counts,
         "in_progress_breakdown": in_progress_breakdown,
+        "archived_hidden_count": archived_hidden_count,
         "real_115_writes": 0,
     }
 
