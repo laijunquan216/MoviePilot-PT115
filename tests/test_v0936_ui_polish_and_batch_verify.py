@@ -82,6 +82,7 @@ class V0936UiPolishAndBatchVerifyTests(unittest.TestCase):
         with patch.object(plugin.pt_verifier, "verify_pending_tasks", side_effect=fake_verify_pending):
             inst.verify_pending_pt_tasks({
                 "cloud_verify": True,
+                "force_reverify": True,
                 "pipeline_ids": ["qb:aaa", "qb:bbb"],
                 "async_mode": False,
             })

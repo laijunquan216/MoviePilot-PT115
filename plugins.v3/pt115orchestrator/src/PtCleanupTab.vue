@@ -15,7 +15,7 @@ const verifyingId = ref('')
 const batchVerifying = ref(false)
 const batchVerifyJobId = ref('')
 const batchVerifyCancelling = ref(false)
-const batchVerifyProgress = ref({ processed: 0, total: 0, verified: 0, failed: 0, message: '' })
+const batchVerifyProgress = ref({ processed: 0, total: 0, verified: 0, failed: 0, currentPath: '', message: '' })
 const confirmLiveDialog = ref(false)
 const settingsOpen = ref(false)
 const error = ref('')
@@ -236,6 +236,70 @@ async function quickVerify(item) {
   }
 }
 
+async function followVerifyJob(jobId, fallbackTotal = 0) {
+  batchVerifying.value = true
+  batchVerifyJobId.value = String(jobId)
+  try {
+    const job = await pollPtJob(api, props.pluginId, jobId, p => {
+      batchVerifyProgress.value = {
+        processed: Number(p?.processed_files ?? 0),
+        total: Number(p?.total_files ?? fallbackTotal),
+        verified: Number(p?.verified ?? 0),
+        failed: Number(p?.failed ?? 0),
+        currentPath: String(p?.current_path || ''),
+        message: p?.message || '正在后台串行限速执行 strict 云端核验…',
+      }
+    })
+    const res = job?.result || {}
+    await loadAll()
+    const totalCount = Number(res?.total ?? fallbackTotal ?? res?.checked ?? 0)
+    const checked = Number(res?.checked ?? 0)
+    const verified = Number(res?.verified ?? 0)
+    const failed = Number(res?.failed ?? 0)
+    if (job?.status === 'interrupted') {
+      error.value = `批量核验任务因插件重启而中断（${job?.error || '请重新发起核验'}），清理列表已刷新`
+    } else if (res?.circuit_broken) {
+      error.value = `批量核验触发 115 风控/限流熔断（已核验 ${checked}/${totalCount}，通过 ${verified}，失败 ${failed}）：${res?.circuit_reason || '请稍后重试'}`
+    } else if (job?.status === 'cancelled' || res?.cancelled) {
+      notice.value = `批量核验已取消：已完成 ${checked}/${totalCount}（通过 ${verified}，失败 ${failed}），清理列表已刷新`
+    } else if (failed > 0) {
+      error.value = `批量核验完成但有 ${failed} 项失败（共核验 ${checked}/${totalCount}，通过 ${verified}），请展开失败项查看技术详情`
+    } else {
+      notice.value = `批量 strict 云端核验完成：共核验 ${checked}/${totalCount}，通过 ${verified}，满足门禁的项已自动移入可安全清理（未触发任何删除）`
+    }
+  } catch (err) {
+    error.value = failure(err, '批量 strict 云端核验失败')
+  } finally {
+    batchVerifying.value = false
+    batchVerifyCancelling.value = false
+    batchVerifyJobId.value = ''
+  }
+}
+
+async function restoreLatestVerifyJob() {
+  try {
+    const data = await api.get(url('/core/jobs/latest'), { params: { kind: 'pt_verify' }, feedback: 'silent' })
+    const job = data?.job || null
+    if (!job) return
+    if (job.status === 'running' && job.job_id) {
+      const p = job.progress || {}
+      batchVerifyProgress.value = {
+        processed: Number(p.processed_files ?? 0),
+        total: Number(p.total_files ?? 0),
+        verified: Number(p.verified ?? 0),
+        failed: Number(p.failed ?? 0),
+        currentPath: String(p.current_path || ''),
+        message: p.message || '已自动恢复后台 strict 云端核验进度…',
+      }
+      await followVerifyJob(job.job_id, Number(p.total_files ?? 0))
+    } else if (job.status === 'interrupted') {
+      error.value = `上次后台批量核验因插件重启而中断（${job.error || '请重新点击批量核验'}）`
+    }
+  } catch {
+    // 忽略首次无历史 job
+  }
+}
+
 async function verifyAllBlocked() {
   const targetIds = blockedItems.value.map(i => i.pipeline_id).filter(Boolean)
   if (!targetIds.length || batchVerifying.value) return
@@ -249,14 +313,14 @@ async function verifyAllBlocked() {
     total: targetIds.length,
     verified: 0,
     failed: 0,
-    message: `正在准备串行限速 strict 云端核验全部 ${targetIds.length} 项暂不能清理记录…`,
+    currentPath: '',
+    message: `正在提交后台串行限速 strict 云端核验（共 ${targetIds.length} 项）…`,
   }
   try {
     const start = await api.post(
       url('/pt/tasks/verify-pending'),
       {
         cloud_verify: true,
-        force_reverify: true,
         enable_ffprobe: false,
         sync_ledger: true,
         async_mode: true,
@@ -265,37 +329,19 @@ async function verifyAllBlocked() {
       },
       { feedback: 'silent' },
     )
+    if (start?.already_running) {
+      notice.value = '已有批量核验任务在后台运行，已自动续接进度（未重复提交）'
+    }
     if (start?.job_id) {
-      batchVerifyJobId.value = String(start.job_id)
+      await followVerifyJob(start.job_id, targetIds.length)
+      return
     }
-    const job = start?.job_id
-      ? await pollPtJob(api, props.pluginId, start.job_id, p => {
-          batchVerifyProgress.value = {
-            processed: Number(p?.processed_files ?? 0),
-            total: Number(p?.total_files ?? targetIds.length),
-            verified: Number(p?.verified ?? 0),
-            failed: Number(p?.failed ?? 0),
-            message: p?.message || '正在串行限速执行 strict 云端核验…',
-          }
-        })
-      : { status: 'done', result: start }
-    const res = job?.result || start || {}
+    const res = start || {}
     await loadAll()
-    const checked = Number(res?.checked ?? 0)
-    const verified = Number(res?.verified ?? 0)
-    const failed = Number(res?.failed ?? 0)
-    if (res?.circuit_broken) {
-      error.value = `批量核验触发 115 风控/限流熔断（已核验 ${checked}/${targetIds.length}，通过 ${verified}，失败 ${failed}）：${res?.circuit_reason || '请稍后重试'}`
-    } else if (job?.status === 'cancelled' || res?.cancelled) {
-      notice.value = `批量核验已取消：已完成 ${checked}/${targetIds.length}（通过 ${verified}，失败 ${failed}），清理列表已刷新`
-    } else if (failed > 0) {
-      error.value = `批量核验完成但有 ${failed} 项失败（共核验 ${checked}/${targetIds.length}，通过 ${verified}），请展开失败项查看技术详情`
-    } else {
-      notice.value = `批量 strict 云端核验完成：共核验 ${checked}/${targetIds.length}，通过 ${verified}，满足门禁的项已自动移入可安全清理（未触发任何删除）`
-    }
+    notice.value = `批量 strict 云端核验完成：共核验 ${Number(res?.checked ?? 0)}/${targetIds.length}，通过 ${Number(res?.verified ?? 0)}（未触发任何删除）`
+    batchVerifying.value = false
   } catch (err) {
     error.value = failure(err, '批量 strict 云端核验失败')
-  } finally {
     batchVerifying.value = false
     batchVerifyCancelling.value = false
     batchVerifyJobId.value = ''
@@ -354,7 +400,10 @@ async function runCleanup(isDryRun) {
   }
 }
 
-onMounted(loadAll)
+onMounted(async () => {
+  await loadAll()
+  await restoreLatestVerifyJob()
+})
 </script>
 
 <template>
@@ -576,6 +625,7 @@ onMounted(loadAll)
             <v-chip size="small" variant="outlined">已核验 {{ batchVerifyProgress.processed }} / {{ batchVerifyProgress.total }}</v-chip>
             <v-chip size="small" color="success" variant="tonal">通过 {{ batchVerifyProgress.verified }}</v-chip>
             <v-chip v-if="batchVerifyProgress.failed" size="small" color="error" variant="tonal">失败 {{ batchVerifyProgress.failed }}</v-chip>
+            <v-chip v-if="batchVerifyProgress.currentPath" size="small" variant="outlined">当前：{{ batchVerifyProgress.currentPath }}</v-chip>
           </div>
           <div class="pt115-meta-text text-medium-emphasis pt-wrap-text">{{ batchVerifyProgress.message }}</div>
         </v-card>

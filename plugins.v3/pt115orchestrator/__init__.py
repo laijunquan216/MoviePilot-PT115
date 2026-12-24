@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.36"
+    plugin_version = "0.9.37"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -2146,7 +2146,9 @@ class PT115Orchestrator(_PluginBase):
         cloud_verify = opts.get("cloud_verify") is True
         enable_ffprobe = opts.get("enable_ffprobe", False) is True
         local_fast = False if cloud_verify else (not enable_ffprobe)
-        force_reverify = opts.get("force_reverify") is True or bool(cloud_verify and pipeline_ids)
+        # 仅当调用方显式要求 force_reverify=True 时强制全量重算；默认保留「已通过 strict 且未过期文件跳过」优化，
+        # 存量 local_fast / verified_at=0 / 过期 / 缺云端证据文件仍会自动重新执行 strict 核验。
+        force_reverify = opts.get("force_reverify") is True
         sync_ledger = opts.get("sync_ledger", True) is not False
         async_mode = opts.get("async_mode") is True and (enable_ffprobe or cloud_verify)
         if async_mode:

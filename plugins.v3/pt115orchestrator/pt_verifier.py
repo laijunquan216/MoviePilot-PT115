@@ -14,7 +14,7 @@ from .cloud_provider import configured_storages
 from .presentation import VIDEO
 
 SHA1_CHUNK_BYTES = 4 * 1024 * 1024
-DEFAULT_VERIFY_THROTTLE_SECONDS = 2.5
+DEFAULT_VERIFY_THROTTLE_SECONDS = 0.8
 _SUB_EXTS = frozenset({".srt", ".ass", ".ssa", ".sup", ".vtt", ".sub", ".idx"})
 _IMG_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 _ARTWORK_KEYS = ("poster", "fanart", "backdrop", "folder")
@@ -555,12 +555,22 @@ def check_companion_metadata(strm_path: str | Path) -> dict[str, Any]:
     }
 
 
-def _default_cloud_lookup(store, cloud_path: str, *, storage_id: str = "") -> dict[str, Any] | None:
-    """优先查 SQLite cloud_objects 索引，再回退 MP StorageChain（兼容 storage-UUID 与 u115）。"""
+def _default_cloud_lookup(
+    store,
+    cloud_path: str,
+    *,
+    storage_id: str = "",
+    cloud_cache: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """优先查进程内缓存、SQLite cloud_objects / core_library_ledger 索引（0 次 115 API），再回退 MP StorageChain。"""
     cpath = str(cloud_path or "").strip()
     if not cpath:
         return None
-    # 1. 尝试从 cloud_objects 索引读取
+    if cloud_cache is not None and cpath in cloud_cache:
+        cached = dict(cloud_cache[cpath])
+        cached["_from_cache"] = True
+        return cached
+    # 1. 尝试从 cloud_objects 索引读取（0 次 115 请求）
     try:
         with store.read() as db:
             row = db.execute(
@@ -573,18 +583,49 @@ def _default_cloud_lookup(store, cloud_path: str, *, storage_id: str = "") -> di
                 (cpath,),
             ).fetchone()
             if row:
-                return {
+                info = {
                     "exists": True,
                     "file_id": str(row["provider_id"] or row["object_id"] or ""),
                     "pickcode": str(row["pickcode"] or ""),
                     "size": int(row["size"] or 0),
                     "sha1": str(row["sha1"] or "").lower(),
                     "path": str(row["path"] or cpath),
+                    "_from_cache": True,
                 }
+                if cloud_cache is not None:
+                    cloud_cache[cpath] = info
+                return info
+    except Exception:
+        pass
+    # 1b. 再查资源库账本 core_library_ledger（独立 try，避免 cloud_objects 表结构差异阻断）
+    try:
+        with store.read() as db:
+            lrow = db.execute(
+                """
+                SELECT object_id, cloud_path, size, sha1, pickcode
+                FROM core_library_ledger
+                WHERE cloud_path=?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (cpath,),
+            ).fetchone()
+            if lrow and int(lrow["size"] or 0) > 0:
+                info = {
+                    "exists": True,
+                    "file_id": str(lrow["object_id"] or ""),
+                    "pickcode": str(lrow["pickcode"] or ""),
+                    "size": int(lrow["size"] or 0),
+                    "sha1": str(lrow["sha1"] or "").lower(),
+                    "path": str(lrow["cloud_path"] or cpath),
+                    "_from_cache": True,
+                }
+                if cloud_cache is not None:
+                    cloud_cache[cpath] = info
+                return info
     except Exception:
         pass
 
-    # 2. 回退 MP StorageChain 实时只读查询（优先解析 core_config.u115_storage 的真实 storage-UUID）
+    # 2. 回退 MP StorageChain 实时只读查询（受全局 115 限流器保护）
     try:
         sid = core_ledger._resolve_u115_storage_id(storage_id) if storage_id else ""
         if not sid:
@@ -592,6 +633,7 @@ def _default_cloud_lookup(store, cloud_path: str, *, storage_id: str = "") -> di
             sid = str(storages[0]["id"]) if storages else "u115"
         from app.chain.storage import StorageChain  # type: ignore
 
+        core_ledger.GLOBAL_115_RATE_LIMITER.acquire()
         sc = StorageChain()
         item = None
         if hasattr(sc, "get_file_item_strict"):
@@ -599,15 +641,22 @@ def _default_cloud_lookup(store, cloud_path: str, *, storage_id: str = "") -> di
         elif hasattr(sc, "get_file_item"):
             item = sc.get_file_item(sid, Path(cpath))
         if item is None:
-            return {"exists": False, "file_id": "", "pickcode": "", "size": 0, "sha1": "", "path": cpath}
-        return {
+            info = {"exists": False, "file_id": "", "pickcode": "", "size": 0, "sha1": "", "path": cpath, "_from_cache": False}
+            if cloud_cache is not None:
+                cloud_cache[cpath] = info
+            return info
+        info = {
             "exists": True,
             "file_id": str(getattr(item, "fileid", "") or ""),
             "pickcode": str(getattr(item, "pickcode", "") or ""),
             "size": int(getattr(item, "size", 0) or 0),
             "sha1": str(getattr(item, "sha1", "") or "").lower(),
             "path": str(getattr(item, "path", cpath) or cpath),
+            "_from_cache": False,
         }
+        if cloud_cache is not None:
+            cloud_cache[cpath] = info
+        return info
     except Exception as exc:
         if _is_rate_limit_text(str(exc)):
             raise RuntimeError(f"115 触发风控/限流已熔断: {exc}") from exc
@@ -641,19 +690,16 @@ def verify_pipeline_file(
     storage_id: str = "",
     p115_helper_url: str = "",
     cloud_lookup: Callable[[str], dict[str, Any] | None] | None = None,
+    cloud_cache: dict[str, dict[str, Any]] | None = None,
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
     enable_ffprobe: bool = True,
 ) -> dict[str, Any]:
-    """对单个视频文件执行完整校验：本地 SHA1 -> 115 云端存在/大小/SHA1 -> STRM -> ffprobe -> 元数据。"""
+    """对单个视频文件执行完整校验：先查 115 云端存在/大小/SHA1，仅当云端返回 SHA1 且本地未缓存时才算本地 SHA1，再验 STRM / ffprobe / 元数据。"""
     local_candidate = str(file_row.get("transfer_dest_path") or "").strip() or str(file_row.get("local_src_path") or "").strip()
     local_src = str(file_row.get("local_src_path") or "").strip()
     local_path = local_candidate if (local_candidate and Path(local_candidate).is_file()) else (
         local_src if (local_src and Path(local_src).is_file()) else local_candidate
     )
-
-    local_sha1 = str(file_row.get("local_sha1") or "").strip().lower()
-    if not local_sha1 and local_path:
-        local_sha1 = compute_file_sha1(local_path) or ""
 
     expected_size = int(file_row.get("size") or 0)
     if expected_size <= 0 and local_path and Path(local_path).is_file():
@@ -664,17 +710,31 @@ def verify_pipeline_file(
 
     cloud_path = str(file_row.get("cloud_path") or "").strip()
     cloud_info: dict[str, Any] | None = None
+    remote_io_used = False
     if cloud_path:
         if cloud_lookup is not None:
-            cloud_info = cloud_lookup(cloud_path)
+            if cloud_cache is not None and cloud_path in cloud_cache:
+                cloud_info = cloud_cache[cloud_path]
+            else:
+                cloud_info = cloud_lookup(cloud_path)
+                remote_io_used = True
+                if cloud_cache is not None and isinstance(cloud_info, dict):
+                    cloud_cache[cloud_path] = cloud_info
         else:
-            cloud_info = _default_cloud_lookup(store, cloud_path, storage_id=storage_id)
+            cloud_info = _default_cloud_lookup(store, cloud_path, storage_id=storage_id, cloud_cache=cloud_cache)
+            remote_io_used = bool(cloud_info is not None and not cloud_info.get("_from_cache"))
 
     cloud_exists = bool(cloud_info and cloud_info.get("exists"))
     cloud_file_id = str((cloud_info or {}).get("file_id") or file_row.get("cloud_fileid") or file_row.get("cloud_file_id") or "")
     cloud_pickcode = str((cloud_info or {}).get("pickcode") or file_row.get("cloud_pickcode") or "")
     cloud_size = int((cloud_info or {}).get("size") or file_row.get("cloud_size") or 0)
     cloud_sha1 = str((cloud_info or {}).get("sha1") or file_row.get("cloud_sha1") or "").strip().lower()
+
+    # 仅当云端文件存在且提供了真实云端 SHA1（需要精确比对）时，才按需计算本地 SHA1，
+    # 避免对走 size_fallback 或云端不存在的几十 GB 视频文件做无谓的全盘读 IO。
+    local_sha1 = str(file_row.get("local_sha1") or "").strip().lower()
+    if not local_sha1 and local_path and cloud_exists and cloud_sha1:
+        local_sha1 = compute_file_sha1(local_path) or ""
 
     size_ok = bool(cloud_exists and expected_size > 0 and cloud_size == expected_size)
     # 当 MP StorageChain 未返回云端 SHA1 时不再死锁，降级为「云端存在 + 精确大小一致」；有云端 SHA1 时仍严格比对
@@ -779,6 +839,7 @@ def verify_pipeline_file(
         "cloud_sha1": cloud_sha1,
         "strm_path": strm_path,
         "reasons": reasons,
+        "remote_io_used": remote_io_used or bool(enable_ffprobe and ffprobe_res.get("checked")),
         "detail": {
             "cloud_exists": cloud_exists,
             "size_ok": size_ok,
@@ -894,6 +955,9 @@ def verify_pipeline_task(
     pipeline_id: str,
     *,
     cloud_lookup: Callable[[str], dict[str, Any] | None] | None = None,
+    cloud_cache: dict[str, dict[str, Any]] | None = None,
+    strm_index: list[dict[str, Any]] | None = None,
+    transfer_index: dict[str, Any] | None = None,
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
     enable_ffprobe: bool = False,
     local_fast: bool | None = None,
@@ -1039,15 +1103,17 @@ def verify_pipeline_task(
     circuit_broken = False
     circuit_reason = ""
     delay = 0.0 if use_local_fast else max(0.0, float(throttle_seconds or 0.0))
-    cached_strm_index = _build_strm_index(strm_root) if use_local_fast else None
-    cached_transfer_index = None
-    if use_local_fast:
+    cached_strm_index = strm_index if strm_index is not None else (_build_strm_index(strm_root) if use_local_fast else None)
+    cached_transfer_index = transfer_index
+    if use_local_fast and cached_transfer_index is None:
         try:
             raw_th = core_mp_adapter.load_mp_transfer_history_index()
             if isinstance(raw_th, dict):
                 cached_transfer_index = raw_th
         except Exception:
             cached_transfer_index = None
+    shared_cloud_cache = cloud_cache if cloud_cache is not None else {}
+    task_remote_io_count = 0
 
     def persist_file_result(fid: int, orig: dict[str, Any], vr: dict[str, Any]) -> None:
         f_state = (
@@ -1076,11 +1142,13 @@ def verify_pipeline_task(
             )
 
     skipped_files = 0
+    last_used_remote_io = False
     for idx, f in enumerate(file_rows):
         if cancel_event is not None and cancel_event.is_set():
             break
-        if idx > 0 and delay > 0:
+        if last_used_remote_io and delay > 0:
             sleep_fn(delay)
+        last_used_remote_io = False
         if on_progress is not None:
             on_progress({
                 "processed_files": idx,
@@ -1170,9 +1238,13 @@ def verify_pipeline_task(
                 storage_id=storage_id,
                 p115_helper_url=p115_helper_url,
                 cloud_lookup=cloud_lookup,
+                cloud_cache=shared_cloud_cache,
                 ffprobe_runner=ffprobe_runner,
                 enable_ffprobe=enable_ffprobe,
             )
+            if vr.get("remote_io_used"):
+                last_used_remote_io = True
+                task_remote_io_count += 1
             vr = _apply_replacement_relaxation(vr)
             if replacement_ok and vr["verify_status"] == "PENDING" and str(f.get("state") or "") == "FAILED":
                 f = {**f, "state": "UPLOADED"}
@@ -1276,6 +1348,7 @@ def verify_pipeline_task(
         "ledger_synced": ledger_synced,
         "circuit_broken": circuit_broken,
         "last_error": task_error,
+        "remote_io_count": task_remote_io_count,
         "real_115_writes": 0,
     }
 
@@ -1393,25 +1466,43 @@ def verify_pending_tasks(
     circuit_reason = ""
     cancelled = False
     delay = 0.0 if use_local_fast else max(0.0, float(throttle_seconds or 0.0))
+    # 批量任务共享内存缓存（避免 47 项重复查同一云端路径或重复扫盘构建 STRM/整理索引）
+    shared_cloud_cache: dict[str, dict[str, Any]] = {}
+    core_cfg = core_config.load_core_config(store)
+    shared_strm_index = _build_strm_index(str(core_cfg.local_strm_root or "")) if use_local_fast else None
+    shared_transfer_index = None
+    if use_local_fast:
+        try:
+            raw_th = core_mp_adapter.load_mp_transfer_history_index()
+            if isinstance(raw_th, dict):
+                shared_transfer_index = raw_th
+        except Exception:
+            shared_transfer_index = None
+    last_task_remote_io = False
 
     for idx, pid in enumerate(pids):
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
             break
-        if idx > 0 and delay > 0:
+        if last_task_remote_io and delay > 0:
             sleep_fn(delay)
+        last_task_remote_io = False
         if on_progress is not None:
             on_progress({
                 "processed_files": idx,
                 "total_files": len(pids),
                 "verified": verified_so_far,
                 "failed": failed_so_far,
+                "current_path": pid,
                 "message": f"正在核对任务 {idx + 1}/{len(pids)}（已通过 {verified_so_far} · 失败 {failed_so_far}）…",
             })
         out = verify_pipeline_task(
             store,
             pid,
             cloud_lookup=cloud_lookup,
+            cloud_cache=shared_cloud_cache,
+            strm_index=shared_strm_index,
+            transfer_index=shared_transfer_index,
             ffprobe_runner=ffprobe_runner,
             enable_ffprobe=enable_ffprobe,
             local_fast=use_local_fast,
@@ -1423,6 +1514,7 @@ def verify_pending_tasks(
             max_verify_age_seconds=max_verify_age_seconds,
             force_reverify=force_reverify,
         )
+        last_task_remote_io = bool(int(out.get("remote_io_count") or 0) > 0)
         outcomes.append(out)
         if out.get("state") == "VERIFIED":
             verified_so_far += 1

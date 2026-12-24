@@ -41,6 +41,9 @@ class Collector:
         self.health = "starting"
         self.cloud: CloudWorker | None = None
         self._last_schedule_mono = 0.0
+        self._last_auto_verify_mono: float | None = None
+        self._auto_verify_failures: int = 0
+        self._last_auto_verify_error: str = ""
         self._last_auto_cleanup_mono: float | None = None
         self._last_auto_cleanup_ms: int = 0
 
@@ -201,6 +204,11 @@ class Collector:
             sync_pipeline_state(self.store, now=now)
         except (OSError, sqlite3.Error):
             pass
+        # 新上传/待核验任务在后台自动串行 strict 核验并推进状态（失败/熔断自动指数退避，零删除）
+        try:
+            self._maybe_auto_verify_uploaded(now)
+        except (OSError, sqlite3.Error, RuntimeError):
+            self.health = "source_unavailable"
         # 片单调度在用户明确开启后按采集轮次分批提交，默认关闭。每轮受磁盘、并发和预算背压保护。
         try:
             schedule_cfg = load_pt_config(self.store)
@@ -219,6 +227,66 @@ class Collector:
         if self.dropped.is_set():
             self.dropped.clear()
             self._gap("mp_events", "event_queue_full", now)
+
+    def _maybe_auto_verify_uploaded(
+        self,
+        now: int,
+        *,
+        base_interval_seconds: float = 600.0,
+        max_backoff_seconds: float = 3600.0,
+        batch_limit: int = 10,
+    ) -> dict[str, object]:
+        """自动追片链路自洽：后台定期对新上传完成/超期/存量 local_fast 任务执行 strict 云端核验，
+        自动推进状态到 VERIFIED 并回写账本；核验失败或熔断时记录可见 gap 并按指数退避自动重试。
+        本路径严禁触发任何删除或清理动作。
+        """
+        backoff_mult = 2 ** min(self._auto_verify_failures, 3)
+        interval_sec = min(max_backoff_seconds, max(30.0, float(base_interval_seconds)) * backoff_mult)
+        current = monotonic()
+        if self._last_auto_verify_mono is not None and (current - self._last_auto_verify_mono) < interval_sec:
+            return {
+                "status": "throttled",
+                "failures": self._auto_verify_failures,
+                "next_in_seconds": round(interval_sec - (current - self._last_auto_verify_mono), 2),
+            }
+
+        self._last_auto_verify_mono = current
+        verify_res = pt_verifier.verify_pending_tasks(
+            self.store,
+            limit=max(1, int(batch_limit)),
+            local_fast=False,
+            cancel_event=self.stopping,
+            now=now,
+        )
+        if verify_res.get("circuit_broken"):
+            self._auto_verify_failures += 1
+            reason = str(verify_res.get("circuit_reason") or "circuit_broken")
+            self._last_auto_verify_error = reason
+            self._gap("pt_verify", f"circuit_broken:{reason[:120]}", now)
+            return {
+                "status": "circuit_broken",
+                "failures": self._auto_verify_failures,
+                "error": reason,
+                "verify": verify_res,
+            }
+        if int(verify_res.get("failed") or 0) > 0:
+            self._auto_verify_failures += 1
+            reason = f"verify_failed:{int(verify_res.get('failed') or 0)}"
+            self._last_auto_verify_error = reason
+            self._gap("pt_verify", reason, now)
+            return {
+                "status": "failed",
+                "failures": self._auto_verify_failures,
+                "error": reason,
+                "verify": verify_res,
+            }
+        self._auto_verify_failures = 0
+        self._last_auto_verify_error = ""
+        return {
+            "status": "ok",
+            "failures": 0,
+            "verify": verify_res,
+        }
 
     def _maybe_run_auto_cleanup(self, now: int) -> dict[str, object]:
         """按 auto_cleanup_interval_minutes 节流执行自动清理：
