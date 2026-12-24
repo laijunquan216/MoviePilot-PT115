@@ -4,8 +4,10 @@ import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
 import {
   DEFAULT_SCREEN_PAGE_SIZE,
+  EXECUTE_BATCH_SIZE,
   KEEP_SUB_FILTERS,
   PRIMARY_VIEW_FILTERS,
+  chunkExecuteTasks,
   filterScreenedItems,
   flattenDisplayRows,
   formatBytes,
@@ -31,6 +33,19 @@ const confirmLiveDialog = ref(false)
 const feedback = ref(null)
 const activeJob = ref(null)
 const execJob = ref(null)
+const execBatchProgress = ref(null)
+let execCancelled = false
+const AUTO_PROBE_STORAGE_KEY = 'pt115:auto_probe_after_screen'
+const autoProbeAfterScreen = ref(false)
+try {
+  autoProbeAfterScreen.value = window?.localStorage?.getItem(AUTO_PROBE_STORAGE_KEY) === '1'
+} catch (_) {}
+watch(autoProbeAfterScreen, val => {
+  try {
+    window?.localStorage?.setItem(AUTO_PROBE_STORAGE_KEY, val ? '1' : '0')
+  } catch (_) {}
+})
+let screenTriggeredAutoProbe = false
 const batchProbeJob = ref(null)
 const decisionFilter = ref('')
 const grouped = ref(true)
@@ -353,6 +368,7 @@ function stopBatchProbePolling() {
 }
 
 function stopAllPolling() {
+  execCancelled = true
   stopScreenPolling()
   stopExecPolling()
   stopBatchProbePolling()
@@ -397,6 +413,16 @@ function applyFinishedJob(job, { silentSuccess = false } = {}) {
       feedback.value = {
         type: 'success',
         text: `实时扫描完成：已扫 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，待新增 ${summaryStats.value.add}、待洗版 ${summaryStats.value.upgrade}、已执行 ${summaryStats.value.executed}、留在原大包 ${summaryStats.value.keep}。`,
+      }
+      if (screenTriggeredAutoProbe && autoProbeAfterScreen.value && missingUnmatchedCount.value > 0 && !batchProbing.value) {
+        screenTriggeredAutoProbe = false
+        feedback.value = {
+          type: 'info',
+          text: `扫描筛选完成，已按「扫描后自动安全探测」开关自动启动批量安全探测（待探测 ${missingUnmatchedCount.value} 项）…`,
+        }
+        startBatchProbe()
+      } else {
+        screenTriggeredAutoProbe = false
       }
     }
   }
@@ -446,6 +472,7 @@ async function restoreLatestJob() {
 async function runScreen() {
   loading.value = true
   feedback.value = null
+  screenTriggeredAutoProbe = Boolean(autoProbeAfterScreen.value)
   try {
     const job = await request(props.api.post(`${base.value}/core/screen`, {}))
     activeJob.value = job
@@ -463,67 +490,96 @@ async function runScreen() {
   }
 }
 
-async function pollExecJob(jobId) {
-  if (execPollTimer !== null) {
-    clearTimeout(execPollTimer)
+async function waitForExecJob(jobId) {
+  while (!execCancelled) {
+    await new Promise(resolve => {
+      execPollTimer = setTimeout(resolve, 1500)
+    })
     execPollTimer = null
-  }
-  try {
+    if (execCancelled) return null
     const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
     execJob.value = job
-    if (job.status === 'running') {
-      executing.value = true
-      execPollTimer = setTimeout(() => pollExecJob(jobId), 2000)
-      return
+    if (job.status !== 'running') {
+      return job
     }
-    executing.value = false
-    if (job.status === 'failed') {
-      feedback.value = { type: 'error', text: `执行失败：${job.error || '未知错误'}` }
-      return
-    }
-    const res = job.result || {}
-    const modeText = res.mode === 'live' ? '真实执行' : '沙箱模拟（未动真实文件）'
-    feedback.value = {
-      type: 'success',
-      text: `${modeText}批次 ${res.run_id || ''} 完成（完成 ${res.counts?.done || 0} / 失败 ${res.counts?.failed || 0}，真实 115 写入 = ${res.real_115_writes || 0}）`,
-    }
-    if (res.mode === 'live') {
-      await restoreLatestJob()
-    }
-    emit('executed', res)
-  } catch (error) {
-    executing.value = false
-    feedback.value = { type: 'error', text: failure(error, '查询执行任务进度') }
   }
+  return null
 }
 
 async function runExecute(live = false) {
   if (!selectedTasks.value.length) return
   const isLive = live === true
+  const modeText = isLive ? '真实执行' : '沙箱模拟（未动真实文件）'
+  const chunks = chunkExecuteTasks(selectedTasks.value, EXECUTE_BATCH_SIZE)
+  const totalItems = selectedTasks.value.length
+  execCancelled = false
   executing.value = true
   feedback.value = null
+  execBatchProgress.value = {
+    modeText,
+    batchIndex: 0,
+    batchTotal: chunks.length,
+    processed: 0,
+    total: totalItems,
+    done: 0,
+    failed: 0,
+    realWrites: 0,
+  }
+  let lastRes = null
   try {
-    const job = await request(props.api.post(`${base.value}/core/execute`, {
-      tasks: selectedTasks.value,
-      live: isLive,
-      dry_run: !isLive,
-    }))
-    execJob.value = job
-    if (job.status === 'running' && job.job_id) {
-      execPollTimer = setTimeout(() => pollExecJob(job.job_id), 2000)
-    } else {
-      executing.value = false
-      const res = job.result || job
-      feedback.value = {
-        type: 'success',
-        text: `批次 ${res.run_id || ''} 完成（完成 ${res.counts?.done || 0}，真实 115 写入 = ${res.real_115_writes || 0}）`,
+    for (let idx = 0; idx < chunks.length; idx += 1) {
+      if (execCancelled) break
+      const batch = chunks[idx]
+      execBatchProgress.value = {
+        ...execBatchProgress.value,
+        batchIndex: idx + 1,
       }
-      if (isLive) await restoreLatestJob()
-      emit('executed', res)
+      const startJob = await request(props.api.post(`${base.value}/core/execute`, {
+        tasks: batch,
+        live: isLive,
+        dry_run: !isLive,
+      }))
+      execJob.value = startJob
+      const finished = (startJob?.status === 'running' && startJob?.job_id)
+        ? await waitForExecJob(startJob.job_id)
+        : startJob
+      if (!finished || execCancelled) break
+      if (finished.status === 'failed') {
+        feedback.value = {
+          type: 'error',
+          text: `${modeText}第 ${idx + 1}/${chunks.length} 批失败：${finished.error || '未知错误'}（前序已完成 ${execBatchProgress.value.done} 项）`,
+        }
+        return
+      }
+      const res = finished.result || finished
+      lastRes = res
+      execBatchProgress.value = {
+        ...execBatchProgress.value,
+        processed: Math.min(totalItems, execBatchProgress.value.processed + batch.length),
+        done: execBatchProgress.value.done + Number(res?.counts?.done || 0),
+        failed: execBatchProgress.value.failed + Number(res?.counts?.failed || 0),
+        realWrites: execBatchProgress.value.realWrites + Number(res?.real_115_writes || 0),
+      }
+    }
+    if (!execCancelled) {
+      const p = execBatchProgress.value
+      feedback.value = {
+        type: p.failed > 0 ? 'warning' : 'success',
+        text: `${modeText}完成（共 ${p.batchTotal} 批 / ${p.total} 项：完成 ${p.done} / 失败 ${p.failed}，真实 115 写入 = ${p.realWrites}）`,
+      }
+      if (isLive) {
+        await restoreLatestJob()
+      }
+      emit('executed', lastRes || {})
     }
   } catch (error) {
+    feedback.value = {
+      type: 'error',
+      text: failure(error, isLive ? '启动真实执行' : '启动沙箱模拟执行'),
+    }
+  } finally {
     executing.value = false
-    feedback.value = { type: 'error', text: failure(error, isLive ? '启动真实执行' : '启动沙箱模拟执行') }
+    execBatchProgress.value = null
   }
 }
 
@@ -730,7 +786,15 @@ onUnmounted(stopAllPolling)
         <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-package-variant-closed-check" /></span>
         <span>大包扫描与三态筛选</span>
       </h2>
-      <div class="d-flex flex-wrap ga-2">
+      <div class="d-flex flex-wrap align-center ga-2">
+        <v-switch
+          v-model="autoProbeAfterScreen"
+          label="扫描后自动安全探测"
+          color="info"
+          density="compact"
+          hide-details
+          class="me-1"
+        />
         <v-btn class="pt115-action-btn" color="primary" variant="flat" prepend-icon="mdi-radar" :loading="loading && recomputingKey !== '__all__'" @click="runScreen">
           开始扫描筛选
         </v-btn>
@@ -764,9 +828,23 @@ onUnmounted(stopAllPolling)
       />
     </div>
 
-    <v-card v-if="executing && execJob" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3">
-      <v-progress-linear indeterminate color="warning" rounded class="mb-1" />
-      <p class="text-body-2 mb-0 pt115-wrap">{{ execJob.progress?.message || '后台正在执行选中任务（每 2 秒刷新进度）…' }}</p>
+    <v-card v-if="executing && (execJob || execBatchProgress)" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3 pt-exec-batch-card">
+      <v-progress-linear
+        :indeterminate="!execBatchProgress?.total"
+        :model-value="execBatchProgress?.total ? Math.min(100, (execBatchProgress.processed / execBatchProgress.total) * 100) : 0"
+        color="warning"
+        rounded
+        height="6"
+        class="mb-2"
+      />
+      <div v-if="execBatchProgress" class="d-flex flex-wrap align-center ga-2 mb-1">
+        <v-chip size="small" color="warning" variant="flat">{{ execBatchProgress.modeText }}</v-chip>
+        <v-chip size="small" variant="outlined">批次 {{ execBatchProgress.batchIndex }} / {{ execBatchProgress.batchTotal }}</v-chip>
+        <v-chip size="small" variant="outlined">已处理 {{ execBatchProgress.processed }} / {{ execBatchProgress.total }}</v-chip>
+        <v-chip size="small" color="success" variant="tonal">完成 {{ execBatchProgress.done }}</v-chip>
+        <v-chip v-if="execBatchProgress.failed" size="small" color="error" variant="tonal">失败 {{ execBatchProgress.failed }}</v-chip>
+      </div>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ execJob?.progress?.message || '后台正在分批执行选中任务（每批最多 100 项，避免 HTTP 413）…' }}</p>
     </v-card>
 
     <v-card v-if="batchProbing && batchProbeJob" variant="tonal" color="info" rounded="lg" class="pa-3 mb-3">

@@ -407,3 +407,39 @@ export function screeningResultSignature(res) {
     String(res.scan?.video_files ?? ''),
   ].join('|')
 }
+
+export const EXECUTE_BATCH_SIZE = 100
+
+const _SLIM_EXEC_KEYS = [
+  'object_id', 'provider_id', 'id', 'pickcode', 'work_key', 'decision', 'force_execute',
+  'media_type', 'type', 'category', 'tmdb_id', 'title', 'name', 'year', 'season', 'episode',
+  'size', 'sha1', 'source_path', 'target', 'manual_target', 'manual_eligible',
+  'keep_reason_code', 'existing', 'priority', 'probe_info', 'poster_url',
+]
+
+/**
+ * 精简单条执行任务载荷（仅保留 core_executor 实际读取的字段），防止大批量提交触发 HTTP 413。
+ */
+export function slimExecuteTask(row) {
+  if (!row || typeof row !== 'object') return {}
+  const out = {}
+  for (const key of _SLIM_EXEC_KEYS) {
+    if (row[key] !== undefined && row[key] !== null) {
+      out[key] = row[key]
+    }
+  }
+  return out
+}
+
+/**
+ * 将已选执行任务按 batchSize（默认 100）切分为多个小批次，避免单次 POST 请求体超过反代限制（HTTP 413）。
+ */
+export function chunkExecuteTasks(tasks, batchSize = EXECUTE_BATCH_SIZE) {
+  const list = Array.isArray(tasks) ? tasks : []
+  const size = Math.max(1, Math.min(200, Math.floor(Number(batchSize) || EXECUTE_BATCH_SIZE)))
+  const chunks = []
+  for (let i = 0; i < list.length; i += size) {
+    chunks.push(list.slice(i, i + size).map(slimExecuteTask))
+  }
+  return chunks
+}

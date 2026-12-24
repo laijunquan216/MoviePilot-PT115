@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import {
   CORE_TABS,
   DEFAULT_SCREEN_PAGE_SIZE,
+  EXECUTE_BATCH_SIZE,
   KEEP_SUB_FILTERS,
   MAX_RENDER_PAGE_SIZE,
   PRIMARY_VIEW_FILTERS,
   appendUniquePath,
   buildCoreConfigPayload,
+  chunkExecuteTasks,
   clampPageSize,
   filterScreenedItems,
   flattenDisplayRows,
@@ -21,6 +23,7 @@ import {
   resolveKeepReasonCode,
   resolveViewLabel,
   screeningResultSignature,
+  slimExecuteTask,
 } from '../plugins.v3/pt115orchestrator/src/coreLoop.js'
 
 assert.equal(CORE_TABS.length, 4)
@@ -223,3 +226,21 @@ assert.equal(resolveViewLabel(''), '全部')
 assert.equal(resolveViewLabel('PENDING'), '待处理（待新增 + 待洗版）')
 assert.equal(resolveViewLabel('KEEP_ALL'), '留在原大包（全部子类）')
 assert.equal(resolveViewLabel('KEEP_MISSING_NO_RULE'), '留在原大包 · 库内缺失·未命中规则')
+
+// v0.9.47 分批执行与载荷精简（1328 项切为 14 批，每批 <= 100，剔除冗余大字段防 HTTP 413）
+assert.equal(EXECUTE_BATCH_SIZE, 100)
+const sample1328 = Array.from({ length: 1328 }, (_, i) => ({
+  object_id: `obj-${i}`,
+  decision: 'ADD',
+  source_path: `/pkg/movie-${i}.mkv`,
+  target: { target_path: `/lib/movie-${i}.mkv` },
+  reasons: ['冗余超长文本'.repeat(50)],
+  extra_bloat: 'x'.repeat(2000),
+}))
+const execChunks = chunkExecuteTasks(sample1328, EXECUTE_BATCH_SIZE)
+assert.equal(execChunks.length, 14)
+assert.equal(execChunks[0].length, 100)
+assert.equal(execChunks[13].length, 28)
+assert.equal(execChunks[0][0].extra_bloat, undefined)
+assert.equal(execChunks[0][0].reasons, undefined)
+assert.equal(slimExecuteTask(sample1328[0]).object_id, 'obj-0')
