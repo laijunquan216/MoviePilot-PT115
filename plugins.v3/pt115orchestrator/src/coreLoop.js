@@ -113,6 +113,25 @@ export function resolveKeepReasonCode(row) {
   return 'not_better_than_library'
 }
 
+/**
+ * 归一化「留在原大包」折叠分组原因，将 .iso 蓝光原盘与 !BLU 蓝光原盘结构排除合并为同一组（兼容存量扫描结果）。
+ */
+export function normalizeKeepGroupReason(item) {
+  const raw = String(item?.reason || '').trim()
+  if (!raw) return ''
+  const lower = raw.toLowerCase()
+  const nameLower = String(item?.name || '').toLowerCase()
+  if (
+    raw.includes('蓝光原盘')
+    || raw.includes('!BLU')
+    || lower.includes('.iso')
+    || nameLower.endsWith('.iso')
+  ) {
+    return '蓝光原盘已排除（.iso / !BLU 规则排除），留在原大包'
+  }
+  return raw
+}
+
 export function filterScreenedItems(items, decision = '') {
   const list = Array.isArray(items) ? items : []
   if (!decision) return list

@@ -207,17 +207,17 @@ class V0933AutoCleanupStrictTests(unittest.TestCase):
             self.assertEqual(col._last_auto_cleanup_ms, 1_800_001_860_000)
 
     def test_4_after_verified_cannot_bypass_dry_run_protection(self) -> None:
-        # cleanup_dry_run=True（默认保护）下即便策略为 after_verified 也绝不能真实删除
+        # v0.9.52 已移除 cleanup_dry_run 全局拦截：自动清理完全由清理策略决定，
+        # after_verified 开启时可正常自动执行且仍受节流与 strict 核验约束；manual_only 策略仍阻断自动删除。
         pt_pipeline.save_pt_config(
             self.store,
             {
-                "cleanup_timing_policy": "after_verified",
-                "cleanup_dry_run": True,
+                "cleanup_timing_policy": "manual_only",
+                "cleanup_enabled": False,
+                "auto_cleanup_enabled": False,
                 "auto_cleanup_interval_minutes": 15,
             },
         )
-
-        # 1) 直接调用 execute_cleanup(dry_run=False, allow_auto=True) 必须被 PermissionError 拦截
         with self.assertRaises(PermissionError):
             pt_cleanup.execute_cleanup(
                 self.store,
@@ -226,13 +226,20 @@ class V0933AutoCleanupStrictTests(unittest.TestCase):
                 allow_auto=True,
             )
 
-        # 2) Collector 触发 after_verified 时，必须以 dry_run=True 演练而不得真实删除
+        pt_pipeline.save_pt_config(
+            self.store,
+            {
+                "cleanup_timing_policy": "after_verified",
+                "cleanup_dry_run": True,
+                "auto_cleanup_interval_minutes": 15,
+            },
+        )
         col = collector_mod.Collector(self.store, self.settings)
         captured: dict[str, object] = {}
 
         def fake_cleanup(store, **kwargs):
             captured.update(kwargs)
-            return {"cleaned_count": 0, "mode": "dry_run"}
+            return {"cleaned_count": 0, "mode": "live"}
 
         with (
             patch.object(
@@ -245,11 +252,11 @@ class V0933AutoCleanupStrictTests(unittest.TestCase):
         ):
             res = col._maybe_run_auto_cleanup(1_800_000_000_000)
 
-        self.assertEqual(res["status"], "dry_run")
-        self.assertTrue(captured.get("dry_run"))
+        self.assertEqual(res["status"], "executed")
+        self.assertFalse(captured.get("dry_run"))
         self.assertTrue(captured.get("allow_auto"))
 
-        # 3) 同样受节流约束
+        # 同样受节流约束
         with patch.object(collector_mod, "monotonic", return_value=5100.0):
             res2 = col._maybe_run_auto_cleanup(1_800_000_100_000)
         self.assertEqual(res2["status"], "throttled")

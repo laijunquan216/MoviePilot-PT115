@@ -24,10 +24,9 @@ class V0935ScreeningViewsTests(unittest.TestCase):
         self.assertIn("pt115-subfilter-bar", text)
         self.assertIn('v-if="showKeepSubFilters"', text)
         self.assertIn("留在原大包子类筛选：", text)
-        # 执行栏仅在待处理/待新增/待洗版/全部视图显示执行按钮，并保留「回到待处理」入口
+        # 执行栏仅在待处理/待新增/待洗版/全部视图显示执行按钮（v0.9.52 移除冗余的「回到待处理」按钮）
         self.assertIn("showExecuteActions", text)
-        self.assertIn("回到待处理 ({{ pendingCount }})", text)
-        self.assertIn("setView('PENDING')", text)
+        self.assertNotIn("回到待处理", text)
         # 保持 v0.9.34 分页与防 OOM 机制不回退
         self.assertIn("pagedDisplay.items", text)
         self.assertIn("pt115-list-pager", text)

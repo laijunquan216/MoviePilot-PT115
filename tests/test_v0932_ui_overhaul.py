@@ -35,15 +35,14 @@ class V0932UiOverhaulTests(unittest.TestCase):
         self.assertIn("pt115-aurora", page)
         self.assertIn("pt115-main-tabs-bar", page)
         self.assertIn("pt115-window-footer", page)
-        # 保留 5 主页签与筛选/执行分段
-        for tab_val in ('value="library"', 'value="screening"', 'value="config"', 'value="pt_auto"', 'value="observe"'):
+        # v0.9.52 移除辅助/观察页签，保留 4 主页签与筛选/执行分段
+        for tab_val in ('value="library"', 'value="screening"', 'value="config"', 'value="pt_auto"'):
             self.assertIn(tab_val, page)
         self.assertIn("v-show=\"screeningSegment === 'screening'\"", page)
 
         core_cfg = (SRC / "CoreConfigTab.vue").read_text(encoding="utf-8")
-        self.assertIn("pt115-config-onepage", core_cfg)
-        self.assertIn("pt115-config-grid", core_cfg)
-        self.assertIn("pt115-topology-flow", core_cfg)
+        self.assertIn("pt115-flow-config", core_cfg)
+        self.assertIn("pt115-swimlanes", core_cfg)
         self.assertIn(':disabled="saving || !loaded"', core_cfg)
         self.assertIn("@click=\"saveConfig\"", core_cfg)
         self.assertIn("@click=\"importFromHelper\"", core_cfg)

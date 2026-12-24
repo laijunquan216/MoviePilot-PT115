@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.51"
+    plugin_version = "0.9.52"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1267,8 +1267,10 @@ class PT115Orchestrator(_PluginBase):
                     raise HTTPException(403, "真实 115 执行开关未启用，请先在「通用配置」中显式启用")
                 dry_run = not (live and cfg.real_115_write_enabled)
 
+                submitted_via = "object_ids" if raw_ids is not None else "tasks"
                 if raw_ids is not None:
                     id_list = [str(x).strip() for x in raw_ids if str(x or "").strip()]
+                    requested_count = len(dict.fromkeys(id_list))
                     force_set = {
                         str(x).strip()
                         for x in (body.get("force_object_ids") or [])
@@ -1290,7 +1292,10 @@ class PT115Orchestrator(_PluginBase):
                         raise HTTPException(422, "未在最近大包筛选结果中匹配到所选 object_ids，请先重新扫描筛选")
                 else:
                     tasks = list(raw_tasks or [])
+                    requested_count = len(tasks)
 
+                matched_count = len(tasks)
+                skipped_executed_count = 0
                 if not dry_run:
                     by_obj, by_src = core_executor.list_live_executed_map(store)
                     tasks = [
@@ -1298,6 +1303,7 @@ class PT115Orchestrator(_PluginBase):
                         if str(t.get("object_id") or "") not in by_obj
                         and str(t.get("source_path") or "") not in by_src
                     ]
+                    skipped_executed_count = matched_count - len(tasks)
                     if not tasks:
                         raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
 
@@ -1367,10 +1373,10 @@ class PT115Orchestrator(_PluginBase):
                     total_failed += int((res.get("counts") or {}).get("failed") or 0)
                     total_rolled_back += int((res.get("counts") or {}).get("rolled_back") or 0)
                     total_real_writes += int(res.get("real_115_writes") or 0)
-                    batch_items = list(res.get("items") or [])
+                    batch_items = list(res.get("steps") or res.get("items") or [])
                     all_items.extend(batch_items)
                     for it in batch_items:
-                        if str(it.get("status") or "") == "failed":
+                        if str(it.get("status") or "") in ("failed", "rolled_back"):
                             oid = str(it.get("object_id") or "").strip()
                             if oid and oid not in failed_object_ids:
                                 failed_object_ids.append(oid)
@@ -1394,6 +1400,10 @@ class PT115Orchestrator(_PluginBase):
                 cancelled_flag = cancel.is_set()
                 summary_res = {
                     "mode": mode_key,
+                    "submitted_via": submitted_via,
+                    "requested_count": requested_count,
+                    "matched_count": matched_count,
+                    "skipped_executed_count": skipped_executed_count,
                     "run_id": run_ids[-1] if run_ids else "",
                     "run_ids": run_ids,
                     "batch_total": batch_total,
@@ -2397,14 +2407,11 @@ class PT115Orchestrator(_PluginBase):
                     cfg = pt_pipeline.load_pt_config(store)
                 explicit_manual = bool(confirmed and pids)
                 explicit_auto = bool(
-                    not cfg.cleanup_dry_run
-                    and (
-                        cfg.cleanup_timing_policy == "after_verified"
-                        or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
-                    )
+                    cfg.cleanup_timing_policy == "after_verified"
+                    or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
                 )
-                if not dry_run and not explicit_manual and not explicit_auto and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
-                    raise HTTPException(403, "自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
+                if not dry_run and not explicit_manual and not explicit_auto and not cfg.cleanup_enabled:
+                    raise HTTPException(403, "自动/真实清理策略未开启，已阻断真实删除")
             except HTTPException:
                 raise
             except (StoreError, sqlite3.Error, OSError) as exc:

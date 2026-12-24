@@ -21,10 +21,10 @@ class V0947BatchExecAndAppPageTests(unittest.TestCase):
         pkg_text = (SRC / "Packages.vue").read_text(encoding="utf-8")
         self.assertIn("import Page from './Page.vue'", pkg_text)
         self.assertIn("<Page :api=\"api\" :plugin-id=\"pluginId\" />", pkg_text)
-        # Page.vue 内含完整 5 页签与可滚动内容区 .pt115-tab-scroll
+        # Page.vue 内含完整 4 主页签与可滚动内容区 .pt115-tab-scroll（v0.9.52 已移除辅助/观察）
         page_text = (SRC / "Page.vue").read_text(encoding="utf-8")
         self.assertIn("pt115-tab-scroll", page_text)
-        for tab_key in ("library", "screening", "config", "pt_auto", "observe"):
+        for tab_key in ("library", "screening", "config", "pt_auto"):
             self.assertIn(f'value="{tab_key}"', page_text)
 
 

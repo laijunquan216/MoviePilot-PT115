@@ -1672,19 +1672,18 @@ def _execute_cleanup_locked(
 
     is_live = (dry_run is False)
     explicit_manual = bool(confirmed and pipeline_ids)
-    # 自动策略（含 after_verified 与 after_seed+auto_cleanup_enabled）同样受 cleanup_dry_run 总开关硬约束，
-    # dry_run=True 时绝不允许绕过保护执行真实删除。
+    # 自动清理完全由清理策略（after_verified 或 after_seed+auto_cleanup_enabled）决定，
+    # 不再受历史 cleanup_dry_run 全局拦截；手动模拟预览仍通过 dry_run=True 零删除执行。
     explicit_auto = bool(
         allow_auto
-        and not cfg.cleanup_dry_run
         and (
             cfg.cleanup_timing_policy == "after_verified"
             or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
         )
     )
-    legacy_unlocked = bool(cfg.cleanup_enabled and not cfg.cleanup_dry_run)
+    legacy_unlocked = bool(cfg.cleanup_enabled)
     if is_live and not (explicit_manual or explicit_auto or legacy_unlocked):
-        raise PermissionError("自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")
+        raise PermissionError("自动/真实清理策略未开启，已阻断真实删除")
 
     if pipeline_ids:
         target_pids = [str(p).strip() for p in pipeline_ids if str(p).strip()]

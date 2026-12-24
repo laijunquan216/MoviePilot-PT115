@@ -479,15 +479,6 @@ onUnmounted(stopAllPolling)
         >
           缺STRM ({{ totalMissingStrm }})
         </v-btn>
-        <v-btn
-          class="pt115-pill-btn"
-          rounded="pill"
-          :variant="grouped ? 'flat' : 'outlined'"
-          color="secondary"
-          @click="grouped = !grouped; loadLedger(true)"
-        >
-          {{ grouped ? '按作品折叠' : '平铺分集' }}
-        </v-btn>
       </div>
       <v-text-field
         v-model="query"

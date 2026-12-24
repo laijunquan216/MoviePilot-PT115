@@ -401,7 +401,7 @@ class Collector:
         1) 仅当策略为 after_verified 或 after_seed+auto_cleanup_enabled 时触发；
         2) 清理前先对候选任务串行限速跑 strict 云端核验（local_fast=False，含超期 VERIFIED 与存量 local_fast）；
         3) 核验熔断或存在失败时本轮不执行清理；
-        4) 严格受 cleanup_dry_run 总开关约束，dry_run=True 时 after_verified 同样只演练不真实删除。
+        4) 自动清理完全由清理策略决定（已移除历史 cleanup_dry_run 全局拦截），不再绕过门禁。
         """
         cleanup_cfg = load_pt_config(self.store)
         auto_active = (
@@ -436,17 +436,16 @@ class Collector:
                 "last_run_ms": self._last_auto_cleanup_ms,
             }
 
-        effective_dry_run = bool(cleanup_cfg.cleanup_dry_run)
         cleanup_res = pt_cleanup.execute_cleanup(
             self.store,
             phase="full",
-            dry_run=effective_dry_run,
+            dry_run=False,
             allow_auto=True,
             cancel_event=self.stopping,
             now=now,
         )
         return {
-            "status": "dry_run" if effective_dry_run else "executed",
+            "status": "executed",
             "verify": verify_res,
             "cleanup": cleanup_res,
             "last_run_ms": self._last_auto_cleanup_ms,

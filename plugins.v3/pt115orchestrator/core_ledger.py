@@ -1955,7 +1955,7 @@ def screen_package_files(
                 "decision_label": "留在原大包",
                 "keep_reason_code": "unrecognized_or_excluded",
                 "manual_eligible": False,
-                "reason": "蓝光原盘 (.iso) 已排除（按规则不入库），留在原大包",
+                "reason": "蓝光原盘已排除（.iso / !BLU 规则排除），留在原大包",
                 "priority": None,
                 "existing": None,
                 "target": None,
@@ -2044,7 +2044,7 @@ def screen_package_files(
                 manual_ok = False
             elif is_blu_excluded:
                 keep_code = "unrecognized_or_excluded"
-                keep_reason_text = f"触发规则组「{config.priority_rule_group}」排除项（!BLU：蓝光原盘结构已排除），留在原大包"
+                keep_reason_text = "蓝光原盘已排除（.iso / !BLU 规则排除），留在原大包"
                 manual_ok = False
             else:
                 compat_note = (

@@ -7,13 +7,13 @@ import {
   EXECUTE_BATCH_SIZE,
   KEEP_SUB_FILTERS,
   PRIMARY_VIEW_FILTERS,
-  chunkExecuteTasks,
   filterScreenedItems,
   flattenDisplayRows,
   formatBytes,
   formatUpgradeDelta,
   groupScreenedItems,
   isKeepSubFilterVisible,
+  normalizeKeepGroupReason,
   paginateRows,
   resolveKeepReasonCode,
   resolveViewLabel,
@@ -144,7 +144,8 @@ const displaySections = computed(() => {
   const counts = {}
   for (const item of displayCards.value) {
     if (!item.executed && item.decision === 'KEEP_IN_PACKAGE' && item.reason) {
-      counts[item.reason] = (counts[item.reason] || 0) + 1
+      const grpReason = normalizeKeepGroupReason(item)
+      if (grpReason) counts[grpReason] = (counts[grpReason] || 0) + 1
     }
   }
   const sections = []
@@ -159,7 +160,7 @@ const displaySections = computed(() => {
       executedSection.items.push(item)
       continue
     }
-    const reason = !item.executed && item.decision === 'KEEP_IN_PACKAGE' ? item.reason : ''
+    const reason = !item.executed && item.decision === 'KEEP_IN_PACKAGE' ? normalizeKeepGroupReason(item) : ''
     if (reason && counts[reason] >= 3) {
       if (!byReason[reason]) {
         byReason[reason] = { key: `reason:${reason}`, grouped: true, kind: 'reason', reason, items: [] }
@@ -1037,18 +1038,8 @@ onUnmounted(stopAllPolling)
             真实执行已选 ({{ selectedTasks.length }})
           </v-btn>
         </template>
-        <v-btn
-          v-if="decisionFilter !== 'PENDING' && pendingCount > 0"
-          class="pt115-pill-btn"
-          color="primary"
-          variant="tonal"
-          prepend-icon="mdi-arrow-left"
-          @click="setView('PENDING')"
-        >
-          回到待处理 ({{ pendingCount }})
-        </v-btn>
-        <span v-else-if="!showExecuteActions" class="pt115-meta-text text-medium-emphasis">
-          当前视图已隐藏执行操作，切换回「待处理」可执行入库
+        <span v-if="!showExecuteActions" class="pt115-meta-text text-medium-emphasis">
+          当前视图已隐藏执行操作，切换至「待处理」可执行入库
         </span>
       </div>
       <div class="d-flex flex-wrap align-center ga-2 ms-auto">
@@ -1068,15 +1059,6 @@ onUnmounted(stopAllPolling)
           <v-btn class="pt115-pill-btn" variant="outlined" @click="clearSelection">取消全选</v-btn>
           <v-btn class="pt115-pill-btn" variant="outlined" @click="invertSelection">反选</v-btn>
         </template>
-        <v-btn
-          class="pt115-pill-btn"
-          rounded="pill"
-          color="secondary"
-          :variant="grouped ? 'flat' : 'outlined'"
-          @click="grouped = !grouped"
-        >
-          {{ grouped ? '剧集按作品折叠' : '平铺全部单集' }}
-        </v-btn>
       </div>
     </div>
 
