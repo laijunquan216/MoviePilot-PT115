@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
+import re
 from threading import Lock
 from time import monotonic, sleep, time
 from typing import Any, Callable
@@ -791,6 +792,38 @@ def _collect_local_library_roots(store) -> list[Path]:
     return roots
 
 
+_CLEAN_TITLE_SPLIT_RE = re.compile(r"[\.\s_\-\(\)\[\]【】]+")
+_YEAR_TOKEN_RE = re.compile(r"^(?:19|20)\d{2}$")
+
+
+def _extract_clean_title_tokens(raw_title: str) -> list[str]:
+    """从原始 PT 种子名（如 '哪吒之魔童闹海.Ne.Zha.2.2025.2160p...'）提取干净片名关键词用于整理目录匹配。"""
+    raw = str(raw_title or "").strip()
+    if not raw:
+        return []
+    tokens: list[str] = []
+    # 先剥离前导方括号，取第一段连续中文或英文片名
+    stripped = re.sub(r"^[\[\【]([^\]\】]+)[\]\】]", r"\1 ", raw).strip()
+    parts = [p.strip() for p in _CLEAN_TITLE_SPLIT_RE.split(stripped) if p.strip()]
+    if parts:
+        first = parts[0]
+        if len(first) >= 2 and not _YEAR_TOKEN_RE.match(first):
+            tokens.append(first.lower())
+            # 去掉中文间隔号「·」（如「哈利·波特与魔法石」->「哈利波特与魔法石」）
+            no_dot = first.replace("·", "").replace("・", "")
+            if no_dot and no_dot.lower() not in tokens:
+                tokens.append(no_dot.lower())
+    # 提取首个连续中文片名片段（>=2字）
+    zh_match = re.search(r"[\u4e00-\u9fff·・]{2,24}", raw)
+    if zh_match:
+        zh = zh_match.group(0).strip("·・")
+        if len(zh) >= 2:
+            for cand in (zh.lower(), zh.replace("·", "").replace("・", "").lower()):
+                if cand and cand not in tokens:
+                    tokens.append(cand)
+    return tokens
+
+
 def _find_mp_organized_files(
     db,
     store,
@@ -800,13 +833,14 @@ def _find_mp_organized_files(
     path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
     library_roots: list[Path] | None = None,
 ) -> list[str]:
-    """定位 MP 整理目录中仍占用磁盘空间的硬链/副本路径。
-
-    优先使用 pt_pipeline_files.transfer_dest_path 与 mp_observations(kind='transfer') 精确记录；
-    若两者均为空或不存在，再在 MP 本地整理目录中按「片名 + 年份 + 大小」保守匹配视频文件。
+    """定位 MP 整理目录中仍占用磁盘空间的硬链/副本路径（三层保守定位）：
+    1. pt_pipeline_files.transfer_dest_path 与 mp_observations(kind='transfer') 精确记录；
+    2. O(1) 镜像定位：由 strm_path（去除 local_strm_root）或 cloud_path（去除 u115_library_roots）
+       直接映射到 /media/link 等本地整理目录，按同茎或精确字节大小命中；
+    3. 保守兜底：在本地整理目录按「清洗后的片名关键词 + 精确文件字节大小」匹配重命名视频文件。
     """
     hits: list[str] = []
-    # 1. 尝试用 _match_mp_transfers 从 mp_observations 补齐 transfer_dest_path
+    # Layer 1: 尝试用 _match_mp_transfers 从 mp_observations 补齐 transfer_dest_path
     enriched = [dict(f) for f in file_rows]
     try:
         _match_mp_transfers(db, task, enriched)
@@ -819,7 +853,6 @@ def _find_mp_organized_files(
         if d and d not in candidate_dests:
             candidate_dests.append(d)
 
-    # 也直接按 info_hash 查 mp_observations(kind='transfer')，防止 file_rows 为空时漏掉整理目标
     task_hash = str(task.get("info_hash") or "").strip()
     if task_hash:
         try:
@@ -841,13 +874,68 @@ def _find_mp_organized_files(
     if hits:
         return hits
 
-    # 2. 保守兜底：在 MP 本地整理目录按「片名 (+年份)」目录与精确文件大小匹配重命名后的视频文件
-    title = str(task.get("title") or "").strip().lower()
+    roots = library_roots if library_roots is not None else _collect_local_library_roots(store)
+    if not roots:
+        return hits
+
+    # Layer 2: O(1) 镜像定位（直接由 strm_path / cloud_path 推导 MP 整理目录相对路径）
+    strm_root = ""
+    cloud_roots: list[str] = []
+    try:
+        cc = core_config.load_core_config(store)
+        strm_root = str(cc.local_strm_root or "").strip().rstrip("/")
+        cloud_roots = [str(r or "").strip().rstrip("/") for r in (cc.u115_library_roots or ()) if str(r or "").strip()]
+    except Exception:
+        pass
+
+    for f in file_rows:
+        f_size = int(f.get("size") or 0)
+        rel_candidates: list[PurePosixPath] = []
+        sp = str(f.get("strm_path") or "").strip()
+        if sp and strm_root and sp.startswith(strm_root + "/"):
+            rel_candidates.append(PurePosixPath(sp[len(strm_root) + 1:]))
+        cp = str(f.get("cloud_path") or "").strip()
+        for cr in cloud_roots:
+            if cp and cp.startswith(cr + "/"):
+                rel_candidates.append(PurePosixPath(cp[len(cr) + 1:]))
+        orig_ext = PurePosixPath(str(f.get("local_src_path") or f.get("file_key") or "")).suffix.lower()
+        for rel in rel_candidates:
+            rel_parent = rel.parent
+            rel_stem = rel.stem
+            for lib_root in roots:
+                target_dir = lib_root / str(rel_parent) if str(rel_parent) not in ("", ".") else lib_root
+                if not target_dir.is_dir():
+                    continue
+                # 先试精确后缀拼接
+                if orig_ext in VIDEO:
+                    exact = target_dir / f"{rel_stem}{orig_ext}"
+                    if _inode_info(str(exact))[0] and str(exact) not in hits:
+                        hits.append(str(exact))
+                        continue
+                # 再查该作品整理目录下同茎或精确同大小的视频文件
+                try:
+                    for child in target_dir.iterdir():
+                        if not child.is_file() or child.suffix.lower() not in VIDEO:
+                            continue
+                        c_str = str(child)
+                        if child.stem == rel_stem:
+                            if c_str not in hits:
+                                hits.append(c_str)
+                        elif f_size > 0:
+                            ok, _d, _i, _n, sz = _inode_info(c_str)
+                            if ok and sz == f_size and c_str not in hits:
+                                hits.append(c_str)
+                except OSError:
+                    continue
+    if hits:
+        return hits
+
+    # Layer 3: 保守兜底：按「清洗后的片名关键词 + 精确文件字节大小」扫描 MP 本地整理目录
+    title_tokens = _extract_clean_title_tokens(str(task.get("title") or ""))
     year = str(task.get("year") or "").strip()
     expected_sizes = {int(f.get("size") or 0) for f in file_rows if int(f.get("size") or 0) > 0}
-    if not title or len(title) < 2 or not expected_sizes:
+    if not expected_sizes or (not title_tokens and not year):
         return hits
-    roots = library_roots if library_roots is not None else _collect_local_library_roots(store)
     visited = 0
     for root in roots:
         root_depth = len(root.parts)
@@ -856,17 +944,18 @@ def _find_mp_organized_files(
                 cur_depth = len(Path(directory).parts) - root_depth
                 if cur_depth >= 6:
                     dirs[:] = []
-                dir_low = Path(directory).name.lower()
+                dir_norm = Path(directory).name.lower().replace("·", "").replace("・", "")
                 for fname in names:
                     visited += 1
-                    if visited > 8000:
+                    if visited > 15000:
                         return hits
                     if PurePosixPath(fname).suffix.lower() not in VIDEO:
                         continue
-                    fname_low = fname.lower()
-                    if title not in fname_low and title not in dir_low:
+                    fname_norm = fname.lower().replace("·", "").replace("・", "")
+                    token_hit = any(tok in fname_norm or tok in dir_norm for tok in title_tokens) if title_tokens else True
+                    if not token_hit:
                         continue
-                    if year and year not in fname_low and year not in dir_low:
+                    if year and year not in fname_norm and year not in dir_norm:
                         continue
                     full_p = os.path.join(directory, fname)
                     ok, _d, _i, _n, sz = _inode_info(full_p)
@@ -1268,7 +1357,7 @@ def reconcile_false_cleaned_tasks(
             frows = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT id, file_key, local_src_path, transfer_dest_path, size, verify_status FROM pt_pipeline_files WHERE pipeline_id=?",
+                    "SELECT id, file_key, local_src_path, transfer_dest_path, cloud_path, strm_path, size, verify_status FROM pt_pipeline_files WHERE pipeline_id=?",
                     (pid,),
                 ).fetchall()
             ]
@@ -1502,6 +1591,7 @@ def execute_cleanup(
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
     qb_checker: Callable[[str, str], bool | None] | None = None,
     path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
+    library_roots: list[str] | tuple[str, ...] | None = None,
     delete_wait_timeout: float | None = None,
     delete_poll_interval: float = 0.25,
     cancel_event=None,
@@ -1520,6 +1610,7 @@ def execute_cleanup(
             qb_deleter=qb_deleter,
             qb_checker=qb_checker,
             path_maps=path_maps,
+            library_roots=library_roots,
             delete_wait_timeout=delete_wait_timeout,
             delete_poll_interval=delete_poll_interval,
             cancel_event=cancel_event,
@@ -1540,6 +1631,7 @@ def _execute_cleanup_locked(
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
     qb_checker: Callable[[str, str], bool | None] | None = None,
     path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
+    library_roots: list[str] | tuple[str, ...] | None = None,
     delete_wait_timeout: float | None = None,
     delete_poll_interval: float = 0.25,
     cancel_event=None,
@@ -1671,8 +1763,20 @@ def _execute_cleanup_locked(
                     entry = inode_meta.setdefault((s_dev, s_ino), {"nlink": s_nlink, "size": s_sz, "paths": set()})
                     entry["paths"].add(src)
                 else:
-                    # 源文件已被 qB 删除或路径在容器内不可见时，仍须检查已确认的 MP 整理目标文件，避免遗留整理目录硬链继续占空间
-                    hardlink_targets = [dest] if (dest and dest != src and _inode_info(dest)[0]) else []
+                    # 源文件已被 qB 删除或路径在容器内不可见时，除检查 transfer_dest_path 外，
+                    # 还须主动通过 strm_path 镜像与清洗片名+精确大小定位 /media/link 等 MP 整理目录残留唯一副本（nlink=1）
+                    if dest and dest != src and _inode_info(dest)[0]:
+                        hardlink_targets = [dest]
+                    else:
+                        exec_lib_roots = (
+                            [Path(str(r)) for r in library_roots if str(r or "").strip() and Path(str(r)).is_dir()]
+                            if library_roots is not None
+                            else _collect_local_library_roots(store)
+                        )
+                        with store.read() as db:
+                            hardlink_targets = _find_mp_organized_files(
+                                db, store, task, [f], path_maps=path_maps, library_roots=exec_lib_roots,
+                            )
                 for target in hardlink_targets:
                     d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(target)
                     if not d_ok or target == src:
