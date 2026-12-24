@@ -239,8 +239,8 @@ class Collector:
         self,
         now: int,
         *,
-        base_interval_seconds: float = 600.0,
-        max_backoff_seconds: float = 3600.0,
+        base_interval_seconds: float = 180.0,
+        max_backoff_seconds: float = 1800.0,
         batch_limit: int = 10,
     ) -> dict[str, object]:
         """自动追片链路自洽：后台定期对新上传完成/超期/存量 local_fast 任务执行 strict 云端核验，

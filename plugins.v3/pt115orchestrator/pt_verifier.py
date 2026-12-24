@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path, PurePosixPath
 import re
 from time import sleep, time
@@ -12,6 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 from . import core_config, core_executor, core_ledger, core_mp_adapter, core_probe, pt_cleanup
 from .cloud_provider import configured_storages
 from .presentation import VIDEO
+
+logger = logging.getLogger(__name__)
 
 SHA1_CHUNK_BYTES = 4 * 1024 * 1024
 DEFAULT_VERIFY_THROTTLE_SECONDS = 0.8
@@ -469,6 +472,7 @@ def verify_strm_file(
     *,
     expected_pickcode: str = "",
     expected_cloud_path: str = "",
+    cloud_unavailable: bool = False,
 ) -> dict[str, Any]:
     """核验本地 .strm 文件存在、非空且指向预期 115 云端对象。"""
     sp = Path(str(strm_path or ""))
@@ -483,7 +487,15 @@ def verify_strm_file(
         return {"exists": True, "readable": False, "matches_cloud": False, "url": "", "reason": "STRM 内容为空"}
 
     first_line = text.splitlines()[0].strip()
+    has_pickcode_url = False
+    try:
+        qs_check = parse_qs(urlsplit(first_line).query)
+        has_pickcode_url = bool(qs_check.get("pickcode") or qs_check.get("pick_code"))
+    except Exception:
+        has_pickcode_url = False
+
     matches = False
+    pending_cloud = False
     reason = "ok"
     if expected_pickcode:
         try:
@@ -498,6 +510,13 @@ def verify_strm_file(
                 matches = True
             else:
                 reason = "STRM URL 解析失败且未匹配 pickcode"
+    elif cloud_unavailable and (has_pickcode_url or first_line.startswith(("http://", "https://", "/"))):
+        # 云端查询暂时不可用导致缺少预期 pickcode：不误报「STRM 路径与预期云端文件不匹配」，标为待云端恢复重试
+        pending_cloud = True
+        reason = "115 云端暂不可用，待云端恢复后核对 STRM pickcode"
+    elif has_pickcode_url and expected_cloud_path:
+        # 云端文件已确认存在但 MP StorageChain 未返回 pickcode 字段，且本地 STRM 是合法 P115StrmHelper pickcode 跳转链接
+        matches = True
     elif expected_cloud_path:
         fname = PurePosixPath(expected_cloud_path).name
         if expected_cloud_path in first_line or (fname and fname in first_line):
@@ -513,6 +532,7 @@ def verify_strm_file(
         "exists": True,
         "readable": True,
         "matches_cloud": matches,
+        "pending_cloud": pending_cloud,
         "url": first_line,
         "reason": reason if not matches else "ok",
     }
@@ -625,7 +645,7 @@ def _default_cloud_lookup(
     except Exception:
         pass
 
-    # 2. 回退 MP StorageChain 实时只读查询（受全局 115 限流器保护）
+    # 2. 回退 MP StorageChain 实时只读查询（受全局 115 限流器保护；严格对齐 core_ledger：get_file_item_strict 异常时回退 get_file_item，再回退父目录 list_files 缓存）
     try:
         sid = core_ledger._resolve_u115_storage_id(storage_id) if storage_id else ""
         if not sid:
@@ -633,14 +653,83 @@ def _default_cloud_lookup(
             sid = str(storages[0]["id"]) if storages else "u115"
         from app.chain.storage import StorageChain  # type: ignore
 
-        core_ledger.GLOBAL_115_RATE_LIMITER.acquire()
         sc = StorageChain()
         item = None
+        last_exc: Exception | None = None
+        # 2a. 先查进程内父目录列举缓存（同季多集 0 额外 115 请求）
+        parent_str = str(PurePosixPath(cpath).parent)
+        dir_cache_key = f"__dir__:{sid}:{parent_str}"
+        if cloud_cache is not None and dir_cache_key in cloud_cache:
+            dir_entries = cloud_cache[dir_cache_key]
+            if isinstance(dir_entries, dict):
+                hit = dir_entries.get(PurePosixPath(cpath).name)
+                if hit is not None:
+                    out = dict(hit)
+                    out["_from_cache"] = True
+                    return out
+
+        core_ledger.GLOBAL_115_RATE_LIMITER.acquire()
         if hasattr(sc, "get_file_item_strict"):
-            item = sc.get_file_item_strict(sid, Path(cpath))
-        elif hasattr(sc, "get_file_item"):
-            item = sc.get_file_item(sid, Path(cpath))
+            try:
+                item = sc.get_file_item_strict(sid, Path(cpath))
+            except Exception as exc:
+                if _is_rate_limit_text(str(exc)):
+                    raise RuntimeError(f"115 触发风控/限流已熔断: {exc}") from exc
+                last_exc = exc
+                item = None
+        if item is None and hasattr(sc, "get_file_item"):
+            try:
+                item = sc.get_file_item(sid, Path(cpath))
+            except Exception as exc:
+                if _is_rate_limit_text(str(exc)):
+                    raise RuntimeError(f"115 触发风控/限流已熔断: {exc}") from exc
+                last_exc = exc
+                item = None
+
+        # 2b. 若单路径直查失败或返回 None，尝试列举父目录（同季多集顺带缓存全部剧集）
+        if item is None and hasattr(sc, "list_files") and parent_str not in ("", "."):
+            try:
+                parent_item = None
+                if hasattr(sc, "get_file_item"):
+                    parent_item = sc.get_file_item(sid, Path(parent_str))
+                if parent_item is not None:
+                    core_ledger.GLOBAL_115_RATE_LIMITER.acquire()
+                    children = sc.list_files(parent_item, recursion=False) or []
+                    dir_map: dict[str, dict[str, Any]] = {}
+                    target_name = PurePosixPath(cpath).name
+                    for ch in children:
+                        ch_name = str(getattr(ch, "name", "") or PurePosixPath(str(getattr(ch, "path", "") or "")).name)
+                        if not ch_name:
+                            continue
+                        ch_info = {
+                            "exists": True,
+                            "file_id": str(getattr(ch, "fileid", "") or ""),
+                            "pickcode": str(getattr(ch, "pickcode", "") or ""),
+                            "size": int(getattr(ch, "size", 0) or 0),
+                            "sha1": str(getattr(ch, "sha1", "") or "").lower(),
+                            "path": str(getattr(ch, "path", f"{parent_str.rstrip('/')}/{ch_name}") or cpath),
+                            "_from_cache": False,
+                        }
+                        dir_map[ch_name] = ch_info
+                        if cloud_cache is not None:
+                            cloud_cache[ch_info["path"]] = ch_info
+                    if cloud_cache is not None:
+                        cloud_cache[dir_cache_key] = dir_map
+                    if target_name in dir_map:
+                        return dict(dir_map[target_name])
+                    info = {"exists": False, "file_id": "", "pickcode": "", "size": 0, "sha1": "", "path": cpath, "_from_cache": False}
+                    if cloud_cache is not None:
+                        cloud_cache[cpath] = info
+                    return info
+            except Exception as exc:
+                if _is_rate_limit_text(str(exc)):
+                    raise RuntimeError(f"115 触发风控/限流已熔断: {exc}") from exc
+                last_exc = exc
+
         if item is None:
+            if last_exc is not None:
+                logger.warning("PT115 _default_cloud_lookup(%s) 暂不可用: %s: %s", cpath, type(last_exc).__name__, last_exc)
+                return None
             info = {"exists": False, "file_id": "", "pickcode": "", "size": 0, "sha1": "", "path": cpath, "_from_cache": False}
             if cloud_cache is not None:
                 cloud_cache[cpath] = info
@@ -657,9 +746,12 @@ def _default_cloud_lookup(
         if cloud_cache is not None:
             cloud_cache[cpath] = info
         return info
+    except RuntimeError:
+        raise
     except Exception as exc:
         if _is_rate_limit_text(str(exc)):
             raise RuntimeError(f"115 触发风控/限流已熔断: {exc}") from exc
+        logger.warning("PT115 _default_cloud_lookup(%s) 异常: %s: %s", cpath, type(exc).__name__, exc)
         return None
 
 
@@ -798,6 +890,7 @@ def verify_pipeline_file(
         strm_path,
         expected_pickcode=cloud_pickcode,
         expected_cloud_path=cloud_path,
+        cloud_unavailable=(cloud_info is None),
     ) if strm_path else {"exists": False, "readable": False, "matches_cloud": False, "url": "", "reason": "未配置或未定位到 STRM 路径"}
 
     meta_res = check_companion_metadata(strm_path) if strm_path else {"nfo": False, "poster": False, "subtitles": [], "ok": False}
@@ -851,18 +944,21 @@ def verify_pipeline_file(
                 reasons.append("SHA1 校验不匹配")
     if not strm_res.get("exists"):
         reasons.append(strm_res.get("reason") or "STRM 不存在")
-    elif not strm_res.get("matches_cloud"):
+    elif not strm_res.get("matches_cloud") and not strm_res.get("pending_cloud"):
         reasons.append(strm_res.get("reason") or "STRM 与云端对象不匹配")
     if enable_ffprobe and not ffprobe_res.get("ok"):
         reasons.append(ffprobe_res.get("reason") or "ffprobe 探测未通过")
 
     if not reasons:
         verify_status = "VERIFIED"
+    elif cloud_info is None:
+        # 115 云端查询暂时不可用属于可恢复临时状态，严禁直接判终态 FAILED，保持 PENDING 待后台自动重试
+        verify_status = "PENDING"
     elif (
         (cloud_info is not None and not cloud_exists)
         or (cloud_exists and expected_size > 0 and cloud_size > 0 and cloud_size != expected_size)
         or (local_sha1 and cloud_sha1 and local_sha1 != cloud_sha1)
-        or (strm_res.get("exists") and not strm_res.get("matches_cloud"))
+        or (strm_res.get("exists") and not strm_res.get("matches_cloud") and not strm_res.get("pending_cloud"))
         or (ffprobe_res.get("checked") and not ffprobe_res.get("ok"))
     ):
         verify_status = "FAILED"
@@ -1377,10 +1473,12 @@ def verify_pipeline_task(
         ]
         task_error = "；".join(dict.fromkeys(failed_reasons))[:500] or "文件完整性校验失败"
     else:
-        next_task_state = str(task["state"])
-        task_error = ""
+        pending_reasons = [
+            r for _, _, vr in results if vr["verify_status"] == "PENDING" for r in vr["reasons"]
+        ]
+        next_task_state = "UPLOADED" if str(task["state"]) == "FAILED" else str(task["state"])
+        task_error = "；".join(dict.fromkeys(pending_reasons))[:500] if pending_reasons else ""
         if replacement_ok and next_task_state == "FAILED":
-            # 旧对象已被洗版替换且本次未再判失败，任务不应继续停留在 FAILED。
             next_task_state = "UPLOADED"
 
     if all_verified:
@@ -1434,17 +1532,20 @@ def verify_pipeline_task(
             )
             merged = {**orig, **vr, "cloud_path": resolved_cpath, "upload_status": next_upload_status, "state": f_state}
             updated_files.append(merged)
-        # 仅当本次真正执行了核验（非全部跳过）且进入 VERIFIED 时才刷新 verified_at，跳过路径绝不刷新 verified_at
+        # 仅当本次真正执行了核验（非全部跳过）且进入 VERIFIED 时才刷新 verified_at，跳过路径绝不刷新 verified_at；
+        # 临时不可用（PENDING 且带待重试原因）递增 retry_count 便于观测退避重试进展
         actually_verified = (len(results) > 0 and skipped_files < len(results))
+        transient_retry_bump = 1 if (not all_verified and not any_failed and not circuit_broken and bool(task_error)) else 0
         db.execute(
             """
             UPDATE pt_pipeline_tasks
             SET state=?, last_error=?,
+                retry_count=retry_count + ?,
                 verified_at=CASE WHEN ?='VERIFIED' AND ?=1 THEN ? ELSE verified_at END,
                 updated_at=?
             WHERE pipeline_id=?
             """,
-            (next_task_state, task_error, next_task_state, 1 if actually_verified else 0, stamp, stamp, pid),
+            (next_task_state, task_error, transient_retry_bump, next_task_state, 1 if actually_verified else 0, stamp, stamp, pid),
         )
 
     ledger_synced = 0
