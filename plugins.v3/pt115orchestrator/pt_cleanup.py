@@ -1706,6 +1706,10 @@ def _execute_cleanup_locked(
                         # qB 明确确认种子已不存在，且本次已全部通过安全门禁：允许直接 unlink 本地残留源文件与硬链自愈，打破重试死锁
                         manual_unlink_src = True
                         verify_notes.append("qB 种子已不存在，门禁复核通过后已直接删除本地残留文件")
+                    elif still_in_qb is False and not src_paths and not dest_to_unlink:
+                        # qB 明确确认种子已不存在，且本地源文件与 MP 整理目录均无残留文件：安全归档收敛为 TORRENT_CLEANED（freed_bytes=0）
+                        manual_unlink_src = True
+                        verify_notes.append("qB 种子与本地文件均已不存在，已自动归档收敛")
                     elif not src_paths and dest_to_unlink and still_in_qb is not True:
                         verify_notes.append("qB 种子此前已移除，本次继续清理 MP 整理目录残留文件")
                     else:

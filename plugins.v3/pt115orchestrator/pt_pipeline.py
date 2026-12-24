@@ -916,6 +916,32 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                         or (old_spath and not _se_matches(old_spath, file_se))
                     )
                 )
+                # 若任务文件已有本地存在的 strm_path 但因日志轮转/原种英文名导致 cloud_path 为空、长期滞留 DOWNLOADED：
+                # 直接通过 strm_path 查 core_library_ledger（或按 strm_root/library_roots 反推云端路径）补齐上传证据，推进到待核验。
+                if upload_status != "SUCCESS" and f["complete"] and old_spath and not old_cross_mismatch and Path(old_spath).is_file():
+                    ledger_hit = None
+                    if _table_exists(db, "core_library_ledger"):
+                        ledger_hit = db.execute(
+                            "SELECT cloud_path, pickcode, size, sha1 FROM core_library_ledger WHERE strm_path=? ORDER BY updated_at DESC LIMIT 1",
+                            (old_spath,),
+                        ).fetchone()
+                    if ledger_hit is not None and str(ledger_hit["cloud_path"] or "").strip():
+                        upload_status = "SUCCESS"
+                        cloud_path = str(ledger_hit["cloud_path"])
+                        fb_strm = old_spath
+                        fb_pc = str(ledger_hit["pickcode"] or "")
+                        fb_csize = int(ledger_hit["size"] or 0)
+                        fb_csha1 = str(ledger_hit["sha1"] or "").lower()
+                    elif strm_root:
+                        sroot_norm = strm_root.rstrip("/")
+                        if old_spath.startswith(sroot_norm + "/"):
+                            rel_strm = old_spath[len(sroot_norm) + 1:]
+                            rel_media = PurePosixPath(rel_strm).with_suffix(PurePosixPath(tr_dest or fname).suffix or ".mkv").as_posix()
+                            lroot = str(library_roots[0]).rstrip("/") if library_roots else ""
+                            derived_cp = f"{lroot}/{rel_media}" if lroot else f"/{rel_media}"
+                            upload_status = "SUCCESS"
+                            cloud_path = derived_cp
+                            fb_strm = old_spath
                 verify_status = "PENDING" if old_cross_mismatch else (str(old_pf["verify_status"]) if old_pf else "PENDING")
                 local_cleaned = int(old_pf["local_cleaned"]) if old_pf else 0
                 # 观察表轮转或暂时为空时，不得用 PENDING 覆盖已经确认的最终成功状态（跨集污染除外）。

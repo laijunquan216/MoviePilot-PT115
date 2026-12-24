@@ -725,6 +725,45 @@ def verify_pipeline_file(
             remote_io_used = bool(cloud_info is not None and not cloud_info.get("_from_cache"))
 
     cloud_exists = bool(cloud_info and cloud_info.get("exists"))
+    # 若按 cloud_path 直查失败（如片名含 * 被转义为全角 ＊），且本地 .strm 可读，尝试按 strm_path 或 STRM URL 中的 pickcode 回查本地账本
+    if not cloud_exists:
+        cand_strm = str(file_row.get("strm_path") or "").strip()
+        if cand_strm and Path(cand_strm).is_file():
+            try:
+                strm_first = next(
+                    (ln.strip() for ln in Path(cand_strm).read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()),
+                    "",
+                )
+                strm_pcs = parse_qs(urlsplit(strm_first).query).get("pickcode", []) if strm_first else []
+                strm_pc = str(strm_pcs[0]).strip() if strm_pcs else ""
+                with store.read() as db:
+                    has_ledger = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+                    ).fetchone()
+                    if has_ledger:
+                        lrow = db.execute(
+                            "SELECT cloud_path, provider_id, object_id, pickcode, size, sha1 FROM core_library_ledger WHERE strm_path=? ORDER BY updated_at DESC LIMIT 1",
+                            (cand_strm,),
+                        ).fetchone()
+                        if lrow is None and strm_pc:
+                            lrow = db.execute(
+                                "SELECT cloud_path, provider_id, object_id, pickcode, size, sha1 FROM core_library_ledger WHERE pickcode=? ORDER BY updated_at DESC LIMIT 1",
+                                (strm_pc,),
+                            ).fetchone()
+                        if lrow is not None and str(lrow["cloud_path"] or "").strip():
+                            cloud_path = str(lrow["cloud_path"]).strip()
+                            cloud_info = {
+                                "exists": True,
+                                "file_id": str(lrow["provider_id"] or lrow["object_id"] or ""),
+                                "pickcode": str(lrow["pickcode"] or strm_pc or ""),
+                                "size": int(lrow["size"] or 0),
+                                "sha1": str(lrow["sha1"] or "").strip().lower(),
+                                "path": cloud_path,
+                                "_from_cache": True,
+                            }
+                            cloud_exists = True
+            except Exception:
+                pass
     cloud_file_id = str((cloud_info or {}).get("file_id") or file_row.get("cloud_fileid") or file_row.get("cloud_file_id") or "")
     cloud_pickcode = str((cloud_info or {}).get("pickcode") or file_row.get("cloud_pickcode") or "")
     cloud_size = int((cloud_info or {}).get("size") or file_row.get("cloud_size") or 0)
