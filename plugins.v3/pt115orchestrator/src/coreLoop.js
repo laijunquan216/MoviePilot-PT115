@@ -1,13 +1,49 @@
 export const DECISION_FILTERS = [
   { value: '', label: '全部状态' },
+  { value: 'PENDING', label: '待处理（待新增+待洗版）' },
   { value: 'ADD', label: '待新增入库' },
   { value: 'UPGRADE', label: '待洗版替换' },
   { value: 'EXECUTED', label: '已执行' },
+  { value: 'KEEP_ALL', label: '留在原大包' },
   { value: 'KEEP_MISSING_NO_RULE', label: '库内缺失·未命中规则' },
   { value: 'KEEP_INTRA_DUP', label: '大包内重复·已有更优' },
   { value: 'KEEP_NOT_BETTER', label: '不优于现库' },
   { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 规则排除（原盘·杜比）' },
 ]
+
+export const PRIMARY_VIEW_FILTERS = [
+  { value: '', label: '全部', icon: 'mdi-view-grid-outline' },
+  { value: 'PENDING', label: '待处理', icon: 'mdi-playlist-check' },
+  { value: 'ADD', label: '待新增入库', icon: 'mdi-plus-circle-outline' },
+  { value: 'UPGRADE', label: '待洗版替换', icon: 'mdi-arrow-up-bold-circle-outline' },
+  { value: 'EXECUTED', label: '已执行完成', icon: 'mdi-check-circle-outline' },
+  { value: 'KEEP_ALL', label: '留在原大包', icon: 'mdi-package-variant' },
+]
+
+export const KEEP_SUB_FILTERS = [
+  { value: 'KEEP_MISSING_NO_RULE', label: '库内缺失·未命中规则' },
+  { value: 'KEEP_INTRA_DUP', label: '大包内重复·已有更优' },
+  { value: 'KEEP_NOT_BETTER', label: '不优于现库' },
+  { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 规则排除（原盘·杜比）' },
+]
+
+export function isKeepSubFilterVisible(decision = '') {
+  const val = String(decision || '')
+  return val === '' || val === 'KEEP_ALL' || val.startsWith('KEEP_')
+}
+
+export function resolveViewLabel(decision = '') {
+  const val = String(decision || '')
+  if (!val) return '全部'
+  if (val === 'PENDING') return '待处理（待新增 + 待洗版）'
+  if (val === 'ADD') return '待新增入库'
+  if (val === 'UPGRADE') return '待洗版替换'
+  if (val === 'EXECUTED') return '已执行完成'
+  if (val === 'KEEP_ALL') return '留在原大包（全部子类）'
+  const sub = KEEP_SUB_FILTERS.find(item => item.value === val)
+  if (sub) return `留在原大包 · ${sub.label}`
+  return val
+}
 
 export const CORE_TABS = [
   { id: 'library', label: '1. 资源库清单' },
@@ -80,9 +116,15 @@ export function resolveKeepReasonCode(row) {
 export function filterScreenedItems(items, decision = '') {
   const list = Array.isArray(items) ? items : []
   if (!decision) return list
+  if (decision === 'PENDING') {
+    return list.filter(row => !row.executed && (row.decision === 'ADD' || row.decision === 'UPGRADE'))
+  }
   if (decision === 'EXECUTED') return list.filter(row => Boolean(row.executed))
   if (decision === 'ADD' || decision === 'UPGRADE') {
     return list.filter(row => row.decision === decision && !row.executed)
+  }
+  if (decision === 'KEEP_ALL') {
+    return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE')
   }
   if (decision === 'KEEP_MISSING_NO_RULE') {
     return list.filter(row => !row.executed && row.decision === 'KEEP_IN_PACKAGE' && resolveKeepReasonCode(row) === 'missing_unmatched')

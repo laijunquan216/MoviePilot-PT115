@@ -729,6 +729,30 @@ html[data-theme="purple"] .pt115-workspace .pt115-main-tabs-bar {
     0 6px 16px -6px rgba(46, 184, 240, 0.28) !important;
 }
 
+.pt115-kpi-hint {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--pt115-r-pill);
+  background: rgba(91, 207, 250, 0.14);
+  color: var(--pt115-blue-ink);
+  white-space: nowrap;
+}
+
+.pt115-subfilter-bar {
+  padding: 8px 12px;
+  border-radius: var(--pt115-r-subcard);
+  background: var(--pt115-bg-card-soft);
+  border: 1px solid var(--pt115-border);
+}
+
+.pt115-list-header {
+  padding: 8px 12px;
+  border-radius: var(--pt115-r-subcard);
+  background: var(--pt115-bg-card);
+  border: 1px solid var(--pt115-border);
+}
+
 /* ==========================================================================
    Config Left-Sidebar + Right-Content Split Layout (P115StrmHelper Style)
    ========================================================================== */

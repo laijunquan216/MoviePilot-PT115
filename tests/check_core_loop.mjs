@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import {
   CORE_TABS,
   DEFAULT_SCREEN_PAGE_SIZE,
+  KEEP_SUB_FILTERS,
   MAX_RENDER_PAGE_SIZE,
+  PRIMARY_VIEW_FILTERS,
   appendUniquePath,
   buildCoreConfigPayload,
   clampPageSize,
@@ -12,10 +14,12 @@ import {
   formatStorageOptions,
   formatUpgradeDelta,
   groupScreenedItems,
+  isKeepSubFilterVisible,
   mergeImportedP115Helper,
   paginateRows,
   parseMultilinePaths,
   resolveKeepReasonCode,
+  resolveViewLabel,
   screeningResultSignature,
 } from '../plugins.v3/pt115orchestrator/src/coreLoop.js'
 
@@ -188,3 +192,34 @@ assert.equal(sig1, sig2)
 hugeItems[0].executed = true
 const sig3 = screeningResultSignature({ items: hugeItems, summary: { total: 14185, add: 1304, upgrade: 23, keep_in_package: 12857 } })
 assert.notEqual(sig1, sig3)
+
+// v0.9.35 主视图切换、留在原大包子类条件显示与一键回待处理路径测试
+hugeItems[0].executed = false
+assert.deepEqual(
+  PRIMARY_VIEW_FILTERS.map(v => v.value),
+  ['', 'PENDING', 'ADD', 'UPGRADE', 'EXECUTED', 'KEEP_ALL'],
+)
+assert.equal(KEEP_SUB_FILTERS.length, 4)
+
+// 从任意留在原大包子类切换回 PENDING（待处理），准确拿到 1305 + 23 = 1328 条
+assert.equal(filterScreenedItems(hugeItems, 'KEEP_ALL').length, 12857)
+assert.equal(filterScreenedItems(hugeItems, 'KEEP_UNRECOGNIZED').length, 12857)
+assert.equal(filterScreenedItems(hugeItems, 'PENDING').length, 1328)
+assert.equal(filterScreenedItems(hugeItems, 'ADD').length, 1305)
+assert.equal(filterScreenedItems(hugeItems, 'UPGRADE').length, 23)
+assert.equal(filterScreenedItems(hugeItems, 'EXECUTED').length, 0)
+
+// 子类筛选栏仅在「全部」与「留在原大包及子类」视图显示
+assert.equal(isKeepSubFilterVisible(''), true)
+assert.equal(isKeepSubFilterVisible('KEEP_ALL'), true)
+assert.equal(isKeepSubFilterVisible('KEEP_MISSING_NO_RULE'), true)
+assert.equal(isKeepSubFilterVisible('PENDING'), false)
+assert.equal(isKeepSubFilterVisible('ADD'), false)
+assert.equal(isKeepSubFilterVisible('UPGRADE'), false)
+assert.equal(isKeepSubFilterVisible('EXECUTED'), false)
+
+// 列表头当前视图中文名
+assert.equal(resolveViewLabel(''), '全部')
+assert.equal(resolveViewLabel('PENDING'), '待处理（待新增 + 待洗版）')
+assert.equal(resolveViewLabel('KEEP_ALL'), '留在原大包（全部子类）')
+assert.equal(resolveViewLabel('KEEP_MISSING_NO_RULE'), '留在原大包 · 库内缺失·未命中规则')
