@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.52"
+    plugin_version = "0.9.53"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -454,6 +454,8 @@ class PT115Orchestrator(_PluginBase):
             ("/pt/cleanup/orphans", self.scan_pt_orphan_residuals, "扫描整理目录存量孤立残留与空刮削目录"),
             ("/pt/cleanup/runs", self.read_pt_cleanup_runs, "PT115 清理演练与执行审计记录"),
             ("/pt/schedule/queue", self.read_pt_schedule_queue, "PT115 片单调度队列与背压水位"),
+            ("/pt/schedule/discover", self.read_pt_schedule_discover, "PT115 探索选片（复用 MP 豆瓣/TMDB 发现并标注 115 在库状态）"),
+            ("/pt/schedule/charts", self.read_pt_schedule_charts, "PT115 榜单导入状态与定时增量配置"),
             ("/cloud/items", self.read_cloud, "PT115 云端对象"),
             ("/cloud/items/{object_id}", self.read_cloud_item, "PT115 云端对象详情"),
             ("/cloud/storages", self.read_cloud_storages, "PT115 已配置的 u115 实例"),
@@ -2506,11 +2508,51 @@ class PT115Orchestrator(_PluginBase):
     def read_pt_schedule_queue(self, status: str = "", page: Page = 1, page_size: PageSize = 30) -> dict[str, Any]:
         store = self._read_store()
         if store is None:
-            return {"total": 0, "page": page, "page_size": page_size, "total_pages": 0, "status_counts": {}, "items": [], "backpressure": {}}
+            return {"total": 0, "page": page, "page_size": page_size, "total_pages": 0, "status_counts": {}, "items": [], "backpressure": {}, "chart_status": {}}
         try:
             return pt_scheduler.list_batch_queue(store, status=status, page=page, page_size=page_size)
         except (OSError, sqlite3.Error) as exc:
             raise HTTPException(503, f"读取片单调度队列失败：{exc}") from exc
+
+    def read_pt_schedule_discover(
+        self,
+        provider: str = "douban",
+        media_type: str = "movie",
+        sort: str = "score",
+        min_rating: float = 0.0,
+        genre: str = "",
+        region: str = "",
+        year: str = "",
+        page: Page = 1,
+        count: int = 30,
+    ) -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {"provider": provider, "media_type": media_type, "total": 0, "items": [], "error": "插件数据库尚未初始化"}
+        try:
+            return pt_scheduler.discover_media(
+                store,
+                provider=provider,
+                media_type=media_type,
+                sort=sort,
+                min_rating=min_rating,
+                genre=genre,
+                region=region,
+                year=year,
+                page=page,
+                count=count,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"探索选片失败：{exc}") from exc
+
+    def read_pt_schedule_charts(self) -> dict[str, Any]:
+        store = self._read_store()
+        if store is None:
+            return {"auto_enabled": False, "interval_hours": 24, "enabled_sources": [], "charts": {}}
+        try:
+            return pt_scheduler.get_chart_import_status(store)
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, f"读取榜单导入状态失败：{exc}") from exc
 
     def import_pt_schedule_items(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = body if isinstance(body, dict) else {}

@@ -55,7 +55,10 @@ class HostContractTests(unittest.TestCase):
             ("/pt/tasks/{pipeline_id}/verify", "POST"), ("/pt/tasks/verify-pending", "POST"),
             ("/pt/cleanup/preview", "GET"), ("/pt/cleanup/orphans", "GET"),
             ("/pt/cleanup/run", "POST"), ("/pt/cleanup/orphans/clean", "POST"), ("/pt/cleanup/runs", "GET"),
-            ("/pt/schedule/queue", "GET"), ("/pt/schedule/import", "POST"),
+            ("/pt/schedule/queue", "GET"),
+            ("/pt/schedule/discover", "GET"),
+            ("/pt/schedule/charts", "GET"),
+            ("/pt/schedule/import", "POST"),
             ("/pt/schedule/tick", "POST"), ("/pt/schedule/toggle", "POST"),
             ("/pt/schedule/queue/{item_id}/remove", "POST"),
         })

@@ -9,6 +9,7 @@ const url = path => `plugin/${props.pluginId}${path}`
 
 const loading = ref(false)
 const importing = ref(false)
+const importingSource = ref('')
 const ticking = ref(false)
 const toggling = ref(false)
 const error = ref('')
@@ -22,10 +23,102 @@ const page = ref(1)
 const pageSize = 20
 const manualMediaType = ref('movie')
 const manualText = ref('')
-const queueData = ref({ items: [], total: 0, total_pages: 0, status_counts: {}, backpressure: {} })
-const scheduleCfg = reactive({ min_free_disk_gb: 150, max_concurrent_downloads: 5, max_inflight_tasks: 10, batch_submit_size: 3 })
+const queueData = ref({ items: [], total: 0, total_pages: 0, status_counts: {}, backpressure: {}, chart_status: {} })
+const scheduleCfg = reactive({
+  min_free_disk_gb: 150,
+  max_concurrent_downloads: 5,
+  max_inflight_tasks: 10,
+  batch_submit_size: 3,
+  chart_auto_import_enabled: false,
+  chart_auto_import_sources: ['douban_top250', 'douban_tv_hot'],
+  chart_auto_import_interval_hours: 24,
+})
+
+// 探索选片状态
+const discoverOpen = ref(true)
+const discoverLoading = ref(false)
+const discoverEnqueuing = ref(false)
+const discoverError = ref('')
+const discoverItems = ref([])
+const discoverSelected = ref([])
+const discoverFilters = reactive({
+  provider: 'douban',
+  media_type: 'movie',
+  sort: 'score',
+  min_rating: 7.5,
+  genre: '',
+  region: '',
+  year: '',
+  page: 1,
+})
+
+const PROVIDER_OPTIONS = [
+  { title: '豆瓣', value: 'douban' },
+  { title: 'TMDB', value: 'tmdb' },
+]
+const MEDIA_TYPE_OPTIONS = [
+  { title: '电影', value: 'movie' },
+  { title: '电视剧', value: 'tv' },
+]
+const SORT_OPTIONS = [
+  { title: '高分优先', value: 'score' },
+  { title: '近期热度', value: 'hot' },
+  { title: '首播/上映时间', value: 'time' },
+]
+const RATING_OPTIONS = [
+  { title: '不限评分', value: 0 },
+  { title: '≥ 6.0 分', value: 6.0 },
+  { title: '≥ 7.0 分', value: 7.0 },
+  { title: '≥ 7.5 分', value: 7.5 },
+  { title: '≥ 8.0 分', value: 8.0 },
+  { title: '≥ 8.5 分', value: 8.5 },
+]
+const GENRE_OPTIONS = [
+  { title: '全部风格', value: '' },
+  { title: '剧情', value: '剧情' },
+  { title: '喜剧', value: '喜剧' },
+  { title: '动作', value: '动作' },
+  { title: '科幻', value: '科幻' },
+  { title: '悬疑', value: '悬疑' },
+  { title: '犯罪', value: '犯罪' },
+  { title: '爱情', value: '爱情' },
+  { title: '动画', value: '动画' },
+  { title: '惊悚', value: '惊悚' },
+  { title: '纪录片', value: '纪录片' },
+  { title: '家庭', value: '家庭' },
+]
+const REGION_OPTIONS = [
+  { title: '全部地区', value: '' },
+  { title: '中国大陆', value: '中国大陆' },
+  { title: '中国香港', value: '中国香港' },
+  { title: '中国台湾', value: '中国台湾' },
+  { title: '美国', value: '美国' },
+  { title: '日本', value: '日本' },
+  { title: '韩国', value: '韩国' },
+  { title: '英国', value: '英国' },
+  { title: '欧美', value: '欧美' },
+]
+const YEAR_OPTIONS = [
+  { title: '全部年代', value: '' },
+  { title: '2025', value: '2025' },
+  { title: '2024', value: '2024' },
+  { title: '2023', value: '2023' },
+  { title: '2022', value: '2022' },
+  { title: '2021', value: '2021' },
+  { title: '2020', value: '2020' },
+  { title: '2010年代', value: '2010年代' },
+  { title: '2000年代', value: '2000年代' },
+  { title: '90年代', value: '90年代' },
+]
+const CHART_BUTTONS = [
+  { key: 'douban_top250', label: '豆瓣电影 Top250', icon: 'mdi-movie-star-outline', count: 250, color: 'primary' },
+  { key: 'douban_tv_hot', label: '豆瓣热门剧集', icon: 'mdi-television-classic', count: 100, color: 'secondary' },
+  { key: 'douban_movie_hot', label: '豆瓣热门/年度电影', icon: 'mdi-fire', count: 100, color: 'info' },
+]
 
 const bp = computed(() => queueData.value?.backpressure || {})
+const chartStatus = computed(() => queueData.value?.chart_status || { charts: {} })
+const chartsMap = computed(() => chartStatus.value?.charts || {})
 const items = computed(() => queueData.value?.items || [])
 const counts = computed(() => queueData.value?.status_counts || {})
 const diskClass = computed(() => {
@@ -44,6 +137,49 @@ const statusMeta = {
   FAILED: ['提交失败', 'error'],
 }
 
+function discoverKey(item) {
+  return `${item.media_type}:${item.tmdb_id}`
+}
+
+function isDiscoverSelectable(item) {
+  return Boolean(item && !item.in_library && !item.in_queue && !item.subscribed)
+}
+
+const discoverSelectedSet = computed(() => new Set(discoverSelected.value))
+const selectableDiscoverItems = computed(() => discoverItems.value.filter(isDiscoverSelectable))
+const allDiscoverSelected = computed(() => (
+  selectableDiscoverItems.value.length > 0
+  && selectableDiscoverItems.value.every(it => discoverSelectedSet.value.has(discoverKey(it)))
+))
+
+function toggleDiscoverSelect(item) {
+  if (!isDiscoverSelectable(item)) return
+  const key = discoverKey(item)
+  const next = new Set(discoverSelected.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  discoverSelected.value = Array.from(next)
+}
+
+function selectAllDiscover() {
+  discoverSelected.value = selectableDiscoverItems.value.map(discoverKey)
+}
+
+function clearDiscoverSelection() {
+  discoverSelected.value = []
+}
+
+function chartInfo(key) {
+  return chartsMap.value?.[key] || {}
+}
+
+function chartButtonText(btn) {
+  const info = chartInfo(btn.key)
+  if (info.all_covered) return `${btn.label} · 已导入（检查增量）`
+  if (info.last_imported_at) return `${btn.label}（增量同步）`
+  return `导入${btn.label}`
+}
+
 async function loadQueue() {
   loading.value = true
   error.value = ''
@@ -55,12 +191,87 @@ async function loadQueue() {
       }),
       api.get(url('/pt/config'), { feedback: 'silent' }),
     ])
-    queueData.value = res || { items: [], total: 0, total_pages: 0, status_counts: {}, backpressure: {} }
-    if (configRes?.config) Object.assign(scheduleCfg, configRes.config)
+    queueData.value = res || { items: [], total: 0, total_pages: 0, status_counts: {}, backpressure: {}, chart_status: {} }
+    if (configRes?.config) {
+      Object.assign(scheduleCfg, configRes.config)
+      if (!Array.isArray(scheduleCfg.chart_auto_import_sources)) {
+        scheduleCfg.chart_auto_import_sources = ['douban_top250', 'douban_tv_hot']
+      }
+    }
   } catch (err) {
     error.value = failure(err, '读取自动追片队列失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function runDiscover(resetPage = false) {
+  if (resetPage) discoverFilters.page = 1
+  discoverLoading.value = true
+  discoverError.value = ''
+  discoverSelected.value = []
+  try {
+    const res = await api.get(url('/pt/schedule/discover'), {
+      params: {
+        provider: discoverFilters.provider,
+        media_type: discoverFilters.media_type,
+        sort: discoverFilters.sort,
+        min_rating: discoverFilters.min_rating,
+        genre: discoverFilters.genre,
+        region: discoverFilters.region,
+        year: discoverFilters.year,
+        page: discoverFilters.page,
+        count: 30,
+      },
+      feedback: 'silent',
+    })
+    discoverItems.value = Array.isArray(res?.items) ? res.items : []
+    if (res?.error) discoverError.value = res.error
+  } catch (err) {
+    discoverError.value = failure(err, '探索选片查询失败')
+  } finally {
+    discoverLoading.value = false
+  }
+}
+
+async function enqueueDiscoverSelected() {
+  const pickedSet = discoverSelectedSet.value
+  const picked = discoverItems.value.filter(it => pickedSet.has(discoverKey(it)) && isDiscoverSelectable(it))
+  if (!picked.length) return
+  discoverEnqueuing.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const payloadItems = picked.map(it => ({
+      source: it.source || `discover_${discoverFilters.provider}`,
+      media_type: it.media_type,
+      tmdb_id: it.tmdb_id,
+      douban_id: it.douban_id || '',
+      title: it.title,
+      year: it.year,
+      rating: it.rating,
+    }))
+    const res = await api.post(
+      url('/pt/schedule/import'),
+      { source: `discover_${discoverFilters.provider}`, items: payloadItems },
+      { feedback: 'silent' },
+    )
+    const added = Number(res?.imported ?? 0)
+    const skipLib = Number(res?.skipped_in_library ?? 0)
+    const skipSub = Number(res?.skipped_subscribed ?? 0)
+    const dups = Number(res?.duplicates ?? 0)
+    notice.value = `探索选片入队完成：新增排队 ${added} 部，自动跳过 115 已有 ${skipLib} 部、已订阅 ${skipSub} 部、已在队列 ${dups} 部`
+    discoverSelected.value = []
+    // 即时更新当前海报墙条目的在队列状态
+    const pickedKeys = new Set(picked.map(discoverKey))
+    discoverItems.value = discoverItems.value.map(it => (
+      pickedKeys.has(discoverKey(it)) ? { ...it, in_queue: true, queue_status: 'QUEUED' } : it
+    ))
+    await loadQueue()
+  } catch (err) {
+    error.value = failure(err, '批量加入追片队列失败')
+  } finally {
+    discoverEnqueuing.value = false
   }
 }
 
@@ -74,8 +285,11 @@ async function saveScheduleSettings() {
       max_concurrent_downloads: scheduleCfg.max_concurrent_downloads,
       max_inflight_tasks: scheduleCfg.max_inflight_tasks,
       batch_submit_size: scheduleCfg.batch_submit_size,
+      chart_auto_import_enabled: Boolean(scheduleCfg.chart_auto_import_enabled),
+      chart_auto_import_sources: Array.isArray(scheduleCfg.chart_auto_import_sources) ? scheduleCfg.chart_auto_import_sources : [],
+      chart_auto_import_interval_hours: Number(scheduleCfg.chart_auto_import_interval_hours || 24),
     }, { feedback: 'silent' })
-    notice.value = '自动追片的空间保护线和并发参数已保存'
+    notice.value = '自动追片水位参数与榜单定时增量导入设置已保存'
     await loadQueue()
   } catch (err) {
     error.value = failure(err, '保存自动追片设置失败')
@@ -102,24 +316,39 @@ async function toggleScheduler(enabled, paused) {
   }
 }
 
-async function importDouban(source) {
+async function importDouban(btn) {
+  const source = typeof btn === 'string' ? btn : btn.key
+  const label = typeof btn === 'string' ? source : btn.label
+  const requestedCount = typeof btn === 'string' ? (source === 'douban_top250' ? 250 : 100) : btn.count
   importing.value = true
+  importingSource.value = source
   error.value = ''
   notice.value = ''
-  jobMessage.value = '正在后台拉取豆瓣高分片单并自动排除 115 已有影片…'
+  jobMessage.value = `正在后台拉取「${label}」并自动排除 115 已有与已订阅影片…`
   try {
-    const requestedCount = source === 'douban_top250' ? 250 : 100
     const start = await api.post(url('/pt/schedule/import'), { source, page: 1, count: requestedCount, async_mode: true }, { feedback: 'silent' })
     const job = start?.job_id
       ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '片单导入去重中…' })
       : { result: start, progress: {} }
     const res = job?.result || start || {}
-    notice.value = `片单导入完成：新增排队 ${res?.imported ?? 0} 部，115 已有跳过 ${res?.skipped_in_library ?? 0} 部，已在订阅跳过 ${res?.skipped_subscribed ?? 0} 部`
+    const added = Number(res?.imported ?? 0)
+    const total = Number(res?.total_received ?? 0)
+    const skipLib = Number(res?.skipped_in_library ?? 0)
+    const skipSub = Number(res?.skipped_subscribed ?? 0)
+    const dups = Number(res?.duplicates ?? 0)
+    if (total === 0) {
+      notice.value = `「${label}」暂未拉取到条目，请检查豆瓣数据源连通性`
+    } else if (added === 0) {
+      notice.value = `「${label}」已全部覆盖（共 ${total} 部均已在 115 库/已订阅/追片队列，本次无新上榜：库内跳过 ${skipLib}、订阅跳过 ${skipSub}、队列已有 ${dups}）`
+    } else {
+      notice.value = `「${label}」增量导入完成：新增排队 ${added} 部，115 已有跳过 ${skipLib} 部，已在订阅跳过 ${skipSub} 部，队列已有 ${dups} 部`
+    }
     await loadQueue()
   } catch (err) {
-    error.value = failure(err, '导入豆瓣片单失败')
+    error.value = failure(err, `导入「${label}」失败`)
   } finally {
     importing.value = false
+    importingSource.value = ''
     jobMessage.value = ''
   }
 }
@@ -223,7 +452,7 @@ onMounted(loadQueue)
             {{ Number(bp.disk_free_gb || 0).toFixed(1) }} GB
           </div>
           <div class="pt115-meta-text text-medium-emphasis mt-1">
-            保护线 ≥ {{ bp.min_free_disk_gb ?? 150 }} GB · 所在存储卷 {{ bp.disk_monitor_path || '/' }}（按整个卷统计）
+            保护线 ≥ {{ bp.min_free_disk_gb ?? 150 }} GB · 所在存储卷 {{ bp.disk_monitor_path || '/' }}
           </div>
         </v-card>
       </v-col>
@@ -265,6 +494,9 @@ onMounted(loadQueue)
           <v-chip :color="bp.schedule_enabled && !bp.schedule_paused ? 'success' : 'warning'" variant="flat">
             {{ bp.schedule_enabled && !bp.schedule_paused ? '自动追片运行中' : '自动追片已暂停' }}
           </v-chip>
+          <v-chip v-if="chartStatus.auto_enabled" color="info" variant="tonal" size="small" prepend-icon="mdi-clock-check-outline">
+            榜单定时增量每 {{ chartStatus.interval_hours || 24 }} 小时
+          </v-chip>
           <span v-if="bp.block_reasons?.length" class="pt115-meta-text text-error">
             暂停保护中：{{ bp.block_reasons.join('；') }}
           </span>
@@ -277,7 +509,8 @@ onMounted(loadQueue)
             prepend-icon="mdi-play"
             class="pt115-action-btn"
             :loading="toggling"
-            title="开启后持续按设置调度队列" @click="toggleScheduler(true, false)"
+            title="开启后持续按设置调度队列"
+            @click="toggleScheduler(true, false)"
           >开启自动追片</v-btn>
           <v-btn
             v-else
@@ -299,32 +532,198 @@ onMounted(loadQueue)
       </div>
     </v-card>
 
+    <!-- 追片与榜单定时增量导入设置 -->
     <v-expand-transition>
       <v-card v-if="settingsOpen" variant="outlined" rounded="lg" class="pa-4 mb-3">
-        <div class="text-subtitle-1 font-weight-bold mb-1">自动追片设置</div>
-        <div class="pt115-meta-text text-medium-emphasis mb-3">剩余空间按下载目录所在的整个存储卷统计。并发数控制同时下载数量，批量数控制每轮最多提交数量。</div>
+        <div class="text-subtitle-1 font-weight-bold mb-1">自动追片与榜单定时增量设置</div>
+        <div class="pt115-meta-text text-medium-emphasis mb-3">剩余空间按下载目录所在的整个存储卷统计。开启榜单定时增量导入后，新上榜影片将自动跳过 115 已有与已订阅并加入追片队列。</div>
         <v-row dense>
-          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.min_free_disk_gb" type="number" min="1" label="最低剩余保护线（GB）" variant="outlined" density="comfortable" hide-details /></v-col>
-          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.max_concurrent_downloads" type="number" min="1" max="50" label="同时下载上限" variant="outlined" density="comfortable" hide-details /></v-col>
-          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.max_inflight_tasks" type="number" min="1" max="200" label="处理中任务上限" variant="outlined" density="comfortable" hide-details /></v-col>
-          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.batch_submit_size" type="number" min="1" max="20" label="每轮最多提交数" variant="outlined" density="comfortable" hide-details /></v-col>
+          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.min_free_disk_gb" type="number" min="1" label="最低剩余保护线（GB）" variant="outlined" density="compact" hide-details /></v-col>
+          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.max_concurrent_downloads" type="number" min="1" max="50" label="同时下载上限" variant="outlined" density="compact" hide-details /></v-col>
+          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.max_inflight_tasks" type="number" min="1" max="200" label="处理中任务上限" variant="outlined" density="compact" hide-details /></v-col>
+          <v-col cols="12" sm="6" md="3"><v-text-field v-model.number="scheduleCfg.batch_submit_size" type="number" min="1" max="20" label="每轮最多提交数" variant="outlined" density="compact" hide-details /></v-col>
         </v-row>
-        <div class="d-flex justify-end mt-3"><v-btn color="primary" prepend-icon="mdi-content-save" :loading="savingSettings" @click="saveScheduleSettings">保存追片设置</v-btn></div>
+        <v-divider class="my-3" />
+        <v-row dense align="center">
+          <v-col cols="12" sm="4">
+            <v-switch
+              v-model="scheduleCfg.chart_auto_import_enabled"
+              color="primary"
+              label="开启榜单定时增量导入"
+              density="compact"
+              hide-details
+            />
+          </v-col>
+          <v-col cols="12" sm="5">
+            <v-select
+              v-model="scheduleCfg.chart_auto_import_sources"
+              :items="CHART_BUTTONS.map(b => ({ title: b.label, value: b.key }))"
+              label="定时导入榜单来源"
+              multiple
+              chips
+              closable-chips
+              variant="outlined"
+              density="compact"
+              hide-details
+            />
+          </v-col>
+          <v-col cols="12" sm="3">
+            <v-text-field
+              v-model.number="scheduleCfg.chart_auto_import_interval_hours"
+              type="number"
+              min="1"
+              max="168"
+              label="定时导入周期（小时）"
+              variant="outlined"
+              density="compact"
+              hide-details
+            />
+          </v-col>
+        </v-row>
+        <div class="d-flex justify-end mt-3">
+          <v-btn color="primary" prepend-icon="mdi-content-save" :loading="savingSettings" @click="saveScheduleSettings">保存追片设置</v-btn>
+        </div>
       </v-card>
     </v-expand-transition>
 
-    <!-- 片单导入 -->
+    <!-- 核心模块：探索选片（海报墙） -->
+    <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
+        <div class="pt115-section-title">
+          <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-compass-outline" /></span>
+          <span>探索选片（豆瓣 / TMDB 海报墙，勾选一键入队）</span>
+        </div>
+        <v-btn size="small" variant="text" :prepend-icon="discoverOpen ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="discoverOpen = !discoverOpen">
+          {{ discoverOpen ? '收起探索选片' : '展开探索选片' }}
+        </v-btn>
+      </div>
+
+      <v-expand-transition>
+        <div v-if="discoverOpen">
+          <v-row dense class="mb-2">
+            <v-col cols="6" sm="3" md="2">
+              <v-select v-model="discoverFilters.provider" :items="PROVIDER_OPTIONS" label="数据源" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="6" sm="3" md="2">
+              <v-select v-model="discoverFilters.media_type" :items="MEDIA_TYPE_OPTIONS" label="类型" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="6" sm="3" md="2">
+              <v-select v-model="discoverFilters.sort" :items="SORT_OPTIONS" label="排序" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="6" sm="3" md="2">
+              <v-select v-model="discoverFilters.min_rating" :items="RATING_OPTIONS" label="评分下限" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="4" sm="4" md="1">
+              <v-select v-model="discoverFilters.genre" :items="GENRE_OPTIONS" label="风格" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="4" sm="4" md="1">
+              <v-select v-model="discoverFilters.region" :items="REGION_OPTIONS" label="地区" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="4" sm="4" md="2">
+              <div class="d-flex align-center ga-1">
+                <v-select v-model="discoverFilters.year" :items="YEAR_OPTIONS" label="年代" variant="outlined" density="compact" hide-details class="flex-grow-1" />
+                <v-btn color="primary" variant="flat" prepend-icon="mdi-magnify" class="pt115-action-btn" :loading="discoverLoading" @click="runDiscover(true)">
+                  探索
+                </v-btn>
+              </div>
+            </v-col>
+          </v-row>
+
+          <v-alert v-if="discoverError" type="warning" variant="tonal" density="compact" class="mb-2">{{ discoverError }}</v-alert>
+
+          <div v-if="discoverItems.length" class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
+            <div class="d-flex flex-wrap align-center ga-2">
+              <span class="pt115-meta-text text-medium-emphasis">
+                本页 {{ discoverItems.length }} 部（可入队 {{ selectableDiscoverItems.length }} 部，已选 {{ discoverSelected.length }} 部）
+              </span>
+              <v-btn size="small" variant="outlined" :disabled="!selectableDiscoverItems.length" @click="allDiscoverSelected ? clearDiscoverSelection() : selectAllDiscover()">
+                {{ allDiscoverSelected ? '取消全选' : '全选本页可入队' }}
+              </v-btn>
+              <v-btn
+                size="small"
+                color="primary"
+                variant="flat"
+                prepend-icon="mdi-playlist-plus"
+                :loading="discoverEnqueuing"
+                :disabled="!discoverSelected.length"
+                @click="enqueueDiscoverSelected"
+              >
+                一键加入追片队列 ({{ discoverSelected.length }})
+              </v-btn>
+            </div>
+            <div class="d-flex align-center ga-1">
+              <v-btn size="x-small" variant="outlined" :disabled="discoverFilters.page <= 1 || discoverLoading" @click="discoverFilters.page -= 1; runDiscover(false)">上一页</v-btn>
+              <span class="pt115-meta-text px-1">第 {{ discoverFilters.page }} 页</span>
+              <v-btn size="x-small" variant="outlined" :disabled="discoverLoading" @click="discoverFilters.page += 1; runDiscover(false)">下一页</v-btn>
+            </div>
+          </div>
+
+          <div v-if="discoverLoading && !discoverItems.length" class="py-4">
+            <v-skeleton-loader type="image, list-item-two-line" class="bg-transparent" />
+          </div>
+          <div v-else-if="discoverItems.length" class="pt115-poster-wall">
+            <div
+              v-for="item in discoverItems"
+              :key="discoverKey(item)"
+              class="pt115-poster-card"
+              :class="{
+                'pt115-poster-card--selected': discoverSelectedSet.has(discoverKey(item)),
+                'pt115-poster-card--disabled': !isDiscoverSelectable(item),
+              }"
+              @click="toggleDiscoverSelect(item)"
+            >
+              <div class="pt115-poster-media">
+                <img v-if="item.poster_url" :src="item.poster_url" :alt="item.title" loading="lazy" class="pt115-poster-img" />
+                <div v-else class="pt115-poster-fallback">
+                  <v-icon icon="mdi-movie-open-outline" size="34" />
+                </div>
+                <div class="pt115-poster-check">
+                  <input
+                    type="checkbox"
+                    class="pt115-checkbox"
+                    :checked="discoverSelectedSet.has(discoverKey(item))"
+                    :disabled="!isDiscoverSelectable(item)"
+                    @click.stop
+                    @change="toggleDiscoverSelect(item)"
+                  />
+                </div>
+                <span v-if="item.rating" class="pt115-poster-rating">★ {{ item.rating }}</span>
+                <span v-if="item.in_library" class="pt115-poster-status pt115-poster-status--lib">115 已有</span>
+                <span v-else-if="item.subscribed" class="pt115-poster-status pt115-poster-status--sub">已订阅</span>
+                <span v-else-if="item.in_queue" class="pt115-poster-status pt115-poster-status--queue">已在队列</span>
+              </div>
+              <div class="pt115-poster-info">
+                <div class="pt115-poster-title" :title="item.title">{{ item.title }}</div>
+                <div class="pt115-poster-sub">{{ item.year || '年份未知' }} · {{ item.media_type === 'tv' ? '剧集' : '电影' }}</div>
+              </div>
+            </div>
+          </div>
+          <div v-else class="pt115-meta-text text-medium-emphasis py-3 text-center">
+            选择筛选条件后点击「探索」，即可直接浏览海报墙、勾选并一键加入追片队列。
+          </div>
+        </div>
+      </v-expand-transition>
+    </v-card>
+
+    <!-- 快捷榜单增量导入 + 手动添加 -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
       <div class="pt115-section-title mb-2">
         <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-movie-search-outline" /></span>
-        <span>添加想看的片单（自动跳过 115 已有和已订阅影片）</span>
+        <span>快捷榜单增量导入（自动跳过 115 已有与已订阅，榜单更新可增量同步）</span>
       </div>
       <div class="d-flex flex-wrap ga-2 mb-3">
-        <v-btn color="primary" variant="tonal" prepend-icon="mdi-movie-star-outline" class="pt115-action-btn" :loading="importing" @click="importDouban('douban_top250')">
-          导入豆瓣电影 Top250
-        </v-btn>
-        <v-btn color="secondary" variant="tonal" prepend-icon="mdi-television-classic" class="pt115-action-btn" :loading="importing" @click="importDouban('douban_tv_hot')">
-          导入豆瓣热门剧集
+        <v-btn
+          v-for="btn in CHART_BUTTONS"
+          :key="btn.key"
+          :color="chartInfo(btn.key).all_covered ? 'success' : btn.color"
+          :variant="chartInfo(btn.key).all_covered ? 'tonal' : 'tonal'"
+          :prepend-icon="chartInfo(btn.key).all_covered ? 'mdi-check-circle-outline' : btn.icon"
+          class="pt115-action-btn"
+          :loading="importing && importingSource === btn.key"
+          :disabled="importing && importingSource !== btn.key"
+          @click="importDouban(btn)"
+        >
+          {{ chartButtonText(btn) }}
         </v-btn>
       </div>
       <v-row dense align="stretch" class="schedule-add-row">
@@ -349,7 +748,7 @@ onMounted(loadQueue)
           />
         </v-col>
         <v-col cols="12" sm="2">
-          <v-btn block color="primary" variant="flat" class="pt115-action-btn h-100" :loading="importing" @click="importManual">加入片单</v-btn>
+          <v-btn block color="primary" variant="flat" class="pt115-action-btn h-100" :loading="importing && !importingSource" @click="importManual">加入片单</v-btn>
         </v-col>
       </v-row>
     </v-card>
@@ -410,4 +809,103 @@ onMounted(loadQueue)
 <style scoped>
 .schedule-add-row :deep(.v-field) { min-height: 100%; }
 .schedule-add-row :deep(textarea) { line-height: 1.45; }
+.pt115-poster-wall {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 10px;
+}
+.pt115-poster-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1.5px solid rgba(var(--v-theme-on-surface), 0.12);
+  background: rgba(var(--v-theme-surface), 0.9);
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.pt115-poster-card:hover:not(.pt115-poster-card--disabled) {
+  transform: translateY(-2px);
+  border-color: rgba(59, 130, 246, 0.55);
+  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.14);
+}
+.pt115-poster-card--selected {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22);
+}
+.pt115-poster-card--disabled {
+  opacity: 0.68;
+  cursor: default;
+}
+.pt115-poster-media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  overflow: hidden;
+}
+.pt115-poster-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.pt115-poster-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.45;
+}
+.pt115-poster-check {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  background: rgba(255, 255, 255, 0.88);
+  border-radius: 6px;
+  padding: 2px;
+  display: flex;
+}
+.pt115-poster-rating {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #fbbf24;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+.pt115-poster-status {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  text-align: center;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #fff;
+}
+.pt115-poster-status--lib { background: rgba(22, 163, 74, 0.88); }
+.pt115-poster-status--sub { background: rgba(37, 99, 235, 0.88); }
+.pt115-poster-status--queue { background: rgba(100, 116, 139, 0.88); }
+.pt115-poster-info {
+  padding: 6px 8px;
+}
+.pt115-poster-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pt115-poster-sub {
+  font-size: 0.72rem;
+  opacity: 0.7;
+  margin-top: 2px;
+}
 </style>

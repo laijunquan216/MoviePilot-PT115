@@ -1,6 +1,7 @@
 """PT 自动化 Phase P4：豆瓣/高分片单池、去重与磁盘/并发/队列/PT预算背压调度器。"""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -10,10 +11,32 @@ from typing import Any, Callable
 import uuid
 
 from . import core_config, pt_pipeline
+from .store import Store
 
 
 INFLIGHT_ACTIVE_STATES = ("SUBSCRIBED", "DOWNLOADING", "UPLOADING", "VERIFYING")
 TERMINAL_OR_CLEANED_STATES = ("VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED", "DISMISSED", "ARCHIVED")
+
+CHART_SOURCES: tuple[dict[str, Any], ...] = (
+    {"key": "douban_top250", "label": "豆瓣电影 Top250", "media_type": "movie", "default_count": 250},
+    {"key": "douban_tv_hot", "label": "豆瓣热门剧集", "media_type": "tv", "default_count": 100},
+    {"key": "douban_movie_hot", "label": "豆瓣热门/年度电影", "media_type": "movie", "default_count": 100},
+)
+VALID_CHART_SOURCE_KEYS = frozenset(c["key"] for c in CHART_SOURCES)
+
+_TMDB_MOVIE_GENRE_IDS: dict[str, str] = {
+    "剧情": "18", "喜剧": "35", "动作": "28", "科幻": "878", "悬疑": "9648",
+    "犯罪": "80", "爱情": "10749", "动画": "16", "惊悚": "53", "纪录片": "99", "家庭": "10751",
+}
+_TMDB_TV_GENRE_IDS: dict[str, str] = {
+    "剧情": "18", "喜剧": "35", "动作": "10759", "科幻": "10765", "悬疑": "9648",
+    "犯罪": "80", "爱情": "10749", "动画": "16", "惊悚": "9648", "纪录片": "99", "家庭": "10751",
+}
+_TMDB_REGION_LANGS: dict[str, str] = {
+    "中国大陆": "zh", "中国香港": "zh", "中国台湾": "zh", "港台": "zh", "华语": "zh",
+    "美国": "en", "英国": "en", "欧美": "en",
+    "日本": "ja", "韩国": "ko", "法国": "fr", "德国": "de",
+}
 
 
 class SubscriptionCheckUnavailable(RuntimeError):
@@ -148,12 +171,16 @@ def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list
         except Exception:
             page_items = []
 
-        if not page_items and source == "douban_top250":
+        if not page_items:
             try:
                 from app.chain.douban import DoubanChain  # type: ignore
                 dc = DoubanChain()
-                if hasattr(dc, "movie_top250"):
+                if source == "douban_top250" and hasattr(dc, "movie_top250"):
                     page_items = dc.movie_top250(page=current_page, count=page_size) or []
+                elif source == "douban_tv_hot" and hasattr(dc, "tv_hot"):
+                    page_items = dc.tv_hot(page=current_page, count=page_size) or []
+                elif source == "douban_movie_hot" and hasattr(dc, "movie_hot"):
+                    page_items = dc.movie_hot(page=current_page, count=page_size) or []
             except Exception:
                 page_items = []
         raw_items.extend(page_items)
@@ -360,6 +387,20 @@ def import_batch_items(
                 ),
             )
 
+        if src in VALID_CHART_SOURCE_KEYS:
+            summary_payload = {
+                "source": src,
+                "last_imported_at": stamp,
+                "total_received": len(raw_list),
+                "imported": imported,
+                "skipped_in_library": skipped_lib,
+                "skipped_subscribed": skipped_sub,
+                "duplicates": duplicates,
+                "all_covered": bool(len(raw_list) > 0 and imported == 0),
+            }
+            Store.cursor(db, f"pt_chart_import:{src}", json.dumps(summary_payload, ensure_ascii=False), stamp)
+
+    all_covered = bool(len(raw_list) > 0 and imported == 0)
     return {
         "source": src,
         "total_received": len(raw_list),
@@ -367,6 +408,326 @@ def import_batch_items(
         "skipped_in_library": skipped_lib,
         "skipped_subscribed": skipped_sub,
         "duplicates": duplicates,
+        "all_covered": all_covered,
+        "real_115_writes": 0,
+    }
+
+
+def _extract_media_item(entry: Any, *, default_provider: str, default_mtype: str) -> dict[str, Any] | None:
+    """将 MoviePilot MediaInfo 对象或 dict 统一投影为探索海报墙与入队结构。"""
+    if isinstance(entry, dict):
+        msrc = str(entry.get("media_source") or entry.get("source") or "").lower()
+        mid = str(entry.get("media_id") or "").strip()
+        tmdb = str(entry.get("tmdb_id") or entry.get("tmdbid") or (mid if "tmdb" in msrc or "themoviedb" in msrc else "")).strip()
+        douban = str(entry.get("douban_id") or entry.get("doubanid") or (mid if "douban" in msrc else "") or (entry.get("id") if default_provider == "douban" else "") or "").strip()
+        title = str(entry.get("title") or entry.get("name") or "").strip()
+        year = entry.get("year")
+        rating = entry.get("vote_average") if entry.get("vote_average") is not None else entry.get("rating")
+        poster = str(entry.get("poster_path") or entry.get("poster_url") or entry.get("poster") or "").strip()
+        overview = str(entry.get("overview") or entry.get("summary") or "").strip()
+        mtype = _normalize_media_type(str(entry.get("type") or entry.get("media_type") or default_mtype))
+    else:
+        tmdb = str(getattr(entry, "tmdb_id", "") or "").strip()
+        douban = str(getattr(entry, "douban_id", "") or "").strip()
+        if not tmdb and not douban:
+            mid = str(getattr(entry, "media_id", "") or "").strip()
+            if default_provider == "tmdb":
+                tmdb = mid
+            else:
+                douban = mid
+        title = str(getattr(entry, "title", "") or "").strip()
+        year = getattr(entry, "year", None)
+        rating = getattr(entry, "vote_average", None)
+        poster = str(getattr(entry, "poster_path", "") or "").strip()
+        overview = str(getattr(entry, "overview", "") or "").strip()
+        mtype_val = getattr(entry, "type", None)
+        mtype_str = getattr(mtype_val, "value", mtype_val) if mtype_val is not None else default_mtype
+        mtype = _normalize_media_type(str(mtype_str or default_mtype))
+
+    if poster.startswith("/") and default_provider == "tmdb":
+        poster = f"https://image.tmdb.org/t/p/w500{poster}"
+    ident = _canonical_media_id(tmdb, douban)
+    if not ident or not title:
+        return None
+    try:
+        rating_val = round(float(rating), 1) if rating is not None and str(rating).strip() != "" else None
+    except (TypeError, ValueError):
+        rating_val = None
+    year_int = int(year) if str(year or "").isdigit() else None
+    return {
+        "provider": default_provider,
+        "source": f"discover_{default_provider}",
+        "media_type": mtype,
+        "tmdb_id": ident,
+        "douban_id": douban,
+        "title": title,
+        "year": year_int,
+        "rating": rating_val,
+        "poster_url": poster,
+        "overview": overview[:180],
+    }
+
+
+def _default_discover_fetcher(
+    *,
+    provider: str,
+    media_type: str,
+    sort: str,
+    min_rating: float,
+    genre: str,
+    region: str,
+    year: str,
+    page: int,
+    count: int,
+) -> list[Any]:
+    """复用 MoviePilot 原生 DoubanChain.douban_discover / TmdbChain.tmdb_discover。"""
+    from app.schemas.types import MediaType  # type: ignore
+
+    mtype_enum = MediaType.TV if media_type == "tv" else MediaType.MOVIE
+    if provider == "tmdb":
+        from app.chain.tmdb import TmdbChain  # type: ignore
+
+        if sort == "score":
+            sort_by = "vote_average.desc"
+        elif sort == "time":
+            sort_by = "first_air_date.desc" if media_type == "tv" else "primary_release_date.desc"
+        else:
+            sort_by = "popularity.desc"
+        genre_map = _TMDB_TV_GENRE_IDS if media_type == "tv" else _TMDB_MOVIE_GENRE_IDS
+        with_genres = genre_map.get(genre, genre if genre.isdigit() else "")
+        with_lang = _TMDB_REGION_LANGS.get(region, region if len(region) == 2 and region.isalpha() else "")
+        vote_count = 100 if (sort == "score" or min_rating >= 6.0) else 0
+        release_date = year if re.fullmatch(r"\d{4}", year) else ""
+        return TmdbChain().tmdb_discover(
+            mtype=mtype_enum,
+            sort_by=sort_by,
+            with_genres=with_genres,
+            with_original_language=with_lang,
+            with_keywords="",
+            with_watch_providers="",
+            vote_average=float(min_rating or 0.0),
+            vote_count=vote_count,
+            release_date=release_date,
+            page=max(1, int(page or 1)),
+        ) or []
+
+    from app.chain.douban import DoubanChain  # type: ignore
+
+    douban_sort = {"score": "S", "hot": "U", "time": "R"}.get(sort, "S")
+    tag_parts = [p for p in (genre, region, year) if p]
+    tags = ",".join(tag_parts)
+    return DoubanChain().douban_discover(
+        mtype=mtype_enum,
+        sort=douban_sort,
+        tags=tags,
+        page=max(1, int(page or 1)),
+        count=max(1, min(50, int(count or 30))),
+    ) or []
+
+
+def discover_media(
+    store,
+    *,
+    provider: str = "douban",
+    media_type: str = "movie",
+    sort: str = "score",
+    min_rating: float = 0.0,
+    genre: str = "",
+    region: str = "",
+    year: str = "",
+    page: int = 1,
+    count: int = 30,
+    discover_fetcher: Callable[..., list[Any]] | None = None,
+    subscribe_checker: Callable[[str, str], bool] | None = None,
+) -> dict[str, Any]:
+    """探索选片接口：调用 MP 原生豆瓣/TMDB 发现能力，按评分下限过滤，并标注 115 在库/队列/订阅状态。"""
+    prov = "tmdb" if str(provider or "").strip().lower() == "tmdb" else "douban"
+    mtype = _normalize_media_type(media_type)
+    sort_norm = str(sort or "score").strip().lower()
+    if sort_norm not in ("score", "hot", "time"):
+        sort_norm = "score"
+    try:
+        min_r = max(0.0, min(10.0, float(min_rating or 0.0)))
+    except (TypeError, ValueError):
+        min_r = 0.0
+    g_val = str(genre or "").strip()
+    r_val = str(region or "").strip()
+    y_val = str(year or "").strip()
+    p_val = max(1, int(page or 1))
+    c_val = max(1, min(50, int(count or 30)))
+
+    fetcher = discover_fetcher or _default_discover_fetcher
+    error_msg = ""
+    try:
+        raw_items = fetcher(
+            provider=prov,
+            media_type=mtype,
+            sort=sort_norm,
+            min_rating=min_r,
+            genre=g_val,
+            region=r_val,
+            year=y_val,
+            page=p_val,
+            count=c_val,
+        ) or []
+    except Exception as exc:
+        raw_items = []
+        error_msg = f"探索数据源暂不可用：{exc}"
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in raw_items:
+        item = _extract_media_item(entry, default_provider=prov, default_mtype=mtype)
+        if item is None:
+            continue
+        key = f"{item['media_type']}:{item['tmdb_id']}"
+        if key in seen:
+            continue
+        if min_r > 0 and (item["rating"] is None or float(item["rating"]) < min_r):
+            continue
+        seen.add(key)
+        normalized.append(item)
+
+    with store.read() as db:
+        queue_map: dict[tuple[str, str], str] = {}
+        has_queue = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pt_batch_queue'"
+        ).fetchone()
+        if has_queue:
+            for qr in db.execute("SELECT media_type, tmdb_id, status FROM pt_batch_queue").fetchall():
+                queue_map[(str(qr["media_type"]), str(qr["tmdb_id"]))] = str(qr["status"] or "QUEUED")
+        for item in normalized:
+            in_lib = _ledger_has_work(db, item["media_type"], item["tmdb_id"])
+            q_status = queue_map.get((item["media_type"], item["tmdb_id"]), "")
+            item["in_library"] = in_lib
+            item["in_queue"] = bool(q_status)
+            item["queue_status"] = q_status
+
+    checker = subscribe_checker or _default_subscribe_checker
+    for item in normalized:
+        if item["in_library"] or item["in_queue"]:
+            item["subscribed"] = False
+            continue
+        try:
+            item["subscribed"] = bool(checker(item["media_type"], item["tmdb_id"]))
+        except Exception:
+            item["subscribed"] = False
+
+    return {
+        "provider": prov,
+        "media_type": mtype,
+        "sort": sort_norm,
+        "min_rating": min_r,
+        "genre": g_val,
+        "region": r_val,
+        "year": y_val,
+        "page": p_val,
+        "count": c_val,
+        "total": len(normalized),
+        "items": normalized,
+        "error": error_msg,
+        "real_115_writes": 0,
+    }
+
+
+def get_chart_import_status(store) -> dict[str, Any]:
+    """返回各榜单最近导入状态、累计入队数与定时增量导入配置。"""
+    cfg = pt_pipeline.load_pt_config(store)
+    charts: dict[str, dict[str, Any]] = {}
+    with store.read() as db:
+        has_streams = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_streams'"
+        ).fetchone()
+        has_queue = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pt_batch_queue'"
+        ).fetchone()
+        for meta in CHART_SOURCES:
+            key = meta["key"]
+            last_info: dict[str, Any] = {}
+            if has_streams:
+                row = db.execute(
+                    "SELECT cursor, updated_at FROM source_streams WHERE name=?",
+                    (f"pt_chart_import:{key}",),
+                ).fetchone()
+                if row and row["cursor"]:
+                    try:
+                        parsed = json.loads(str(row["cursor"]))
+                        if isinstance(parsed, dict):
+                            last_info = parsed
+                    except Exception:
+                        last_info = {}
+            queue_total = 0
+            if has_queue:
+                queue_total = int(
+                    db.execute("SELECT COUNT(*) FROM pt_batch_queue WHERE source=?", (key,)).fetchone()[0]
+                )
+            charts[key] = {
+                "key": key,
+                "label": meta["label"],
+                "media_type": meta["media_type"],
+                "default_count": meta["default_count"],
+                "enabled": key in (cfg.chart_auto_import_sources or []),
+                "queue_total": queue_total,
+                "last_imported_at": int(last_info.get("last_imported_at") or 0),
+                "last_total_received": int(last_info.get("total_received") or 0),
+                "last_imported": int(last_info.get("imported") or 0),
+                "last_skipped": int(last_info.get("skipped_in_library") or 0) + int(last_info.get("skipped_subscribed") or 0),
+                "last_duplicates": int(last_info.get("duplicates") or 0),
+                "all_covered": bool(last_info.get("all_covered", False)),
+            }
+    return {
+        "auto_enabled": bool(cfg.chart_auto_import_enabled),
+        "interval_hours": int(cfg.chart_auto_import_interval_hours),
+        "enabled_sources": list(cfg.chart_auto_import_sources or []),
+        "charts": charts,
+        "real_115_writes": 0,
+    }
+
+
+def run_chart_auto_import_if_due(
+    store,
+    *,
+    now: int | None = None,
+    force: bool = False,
+    douban_fetcher: Callable[[str, int, int], list[dict[str, Any]]] | None = None,
+    subscribe_checker: Callable[[str, str], bool] | None = None,
+) -> dict[str, Any]:
+    """按配置周期对已启用榜单执行定时增量导入（自动跳过 115 已有与已订阅，新上榜自动排队）。"""
+    stamp = int(time() * 1000) if now is None else int(now)
+    cfg = pt_pipeline.load_pt_config(store)
+    if not force and not cfg.chart_auto_import_enabled:
+        return {"status": "disabled", "ran": [], "total_imported": 0, "real_115_writes": 0}
+    sources = [s for s in (cfg.chart_auto_import_sources or []) if s in VALID_CHART_SOURCE_KEYS]
+    if not sources:
+        return {"status": "no_sources", "ran": [], "total_imported": 0, "real_115_writes": 0}
+
+    status_map = get_chart_import_status(store)["charts"]
+    interval_ms = max(1, int(cfg.chart_auto_import_interval_hours or 24)) * 3600 * 1000
+    ran: list[dict[str, Any]] = []
+    total_imported = 0
+
+    for src in sources:
+        info = status_map.get(src) or {}
+        last_ts = int(info.get("last_imported_at") or 0)
+        if not force and last_ts > 0 and (stamp - last_ts) < interval_ms:
+            continue
+        default_cnt = int(info.get("default_count") or (250 if src == "douban_top250" else 100))
+        res = import_batch_items(
+            store,
+            source=src,
+            page=1,
+            count=default_cnt,
+            douban_fetcher=douban_fetcher,
+            subscribe_checker=subscribe_checker,
+            now=stamp,
+        )
+        total_imported += int(res.get("imported") or 0)
+        ran.append(res)
+
+    return {
+        "status": "ran" if ran else "not_due",
+        "ran": ran,
+        "total_imported": total_imported,
         "real_115_writes": 0,
     }
 
@@ -700,6 +1061,7 @@ def list_batch_queue(
         "status_counts": counts,
         "items": filtered[start:start + page_size],
         "backpressure": get_backpressure_status(store),
+        "chart_status": get_chart_import_status(store),
         "real_115_writes": 0,
     }
 

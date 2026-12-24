@@ -48,7 +48,30 @@ function statusMeta(status) {
   if (status === 'partial') return { label: '部分完成', color: 'warning' }
   if (status === 'rolled_back') return { label: '已回滚', color: 'info' }
   if (status === 'running') return { label: '执行中', color: 'primary' }
+  if (status === 'failed') return { label: '失败', color: 'error' }
+  if (status === 'cancelled') return { label: '已取消', color: 'warning' }
+  if (status === 'interrupted') return { label: '已中断', color: 'warning' }
   return { label: status || '未知', color: 'default' }
+}
+
+function decisionMeta(decision) {
+  const key = String(decision || '').toUpperCase()
+  if (key === 'ADD') return { label: '新增入库', color: 'primary' }
+  if (key === 'UPGRADE') return { label: '洗版替换', color: 'info' }
+  if (key === 'KEEP_IN_PACKAGE') return { label: '留在原大包', color: 'default' }
+  return { label: decision || '未知决策', color: 'default' }
+}
+
+function stepStatusMeta(status) {
+  const key = String(status || '').toLowerCase()
+  if (key === 'done' || key === 'completed') return { label: '已完成', color: 'success' }
+  if (key === 'rolled_back') return { label: '已回滚', color: 'info' }
+  if (key === 'pending_move' || key === 'pending') return { label: '待移动', color: 'warning' }
+  if (key === 'running') return { label: '执行中', color: 'primary' }
+  if (key === 'failed') return { label: '失败', color: 'error' }
+  if (key === 'skipped') return { label: '已跳过', color: 'default' }
+  if (key === 'cancelled') return { label: '已取消', color: 'warning' }
+  return { label: status || '未知状态', color: 'default' }
 }
 
 function modeMeta(mode) {
@@ -237,8 +260,8 @@ onUnmounted(stopPolling)
             <div class="d-flex flex-wrap align-center ga-2 mb-1">
               <v-chip size="small" variant="outlined">#{{ step.step_order }}</v-chip>
               <strong class="text-body-2">{{ step.work_key }}</strong>
-              <v-chip size="small" :color="step.decision === 'UPGRADE' ? 'info' : 'primary'" variant="tonal">{{ step.decision }}</v-chip>
-              <v-chip size="small" :color="step.status === 'done' ? 'success' : step.status === 'rolled_back' ? 'info' : 'error'" variant="tonal">{{ step.status }}</v-chip>
+              <v-chip size="small" :color="decisionMeta(step.decision).color" variant="tonal">{{ decisionMeta(step.decision).label }}</v-chip>
+              <v-chip size="small" :color="stepStatusMeta(step.status).color" variant="tonal">{{ stepStatusMeta(step.status).label }}</v-chip>
             </div>
             <div class="pt115-path-text pt115-wrap"><strong>目标：</strong>{{ step.target_path }}</div>
             <div v-if="step.staging_path" class="pt115-path-text text-warning pt115-wrap"><strong>旧版暂存：</strong>{{ step.staging_path }}</div>

@@ -190,6 +190,9 @@ class PtAutomationConfig:
     batch_submit_size: int = 3
     stats_since_ms: int = 0
     tracker_site_aliases: dict[str, str] = field(default_factory=dict)
+    chart_auto_import_enabled: bool = False
+    chart_auto_import_sources: list[str] = field(default_factory=lambda: ["douban_top250", "douban_tv_hot"])
+    chart_auto_import_interval_hours: int = 24
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "PtAutomationConfig":
@@ -231,6 +234,13 @@ class PtAutomationConfig:
                 if dk and dv:
                     aliases[dk] = dv
 
+        valid_chart_sources = {"douban_top250", "douban_tv_hot", "douban_movie_hot"}
+        raw_charts = raw.get("chart_auto_import_sources")
+        if isinstance(raw_charts, list):
+            chart_sources = [str(s).strip() for s in raw_charts if str(s).strip() in valid_chart_sources]
+        else:
+            chart_sources = ["douban_top250", "douban_tv_hot"]
+
         return cls(
             cleanup_enabled=_parse_bool(raw.get("cleanup_enabled"), False),
             cleanup_dry_run=_parse_bool(raw.get("cleanup_dry_run"), True),
@@ -257,6 +267,9 @@ class PtAutomationConfig:
             batch_submit_size=_parse_int(raw.get("batch_submit_size"), 3, min_val=1, max_val=20),
             stats_since_ms=_parse_int(raw.get("stats_since_ms"), 0, min_val=0),
             tracker_site_aliases=aliases,
+            chart_auto_import_enabled=_parse_bool(raw.get("chart_auto_import_enabled"), False),
+            chart_auto_import_sources=chart_sources,
+            chart_auto_import_interval_hours=_parse_int(raw.get("chart_auto_import_interval_hours"), 24, min_val=1, max_val=168),
         )
 
     def to_dict(self) -> dict[str, Any]:

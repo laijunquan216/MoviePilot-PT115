@@ -48,6 +48,7 @@ class Collector:
         self._last_auto_cleanup_mono: float | None = None
         self._last_auto_cleanup_ms: int = 0
         self._retransfer_attempts: dict[str, tuple[int, float]] = {}
+        self._last_chart_import_check_mono: float = 0.0
 
     def start(self) -> None:
         self.thread.start()
@@ -223,6 +224,14 @@ class Collector:
             self._maybe_auto_verify_uploaded(now)
         except (OSError, sqlite3.Error, RuntimeError):
             self.health = "source_unavailable"
+        # 榜单定时增量导入（按配置开关与周期小时数执行，默认关闭；进程内每 30 分钟检查一次是否到期）
+        try:
+            current_chart_mono = monotonic()
+            if current_chart_mono - self._last_chart_import_check_mono >= 1800.0:
+                self._last_chart_import_check_mono = current_chart_mono
+                pt_scheduler.run_chart_auto_import_if_due(self.store, now=now)
+        except (OSError, sqlite3.Error, RuntimeError):
+            pass
         # 片单调度在用户明确开启后按采集轮次分批提交，默认关闭。每轮受磁盘、并发和预算背压保护。
         try:
             schedule_cfg = load_pt_config(self.store)
