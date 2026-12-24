@@ -205,9 +205,15 @@ class PtV093FixesTests(unittest.TestCase):
             "cleanup_enabled": True, "cleanup_dry_run": False, "cleanup_timing_policy": "after_verified",
         })
         deleted_qb = []
+        def _fake_del_v093(d, h, df):
+            deleted_qb.append((d, h, df))
+            if src.exists():
+                src.unlink()
+            return True
+
         res = pt_cleanup.execute_cleanup(
             self.store, phase="full", dry_run=False,
-            qb_deleter=lambda d, h, df: deleted_qb.append((d, h, df)) or True,
+            qb_deleter=_fake_del_v093,
             now=now + 4_000_000,
         )
         self.assertEqual(res["cleaned_count"], 1)

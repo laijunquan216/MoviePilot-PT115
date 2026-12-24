@@ -78,6 +78,7 @@ const displayEligibleItems = computed(() => sortBySize.value
   ? [...eligibleItems.value].sort((a, b) => Number(b.estimated_freed_bytes || 0) - Number(a.estimated_freed_bytes || 0))
   : eligibleItems.value)
 const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
+const reconciledItems = computed(() => (preview.value.items || []).filter(i => i.reconciled_false_clean))
 const completedItems = computed(() => preview.value.completed_items || [])
 const eligiblePage = ref(1)
 const blockedPage = ref(1)
@@ -602,6 +603,10 @@ onMounted(async () => {
       </v-expand-transition>
     </v-card>
 
+    <v-alert v-if="reconciledItems.length > 0" type="warning" variant="tonal" class="mb-3 pt-reconcile-alert">
+      检测到 <strong>{{ reconciledItems.length }}</strong> 项此前误标为「已清理」，但本地文件仍在，已自动恢复为待清理状态（未自动删除），请核对后按需重新勾选执行。
+    </v-alert>
+
     <!-- 批量核验结果去向汇总（点击可直达对应分区） -->
     <v-card v-if="verifySummary" variant="tonal" color="info" rounded="lg" class="pa-3 mb-3 pt-verify-summary">
       <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
@@ -673,6 +678,9 @@ onMounted(async () => {
               />
               <div style="min-width: 0;">
                 <strong class="text-body-1 pt-wrap-text d-block">{{ item.title }}</strong>
+                <div v-if="item.reconciled_false_clean" class="pt115-meta-text text-warning mt-1">
+                  此前误标已清理，文件仍在
+                </div>
               </div>
             </div>
             <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
@@ -872,12 +880,23 @@ onMounted(async () => {
               <div v-for="detail in (r.details || [])" :key="`${r.run_id}-${detail.pipeline_id}`" class="py-2">
                 <div class="d-flex flex-wrap align-center ga-2">
                   <strong class="pt-wrap-text">{{ detail.title || detail.pipeline_id }}</strong>
-                  <v-chip size="x-small" :color="detail.action === 'blocked' ? 'warning' : 'success'" variant="tonal">
-                    {{ detail.action === 'blocked' ? '暂留' : (detail.action === 'dry_run_eligible' ? '模拟可清理' : '已清理') }}
+                  <v-chip
+                    size="x-small"
+                    :color="detail.action === 'failed' ? 'error' : (detail.action === 'blocked' ? 'warning' : 'success')"
+                    variant="tonal"
+                  >
+                    {{ detail.action === 'failed' ? '清理失败' : (detail.action === 'blocked' ? '暂留' : (detail.action === 'dry_run_eligible' ? '模拟可清理' : '已清理')) }}
                   </v-chip>
                   <span class="pt115-meta-text">逻辑 {{ fmtBytes(detail.logical_bytes) }} · 实际 {{ fmtBytes(detail.freed_bytes) }}</span>
                 </div>
+                <div v-if="detail.verify_result" class="pt115-meta-text mt-1" :class="detail.action === 'failed' ? 'text-error' : 'text-medium-emphasis'">
+                  复核结果：{{ detail.verify_result }}
+                </div>
                 <div v-if="detail.reasons?.length" class="pt115-meta-text text-warning mt-1">{{ detail.reasons.join('；') }}</div>
+                <div v-if="detail.residual_paths?.length" class="pt115-meta-text text-error mt-1">
+                  <div>残留未删路径：</div>
+                  <div v-for="rp in detail.residual_paths" :key="rp">{{ rp }}</div>
+                </div>
                 <div v-if="detail.paths?.length" class="pt115-meta-text text-medium-emphasis mt-1 pt-cleanup-paths">
                   <div v-for="path in detail.paths" :key="path">{{ path }}</div>
                 </div>

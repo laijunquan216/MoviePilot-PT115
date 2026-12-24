@@ -209,9 +209,15 @@ class PtV095FixesTests(unittest.TestCase):
 
         # 即使传统 cleanup_enabled=False，用户在页面显式勾选 + 二次确认 (confirmed=True) 也能直接执行彻底清理
         deleted = []
+        def _fake_del_v095(d, h, df):
+            deleted.append(h)
+            if src.exists():
+                src.unlink()
+            return True
+
         res = pt_cleanup.execute_cleanup(
             self.store, phase="full", dry_run=False, confirmed=True,
-            pipeline_ids=[pid], qb_deleter=lambda d, h, df: deleted.append(h) or True,
+            pipeline_ids=[pid], qb_deleter=_fake_del_v095,
             now=now + 4_000_000,
         )
         self.assertEqual(res["cleaned_count"], 1)

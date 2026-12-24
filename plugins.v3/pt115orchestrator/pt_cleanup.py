@@ -143,8 +143,15 @@ def _remove_scraped_folders(
             entries = [p for p in folder.rglob("*") if p.is_file() and str(p) not in ignored]
         except OSError:
             continue
-        # 目录中还有未被本次任务删除的媒体时，只保留它们和目录本身。
-        if any(p.suffix.lower() in _MEDIA_SUFFIXES for p in entries):
+        # 目录中还有未被本次任务删除的媒体或任何非刮削伴随文件（如数据库/系统文件）时，保留目录绝不误删。
+        _SCRAPE_SIDE_SUFFIXES = {
+            ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".bif", ".xml", ".json", ".txt",
+            ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".lrc", ".strm",
+        }
+        if any(
+            p.suffix.lower() in _MEDIA_SUFFIXES or p.suffix.lower() not in _SCRAPE_SIDE_SUFFIXES
+            for p in entries
+        ):
             continue
         for path in entries:
             try:
@@ -756,6 +763,13 @@ def preview_cleanup(
     """
     cfg = pt_pipeline.load_pt_config(store)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
+    # 自动对账：若存在历史误标 TORRENT_CLEANED 但本地文件仍在的任务，恢复为可清理候选并给出明确提示（绝不自动删除）
+    reconcile_info = {"reconciled_count": 0, "items": []}
+    try:
+        reconcile_info = reconcile_false_cleaned_tasks(store, now=now)
+    except Exception:
+        reconcile_info = {"reconciled_count": 0, "items": []}
+    reconciled_pids = {x["pipeline_id"] for x in reconcile_info.get("items") or []}
     with store.read() as db:
         rows = db.execute(
             """
@@ -777,6 +791,13 @@ def preview_cleanup(
         evaluate_cleanup_gates(store, str(r["pipeline_id"]), cfg, phase=phase_norm, now=now)
         for r in rows
     ]
+    for item in items:
+        last_err = str((item.get("task") or {}).get("last_error") or "")
+        item["reconciled_false_clean"] = bool(
+            item["pipeline_id"] in reconciled_pids or "此前误标已清理" in last_err
+        )
+        if item["reconciled_false_clean"] and not item.get("false_clean_note"):
+            item["false_clean_note"] = last_err or "此前误标已清理，文件仍在"
     eligible = [x for x in items if x["eligible"]]
     completed_items = [
         {
@@ -801,6 +822,8 @@ def preview_cleanup(
         "eligible_count": len(eligible),
         "blocked_count": len(items) - len(eligible),
         "completed_count": len(completed_items),
+        "reconciled_count": int(reconcile_info.get("reconciled_count") or 0),
+        "reconciled_items": reconcile_info.get("items") or [],
         "items": [
             {k: v for k, v in item.items() if k not in ("files", "task")}
             for item in items
@@ -829,10 +852,117 @@ def _default_qb_deleter(downloader: str, info_hash: str, delete_files: bool = Tr
             password=settings.get("password") or "",
             REQUESTS_ARGS={"timeout": (3, 10), "allow_redirects": False},
         )
+        # 删除前先确认该种子在 qB 中真实存在，避免种子已不存在时 qB 静默返回 200 造成假清理
+        existing = client.torrents_info(torrent_hashes=info_hash)
+        if not existing:
+            return False
         client.torrents_delete(delete_files=delete_files, torrent_hashes=info_hash)
     except Exception as exc:
         raise RuntimeError(f"qBittorrent 删种连接失败 ({downloader}): {type(exc).__name__}") from exc
     return True
+
+
+def _default_qb_torrent_exists(downloader: str, info_hash: str) -> bool | None:
+    """查询 qB 中该 info_hash 是否仍然存在；连接异常时返回 None（未知）。"""
+    try:
+        from app.sdk.services import DownloaderHelper  # type: ignore
+        import qbittorrentapi  # type: ignore
+
+        cfg = DownloaderHelper().get_config(downloader)
+        if not cfg or not getattr(cfg, "config", None):
+            return None
+        settings = cfg.config or {}
+        host = str(settings.get("host") or "").strip()
+        if not host:
+            return None
+        client = qbittorrentapi.Client(
+            host=host,
+            port=settings.get("port"),
+            username=settings.get("username") or "",
+            password=settings.get("password") or "",
+            REQUESTS_ARGS={"timeout": (3, 10), "allow_redirects": False},
+        )
+        items = client.torrents_info(torrent_hashes=info_hash)
+        return bool(items)
+    except Exception:
+        return None
+
+
+def reconcile_false_cleaned_tasks(store, *, now: int | None = None) -> dict[str, Any]:
+    """对账修复：扫描已标 TORRENT_CLEANED 但本地源文件或硬链仍存在的任务，
+    恢复为 VERIFIED 状态并写入可见提示，绝不自动再次删除，等待用户勾选确认。
+    """
+    stamp = int(time() * 1000) if now is None else int(now)
+    with store.read() as db:
+        cleaned_tasks = [
+            dict(r)
+            for r in db.execute(
+                """
+                SELECT pipeline_id, title, verified_at
+                FROM pt_pipeline_tasks
+                WHERE state='TORRENT_CLEANED'
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        ]
+        files_by_pid: dict[str, list[dict[str, Any]]] = {}
+        for t in cleaned_tasks:
+            pid = str(t["pipeline_id"])
+            files_by_pid[pid] = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT id, local_src_path, transfer_dest_path FROM pt_pipeline_files WHERE pipeline_id=?",
+                    (pid,),
+                ).fetchall()
+            ]
+
+    reconciled: list[dict[str, Any]] = []
+    for t in cleaned_tasks:
+        pid = str(t["pipeline_id"])
+        existing_paths: list[str] = []
+        existing_file_ids: list[int] = []
+        for f in files_by_pid.get(pid, []):
+            src = str(f.get("local_src_path") or "").strip()
+            dest = str(f.get("transfer_dest_path") or "").strip()
+            hit = False
+            if src and _inode_info(src)[0]:
+                existing_paths.append(src)
+                hit = True
+            if dest and dest != src and _inode_info(dest)[0]:
+                existing_paths.append(dest)
+                hit = True
+            if hit:
+                existing_file_ids.append(int(f["id"]))
+        if not existing_paths:
+            continue
+        reconciled.append({
+            "pipeline_id": pid,
+            "title": str(t.get("title") or pid),
+            "existing_paths": existing_paths,
+            "file_ids": existing_file_ids,
+        })
+
+    if reconciled:
+        with store.write() as db:
+            for rec in reconciled:
+                pid = rec["pipeline_id"]
+                note = f"此前误标已清理，文件仍在（共 {len(rec['existing_paths'])} 个路径），请核对后重新勾选清理"
+                db.execute(
+                    "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error=?, updated_at=? WHERE pipeline_id=?",
+                    (note, stamp, pid),
+                )
+                for fid in rec["file_ids"]:
+                    db.execute(
+                        "UPDATE pt_pipeline_files SET local_cleaned=0, state='VERIFIED', updated_at=? WHERE id=?",
+                        (stamp, fid),
+                    )
+    return {
+        "reconciled_count": len(reconciled),
+        "items": [
+            {"pipeline_id": r["pipeline_id"], "title": r["title"], "existing_paths": r["existing_paths"]}
+            for r in reconciled
+        ],
+    }
 
 
 _CLEANUP_EXEC_LOCK = Lock()
@@ -847,6 +977,7 @@ def execute_cleanup(
     allow_auto: bool = False,
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
+    qb_checker: Callable[[str, str], bool | None] | None = None,
     cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
@@ -861,6 +992,7 @@ def execute_cleanup(
             allow_auto=allow_auto,
             pipeline_ids=pipeline_ids,
             qb_deleter=qb_deleter,
+            qb_checker=qb_checker,
             cancel_event=cancel_event,
             now=now,
         )
@@ -877,6 +1009,7 @@ def _execute_cleanup_locked(
     allow_auto: bool = False,
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
+    qb_checker: Callable[[str, str], bool | None] | None = None,
     cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
@@ -987,8 +1120,10 @@ def _execute_cleanup_locked(
                     )
             cleaned_count += 1
         elif phase_norm == "full":
-            # 单阶段彻底清理：一次性删除 qB 种子 + 下载源文件 + MP 整理硬链/副本，真正腾出物理空间
-            seen_inodes: dict[tuple[int, int], tuple[int, int]] = {}
+            # 单阶段彻底清理：一次性删除 qB 种子 + 下载源文件 + MP 整理硬链/副本，
+            # 删除后逐项复核所有源文件/硬链路径与 qB 种子状态，严禁假清理！
+            inode_meta: dict[tuple[int, int], dict[str, Any]] = {}
+            src_paths: list[str] = []
             dest_to_unlink: list[str] = []
             scraped_folders: set[str] = set()
             for f in files:
@@ -997,43 +1132,104 @@ def _execute_cleanup_locked(
                 s_ok, s_dev, s_ino, s_nlink, s_sz = _inode_info(src)
                 hardlink_targets = _discover_hardlink_targets(src, dest) if s_ok else []
                 if s_ok:
-                    item_logical += s_sz
+                    src_paths.append(src)
                     deleted_paths.append(src)
-                    seen_inodes[(s_dev, s_ino)] = (seen_inodes.get((s_dev, s_ino), (0, s_sz))[0] + 1, s_sz)
+                    entry = inode_meta.setdefault((s_dev, s_ino), {"nlink": s_nlink, "size": s_sz, "paths": set()})
+                    entry["paths"].add(src)
                 for target in hardlink_targets:
                     d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(target)
                     if not d_ok or target == src:
                         continue
-                    item_logical += d_sz
                     deleted_paths.append(target)
                     dest_to_unlink.append(target)
                     scraped_folders.add(str(Path(target).parent))
-                    seen_inodes[(d_dev, d_ino)] = (seen_inodes.get((d_dev, d_ino), (0, d_sz))[0] + 1, d_sz)
-                # 若本次删除数量 >= 该 inode 的 st_nlink，则磁盘空间将被真正释放
-                if s_ok and seen_inodes[(s_dev, s_ino)][0] >= s_nlink:
-                    item_freed += s_sz
-                    seen_inodes[(s_dev, s_ino)] = (-999, s_sz)
-                for target in hardlink_targets:
-                    d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(target)
-                    if d_ok and (d_dev, d_ino) != (s_dev, s_ino) and seen_inodes[(d_dev, d_ino)][0] >= d_nlink:
-                        item_freed += d_sz
-                        seen_inodes[(d_dev, d_ino)] = (-999, d_sz)
+                    entry = inode_meta.setdefault((d_dev, d_ino), {"nlink": d_nlink, "size": d_sz, "paths": set()})
+                    entry["paths"].add(target)
+
             if is_live:
-                # 先成功调用 qB 删种，再清理整理目录硬链与刮削目录，防止删种失败留下断链
+                verify_notes: list[str] = []
+                residual_paths: list[str] = []
+                qb_failed_reason = ""
                 deleter = qb_deleter or _default_qb_deleter
-                deleter(str(task["downloader"]), str(task["info_hash"]), True)
-                for p in dest_to_unlink:
-                    try:
-                        if os.path.exists(p):
-                            os.unlink(p)
-                    except OSError:
-                        pass
-                folder_paths, folder_logical, folder_freed = _remove_scraped_folders(
-                    scraped_folders, dry_run=False,
-                )
-                deleted_paths.extend(folder_paths)
-                item_logical += folder_logical
-                item_freed += folder_freed
+                del_ret = deleter(str(task["downloader"]), str(task["info_hash"]), True)
+                if del_ret is False:
+                    qb_failed_reason = "qBittorrent 删种未成功（种子不存在或返回 False）"
+
+                # 复核 qB 种子是否确实已移除（使用默认 deleter 或显式传入 qb_checker 时执行）
+                if not qb_failed_reason:
+                    checker = qb_checker if qb_checker is not None else (_default_qb_torrent_exists if qb_deleter is None else None)
+                    if checker is not None:
+                        still_in_qb = checker(str(task["downloader"]), str(task["info_hash"]))
+                        if still_in_qb is True:
+                            qb_failed_reason = "复核发现 qBittorrent 种子仍然存在，未完成删种"
+
+                # 仅当删种成功时才继续删除整理目录硬链与刮削目录（防止删种失败留下断链）
+                if not qb_failed_reason:
+                    for p in dest_to_unlink:
+                        try:
+                            if os.path.exists(p):
+                                os.unlink(p)
+                        except OSError as exc:
+                            verify_notes.append(f"删除硬链失败 {p}: {exc}")
+
+                    # 逐项复核：源文件与所有已发现硬链必须确认从磁盘消失
+                    all_expected = list(dict.fromkeys([*src_paths, *dest_to_unlink]))
+                    for p in all_expected:
+                        if _inode_info(p)[0]:
+                            residual_paths.append(p)
+
+                    # 仅按实际消失的 inode 核算 logical_bytes 与 freed_bytes；硬链未删净时 freed 记 0 并明确说明
+                    for _ino_key, meta in inode_meta.items():
+                        unlinked_count = sum(1 for p in meta["paths"] if not _inode_info(p)[0])
+                        if unlinked_count > 0:
+                            item_logical += int(meta["size"]) * unlinked_count
+                        remaining_links = int(meta["nlink"]) - unlinked_count
+                        if unlinked_count >= int(meta["nlink"]) and remaining_links <= 0:
+                            item_freed += int(meta["size"])
+                        elif unlinked_count > 0 and remaining_links > 0:
+                            verify_notes.append(
+                                f"硬链未删净，实际腾出记 0（该文件仍有 {remaining_links} 个其他硬链接）"
+                            )
+
+                    if not residual_paths:
+                        folder_paths, folder_logical, folder_freed = _remove_scraped_folders(
+                            scraped_folders, dry_run=False,
+                        )
+                        deleted_paths.extend(folder_paths)
+                        item_logical += folder_logical
+                        item_freed += folder_freed
+
+                if qb_failed_reason or residual_paths:
+                    fail_reasons: list[str] = []
+                    if qb_failed_reason:
+                        fail_reasons.append(qb_failed_reason)
+                    if residual_paths:
+                        fail_reasons.append(
+                            f"删除后仍有 {len(residual_paths)} 个本地文件残留：{', '.join(residual_paths[:5])}"
+                        )
+                    fail_reasons.extend(verify_notes)
+                    fail_text = "；".join(dict.fromkeys(fail_reasons))
+                    with store.write() as db:
+                        db.execute(
+                            "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error=?, updated_at=? WHERE pipeline_id=?",
+                            (f"清理未完成（已拦截假清理）：{fail_text}"[:500], stamp, pid),
+                        )
+                    blocked_count += 1
+                    logical_bytes += item_logical
+                    freed_bytes += item_freed
+                    details.append({
+                        "pipeline_id": pid,
+                        "title": ev["title"],
+                        "action": "failed",
+                        "paths": deleted_paths,
+                        "residual_paths": residual_paths,
+                        "reasons": fail_reasons,
+                        "verify_result": fail_text,
+                        "logical_bytes": item_logical,
+                        "freed_bytes": item_freed,
+                    })
+                    continue
+
                 with store.write() as db:
                     db.execute(
                         "UPDATE pt_pipeline_files SET local_cleaned=1, state='LOCAL_CLEANED', updated_at=? WHERE pipeline_id=?",
@@ -1043,13 +1239,24 @@ def _execute_cleanup_locked(
                         "UPDATE pt_pipeline_tasks SET state='TORRENT_CLEANED', last_error='', updated_at=? WHERE pipeline_id=?",
                         (stamp, pid),
                     )
+                verify_summary_text = (
+                    "删除后复核通过：" + "；".join(verify_notes)
+                    if verify_notes
+                    else "删除后复核通过：qB 种子、源文件及已发现硬链均已消失"
+                )
             else:
+                for _ino_key, meta in inode_meta.items():
+                    cnt = len(meta["paths"])
+                    item_logical += int(meta["size"]) * cnt
+                    if cnt >= int(meta["nlink"]):
+                        item_freed += int(meta["size"])
                 folder_paths, folder_logical, folder_freed = _remove_scraped_folders(
                     scraped_folders, dry_run=True, ignored_files=set(dest_to_unlink),
                 )
                 deleted_paths.extend(folder_paths)
                 item_logical += folder_logical
                 item_freed += folder_freed
+                verify_summary_text = "Dry-Run 模拟预览（未删除任何文件）"
             cleaned_count += 1
         else:
             # 兼容历史 seeding_torrent 阶段调用
@@ -1072,14 +1279,17 @@ def _execute_cleanup_locked(
 
         logical_bytes += item_logical
         freed_bytes += item_freed
-        details.append({
+        detail_entry: dict[str, Any] = {
             "pipeline_id": pid,
             "title": ev["title"],
             "action": "cleaned" if is_live else "dry_run_eligible",
             "paths": deleted_paths,
             "logical_bytes": item_logical,
             "freed_bytes": item_freed,
-        })
+        }
+        if phase_norm == "full":
+            detail_entry["verify_result"] = verify_summary_text
+        details.append(detail_entry)
 
     mode = "live" if is_live else "dry_run"
     with store.write() as db:

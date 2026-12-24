@@ -185,9 +185,15 @@ class PhaseP3CleanupTests(unittest.TestCase):
         self.assertNotIn("delay_cleanup_elapsed", {g["key"] for g in ev["gates"]})
 
         deleted = []
+        def _fake_del(*args):
+            deleted.append(args)
+            if src.exists():
+                src.unlink()
+            return True
+
         result = pt_cleanup.execute_cleanup(
             self.store, phase="full", dry_run=False, allow_auto=True,
-            qb_deleter=lambda *args: deleted.append(args), now=t0 + 60_000,
+            qb_deleter=_fake_del, now=t0 + 60_000,
         )
         self.assertEqual(result["cleaned_count"], 1)
         self.assertEqual(len(deleted), 1)

@@ -965,6 +965,11 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
             elif qb_status == "MISSING" or missing_cnt >= 1:
                 task_state = "TORRENT_CLEANED"
                 last_error = ""
+            elif prev_state in ("VERIFIED", "LOCAL_CLEANED", "SEEDING"):
+                # 已核验/已完成任务绝不被周期同步降级为下载中/待核验/异常
+                task_state = prev_state
+                if not last_error or "此前误标已清理" not in last_error:
+                    last_error = ""
             elif qb_status == "ERROR":
                 task_state = "FAILED"
                 last_error = "qBittorrent 任务状态异常 (ERROR)"
@@ -1721,6 +1726,37 @@ def list_pipeline_tasks(
             except StoreError:
                 # GET 查询在只读运行时仍返回基于当前行计算出的状态，稍后由可写周期补回数据库。
                 pass
+        # 存量误标异常自愈：若当前处于 FAILED/BLOCKED 但全部文件已有云端目标路径且本地 STRM 存在（或全部文件已 VERIFIED），
+        # 自动恢复为 VERIFIED（done_seeding）并清空误报错误
+        healed_from_abnormal = False
+        if st in ("FAILED", "BLOCKED") and files and not qb_active and not duplicated_projection:
+            all_files_cloud_and_strm_ok = all(
+                (
+                    str(f.get("verify_status") or "") == "VERIFIED"
+                    or (
+                        bool(str(f.get("cloud_path") or "").strip())
+                        and bool(str(f.get("strm_path") or "").strip())
+                        and Path(str(f.get("strm_path") or "")).is_file()
+                    )
+                )
+                and str(f.get("verify_status") or "") != "FAILED"
+                for f in files
+            )
+            if all_files_cloud_and_strm_ok:
+                healed_from_abnormal = True
+                r["state"] = "VERIFIED"
+                st = "VERIFIED"
+                r["last_error"] = ""
+                r["ready_files"] = len(files)
+                try:
+                    with store.write() as db:
+                        db.execute(
+                            "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error='', updated_at=? WHERE pipeline_id=?",
+                            (int(time() * 1000), str(r["pipeline_id"])),
+                        )
+                except StoreError:
+                    pass
+
         grp = _state_to_group(st)
         if qb_active:
             # 下载状态优先于上传/核验计数，下载未完成绝不归入异常。
@@ -1730,12 +1766,18 @@ def list_pipeline_tasks(
             grp = "done_seeding"
         elif duplicated_projection:
             grp = "pending_verify"
-        elif r["cleanup_eligible"] or task_converged:
+        elif r["cleanup_eligible"] or task_converged or healed_from_abnormal:
             grp = "done_seeding"
         elif r["replacement_archived"]:
             grp = "done_seeding"
-        elif len(files) > 0 and (qb_missing or st in ("FAILED", "BLOCKED") or r["ready_files"] == 0):
+        elif st in ("FAILED", "BLOCKED"):
             grp = "abnormal"
+        elif len(files) > 0 and qb_missing and r["ready_files"] == 0:
+            # qB 已删种且完全缺少已就绪云端/STRM 证据（且非正常归档/洗版）归为异常
+            grp = "abnormal"
+        elif st in ("VERIFIED", "LOCAL_CLEANED", "SEEDING"):
+            # 已核验/做种中任务不得仅因 ready_files==0 被误算进「有异常」
+            grp = "done_seeding"
         group_counts[grp] = group_counts.get(grp, 0) + 1
         if st_filter and st != st_filter:
             continue

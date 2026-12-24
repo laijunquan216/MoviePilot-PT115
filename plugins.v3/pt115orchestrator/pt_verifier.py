@@ -1148,14 +1148,26 @@ def verify_pipeline_task(
             db.execute(
                 """
                 UPDATE pt_pipeline_files
-                SET local_sha1=?, cloud_path=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
-                    cloud_sha1=?, strm_path=?, upload_status=?, verify_status=?, verify_detail_json=?,
+                SET local_sha1=CASE WHEN ?<>'' THEN ? ELSE local_sha1 END,
+                    cloud_path=CASE WHEN ?<>'' THEN ? ELSE cloud_path END,
+                    cloud_fileid=CASE WHEN ?<>'' THEN ? ELSE cloud_fileid END,
+                    cloud_pickcode=CASE WHEN ?<>'' THEN ? ELSE cloud_pickcode END,
+                    cloud_size=CASE WHEN ?>0 THEN ? ELSE cloud_size END,
+                    cloud_sha1=CASE WHEN ?<>'' THEN ? ELSE cloud_sha1 END,
+                    strm_path=CASE WHEN ?<>'' THEN ? ELSE strm_path END,
+                    upload_status=?, verify_status=?, verify_detail_json=?,
                     strm_ok=?, ffprobe_ok=?, meta_ok=?, state=?, updated_at=?
                 WHERE id=?
                 """,
                 (
-                    vr["local_sha1"], resolved_cpath, vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
-                    vr["cloud_sha1"], vr["strm_path"], next_upload_status, vr["verify_status"],
+                    vr["local_sha1"], vr["local_sha1"],
+                    resolved_cpath, resolved_cpath,
+                    vr["cloud_file_id"], vr["cloud_file_id"],
+                    vr["cloud_pickcode"], vr["cloud_pickcode"],
+                    vr["cloud_size"], vr["cloud_size"],
+                    vr["cloud_sha1"], vr["cloud_sha1"],
+                    vr["strm_path"], vr["strm_path"],
+                    next_upload_status, vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),
                     1 if (vr["detail"].get("strm") or {}).get("matches_cloud") else 0,
                     1 if (vr["detail"].get("ffprobe") or {}).get("ok") else 0,
@@ -1354,14 +1366,26 @@ def verify_pipeline_task(
             db.execute(
                 """
                 UPDATE pt_pipeline_files
-                SET local_sha1=?, cloud_path=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
-                    cloud_sha1=?, strm_path=?, upload_status=?, verify_status=?, verify_detail_json=?,
+                SET local_sha1=CASE WHEN ?<>'' THEN ? ELSE local_sha1 END,
+                    cloud_path=CASE WHEN ?<>'' THEN ? ELSE cloud_path END,
+                    cloud_fileid=CASE WHEN ?<>'' THEN ? ELSE cloud_fileid END,
+                    cloud_pickcode=CASE WHEN ?<>'' THEN ? ELSE cloud_pickcode END,
+                    cloud_size=CASE WHEN ?>0 THEN ? ELSE cloud_size END,
+                    cloud_sha1=CASE WHEN ?<>'' THEN ? ELSE cloud_sha1 END,
+                    strm_path=CASE WHEN ?<>'' THEN ? ELSE strm_path END,
+                    upload_status=?, verify_status=?, verify_detail_json=?,
                     strm_ok=?, ffprobe_ok=?, meta_ok=?, state=?, updated_at=?
                 WHERE id=?
                 """,
                 (
-                    vr["local_sha1"], resolved_cpath, vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
-                    vr["cloud_sha1"], vr["strm_path"], next_upload_status, vr["verify_status"],
+                    vr["local_sha1"], vr["local_sha1"],
+                    resolved_cpath, resolved_cpath,
+                    vr["cloud_file_id"], vr["cloud_file_id"],
+                    vr["cloud_pickcode"], vr["cloud_pickcode"],
+                    vr["cloud_size"], vr["cloud_size"],
+                    vr["cloud_sha1"], vr["cloud_sha1"],
+                    vr["strm_path"], vr["strm_path"],
+                    next_upload_status, vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),
                     1 if (vr["detail"].get("strm") or {}).get("matches_cloud") else 0,
                     1 if (vr["detail"].get("ffprobe") or {}).get("ok") else 0,
