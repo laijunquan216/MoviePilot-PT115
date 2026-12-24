@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -10,8 +11,11 @@ from time import time
 from typing import Any, Callable
 import uuid
 
+from . import core_config
 from . import pt_pipeline
 from .presentation import VIDEO
+
+logger = logging.getLogger(__name__)
 
 
 def _effective_site_rule(config: pt_pipeline.PtAutomationConfig, site_name: str) -> tuple[float, float]:
@@ -752,6 +756,9 @@ def preview_cleanup(
     *,
     phase: str = "full",
     now: int | None = None,
+    path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
+    qb_inspector: Callable[[str, list[str]], tuple[dict[str, dict[str, Any]] | None, str]] | None = None,
+    download_roots: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """扫描可进入清理评估的任务并输出清理预检结果。
 
@@ -763,12 +770,35 @@ def preview_cleanup(
     """
     cfg = pt_pipeline.load_pt_config(store)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
-    # 自动对账：若存在历史误标 TORRENT_CLEANED 但本地文件仍在的任务，恢复为可清理候选并给出明确提示（绝不自动删除）
-    reconcile_info = {"reconciled_count": 0, "items": []}
+    # 自动对账：若存在历史误标 TORRENT_CLEANED 但本地文件或 qB 种子仍在的任务，恢复为可清理候选并输出诊断（绝不自动删除）
+    reconcile_info: dict[str, Any] = {
+        "reconciled_count": 0,
+        "items": [],
+        "diagnostics": {
+            "checked_tasks": 0,
+            "empty_path_count": 0,
+            "container_invisible_count": 0,
+            "exists_on_disk_count": 0,
+            "qb_exists_count": 0,
+            "qb_path_exists_count": 0,
+            "download_dir_hit_count": 0,
+            "reconciled_count": 0,
+            "qb_errors": [],
+            "write_error": "",
+        },
+    }
     try:
-        reconcile_info = reconcile_false_cleaned_tasks(store, now=now)
-    except Exception:
-        reconcile_info = {"reconciled_count": 0, "items": []}
+        reconcile_info = reconcile_false_cleaned_tasks(
+            store,
+            now=now,
+            path_maps=path_maps,
+            qb_inspector=qb_inspector,
+            download_roots=download_roots,
+        )
+    except Exception as exc:
+        err_msg = f"自动对账异常: {type(exc).__name__}: {exc}"
+        logger.warning("PT115 preview_cleanup %s", err_msg)
+        reconcile_info["diagnostics"]["write_error"] = err_msg
     reconciled_pids = {x["pipeline_id"] for x in reconcile_info.get("items") or []}
     with store.read() as db:
         rows = db.execute(
@@ -824,6 +854,7 @@ def preview_cleanup(
         "completed_count": len(completed_items),
         "reconciled_count": int(reconcile_info.get("reconciled_count") or 0),
         "reconciled_items": reconcile_info.get("items") or [],
+        "reconcile_diagnostics": reconcile_info.get("diagnostics") or {},
         "items": [
             {k: v for k, v in item.items() if k not in ("files", "task")}
             for item in items
@@ -888,17 +919,162 @@ def _default_qb_torrent_exists(downloader: str, info_hash: str) -> bool | None:
         return None
 
 
-def reconcile_false_cleaned_tasks(store, *, now: int | None = None) -> dict[str, Any]:
-    """对账修复：扫描已标 TORRENT_CLEANED 但本地源文件或硬链仍存在的任务，
-    恢复为 VERIFIED 状态并写入可见提示，绝不自动再次删除，等待用户勾选确认。
+def _expand_mapped_paths(
+    raw_path: str,
+    path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
+) -> list[str]:
+    """生成原路径及其宿主机↔容器双向映射候选路径。"""
+    p = str(raw_path or "").strip()
+    if not p:
+        return []
+    candidates: list[str] = [p]
+    try:
+        posix = PurePosixPath(p)
+    except Exception:
+        return candidates
+    for pair in path_maps or ():
+        try:
+            src_prefix = PurePosixPath(str(pair[0]))
+            dst_prefix = PurePosixPath(str(pair[1]))
+        except Exception:
+            continue
+        if posix.is_relative_to(src_prefix):
+            mapped = str(dst_prefix / posix.relative_to(src_prefix))
+            if mapped not in candidates:
+                candidates.append(mapped)
+        if posix.is_relative_to(dst_prefix):
+            mapped_rev = str(src_prefix / posix.relative_to(dst_prefix))
+            if mapped_rev not in candidates:
+                candidates.append(mapped_rev)
+    return candidates
+
+
+def _default_qb_torrents_map(
+    downloader: str,
+    info_hashes: list[str],
+) -> tuple[dict[str, dict[str, Any]] | None, str]:
+    """批量查询 qBittorrent 中指定 hashes 的实时状态与路径；异常时不静默，返回错误信息。"""
+    clean_hashes = [str(h or "").strip().lower() for h in info_hashes if str(h or "").strip()]
+    if not clean_hashes:
+        return {}, ""
+    try:
+        from app.sdk.services import DownloaderHelper  # type: ignore
+        import qbittorrentapi  # type: ignore
+
+        cfg = DownloaderHelper().get_config(downloader)
+        if not cfg or not getattr(cfg, "config", None):
+            return None, f"未找到下载器 {downloader} 的配置"
+        settings = cfg.config or {}
+        host = str(settings.get("host") or "").strip()
+        if not host:
+            return None, f"下载器 {downloader} 缺少连接地址"
+        client = qbittorrentapi.Client(
+            host=host,
+            port=settings.get("port"),
+            username=settings.get("username") or "",
+            password=settings.get("password") or "",
+            REQUESTS_ARGS={"timeout": (3, 10), "allow_redirects": False},
+        )
+        rows = client.torrents_info(torrent_hashes=clean_hashes) or []
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            h = str(getattr(row, "hash", "") or (row.get("hash") if isinstance(row, dict) else "") or "").strip().lower()
+            if not h:
+                continue
+            save_p = str(getattr(row, "save_path", "") or (row.get("save_path") if isinstance(row, dict) else "") or "").strip()
+            content_p = str(getattr(row, "content_path", "") or (row.get("content_path") if isinstance(row, dict) else "") or "").strip()
+            name = str(getattr(row, "name", "") or (row.get("name") if isinstance(row, dict) else "") or "").strip()
+            state = str(getattr(row, "state", "") or (row.get("state") if isinstance(row, dict) else "") or "").strip()
+            result[h] = {
+                "hash": h,
+                "save_path": save_p,
+                "content_path": content_p,
+                "name": name,
+                "state": state,
+            }
+        return result, ""
+    except Exception as exc:
+        return None, f"qBittorrent({downloader}) 查询失败: {type(exc).__name__}: {exc}"
+
+
+def _collect_download_scan_roots(
+    cfg: pt_pipeline.PtAutomationConfig,
+    extra_roots: list[str] | tuple[str, ...] | None = None,
+) -> list[Path]:
+    raw_roots: list[str] = []
+    if extra_roots is not None:
+        raw_roots.extend(str(r or "").strip() for r in extra_roots if str(r or "").strip())
+    else:
+        if cfg.download_root_path:
+            raw_roots.append(cfg.download_root_path)
+        try:
+            raw_roots.extend(core_config.detect_mp_local_media_dirs())
+        except Exception:
+            pass
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for r in raw_roots:
+        if not r or r in seen:
+            continue
+        p = Path(r)
+        if p.is_dir():
+            seen.add(r)
+            roots.append(p)
+    return roots
+
+
+def _scan_download_roots_for_names(
+    roots: list[Path],
+    target_names: set[str],
+    *,
+    max_depth: int = 3,
+    max_entries: int = 5000,
+) -> list[str]:
+    if not roots or not target_names:
+        return []
+    hits: list[str] = []
+    lowered = {n.lower() for n in target_names if n}
+    visited = 0
+    for root in roots:
+        root_depth = len(root.parts)
+        try:
+            for directory, dirs, files in os.walk(root, followlinks=False):
+                cur_depth = len(Path(directory).parts) - root_depth
+                if cur_depth >= max_depth:
+                    dirs[:] = []
+                for fname in files:
+                    visited += 1
+                    if fname.lower() in lowered:
+                        hits.append(os.path.join(directory, fname))
+                    if visited >= max_entries:
+                        return hits
+        except OSError:
+            continue
+    return hits
+
+
+def reconcile_false_cleaned_tasks(
+    store,
+    *,
+    now: int | None = None,
+    path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
+    qb_inspector: Callable[[str, list[str]], tuple[dict[str, dict[str, Any]] | None, str]] | None = None,
+    download_roots: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """对账修复：扫描已标 TORRENT_CLEANED 的任务，任一判据成立即恢复为 VERIFIED（绝不自动删除）：
+    1. local_src_path / transfer_dest_path / save_path 直接或经宿主机↔容器路径映射后存在；
+    2. qBittorrent 中该 info_hash 种子仍然存在，或 qB 报告的 content_path/save_path 经映射存在；
+    3. 已配置下载目录扫描命中对应视频文件名。
+    同时输出三类路径诊断计数与错误详情，禁止静默吞掉异常。
     """
     stamp = int(time() * 1000) if now is None else int(now)
+    cfg = pt_pipeline.load_pt_config(store)
     with store.read() as db:
         cleaned_tasks = [
             dict(r)
             for r in db.execute(
                 """
-                SELECT pipeline_id, title, verified_at
+                SELECT pipeline_id, title, downloader, info_hash, save_path, verified_at
                 FROM pt_pipeline_tasks
                 WHERE state='TORRENT_CLEANED'
                 ORDER BY updated_at DESC
@@ -911,57 +1087,193 @@ def reconcile_false_cleaned_tasks(store, *, now: int | None = None) -> dict[str,
             files_by_pid[pid] = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT id, local_src_path, transfer_dest_path FROM pt_pipeline_files WHERE pipeline_id=?",
+                    "SELECT id, file_key, local_src_path, transfer_dest_path, verify_status FROM pt_pipeline_files WHERE pipeline_id=?",
                     (pid,),
                 ).fetchall()
             ]
 
+    diagnostics: dict[str, Any] = {
+        "checked_tasks": len(cleaned_tasks),
+        "empty_path_count": 0,
+        "container_invisible_count": 0,
+        "exists_on_disk_count": 0,
+        "qb_exists_count": 0,
+        "qb_path_exists_count": 0,
+        "download_dir_hit_count": 0,
+        "reconciled_count": 0,
+        "qb_errors": [],
+        "write_error": "",
+    }
+    if not cleaned_tasks:
+        return {"reconciled_count": 0, "items": [], "diagnostics": diagnostics}
+
+    # 按下载器批量查询 qBittorrent 现存种子，避免逐条发请求
+    hashes_by_dl: dict[str, list[str]] = {}
+    for t in cleaned_tasks:
+        dl = str(t.get("downloader") or "").strip()
+        ih = str(t.get("info_hash") or "").strip().lower()
+        if dl and ih:
+            hashes_by_dl.setdefault(dl, []).append(ih)
+
+    inspector = qb_inspector or _default_qb_torrents_map
+    qb_maps: dict[str, dict[str, dict[str, Any]]] = {}
+    for dl, hashes in hashes_by_dl.items():
+        qmap, qerr = inspector(dl, list(dict.fromkeys(hashes)))
+        if qerr:
+            diagnostics["qb_errors"].append(qerr)
+            logger.warning("PT115 reconcile_false_cleaned_tasks: %s", qerr)
+        if isinstance(qmap, dict):
+            qb_maps[dl] = {str(k).lower(): v for k, v in qmap.items()}
+
+    scan_roots = _collect_download_scan_roots(cfg, extra_roots=download_roots)
+
     reconciled: list[dict[str, Any]] = []
     for t in cleaned_tasks:
         pid = str(t["pipeline_id"])
+        dl = str(t.get("downloader") or "").strip()
+        ih = str(t.get("info_hash") or "").strip().lower()
+        files = files_by_pid.get(pid, [])
+
         existing_paths: list[str] = []
         existing_file_ids: list[int] = []
-        for f in files_by_pid.get(pid, []):
+        raw_paths_checked: list[str] = []
+        target_names: set[str] = set()
+
+        for f in files:
             src = str(f.get("local_src_path") or "").strip()
             dest = str(f.get("transfer_dest_path") or "").strip()
-            hit = False
-            if src and _inode_info(src)[0]:
-                existing_paths.append(src)
-                hit = True
-            if dest and dest != src and _inode_info(dest)[0]:
-                existing_paths.append(dest)
-                hit = True
-            if hit:
+            fkey = str(f.get("file_key") or "").strip()
+            for candidate_name_src in (src, dest, fkey):
+                if candidate_name_src:
+                    nm = PurePosixPath(candidate_name_src).name
+                    if nm and PurePosixPath(nm).suffix.lower() in VIDEO:
+                        target_names.add(nm)
+            file_hit = False
+            for raw_p in dict.fromkeys(x for x in (src, dest) if x):
+                raw_paths_checked.append(raw_p)
+                for cand in _expand_mapped_paths(raw_p, path_maps):
+                    if _inode_info(cand)[0]:
+                        if cand not in existing_paths:
+                            existing_paths.append(cand)
+                        file_hit = True
+            if file_hit:
                 existing_file_ids.append(int(f["id"]))
-        if not existing_paths:
+
+        if not raw_paths_checked:
+            diagnostics["empty_path_count"] += 1
+        elif existing_paths:
+            diagnostics["exists_on_disk_count"] += 1
+        else:
+            diagnostics["container_invisible_count"] += 1
+
+        # 判据 2：qB 种子仍在，或 qB 报告的 content_path / save_path 经映射存在
+        qb_entry = (qb_maps.get(dl) or {}).get(ih) if (dl and ih) else None
+        qb_exists = qb_entry is not None
+        qb_path_hit = False
+        if qb_exists:
+            diagnostics["qb_exists_count"] += 1
+            for qraw in dict.fromkeys(
+                x for x in (
+                    str(qb_entry.get("content_path") or "").strip(),
+                    str(qb_entry.get("save_path") or "").strip(),
+                ) if x
+            ):
+                for cand in _expand_mapped_paths(qraw, path_maps):
+                    # 避免把空的下载根目录误当成单任务文件命中，要求 content_path 存在或 save_path 下命中文件名
+                    if qraw == str(qb_entry.get("content_path") or "").strip() and os.path.exists(cand):
+                        if cand not in existing_paths:
+                            existing_paths.append(cand)
+                        qb_path_hit = True
+                    elif os.path.isdir(cand) and target_names:
+                        for tn in target_names:
+                            joined = os.path.join(cand, tn)
+                            if _inode_info(joined)[0]:
+                                if joined not in existing_paths:
+                                    existing_paths.append(joined)
+                                qb_path_hit = True
+            if qb_path_hit:
+                diagnostics["qb_path_exists_count"] += 1
+
+        # 判据 3：若前两项未命中，尝试在配置的下载目录中按视频文件名扫描
+        dir_hit = False
+        if not existing_paths and not qb_exists and scan_roots and target_names:
+            found_in_dir = _scan_download_roots_for_names(scan_roots, target_names)
+            if found_in_dir:
+                for fp in found_in_dir:
+                    if fp not in existing_paths:
+                        existing_paths.append(fp)
+                dir_hit = True
+                diagnostics["download_dir_hit_count"] += 1
+
+        if not existing_paths and not qb_exists:
             continue
+
+        reasons: list[str] = []
+        if qb_exists:
+            reasons.append("qB 种子仍在")
+        if existing_paths:
+            reasons.append(f"本地文件仍在（共 {len(existing_paths)} 个路径）")
+        if dir_hit and not qb_exists:
+            reasons.append("下载目录扫描命中")
         reconciled.append({
             "pipeline_id": pid,
             "title": str(t.get("title") or pid),
             "existing_paths": existing_paths,
-            "file_ids": existing_file_ids,
+            "qb_exists": qb_exists,
+            "reason": "、".join(reasons),
+            "file_ids": existing_file_ids or [int(f["id"]) for f in files],
         })
 
     if reconciled:
-        with store.write() as db:
-            for rec in reconciled:
-                pid = rec["pipeline_id"]
-                note = f"此前误标已清理，文件仍在（共 {len(rec['existing_paths'])} 个路径），请核对后重新勾选清理"
-                db.execute(
-                    "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error=?, updated_at=? WHERE pipeline_id=?",
-                    (note, stamp, pid),
-                )
-                for fid in rec["file_ids"]:
+        try:
+            with store.write() as db:
+                for rec in reconciled:
+                    pid = rec["pipeline_id"]
+                    note = f"此前误标已清理，{rec['reason']}，请核对后重新勾选清理"
                     db.execute(
-                        "UPDATE pt_pipeline_files SET local_cleaned=0, state='VERIFIED', updated_at=? WHERE id=?",
-                        (stamp, fid),
+                        "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error=?, updated_at=? WHERE pipeline_id=?",
+                        (note, stamp, pid),
                     )
+                    for fid in rec["file_ids"]:
+                        db.execute(
+                            "UPDATE pt_pipeline_files SET local_cleaned=0, state='VERIFIED', updated_at=? WHERE id=?",
+                            (stamp, fid),
+                        )
+            diagnostics["reconciled_count"] = len(reconciled)
+        except Exception as exc:
+            err_msg = f"对账写回数据库失败: {type(exc).__name__}: {exc}"
+            diagnostics["write_error"] = err_msg
+            logger.warning("PT115 reconcile_false_cleaned_tasks %s", err_msg)
+            return {
+                "reconciled_count": 0,
+                "items": [],
+                "diagnostics": diagnostics,
+            }
+
+    logger.info(
+        "PT115 对账完成: checked=%d reconciled=%d disk=%d qb=%d empty=%d invisible=%d dir_hit=%d qb_errors=%d",
+        diagnostics["checked_tasks"],
+        diagnostics["reconciled_count"],
+        diagnostics["exists_on_disk_count"],
+        diagnostics["qb_exists_count"],
+        diagnostics["empty_path_count"],
+        diagnostics["container_invisible_count"],
+        diagnostics["download_dir_hit_count"],
+        len(diagnostics["qb_errors"]),
+    )
     return {
         "reconciled_count": len(reconciled),
         "items": [
-            {"pipeline_id": r["pipeline_id"], "title": r["title"], "existing_paths": r["existing_paths"]}
+            {
+                "pipeline_id": r["pipeline_id"],
+                "title": r["title"],
+                "existing_paths": r["existing_paths"],
+                "qb_exists": r["qb_exists"],
+                "reason": r["reason"],
+            }
             for r in reconciled
         ],
+        "diagnostics": diagnostics,
     }
 
 

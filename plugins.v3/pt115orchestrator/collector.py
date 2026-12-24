@@ -204,6 +204,13 @@ class Collector:
             sync_pipeline_state(self.store, now=now)
         except (OSError, sqlite3.Error):
             pass
+        # 后台同步后对账检查已标 TORRENT_CLEANED 但 qB/本地文件仍在的误标任务，只恢复状态绝不删除
+        try:
+            pt_cleanup.reconcile_false_cleaned_tasks(
+                self.store, now=now, path_maps=self.settings.path_maps,
+            )
+        except (OSError, sqlite3.Error):
+            pass
         # 新上传/待核验任务在后台自动串行 strict 核验并推进状态（失败/熔断自动指数退避，零删除）
         try:
             self._maybe_auto_verify_uploaded(now)

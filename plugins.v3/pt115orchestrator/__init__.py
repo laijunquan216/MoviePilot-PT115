@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.39"
+    plugin_version = "0.9.40"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -2004,7 +2004,7 @@ class PT115Orchestrator(_PluginBase):
         page: Page = 1,
         page_size: PageSize = 20,
     ) -> dict[str, Any]:
-        store = self._read_store()
+        store = self._collector.store if self._collector is not None else self._read_store()
         if store is None:
             return {
                 "items": [], "total": 0, "page": page, "page_size": page_size,
@@ -2207,8 +2207,16 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(503, f"批量校验待核验任务失败：{exc}") from exc
 
     def preview_pt_cleanup(self, phase: str = "full") -> dict[str, Any]:
-        store = self._read_store()
-        if store is None:
+        path_maps = getattr(self._settings, "path_maps", ()) or ()
+        if self._collector is not None:
+            try:
+                return pt_cleanup.preview_cleanup(
+                    self._collector.store, phase=phase, now=now_ms(), path_maps=path_maps,
+                )
+            except (OSError, sqlite3.Error) as exc:
+                raise HTTPException(503, f"读取清理预检失败：{exc}") from exc
+        db_file = Path(self.get_data_path()) / "pt115.sqlite3"
+        if not db_file.is_file():
             return {
                 "phase": phase, "cleanup_enabled": False, "cleanup_dry_run": True,
                 "cleanup_timing_policy": "after_seed",
@@ -2216,8 +2224,9 @@ class PT115Orchestrator(_PluginBase):
                 "items": [], "completed_items": [],
             }
         try:
-            return pt_cleanup.preview_cleanup(store, phase=phase, now=now_ms())
-        except (OSError, sqlite3.Error) as exc:
+            with self._writable_store(allow_when_disabled=True) as store:
+                return pt_cleanup.preview_cleanup(store, phase=phase, now=now_ms(), path_maps=path_maps)
+        except (OSError, sqlite3.Error, StoreError) as exc:
             raise HTTPException(503, f"读取清理预检失败：{exc}") from exc
 
     def run_pt_cleanup(self, body: dict[str, Any] | None = None) -> dict[str, Any]:

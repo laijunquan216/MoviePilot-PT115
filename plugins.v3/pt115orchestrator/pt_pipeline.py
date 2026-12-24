@@ -1021,7 +1021,10 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                     ratio=excluded.ratio,
                     seeding_time_sec=excluded.seeding_time_sec,
                     estimated_pt_bytes=excluded.estimated_pt_bytes,
-                    last_error=CASE WHEN excluded.state='FAILED' THEN excluded.last_error ELSE '' END,
+                    last_error=CASE
+                        WHEN excluded.state='FAILED' THEN excluded.last_error
+                        WHEN excluded.last_error LIKE '%此前误标已清理%' THEN excluded.last_error
+                        ELSE '' END,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -1029,7 +1032,7 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                     downloader, info_hash, task_id, site_name, tracker_host,
                     transfer_mode, save_path, task_state, total_bytes, downloaded_bytes,
                     uploaded_bytes, ratio, seeding_time_sec, estimated_pt_bytes,
-                    last_error if task_state == "FAILED" else "", stamp, stamp,
+                    last_error if (task_state == "FAILED" or "此前误标已清理" in last_error) else "", stamp, stamp,
                 ),
             )
             # 已核验文件的 cloud_size 以核验结果为准：账本/STRM 回退值可能是洗版新版
@@ -1632,8 +1635,10 @@ def list_pipeline_tasks(
         r["failed_count"] = int(cleanup_eval.get("failed_count") or 0)
         qb_missing = str(r.get("qb_status") or "").upper() in {"MISSING", "UNKNOWN", "ERROR"}
         qb_status = str(r.get("qb_status") or "").upper()
-        qb_active = qb_status in _QB_ACTIVE_STATES or st in {"DOWNLOADING", "SUBSCRIBED"}
         is_archived_state = (st in {"DISMISSED", "ARCHIVED"}) or (str(r["pipeline_id"]) in dismissed_ids)
+        is_settled_state = st in {"VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED", "DISMISSED", "ARCHIVED"}
+        # 已完成/已核验/做种中/已清理任务绝不被 qB PAUSED(如暂停做种) 拖回「进行中」
+        qb_active = (not is_settled_state) and (qb_status in _QB_ACTIVE_STATES or st in {"DOWNLOADING", "SUBSCRIBED"})
         projection_ids = [
             (str(f.get("cloud_fileid") or "").strip(), str(f.get("cloud_pickcode") or "").strip())
             for f in files
@@ -1726,10 +1731,11 @@ def list_pipeline_tasks(
             except StoreError:
                 # GET 查询在只读运行时仍返回基于当前行计算出的状态，稍后由可写周期补回数据库。
                 pass
-        # 存量误标异常自愈：若当前处于 FAILED/BLOCKED 但全部文件已有云端目标路径且本地 STRM 存在（或全部文件已 VERIFIED），
-        # 自动恢复为 VERIFIED（done_seeding）并清空误报错误
+        # 存量误标异常或停滞中间态自愈：若当前处于 FAILED/BLOCKED/DOWNLOADED/TRANSFERRED/UPLOADING，
+        # 但全部文件已有云端目标路径且本地 STRM 存在（或全部文件已 VERIFIED）且无 FAILED 文件，
+        # 自动恢复为 VERIFIED（done_seeding）并清空误报错误（UPLOADED 保持在待核验队列）
         healed_from_abnormal = False
-        if st in ("FAILED", "BLOCKED") and files and not qb_active and not duplicated_projection:
+        if st in ("FAILED", "BLOCKED", "DOWNLOADED", "TRANSFERRED", "UPLOADING") and files and not qb_active and not duplicated_projection:
             all_files_cloud_and_strm_ok = all(
                 (
                     str(f.get("verify_status") or "") == "VERIFIED"
@@ -1799,12 +1805,24 @@ def list_pipeline_tasks(
         elif r["needs_reverify"]:
             r["friendly_error"] = r["data_quality_reason"]
         elif grp == "abnormal":
+            file_reasons: list[str] = []
+            for f in files:
+                det = f.get("verify_detail") if isinstance(f.get("verify_detail"), dict) else {}
+                for rsn in (det.get("reasons") or []):
+                    txt = str(rsn or "").strip()
+                    if txt and txt not in file_reasons:
+                        file_reasons.append(txt)
             translated = translate_error_message(
                 str(r.get("last_error") or ""),
                 str(r.get("qb_status") or ""),
                 local_paths,
             ) if (r.get("last_error") or local_paths) else ""
-            r["friendly_error"] = translated or r["cleanup_summary_reason"] or "任务异常，尚未满足清理资格"
+            r["friendly_error"] = (
+                translated
+                or ("；".join(file_reasons[:2]) if file_reasons else "")
+                or r["cleanup_summary_reason"]
+                or "任务异常，请展开文件明细查看具体原因后点重试或忽略移除"
+            )
         elif st in ("FAILED", "BLOCKED") or r.get("last_error"):
             r["friendly_error"] = translate_error_message(
                 str(r.get("last_error") or ""),

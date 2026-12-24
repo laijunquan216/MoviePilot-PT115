@@ -79,6 +79,7 @@ const displayEligibleItems = computed(() => sortBySize.value
   : eligibleItems.value)
 const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
 const reconciledItems = computed(() => (preview.value.items || []).filter(i => i.reconciled_false_clean))
+const reconcileDiagnostics = computed(() => preview.value.reconcile_diagnostics || null)
 const completedItems = computed(() => preview.value.completed_items || [])
 const eligiblePage = ref(1)
 const blockedPage = ref(1)
@@ -604,7 +605,17 @@ onMounted(async () => {
     </v-card>
 
     <v-alert v-if="reconciledItems.length > 0" type="warning" variant="tonal" class="mb-3 pt-reconcile-alert">
-      检测到 <strong>{{ reconciledItems.length }}</strong> 项此前误标为「已清理」，但本地文件仍在，已自动恢复为待清理状态（未自动删除），请核对后按需重新勾选执行。
+      检测到 <strong>{{ reconciledItems.length }}</strong> 项此前误标为「已清理」，但本地文件或 qB 种子仍在，已自动恢复为待清理状态（未自动删除），请核对后按需重新勾选执行。
+    </v-alert>
+    <v-alert
+      v-if="reconcileDiagnostics && ((reconcileDiagnostics.qb_errors && reconcileDiagnostics.qb_errors.length) || reconcileDiagnostics.write_error)"
+      type="error"
+      variant="tonal"
+      class="mb-3 pt-reconcile-diag-error"
+    >
+      <div><strong>假清理对账诊断异常：</strong></div>
+      <div v-if="reconcileDiagnostics.write_error">{{ reconcileDiagnostics.write_error }}</div>
+      <div v-for="(qerr, idx) in (reconcileDiagnostics.qb_errors || [])" :key="idx">{{ qerr }}</div>
     </v-alert>
 
     <!-- 批量核验结果去向汇总（点击可直达对应分区） -->
@@ -813,12 +824,20 @@ onMounted(async () => {
 
     <!-- 分组 3：已清理 / 已完成（TORRENT_CLEANED / ARCHIVED / DISMISSED） -->
     <v-card id="pt-cleanup-completed-sec" variant="outlined" rounded="lg" class="mb-3">
-      <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
+      <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
         <span class="pt115-section-title">
           <span class="pt115-icon-badge pt115-icon-badge--green"><v-icon size="16" icon="mdi-archive-check-outline" /></span>
           <span>已清理 / 已完成</span>
         </span>
-        <v-chip size="small" color="success" variant="tonal">{{ completedItems.length }} 项</v-chip>
+        <div class="d-flex flex-wrap align-center ga-2">
+          <span
+            v-if="reconcileDiagnostics && reconcileDiagnostics.checked_tasks > 0"
+            class="pt115-meta-text text-medium-emphasis pt-reconcile-diag"
+          >
+            对账检查 {{ reconcileDiagnostics.checked_tasks }} 项：磁盘存在 {{ reconcileDiagnostics.exists_on_disk_count || 0 }} · qB仍在 {{ reconcileDiagnostics.qb_exists_count || 0 }} · 路径为空 {{ reconcileDiagnostics.empty_path_count || 0 }} · 容器不可见 {{ reconcileDiagnostics.container_invisible_count || 0 }}
+          </span>
+          <v-chip size="small" color="success" variant="tonal">{{ completedItems.length }} 项</v-chip>
+        </div>
       </v-card-title>
       <v-divider />
       <v-card-text v-if="!completedItems.length" class="text-center py-5 text-medium-emphasis">
