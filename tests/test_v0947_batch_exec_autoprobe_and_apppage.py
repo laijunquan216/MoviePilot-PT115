@@ -12,9 +12,8 @@ SRC = ROOT / "plugins.v3" / "pt115orchestrator" / "src"
 class V0947BatchExecAndAppPageTests(unittest.TestCase):
     def test_1_screening_tab_uses_chunked_batch_execute_and_auto_probe_switch(self) -> None:
         text = (SRC / "CoreScreeningTab.vue").read_text(encoding="utf-8")
-        self.assertIn("chunkExecuteTasks", text)
         self.assertIn("EXECUTE_BATCH_SIZE", text)
-        self.assertIn("execBatchProgress", text)
+        self.assertIn("execProgress", text)
         self.assertIn("autoProbeAfterScreen", text)
         self.assertIn("扫描后自动安全探测", text)
 

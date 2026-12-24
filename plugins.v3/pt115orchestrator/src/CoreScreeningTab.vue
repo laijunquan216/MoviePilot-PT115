@@ -33,8 +33,9 @@ const confirmLiveDialog = ref(false)
 const feedback = ref(null)
 const activeJob = ref(null)
 const execJob = ref(null)
-const execBatchProgress = ref(null)
-let execCancelled = false
+const execCancelling = ref(false)
+const lastExecFailedIds = ref([])
+const lastExecModeLive = ref(false)
 const AUTO_PROBE_STORAGE_KEY = 'pt115:auto_probe_after_screen'
 const autoProbeAfterScreen = ref(false)
 try {
@@ -368,7 +369,7 @@ function stopBatchProbePolling() {
 }
 
 function stopAllPolling() {
-  execCancelled = true
+  // 切换页面/关闭弹窗仅停止前端轮询定时器，绝不中断后端正在运行的 core_execute 任务
   stopScreenPolling()
   stopExecPolling()
   stopBatchProbePolling()
@@ -490,96 +491,141 @@ async function runScreen() {
   }
 }
 
-async function waitForExecJob(jobId) {
-  while (!execCancelled) {
-    await new Promise(resolve => {
-      execPollTimer = setTimeout(resolve, 1500)
-    })
-    execPollTimer = null
-    if (execCancelled) return null
-    const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
-    execJob.value = job
-    if (job.status !== 'running') {
-      return job
+const execProgress = computed(() => execJob.value?.progress || {})
+
+function applyFinishedExecJob(job, { silent = false } = {}) {
+  executing.value = false
+  execCancelling.value = false
+  stopExecPolling()
+  if (!job) return
+  const res = job.result || {}
+  const failedIds = Array.isArray(res.failed_object_ids)
+    ? res.failed_object_ids
+    : (Array.isArray(job.progress?.failed_object_ids) ? job.progress.failed_object_ids : [])
+  lastExecFailedIds.value = failedIds
+  lastExecModeLive.value = (res.mode || job.progress?.mode) === 'live'
+  if (silent) return
+  if (job.status === 'failed') {
+    feedback.value = { type: 'error', text: `后台执行失败：${job.error || '未知错误'}` }
+    return
+  }
+  if (job.status === 'interrupted') {
+    feedback.value = { type: 'warning', text: `上次后台执行因插件重启而中断（${job.error || '已完成项已保留，可重新勾选未完成项继续'}）` }
+    return
+  }
+  const modeText = lastExecModeLive.value ? '真实执行' : '沙箱模拟（未动真实文件）'
+  if (job.status === 'cancelled' || res.cancelled) {
+    feedback.value = {
+      type: 'warning',
+      text: job.progress?.message || `${modeText}已取消（已完成 ${res.counts?.done || 0} / 失败 ${res.counts?.failed || 0}，已完成项已保留）`,
+    }
+  } else {
+    feedback.value = {
+      type: (res.counts?.failed || 0) > 0 ? 'warning' : 'success',
+      text: job.progress?.message || `${modeText}完成（完成 ${res.counts?.done || 0} / 失败 ${res.counts?.failed || 0}，真实 115 写入 = ${res.real_115_writes || 0}）`,
     }
   }
-  return null
+  if (lastExecModeLive.value) {
+    restoreLatestJob()
+  }
+  emit('executed', res)
+}
+
+async function pollExecJob(jobId) {
+  stopExecPolling()
+  try {
+    const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
+    execJob.value = job
+    if (job.status === 'running') {
+      executing.value = true
+      execPollTimer = setTimeout(() => pollExecJob(jobId), 2000)
+      return
+    }
+    applyFinishedExecJob(job)
+  } catch (error) {
+    executing.value = false
+    stopExecPolling()
+    feedback.value = { type: 'error', text: failure(error, '查询后台执行任务进度') }
+  }
+}
+
+async function restoreLatestExecJob() {
+  try {
+    const data = await request(props.api.get(`${base.value}/core/jobs/latest`, { params: { kind: 'core_execute' } }))
+    const job = data?.job || null
+    if (!job) return
+    execJob.value = job
+    if (job.status === 'running' && job.job_id) {
+      executing.value = true
+      execPollTimer = setTimeout(() => pollExecJob(job.job_id), 2000)
+    } else if (job.status === 'interrupted') {
+      applyFinishedExecJob(job)
+    } else {
+      applyFinishedExecJob(job, { silent: true })
+    }
+  } catch (_) {}
+}
+
+async function submitExecutePayload({ objectIds, forceObjectIds = [], live = false }) {
+  if (!objectIds.length || executing.value) return
+  const isLive = live === true
+  executing.value = true
+  execCancelling.value = false
+  lastExecFailedIds.value = []
+  feedback.value = null
+  try {
+    // 仅传轻量 object_ids，后端按每批 100 项在持久 core_jobs 中串行跑完：防 HTTP 413 且切页/关弹窗/刷新不中断
+    const job = await request(props.api.post(`${base.value}/core/execute`, {
+      object_ids: objectIds,
+      force_object_ids: forceObjectIds,
+      live: isLive,
+      dry_run: !isLive,
+      batch_size: EXECUTE_BATCH_SIZE,
+    }))
+    execJob.value = job
+    if (job.already_running) {
+      feedback.value = { type: 'info', text: '已有后台执行任务在运行，已自动接回实时进度（未重复提交）。' }
+    }
+    if (job.status === 'running' && job.job_id) {
+      execPollTimer = setTimeout(() => pollExecJob(job.job_id), 2000)
+    } else {
+      applyFinishedExecJob(job)
+    }
+  } catch (error) {
+    executing.value = false
+    feedback.value = {
+      type: 'error',
+      text: failure(error, isLive ? '启动后台真实执行' : '启动后台沙箱演练'),
+    }
+  }
 }
 
 async function runExecute(live = false) {
   if (!selectedTasks.value.length) return
-  const isLive = live === true
-  const modeText = isLive ? '真实执行' : '沙箱模拟（未动真实文件）'
-  const chunks = chunkExecuteTasks(selectedTasks.value, EXECUTE_BATCH_SIZE)
-  const totalItems = selectedTasks.value.length
-  execCancelled = false
-  executing.value = true
-  feedback.value = null
-  execBatchProgress.value = {
-    modeText,
-    batchIndex: 0,
-    batchTotal: chunks.length,
-    processed: 0,
-    total: totalItems,
-    done: 0,
-    failed: 0,
-    realWrites: 0,
-  }
-  let lastRes = null
+  const objectIds = selectedTasks.value.map(t => t.object_id).filter(Boolean)
+  const forceObjectIds = selectedTasks.value.filter(t => t.force_execute).map(t => t.object_id).filter(Boolean)
+  await submitExecutePayload({ objectIds, forceObjectIds, live })
+}
+
+async function retryFailedExecItems() {
+  if (!lastExecFailedIds.value.length || executing.value) return
+  await submitExecutePayload({
+    objectIds: [...lastExecFailedIds.value],
+    live: lastExecModeLive.value,
+  })
+}
+
+async function cancelExecJob() {
+  const jid = execJob.value?.job_id
+  if (!jid || execCancelling.value) return
+  execCancelling.value = true
   try {
-    for (let idx = 0; idx < chunks.length; idx += 1) {
-      if (execCancelled) break
-      const batch = chunks[idx]
-      execBatchProgress.value = {
-        ...execBatchProgress.value,
-        batchIndex: idx + 1,
-      }
-      const startJob = await request(props.api.post(`${base.value}/core/execute`, {
-        tasks: batch,
-        live: isLive,
-        dry_run: !isLive,
-      }))
-      execJob.value = startJob
-      const finished = (startJob?.status === 'running' && startJob?.job_id)
-        ? await waitForExecJob(startJob.job_id)
-        : startJob
-      if (!finished || execCancelled) break
-      if (finished.status === 'failed') {
-        feedback.value = {
-          type: 'error',
-          text: `${modeText}第 ${idx + 1}/${chunks.length} 批失败：${finished.error || '未知错误'}（前序已完成 ${execBatchProgress.value.done} 项）`,
-        }
-        return
-      }
-      const res = finished.result || finished
-      lastRes = res
-      execBatchProgress.value = {
-        ...execBatchProgress.value,
-        processed: Math.min(totalItems, execBatchProgress.value.processed + batch.length),
-        done: execBatchProgress.value.done + Number(res?.counts?.done || 0),
-        failed: execBatchProgress.value.failed + Number(res?.counts?.failed || 0),
-        realWrites: execBatchProgress.value.realWrites + Number(res?.real_115_writes || 0),
-      }
-    }
-    if (!execCancelled) {
-      const p = execBatchProgress.value
-      feedback.value = {
-        type: p.failed > 0 ? 'warning' : 'success',
-        text: `${modeText}完成（共 ${p.batchTotal} 批 / ${p.total} 项：完成 ${p.done} / 失败 ${p.failed}，真实 115 写入 = ${p.realWrites}）`,
-      }
-      if (isLive) {
-        await restoreLatestJob()
-      }
-      emit('executed', lastRes || {})
-    }
+    await request(props.api.post(`${base.value}/core/jobs/${encodeURIComponent(jid)}/cancel`, {}))
+    feedback.value = { type: 'info', text: '已请求取消后台执行，当前项完成后立即停止并保留已完成项。' }
   } catch (error) {
-    feedback.value = {
-      type: 'error',
-      text: failure(error, isLive ? '启动真实执行' : '启动沙箱模拟执行'),
-    }
+    feedback.value = { type: 'error', text: failure(error, '取消后台执行任务') }
   } finally {
-    executing.value = false
-    execBatchProgress.value = null
+    execCancelling.value = false
   }
 }
 
@@ -774,6 +820,7 @@ function confirmLiveExecute() {
 onMounted(async () => {
   await loadCoreConfigFlag()
   await restoreLatestJob()
+  await restoreLatestExecJob()
   await restoreLatestBatchProbeJob()
 })
 onUnmounted(stopAllPolling)
@@ -828,24 +875,45 @@ onUnmounted(stopAllPolling)
       />
     </div>
 
-    <v-card v-if="executing && (execJob || execBatchProgress)" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3 pt-exec-batch-card">
+    <v-card v-if="executing && execJob" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3 pt-exec-batch-card">
       <v-progress-linear
-        :indeterminate="!execBatchProgress?.total"
-        :model-value="execBatchProgress?.total ? Math.min(100, (execBatchProgress.processed / execBatchProgress.total) * 100) : 0"
+        :indeterminate="!execProgress.total_files"
+        :model-value="execProgress.total_files ? Math.min(100, ((execProgress.processed_files || 0) / execProgress.total_files) * 100) : 0"
         color="warning"
         rounded
         height="6"
         class="mb-2"
       />
-      <div v-if="execBatchProgress" class="d-flex flex-wrap align-center ga-2 mb-1">
-        <v-chip size="small" color="warning" variant="flat">{{ execBatchProgress.modeText }}</v-chip>
-        <v-chip size="small" variant="outlined">批次 {{ execBatchProgress.batchIndex }} / {{ execBatchProgress.batchTotal }}</v-chip>
-        <v-chip size="small" variant="outlined">已处理 {{ execBatchProgress.processed }} / {{ execBatchProgress.total }}</v-chip>
-        <v-chip size="small" color="success" variant="tonal">完成 {{ execBatchProgress.done }}</v-chip>
-        <v-chip v-if="execBatchProgress.failed" size="small" color="error" variant="tonal">失败 {{ execBatchProgress.failed }}</v-chip>
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-1">
+        <div class="d-flex flex-wrap align-center ga-2">
+          <v-chip size="small" color="warning" variant="flat">{{ execProgress.mode === 'live' ? '后台真实执行中（切页不中断）' : '后台沙箱演练中（切页不中断）' }}</v-chip>
+          <v-chip v-if="execProgress.batch_total" size="small" variant="outlined">批次 {{ execProgress.batch_index || 1 }} / {{ execProgress.batch_total }}</v-chip>
+          <v-chip size="small" variant="outlined">已处理 {{ execProgress.processed_files || 0 }} / {{ execProgress.total_files || 0 }}</v-chip>
+          <v-chip size="small" color="success" variant="tonal">完成 {{ execProgress.done || 0 }}</v-chip>
+          <v-chip v-if="execProgress.failed" size="small" color="error" variant="tonal">失败 {{ execProgress.failed }}</v-chip>
+        </div>
+        <v-btn
+          size="small"
+          color="error"
+          variant="tonal"
+          prepend-icon="mdi-stop-circle-outline"
+          :loading="execCancelling"
+          @click="cancelExecJob"
+        >
+          取消执行
+        </v-btn>
       </div>
-      <p class="text-body-2 mb-0 pt115-wrap">{{ execJob?.progress?.message || '后台正在分批执行选中任务（每批最多 100 项，避免 HTTP 413）…' }}</p>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ execProgress.message || '后台正在串行分批执行（切换页面/刷新不中断）…' }}</p>
     </v-card>
+
+    <v-alert v-if="!executing && lastExecFailedIds.length > 0" type="warning" variant="tonal" class="mb-3 pt-exec-retry-bar">
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+        <span>上次执行有 <strong>{{ lastExecFailedIds.length }}</strong> 项失败（已完成项已安全保留，重试不会重复提交已完成项）。</span>
+        <v-btn size="small" color="warning" variant="flat" prepend-icon="mdi-refresh" @click="retryFailedExecItems">
+          仅重试失败项 ({{ lastExecFailedIds.length }})
+        </v-btn>
+      </div>
+    </v-alert>
 
     <v-card v-if="batchProbing && batchProbeJob" variant="tonal" color="info" rounded="lg" class="pa-3 mb-3">
       <v-progress-linear indeterminate color="info" rounded class="mb-2" />

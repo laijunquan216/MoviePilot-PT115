@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.47"
+    plugin_version = "0.9.48"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1241,50 +1241,190 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(503, "PT115 执行记录暂不可读") from None
 
     def run_core_execute(self, body: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(body, dict) or not isinstance(body.get("tasks"), list) or not body["tasks"]:
-            raise HTTPException(422, "执行请求须包含非空 tasks 列表")
+        if not isinstance(body, dict):
+            raise HTTPException(422, "执行请求格式无效")
+        raw_tasks = body.get("tasks") if isinstance(body.get("tasks"), list) else None
+        raw_ids = body.get("object_ids") if isinstance(body.get("object_ids"), list) else None
+        if not raw_tasks and not raw_ids:
+            raise HTTPException(422, "执行请求须包含非空 object_ids 或 tasks 列表")
         try:
+            # 防重复提交：若已有 core_execute 后台任务正在运行，直接接回该 job
+            read_store = self._read_store()
+            if read_store is not None:
+                latest_exec = core_jobs.get_latest_job(read_store, kind="core_execute")
+                if (
+                    latest_exec
+                    and latest_exec.get("status") == "running"
+                    and str(latest_exec.get("job_id") or "") in self._core_jobs.active_job_ids()
+                ):
+                    return {**latest_exec, "already_running": True}
+
             with self._writable_store() as store:
                 cfg = core_config.load_core_config(store)
-            live = body.get("live") is True and body.get("dry_run") is not True
-            if live and not cfg.real_115_write_enabled:
-                raise HTTPException(403, "真实 115 执行开关未启用，请先在「通用配置」中显式启用")
-            dry_run = not (live and cfg.real_115_write_enabled)
-            tasks = list(body["tasks"])
-            if not dry_run:
-                with self._writable_store() as store:
+                live = body.get("live") is True and body.get("dry_run") is not True
+                if live and not cfg.real_115_write_enabled:
+                    raise HTTPException(403, "真实 115 执行开关未启用，请先在「通用配置」中显式启用")
+                dry_run = not (live and cfg.real_115_write_enabled)
+
+                if raw_ids is not None:
+                    id_list = [str(x).strip() for x in raw_ids if str(x or "").strip()]
+                    force_set = {
+                        str(x).strip()
+                        for x in (body.get("force_object_ids") or [])
+                        if str(x or "").strip()
+                    } if isinstance(body.get("force_object_ids"), list) else set()
+                    latest_screen = core_jobs.get_latest_done_job(store, kind="package_screen")
+                    screen_items = ((latest_screen or {}).get("result") or {}).get("items") or []
+                    by_id = {str(row.get("object_id") or ""): row for row in screen_items if isinstance(row, dict) and row.get("object_id")}
+                    tasks: list[dict[str, Any]] = []
+                    for oid in dict.fromkeys(id_list):
+                        row = by_id.get(oid)
+                        if not row:
+                            continue
+                        if row.get("decision") == "KEEP_IN_PACKAGE" or oid in force_set:
+                            tasks.append({**row, "force_execute": True, "target": row.get("target") or row.get("manual_target")})
+                        else:
+                            tasks.append(dict(row))
+                    if not tasks:
+                        raise HTTPException(422, "未在最近大包筛选结果中匹配到所选 object_ids，请先重新扫描筛选")
+                else:
+                    tasks = list(raw_tasks or [])
+
+                if not dry_run:
                     by_obj, by_src = core_executor.list_live_executed_map(store)
-                tasks = [
-                    t for t in tasks
-                    if str(t.get("object_id") or "") not in by_obj
-                    and str(t.get("source_path") or "") not in by_src
-                ]
-                if not tasks:
-                    raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
+                    tasks = [
+                        t for t in tasks
+                        if str(t.get("object_id") or "") not in by_obj
+                        and str(t.get("source_path") or "") not in by_src
+                    ]
+                    if not tasks:
+                        raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
+
+            batch_size = max(1, min(200, int(body.get("batch_size") or 100)))
+            batches = [tasks[i:i + batch_size] for i in range(0, len(tasks), batch_size)]
+            total_tasks = len(tasks)
+            batch_total = len(batches)
 
             def _runner(report, cancel):
                 mode_label = "真实执行" if not dry_run else "沙箱模拟"
-                report("executing", {"total_files": len(tasks), "message": f"正在启动{mode_label}（共 {len(tasks)} 项）…"})
+                mode_key = "live" if not dry_run else "dry_run"
+                report("executing", {
+                    "mode": mode_key,
+                    "batch_index": 1,
+                    "batch_total": batch_total,
+                    "processed_files": 0,
+                    "total_files": total_tasks,
+                    "done": 0,
+                    "failed": 0,
+                    "failed_object_ids": [],
+                    "message": f"正在后台分批启动{mode_label}（共 {batch_total} 批 / {total_tasks} 项）…",
+                })
                 adapter = core_mp_adapter.MPNativeAdapter()
-                with self._writable_store() as store:
-                    res = core_executor.execute_core_tasks(
-                        store, tasks, cfg, adapter, dry_run=dry_run,
-                        on_progress=lambda p: report("executing", p),
-                        cancel_event=cancel,
-                    )
-                    if not dry_run:
-                        self._sync_latest_screen_job(store)
+                total_done = 0
+                total_failed = 0
+                total_rolled_back = 0
+                total_real_writes = 0
+                processed_before = 0
+                run_ids: list[str] = []
+                failed_object_ids: list[str] = []
+                all_items: list[dict[str, Any]] = []
+
+                for batch_idx, batch in enumerate(batches, start=1):
+                    if cancel.is_set():
+                        break
+
+                    def _on_batch_progress(p: dict[str, Any], *, _b_idx=batch_idx, _before=processed_before) -> None:
+                        in_batch = int(p.get("processed_files") or 0)
+                        cur_path = str(p.get("current_path") or "")
+                        report("executing", {
+                            "mode": mode_key,
+                            "batch_index": _b_idx,
+                            "batch_total": batch_total,
+                            "processed_files": min(total_tasks, _before + in_batch),
+                            "total_files": total_tasks,
+                            "done": total_done,
+                            "failed": total_failed,
+                            "failed_object_ids": failed_object_ids,
+                            "current_path": cur_path,
+                            "message": (
+                                f"{mode_label}第 {_b_idx}/{batch_total} 批（已处理 {min(total_tasks, _before + in_batch)}/{total_tasks}，"
+                                f"完成 {total_done} / 失败 {total_failed}）：{p.get('message') or cur_path}"
+                            ),
+                        })
+
+                    with self._writable_store() as store:
+                        res = core_executor.execute_core_tasks(
+                            store, batch, cfg, adapter, dry_run=dry_run,
+                            on_progress=_on_batch_progress,
+                            cancel_event=cancel,
+                        )
+                        if not dry_run:
+                            self._sync_latest_screen_job(store)
+
+                    run_ids.append(str(res.get("run_id") or ""))
+                    total_done += int((res.get("counts") or {}).get("done") or 0)
+                    total_failed += int((res.get("counts") or {}).get("failed") or 0)
+                    total_rolled_back += int((res.get("counts") or {}).get("rolled_back") or 0)
+                    total_real_writes += int(res.get("real_115_writes") or 0)
+                    batch_items = list(res.get("items") or [])
+                    all_items.extend(batch_items)
+                    for it in batch_items:
+                        if str(it.get("status") or "") == "failed":
+                            oid = str(it.get("object_id") or "").strip()
+                            if oid and oid not in failed_object_ids:
+                                failed_object_ids.append(oid)
+                    processed_before = min(total_tasks, processed_before + len(batch))
+                    report("executing", {
+                        "mode": mode_key,
+                        "batch_index": batch_idx,
+                        "batch_total": batch_total,
+                        "processed_files": processed_before,
+                        "total_files": total_tasks,
+                        "done": total_done,
+                        "failed": total_failed,
+                        "failed_object_ids": failed_object_ids,
+                        "current_path": "",
+                        "message": (
+                            f"{mode_label}已完成第 {batch_idx}/{batch_total} 批"
+                            f"（完成 {total_done} / 失败 {total_failed} / 共 {total_tasks} 项）"
+                        ),
+                    })
+
+                cancelled_flag = cancel.is_set()
+                summary_res = {
+                    "mode": mode_key,
+                    "run_id": run_ids[-1] if run_ids else "",
+                    "run_ids": run_ids,
+                    "batch_total": batch_total,
+                    "counts": {
+                        "total": total_tasks,
+                        "done": total_done,
+                        "failed": total_failed,
+                        "rolled_back": total_rolled_back,
+                    },
+                    "failed_object_ids": failed_object_ids,
+                    "items": all_items,
+                    "cancelled": cancelled_flag,
+                    "real_115_writes": total_real_writes,
+                }
                 final_progress = {
-                    "processed_files": len(tasks),
-                    "total_files": len(tasks),
-                    "recognized": res["counts"]["done"],
-                    "unrecognized": res["counts"]["failed"],
+                    "mode": mode_key,
+                    "batch_index": len(run_ids),
+                    "batch_total": batch_total,
+                    "processed_files": processed_before,
+                    "total_files": total_tasks,
+                    "done": total_done,
+                    "failed": total_failed,
+                    "failed_object_ids": failed_object_ids,
+                    "recognized": total_done,
+                    "unrecognized": total_failed,
                     "message": (
-                        f"{mode_label}完成（批次 {res['run_id']}）："
-                        f"完成 {res['counts']['done']} / 失败 {res['counts']['failed']} / 回滚 {res['counts']['rolled_back']}"
+                        f"{mode_label}已取消（已完成 {total_done} / 失败 {total_failed} / 共 {total_tasks} 项，已完成项已保留）"
+                        if cancelled_flag
+                        else f"{mode_label}完成（共 {batch_total} 批 / {total_tasks} 项：完成 {total_done} / 失败 {total_failed} / 回滚 {total_rolled_back}）"
                     ),
                 }
-                return res, final_progress
+                return summary_res, final_progress
 
             return self._core_jobs.submit("core_execute", _runner)
         except core_jobs.JobConflictError as exc:
