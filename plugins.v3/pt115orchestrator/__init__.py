@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.32"
+    plugin_version = "0.9.33"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -2139,18 +2139,23 @@ class PT115Orchestrator(_PluginBase):
     def verify_pending_pt_tasks(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = body if isinstance(body, dict) else {}
         limit = max(1, min(200, int(opts.get("limit", 100) or 100)))
-        # 默认纯本地毫秒级核对（关闭 ffprobe 与 115 API 调用，零风控、1秒内完成全部任务）
+        # 默认纯本地毫秒级核对（关闭 ffprobe 与 115 API 调用，零风控、1秒内完成全部任务）；
+        # 显式传入 cloud_verify=True 时透传 local_fast=False 执行串行限速 strict 云端核验。
+        cloud_verify = opts.get("cloud_verify") is True
         enable_ffprobe = opts.get("enable_ffprobe", False) is True
+        local_fast = False if cloud_verify else (not enable_ffprobe)
         sync_ledger = opts.get("sync_ledger", True) is not False
-        async_mode = opts.get("async_mode") is True and enable_ffprobe
+        async_mode = opts.get("async_mode") is True and (enable_ffprobe or cloud_verify)
         if async_mode:
             def _runner(report, cancel):
-                report("verifying", {"message": f"正在后台串行批量校验最多 {limit} 条待核验任务…"})
+                mode_label = "strict 云端" if cloud_verify else "画质抽检"
+                report("verifying", {"message": f"正在后台串行批量校验（{mode_label}）最多 {limit} 条待核验任务…"})
                 with self._writable_store() as store:
                     res = pt_verifier.verify_pending_tasks(
                         store,
                         limit=limit,
                         enable_ffprobe=enable_ffprobe,
+                        local_fast=local_fast,
                         sync_ledger=sync_ledger,
                         on_progress=lambda p: report("verifying", p),
                         cancel_event=cancel,
@@ -2172,6 +2177,7 @@ class PT115Orchestrator(_PluginBase):
                     store,
                     limit=limit,
                     enable_ffprobe=enable_ffprobe,
+                    local_fast=local_fast,
                     sync_ledger=sync_ledger,
                     now=now_ms(),
                 )
@@ -2205,8 +2211,11 @@ class PT115Orchestrator(_PluginBase):
                     cfg = pt_pipeline.load_pt_config(store)
                 explicit_manual = bool(confirmed and pids)
                 explicit_auto = bool(
-                    cfg.cleanup_timing_policy == "after_verified"
-                    or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
+                    not cfg.cleanup_dry_run
+                    and (
+                        cfg.cleanup_timing_policy == "after_verified"
+                        or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
+                    )
                 )
                 if not dry_run and not explicit_manual and not explicit_auto and (not cfg.cleanup_enabled or cfg.cleanup_dry_run):
                     raise HTTPException(403, "自动/真实清理开关未开启或仍处于 Dry-Run 保护模式，已阻断真实删除")

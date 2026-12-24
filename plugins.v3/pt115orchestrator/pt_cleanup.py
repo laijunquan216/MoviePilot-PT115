@@ -862,9 +862,12 @@ def _execute_cleanup_locked(
 
     is_live = (dry_run is False)
     explicit_manual = bool(confirmed and pipeline_ids)
-    # “核验完成后立即删”本身就是自动策略，不再要求额外的自动开关。
+    # 自动策略（含 after_verified 与 after_seed+auto_cleanup_enabled）同样受 cleanup_dry_run 总开关硬约束，
+    # dry_run=True 时绝不允许绕过保护执行真实删除。
     explicit_auto = bool(
-        allow_auto and (
+        allow_auto
+        and not cfg.cleanup_dry_run
+        and (
             cfg.cleanup_timing_policy == "after_verified"
             or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
         )

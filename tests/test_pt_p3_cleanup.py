@@ -177,6 +177,7 @@ class PhaseP3CleanupTests(unittest.TestCase):
         pid = self._seed_verified_task("4444" + "d" * 36, src, dest, seeding_time_sec=0, ratio=0.0, updated_at=t0)
         pt_pipeline.save_pt_config(self.store, {
             "cleanup_timing_policy": "after_verified",
+            "cleanup_dry_run": False,
         })
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=t0 + 60_000)
         self.assertTrue(ev["eligible"], ev["blocked_reasons"])

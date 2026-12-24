@@ -1,33 +1,87 @@
 # MoviePilot-PT115 · PT115 自动化管理中心
 
-面向 MoviePilot V3 的独立 Python 插件，计划复用 MoviePilot 的订阅、搜索与整理能力、qBittorrent 的下载任务信息，以及 P115StrmHelper 的上传与 STRM 功能。插件类名为 `PT115Orchestrator`，计划目录为 `plugins.v3/pt115orchestrator`，历史数据使用独立 SQLite。
+面向 **MoviePilot V3（>=3.3.0, <4）** 的独立 Python + Vue 3（Module Federation）插件，统一管理 115 云端资源库账本、大包智能筛选洗版、兼容 P115StrmHelper 的 STRM 生成与 MP 原生刮削，以及 PT 下载统计、上传监控、云端严格核验、本地安全清理与自动追片调度。
 
-Phase 01 源码分析与架构设计已提交，当前 **V0.1.0 本地候选版本**已提供下载、整理和 115 上传结果的只读观察及管理员统计页。开发分支另有 **V0.2.0 本地候选版本**和独立云端索引页。正式联调和部署状态见测试报告。后续路线加入统一 115 索引和资源包智能入库，保留云端与 STRM 校验、原本地清理模拟与人工确认、批量订阅及预算调度。自动下载和自动删除默认关闭。
+- 插件类名：`PT115Orchestrator`
+- 插件目录：`plugins.v3/pt115orchestrator`
+- 当前版本：**v0.9.33**（与 `package.v3.json` 保持同步）
+- 持久化存储：独立 SQLite 数据库（WAL 模式，向后兼容增量迁移）
 
-| 文档 | 内容 |
-| --- | --- |
-| [需求](docs/REQUIREMENTS.md) | 版本范围、统计口径、安全条件和既有 NAS 证据 |
-| [架构](docs/ARCHITECTURE.md) | 集成边界、文件关联、日志采集与生命周期 |
-| [接口参考](docs/API_REFERENCE.md) | 固定版本源码、事件字段、实际日志格式和待验证接口 |
-| [数据库](docs/DATABASE_DESIGN.md) | 表结构、约束、事务与迁移 |
-| [状态机](docs/STATE_MACHINE.md) | 资源、下载任务、文件和上传尝试的推进规则 |
-| [开发进度与测试报告](docs/TEST_REPORT.md) | 已实现范围、实际测试结果和待验证项 |
-| [测试计划](docs/TEST_PLAN.md) | 离线合同测试、验收用例、未来 NAS 联调 |
-| [V0.2.0 云端索引](docs/CLOUD_INDEX_V02.md) | 索引配置、范围、管控入口及当前验证边界 |
-| [V0.1.0 NAS 验收](docs/NAS_ACCEPTANCE_V01.md) | 候选版安装、配置、只读验收和回滚 |
-| [开发计划](docs/DEVELOPMENT.md) | V0.1.0 验收基线及增量版本路线 |
-| [115 资源包方案](docs/PACKAGE_INGEST.md) | 资源包发现、识别、质量、查重、移动至播放的增量方案 |
-| [参考版本](docs/REFERENCE_VERSIONS.md) | 四个本地参考版本和 Phase 01 核对记录 |
+> 仅处理用户具有合法使用权限的资源，所有下载、保种与清理均须遵守对应 PT 站点规则。
 
-开发与测试遵守 [AGENTS.md](AGENTS.md)。仅处理用户具有合法使用权限的资源，下载及清理遵守相应 PT 站点规则。
+---
 
-## 本地验证
+## 核心功能
 
-在仓库根执行 `python3 -B -m unittest discover -s tests -v`。离线测试使用临时 SQLite 和脱敏替身，不启动 MoviePilot。若修改 Vue 页面，在 `plugins.v3/pt115orchestrator` 使用 `npm ci` 和 `npm run build` 重新生成随插件打包的 `dist/assets`。
+1. **115 资源库清单（统一账本 + 断点续扫 + 缺 STRM 补齐）**
+   - 递归扫描已配置的 115 资源库根目录，支持增量同步与全量重扫。
+   - 内置 SQLite 断点续扫（`core_scan_checkpoints`，24 小时 TTL、损坏自动降级、仅成功列举目录入 `seen`、`missing_roots` 保护不误删账本），中途失败或重启可从断点恢复。
+   - 自动识别并清理历史剧集 `S00E00` 与重复 `cloud_path` 脏行；支持「缺 STRM」筛选与后台异步「一键补齐缺失 STRM 并刮削」（生成兼容 P115StrmHelper 的 `.strm` 并触发 MP 原生 `ScrapingChain` 刮削）。
+2. **大包扫描、三态筛选与事务执行 / 逆序回滚**
+   - 扫描待入库 115 资源大包，结合 MoviePilot 优先级规则组进行 `ADD`（新增入库）/ `UPGRADE`（高配洗版）/ `KEEP_IN_PACKAGE`（保留原包）三态筛选，支持按原因分组折叠、分区排序、免扫 115 极速重算与限速安全媒体探测。
+   - 执行前落盘预写意图记录（intent log），移动中间态失败自动补偿回滚；洗版旧版本仅移入配置的 115 暂存目录（默认 `/PT115洗版暂存`），**绝不硬删或清空原包与回收站**；所有执行批次支持一键逆序回滚。
+3. **PT 自动化（站点与流量 / 任务进度 / 空间清理 / 自动追片）**
+   - **站点与流量**：统计各站点种子数、总下载、确认免费、计费下载、累计上传、分享率、保种时长与已腾出本地空间，支持 Tracker 域名合并与统计起点重置。
+   - **任务进度**：按 `进行中`、`待核验`、`保种中·已完成`、`已清理`、`有异常` 分类展示四步进度；支持剧集逐集精确核验（防串集）、洗版归档中性提示、单条或一键忽略已删种/缺失异常。
+   - **空间清理**：多道安全门禁预检、模拟预览（Dry-Run）与人工勾选二次确认后单阶段彻底释放（先删 qB 种子，再删下载源文件与经 `dev+ino` 校验的硬链及关联刮削目录）。
+   - **自动追片**：支持豆瓣 Top250 / 热门剧集与手动 TMDB 片单导入，严格 fail-closed 去重，受磁盘剩余保护线、并发下载数、在途任务上限与近 30 天月度预算衰减共同背压保护。
+4. **仿 P115StrmHelper 蓝白粉多主题固定弹窗界面**
+   - 自适应宿主浅色、深色、紫色暗色与透明毛玻璃主题；弹窗采用固定视口尺寸与 `scrollbar-gutter: stable` 内部滚动，切换页签或刷新无高度/横向跳动；通用配置页提供左侧分组导航、模块状态卡片网格与路径拓扑映射。
+5. **并发互斥与全局限流**
+   - 跨类型后台写任务互斥（冲突返回 HTTP `409`）、任务取消（循环内真实响应 `cancel_event`）、插件停用写门禁保护、重启自动收敛遗留僵尸任务及统一 115 请求限流器。
 
-固定宿主需准备 Python 3.14 及参考 MoviePilot 锁文件的运行依赖。使用该解释器运行 `tests/check_host_contract.py` 可验证真实宿主 SDK 和路由合同。另需 Playwright Chromium 与 Vue 构建依赖才能运行 `tests/check_browser.py`。两项测试均使用合成数据。
+---
 
+## 空间清理门禁与策略语义
 
-## V0.2.2 候选验收版
+### 清理策略（`cleanup_timing_policy`）
 
-MoviePilot 插件市场索引为 `package.v3.json`，候选版本为 0.2.2，最低兼容宿主为 3.3.0。正式 NAS 与真实 115 环境待验收。先核对 [升级与回滚说明](docs/NAS_ACCEPTANCE_V022.md)，详细版本记录见 [发布记录](docs/RELEASES.md)。
+| 策略 | 含义 | 自动清理约束 |
+| --- | --- | --- |
+| `manual_only` | 仅手动删 | 仅允许在「空间清理」页人工勾选并在二次确认弹窗确认后执行 |
+| `after_seed` | 满保种时长与分享率后删（默认） | 需显式开启 `auto_cleanup_enabled=True` 且关闭 `cleanup_dry_run=False`，按 `auto_cleanup_interval_minutes` 节流触发 |
+| `after_verified` | 核验完成后立即删 | 同样受 `auto_cleanup_interval_minutes` 节流与 `cleanup_dry_run` 总开关硬约束；`cleanup_dry_run=True` 时仅演练不真实删除 |
+
+### 核心安全门禁
+
+- **前置 strict 云端核验**：采集器执行自动清理前，必先对候选任务（含 `UPLOADED`、超期 `VERIFIED` 及存量 `local_fast` 记录）串行限速运行 `verify_pending_tasks(local_fast=False)`；核验触发风控熔断或存在失败时，本轮直接中止不执行清理。
+- **真实云端证据与新鲜度**：日常手动快检默认零 115 请求（不触发风控），但不伪造云端核验标记；自动清理门禁拒绝存量 `local_fast_skipped`，要求具备真实云端存在、大小与 SHA1 一致证据，且 `verified_at` 未超过 7 天过期上限并满足冷静期（`delay_cleanup_minutes`）。
+- **逐文件与跨种子保护**：多集剧集与多文件电影按文件/季集逐项校验洗版替代证据；开启跨种子共享文件保护与硬链 `dev+ino` 一致性校验，防止误删其他做种任务共享的文件；任何条件未知或失败即阻断清理。
+
+---
+
+## 安全边界与自动清理开启前提
+
+默认配置下所有高风险能力均处于关闭 / 模拟状态：
+
+- `real_115_write_enabled = False`（默认 Dry-Run 模拟，不真实移动/重命名 115 文件）
+- `auto_cleanup_enabled = False`、`cleanup_enabled = False`、`cleanup_dry_run = True`（默认不自动删除本地文件与种子）
+- `schedule_enabled = False`、`schedule_paused = True`（默认不自动提交追片订阅）
+
+**正式开启自动清理前，请务必确认已满足以下全部前提**：
+
+1. 已在 MoviePilot 正确配置 115 存储、qBittorrent 下载器、P115StrmHelper 上传日志路径及本地 STRM 根目录，且路径映射准确。
+2. 已在「任务进度」/「空间清理」对目标任务完成过 **strict 云端核验**（接口 `POST /pt/tasks/verify-pending` 传入 `cloud_verify: true` 或单任务「去核验」），确认云端文件存在、大小/SHA1 与本地 STRM 完全一致且未触发 115 风控。
+3. 已先在 `cleanup_dry_run = True` 状态下运行至少一轮「模拟预览」或自动演练，核对清理记录中的预计删种对象、硬链路径与释放容量完全符合预期。
+4. 已按所在 PT 站点规则设置合理的 `min_seed_hours`、`min_ratio`、`delay_cleanup_minutes` 与 `auto_cleanup_interval_minutes`。
+5. 确认上述核对无误后，再显式关闭 `cleanup_dry_run = False` 并选择对应策略（`after_seed` + `auto_cleanup_enabled = True`，或 `after_verified`）。
+
+---
+
+## 本地验证与双宿主验收
+
+```bash
+# 1. 前端契约检查与 Module Federation 构建
+cd plugins.v3/pt115orchestrator
+npm test
+npm run build
+
+# 2. 全量 Python 单元测试（离线临时 SQLite + 脱敏替身）
+cd ../..
+python3 -m unittest discover -s tests -q
+
+# 3. MoviePilot v3.3.0 / v3.3.2 双宿主合同验收
+bash tools/lab/g1.sh
+```
+
+更多架构与设计文档见 `docs/` 目录（[需求](docs/REQUIREMENTS.md)、[架构](docs/ARCHITECTURE.md)、[数据库设计](docs/DATABASE_DESIGN.md)、[状态机](docs/STATE_MACHINE.md)、[资源包方案](docs/PACKAGE_INGEST.md)）。开发规范遵守 [AGENTS.md](AGENTS.md)。

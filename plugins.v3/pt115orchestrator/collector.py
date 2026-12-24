@@ -13,6 +13,7 @@ from .config import Settings
 from .moviepilot import backfill, record, scoped
 from . import pt_scheduler
 from . import pt_cleanup
+from . import pt_verifier
 from .pt_pipeline import load_pt_config, sync_pipeline_state
 from .qb import poll as poll_qb
 from .store import Store
@@ -40,6 +41,8 @@ class Collector:
         self.health = "starting"
         self.cloud: CloudWorker | None = None
         self._last_schedule_mono = 0.0
+        self._last_auto_cleanup_mono: float | None = None
+        self._last_auto_cleanup_ms: int = 0
 
     def start(self) -> None:
         self.thread.start()
@@ -209,20 +212,69 @@ class Collector:
         except (OSError, sqlite3.Error, RuntimeError):
             self.health = "source_unavailable"
         try:
-            cleanup_cfg = load_pt_config(self.store)
-            if cleanup_cfg.cleanup_timing_policy == "after_verified" or (
-                cleanup_cfg.cleanup_timing_policy == "after_seed" and cleanup_cfg.auto_cleanup_enabled
-            ):
-                pt_cleanup.execute_cleanup(
-                    self.store, phase="full", dry_run=False, allow_auto=True, now=now,
-                )
+            self._maybe_run_auto_cleanup(now)
         except (OSError, sqlite3.Error, RuntimeError, PermissionError):
             self.health = "source_unavailable"
-        # 清理只由空间清理页面的人工勾选触发。采集器不再后台定时删除文件或种子。
 
         if self.dropped.is_set():
             self.dropped.clear()
             self._gap("mp_events", "event_queue_full", now)
+
+    def _maybe_run_auto_cleanup(self, now: int) -> dict[str, object]:
+        """按 auto_cleanup_interval_minutes 节流执行自动清理：
+        1) 仅当策略为 after_verified 或 after_seed+auto_cleanup_enabled 时触发；
+        2) 清理前先对候选任务串行限速跑 strict 云端核验（local_fast=False，含超期 VERIFIED 与存量 local_fast）；
+        3) 核验熔断或存在失败时本轮不执行清理；
+        4) 严格受 cleanup_dry_run 总开关约束，dry_run=True 时 after_verified 同样只演练不真实删除。
+        """
+        cleanup_cfg = load_pt_config(self.store)
+        auto_active = (
+            cleanup_cfg.cleanup_timing_policy == "after_verified"
+            or (cleanup_cfg.cleanup_timing_policy == "after_seed" and cleanup_cfg.auto_cleanup_enabled)
+        )
+        if not auto_active:
+            return {"status": "skipped", "reason": "disabled"}
+
+        interval_sec = max(5, int(cleanup_cfg.auto_cleanup_interval_minutes or 60)) * 60.0
+        current = monotonic()
+        if self._last_auto_cleanup_mono is not None and (current - self._last_auto_cleanup_mono) < interval_sec:
+            return {
+                "status": "throttled",
+                "last_run_ms": self._last_auto_cleanup_ms,
+                "next_in_seconds": round(interval_sec - (current - self._last_auto_cleanup_mono), 2),
+            }
+
+        self._last_auto_cleanup_mono = current
+        self._last_auto_cleanup_ms = now
+
+        verify_res = pt_verifier.verify_pending_tasks(
+            self.store,
+            local_fast=False,
+            cancel_event=self.stopping,
+            now=now,
+        )
+        if verify_res.get("circuit_broken") or int(verify_res.get("failed") or 0) > 0:
+            return {
+                "status": "aborted_verify",
+                "verify": verify_res,
+                "last_run_ms": self._last_auto_cleanup_ms,
+            }
+
+        effective_dry_run = bool(cleanup_cfg.cleanup_dry_run)
+        cleanup_res = pt_cleanup.execute_cleanup(
+            self.store,
+            phase="full",
+            dry_run=effective_dry_run,
+            allow_auto=True,
+            cancel_event=self.stopping,
+            now=now,
+        )
+        return {
+            "status": "dry_run" if effective_dry_run else "executed",
+            "verify": verify_res,
+            "cleanup": cleanup_res,
+            "last_run_ms": self._last_auto_cleanup_ms,
+        }
 
     def _scan_log(self, location: PurePosixPath) -> bool:
         try:
