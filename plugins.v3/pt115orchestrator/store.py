@@ -188,11 +188,24 @@ class StoreError(RuntimeError):
 
 
 class Store:
+    _PATH_LOCKS_GUARD = RLock()
+    _PATH_WRITE_LOCKS: dict[Path, RLock] = {}
+
+    @classmethod
+    def _write_lock_for(cls, path: Path) -> RLock:
+        resolved = path.resolve()
+        with cls._PATH_LOCKS_GUARD:
+            lock = cls._PATH_WRITE_LOCKS.get(resolved)
+            if lock is None:
+                lock = RLock()
+                cls._PATH_WRITE_LOCKS[resolved] = lock
+            return lock
+
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock_fd: int | None = None
         self._session: object | None = None
-        self._write_lock = RLock()
+        self._write_lock = self._write_lock_for(path)
 
     def start(self) -> None:
         if self._lock_fd is not None:

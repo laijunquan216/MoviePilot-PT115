@@ -668,7 +668,7 @@ def _default_cloud_lookup(
                     out["_from_cache"] = True
                     return out
 
-        core_ledger.GLOBAL_115_RATE_LIMITER.acquire()
+        core_executor.GLOBAL_115_RATE_LIMITER.pace()
         if hasattr(sc, "get_file_item_strict"):
             try:
                 item = sc.get_file_item_strict(sid, Path(cpath))
@@ -693,7 +693,7 @@ def _default_cloud_lookup(
                 if hasattr(sc, "get_file_item"):
                     parent_item = sc.get_file_item(sid, Path(parent_str))
                 if parent_item is not None:
-                    core_ledger.GLOBAL_115_RATE_LIMITER.acquire()
+                    core_executor.GLOBAL_115_RATE_LIMITER.pace()
                     children = sc.list_files(parent_item, recursion=False) or []
                     dir_map: dict[str, dict[str, Any]] = {}
                     target_name = PurePosixPath(cpath).name
