@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict'
 import {
   CORE_TABS,
+  DEFAULT_SCREEN_PAGE_SIZE,
+  MAX_RENDER_PAGE_SIZE,
   appendUniquePath,
   buildCoreConfigPayload,
+  clampPageSize,
   filterScreenedItems,
+  flattenDisplayRows,
   formatBytes,
   formatStorageOptions,
   formatUpgradeDelta,
   groupScreenedItems,
   mergeImportedP115Helper,
+  paginateRows,
   parseMultilinePaths,
   resolveKeepReasonCode,
+  screeningResultSignature,
 } from '../plugins.v3/pt115orchestrator/src/coreLoop.js'
 
 assert.equal(CORE_TABS.length, 4)
@@ -101,3 +107,84 @@ const cfg = buildCoreConfigPayload({
 assert.deepEqual(cfg.u115_library_roots, ['/库/电影', '/库/剧集'])
 assert.equal(cfg.strm_url_format, 'pickname')
 assert.equal(cfg.real_115_write_enabled, false)
+
+// v0.9.34 大数据量分页、折叠懒渲染与跨页勾选语义测试（模拟线上 14,185 条：1305 ADD + 23 UPGRADE + 12857 KEEP）
+assert.equal(DEFAULT_SCREEN_PAGE_SIZE, 50)
+assert.equal(MAX_RENDER_PAGE_SIZE, 100)
+assert.equal(clampPageSize(500), 100)
+assert.equal(clampPageSize(0), 50)
+
+const hugeItems = []
+for (let i = 0; i < 1305; i += 1) {
+  hugeItems.push({ object_id: `add-${i}`, decision: 'ADD', executed: false, name: `Movie ADD ${i}`, work_key: `movie:${i}` })
+}
+for (let i = 0; i < 23; i += 1) {
+  hugeItems.push({ object_id: `upg-${i}`, decision: 'UPGRADE', executed: false, name: `Movie UPG ${i}`, work_key: `movie:u${i}` })
+}
+for (let i = 0; i < 12857; i += 1) {
+  hugeItems.push({
+    object_id: `keep-${i}`,
+    decision: 'KEEP_IN_PACKAGE',
+    keep_reason_code: 'unrecognized_or_excluded',
+    reason: '蓝光原盘 (.iso) 已排除，留在原大包',
+    executed: false,
+    name: `Keep ${i}.iso`,
+  })
+}
+assert.equal(hugeItems.length, 14185)
+
+const hugeSections = [
+  ...hugeItems.slice(0, 1328).map((item, idx) => ({
+    key: item.object_id,
+    grouped: false,
+    kind: 'single',
+    items: [item],
+    showPartitionHead: idx === 0,
+  })),
+  {
+    key: 'reason:蓝光原盘 (.iso) 已排除，留在原大包',
+    grouped: true,
+    kind: 'reason',
+    reason: '蓝光原盘 (.iso) 已排除，留在原大包',
+    items: hugeItems.slice(1328),
+    showPartitionHead: true,
+  },
+]
+
+// 未展开折叠组时：仅 1328 张待处理卡 + 1 个折叠组头 = 1329 个可分页节点（绝不挂载 12,857 张子卡）
+const collapsedRows = flattenDisplayRows(hugeSections, {})
+assert.equal(collapsedRows.length, 1329)
+assert.equal(collapsedRows[collapsedRows.length - 1].rowType, 'group-head')
+
+// 首屏默认分页渲染严格为 50 个节点（<= 100 上限）
+const page1 = paginateRows(collapsedRows, 1, DEFAULT_SCREEN_PAGE_SIZE)
+assert.equal(page1.items.length, 50)
+assert.equal(page1.totalPages, Math.ceil(1329 / 50))
+assert.equal(page1.start, 1)
+assert.equal(page1.end, 50)
+
+// 即使展开包含 12,857 条的折叠组，单页也严格受 <= 100 项上限约束
+const expandedRows = flattenDisplayRows(hugeSections, { 'reason:蓝光原盘 (.iso) 已排除，留在原大包': true })
+assert.equal(expandedRows.length, 14186)
+const expandedPage1 = paginateRows(expandedRows, 1, 999)
+assert.equal(expandedPage1.items.length, 100)
+assert.equal(expandedPage1.pageSize, 100)
+
+// 跨页勾选语义：全选 = 当前视图全部可选项（1328），切页后已选集合与执行任务不受分页影响
+const allSelectable = hugeItems.filter(r => r.decision === 'ADD' || r.decision === 'UPGRADE').map(r => r.object_id)
+const selectedSet = new Set(allSelectable)
+const page2 = paginateRows(collapsedRows, 2, 50)
+assert.equal(page2.items.length, 50)
+assert.equal(selectedSet.size, 1328)
+assert.equal(page2.items.every(r => selectedSet.has(r.item.object_id)), true)
+// 在第 2 页取消勾选 1 项，全量已选精准变为 1327
+selectedSet.delete(page2.items[0].item.object_id)
+assert.equal(selectedSet.size, 1327)
+
+// 轮询差分指纹：相同数据指纹一致，变更状态后指纹立即变化
+const sig1 = screeningResultSignature({ items: hugeItems, summary: { total: 14185, add: 1305, upgrade: 23, keep_in_package: 12857 } })
+const sig2 = screeningResultSignature({ items: hugeItems, summary: { total: 14185, add: 1305, upgrade: 23, keep_in_package: 12857 } })
+assert.equal(sig1, sig2)
+hugeItems[0].executed = true
+const sig3 = screeningResultSignature({ items: hugeItems, summary: { total: 14185, add: 1304, upgrade: 23, keep_in_package: 12857 } })
+assert.notEqual(sig1, sig3)

@@ -999,6 +999,26 @@ html[data-theme="purple"] .pt115-workspace .pt115-main-tabs-bar {
   justify-content: center;
 }
 
+/* Sticky Bottom List Pagination Bar (Fixed Height, Zero Modal Jitter) */
+.pt115-list-pager {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 12px;
+  margin-top: 8px;
+  border-radius: var(--pt115-r-subcard);
+  border: 1px solid var(--pt115-border);
+  background: var(--pt115-bg-floating);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
 /* Responsive Small-Screen Adaptation */
 @media (max-width: 900px) {
   .pt115-config-split {

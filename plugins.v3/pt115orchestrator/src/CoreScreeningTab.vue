@@ -1,14 +1,18 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
 import {
   DECISION_FILTERS,
+  DEFAULT_SCREEN_PAGE_SIZE,
   filterScreenedItems,
+  flattenDisplayRows,
   formatBytes,
   formatUpgradeDelta,
   groupScreenedItems,
+  paginateRows,
   resolveKeepReasonCode,
+  screeningResultSignature,
 } from './coreLoop.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
@@ -29,8 +33,12 @@ const decisionFilter = ref('')
 const grouped = ref(true)
 const expandedGroups = ref({})
 const expandedReasonGroups = ref({})
-const result = ref(null)
+const result = shallowRef(null)
+const lastResultSignature = ref('')
 const selectedIds = ref([])
+const page = ref(1)
+const pageSize = ref(DEFAULT_SCREEN_PAGE_SIZE)
+const PAGE_SIZE_OPTIONS = [25, 50, 100]
 
 let pollTimer = null
 let execPollTimer = null
@@ -153,7 +161,37 @@ const displaySections = computed(() => {
 function toggleReasonGroup(key) {
   expandedReasonGroups.value = { ...expandedReasonGroups.value, [key]: !expandedReasonGroups.value[key] }
 }
-const missingUnmatchedCount = computed(() => filterScreenedItems(result.value?.items || [], 'KEEP_MISSING_NO_RULE').length)
+const flatDisplayRows = computed(() => flattenDisplayRows(displaySections.value, expandedReasonGroups.value))
+const pagedDisplay = computed(() => paginateRows(flatDisplayRows.value, page.value, pageSize.value))
+const selectedIdSet = computed(() => new Set(selectedIds.value))
+
+watch([decisionFilter, grouped, pageSize], () => {
+  page.value = 1
+})
+watch(() => pagedDisplay.value.totalPages, nextTotal => {
+  if (page.value > nextTotal) page.value = nextTotal
+})
+
+const keepFilterCounts = computed(() => {
+  const counts = {
+    KEEP_MISSING_NO_RULE: 0,
+    KEEP_INTRA_DUP: 0,
+    KEEP_NOT_BETTER: 0,
+    KEEP_UNRECOGNIZED: 0,
+  }
+  const items = result.value?.items || []
+  for (let i = 0; i < items.length; i += 1) {
+    const row = items[i]
+    if (!row || row.executed || row.decision !== 'KEEP_IN_PACKAGE') continue
+    const code = resolveKeepReasonCode(row)
+    if (code === 'missing_unmatched') counts.KEEP_MISSING_NO_RULE += 1
+    else if (code === 'duplicate_in_package') counts.KEEP_INTRA_DUP += 1
+    else if (code === 'unrecognized_or_excluded') counts.KEEP_UNRECOGNIZED += 1
+    else counts.KEEP_NOT_BETTER += 1
+  }
+  return counts
+})
+const missingUnmatchedCount = computed(() => keepFilterCounts.value.KEEP_MISSING_NO_RULE)
 const visibleSelectableIds = computed(() => visibleItems.value.filter(isSelectable).map(row => row.object_id))
 
 function toggleGroupExpand(groupKey) {
@@ -169,12 +207,18 @@ function groupSelectableIds(group) {
 
 function isGroupAllSelected(group) {
   const ids = groupSelectableIds(group)
-  return ids.length > 0 && ids.every(id => selectedIds.value.includes(id))
+  const set = selectedIdSet.value
+  return ids.length > 0 && ids.every(id => set.has(id))
 }
 
 function isGroupSomeSelected(group) {
   const ids = groupSelectableIds(group)
-  return ids.some(id => selectedIds.value.includes(id)) && !isGroupAllSelected(group)
+  const set = selectedIdSet.value
+  let hit = 0
+  for (let i = 0; i < ids.length; i += 1) {
+    if (set.has(ids[i])) hit += 1
+  }
+  return hit > 0 && hit < ids.length
 }
 
 function toggleGroupSelection(group) {
@@ -188,11 +232,15 @@ function toggleGroupSelection(group) {
   }
   selectedIds.value = Array.from(cur)
 }
-const selectedTasks = computed(() => (result.value?.items || [])
-  .filter(row => selectedIds.value.includes(row.object_id) && isSelectable(row))
-  .map(row => (row.decision === 'KEEP_IN_PACKAGE'
-    ? { ...row, force_execute: true, target: row.target || row.manual_target }
-    : row)))
+const selectedTasks = computed(() => {
+  const set = selectedIdSet.value
+  if (!set.size) return []
+  return (result.value?.items || [])
+    .filter(row => set.has(row.object_id) && isSelectable(row))
+    .map(row => (row.decision === 'KEEP_IN_PACKAGE'
+      ? { ...row, force_execute: true, target: row.target || row.manual_target }
+      : row))
+})
 const selectedAddCount = computed(() => selectedTasks.value.filter(row => row.decision === 'ADD').length)
 const selectedUpgradeCount = computed(() => selectedTasks.value.filter(row => row.decision === 'UPGRADE').length)
 const selectedForceCount = computed(() => selectedTasks.value.filter(row => row.force_execute).length)
@@ -208,18 +256,29 @@ const summaryStats = computed(() => {
 })
 
 function filterCount(val) {
+  if (Object.prototype.hasOwnProperty.call(keepFilterCounts.value, val)) {
+    return keepFilterCounts.value[val]
+  }
   const items = result.value?.items || []
   return filterScreenedItems(items, val).length
 }
 
-const allVisibleSelected = computed(() => (
-  visibleSelectableIds.value.length > 0
-  && visibleSelectableIds.value.every(id => selectedIds.value.includes(id))
-))
-const someVisibleSelected = computed(() => (
-  visibleSelectableIds.value.some(id => selectedIds.value.includes(id))
-  && !allVisibleSelected.value
-))
+const allVisibleSelected = computed(() => {
+  const ids = visibleSelectableIds.value
+  if (!ids.length) return false
+  const set = selectedIdSet.value
+  return ids.every(id => set.has(id))
+})
+const someVisibleSelected = computed(() => {
+  const ids = visibleSelectableIds.value
+  if (!ids.length) return false
+  const set = selectedIdSet.value
+  let hit = 0
+  for (let i = 0; i < ids.length; i += 1) {
+    if (set.has(ids[i])) hit += 1
+  }
+  return hit > 0 && hit < ids.length
+})
 
 function selectAllVisible() {
   const next = new Set(selectedIds.value)
@@ -296,11 +355,15 @@ function applyFinishedJob(job, { silentSuccess = false } = {}) {
     return
   }
   if (job.result) {
-    result.value = job.result
-    // 默认仅自动勾选 ADD 与 UPGRADE（绝不自动勾选 KEEP_IN_PACKAGE）
-    selectedIds.value = (job.result.items || [])
-      .filter(isAutoActionable)
-      .map(row => row.object_id)
+    const nextSig = screeningResultSignature(job.result)
+    if (nextSig !== lastResultSignature.value || !result.value) {
+      lastResultSignature.value = nextSig
+      result.value = job.result
+      // 默认仅自动勾选 ADD 与 UPGRADE（绝不自动勾选 KEEP_IN_PACKAGE）
+      selectedIds.value = (job.result.items || [])
+        .filter(isAutoActionable)
+        .map(row => row.object_id)
+    }
     const scan = job.result.scan || {}
     if (Number(job.result.summary?.total || 0) === 0) {
       feedback.value = {
@@ -456,11 +519,13 @@ async function probeItem(item) {
     const updated = data?.item
     if (updated && result.value && Array.isArray(result.value.items)) {
       const nextItems = result.value.items.map(row => (row.object_id === updated.object_id ? updated : row))
-      result.value = {
+      const nextResult = {
         ...result.value,
         items: nextItems,
         summary: data.summary || result.value.summary,
       }
+      result.value = nextResult
+      lastResultSignature.value = screeningResultSignature(nextResult)
       if ((updated.decision === 'ADD' || updated.decision === 'UPGRADE') && !selectedIds.value.includes(updated.object_id)) {
         selectedIds.value = [...selectedIds.value, updated.object_id]
       }
@@ -570,6 +635,7 @@ async function recomputeAll() {
     loading.value = false
     if (data?.result) {
       result.value = data.result
+      lastResultSignature.value = screeningResultSignature(data.result)
       selectedIds.value = (data.result.items || []).filter(isAutoActionable).map(row => row.object_id)
       feedback.value = {
         type: 'success',
@@ -603,6 +669,7 @@ async function recomputeItemOrGroup(item) {
     }
     if (data?.result) {
       result.value = data.result
+      lastResultSignature.value = screeningResultSignature(data.result)
       feedback.value = {
         type: 'success',
         text: `「${item.title || item.name}」极速重算完成（${data.recomputed || paths.length} 项），规则与目标路径已实时刷新。`,
@@ -816,76 +883,75 @@ onUnmounted(stopAllPolling)
         </v-btn>
     </div>
 
-    <div v-if="displayCards.length" class="d-flex flex-column ga-2">
-      <template v-for="section in displaySections" :key="section.key">
-      <div v-if="section.showPartitionHead" class="pt115-partition-head d-flex flex-wrap align-center ga-2">
-        <strong class="text-body-2">{{ section.partitionLabel }}</strong>
-        <span class="pt115-meta-text text-medium-emphasis">{{ section.partitionCountText }}</span>
+    <div v-if="pagedDisplay.items.length" class="d-flex flex-column ga-2">
+      <template v-for="entry in pagedDisplay.items" :key="entry.key">
+      <div v-if="entry.showPartitionHead" class="pt115-partition-head d-flex flex-wrap align-center ga-2">
+        <strong class="text-body-2">{{ entry.section.partitionLabel }}</strong>
+        <span class="pt115-meta-text text-medium-emphasis">{{ entry.section.partitionCountText }}</span>
       </div>
       <div
-        v-if="section.grouped"
+        v-if="entry.rowType === 'group-head'"
         class="pt115-reason-group-head d-flex flex-wrap align-center ga-2 cursor-pointer"
         role="button" tabindex="0"
-        @click="toggleReasonGroup(section.key)"
-        @keydown.enter="toggleReasonGroup(section.key)"
+        @click="toggleReasonGroup(entry.section.key)"
+        @keydown.enter="toggleReasonGroup(entry.section.key)"
       >
-        <v-icon size="18" :icon="expandedReasonGroups[section.key] ? 'mdi-chevron-down' : 'mdi-chevron-right'" />
-        <strong class="text-body-2">{{ section.kind === 'executed' ? '已执行' : '留在原大包' }} · {{ section.countText }}</strong>
-        <span class="pt115-meta-text text-medium-emphasis pt115-wrap">{{ section.kind === 'executed' ? '已真实迁移入库' : section.reason }}</span>
-        <span class="pt115-meta-text text-medium-emphasis">{{ expandedReasonGroups[section.key] ? '收起' : '展开查看' }}</span>
+        <v-icon size="18" :icon="expandedReasonGroups[entry.section.key] ? 'mdi-chevron-down' : 'mdi-chevron-right'" />
+        <strong class="text-body-2">{{ entry.section.kind === 'executed' ? '已执行' : '留在原大包' }} · {{ entry.section.countText }}</strong>
+        <span class="pt115-meta-text text-medium-emphasis pt115-wrap">{{ entry.section.kind === 'executed' ? '已真实迁移入库' : entry.section.reason }}</span>
+        <span class="pt115-meta-text text-medium-emphasis">{{ expandedReasonGroups[entry.section.key] ? '收起' : '展开查看' }}</span>
       </div>
       <v-card
-        v-for="item in section.items"
-        v-show="!section.grouped || expandedReasonGroups[section.key]"
-        :key="item.is_series_group ? item.group_key : item.object_id"
+        v-else
+        :key="entry.item.is_series_group ? entry.item.group_key : entry.item.object_id"
         variant="outlined"
         rounded="lg"
         class="pa-3"
-        :class="{ 'pt115-item-executed': item.executed }"
+        :class="{ 'pt115-item-executed': entry.item.executed }"
       >
         <!-- 剧集按作品折叠汇总卡片 -->
-        <template v-if="item.is_series_group">
+        <template v-if="entry.item.is_series_group">
           <div class="d-flex align-start ga-3">
             <div class="pt-1">
               <input
-                v-if="groupSelectableIds(item).length || item.executed"
+                v-if="groupSelectableIds(entry.item).length || entry.item.executed"
                 type="checkbox"
                 class="pt115-checkbox"
-                :checked="isGroupAllSelected(item)"
-                :indeterminate.prop="isGroupSomeSelected(item)"
-                :disabled="Boolean(item.executed)"
-                :title="item.executed ? '该剧集本组全部子集均已真实执行完成' : '勾选或取消勾选整部剧全部子集'"
-                @change="toggleGroupSelection(item)"
+                :checked="isGroupAllSelected(entry.item)"
+                :indeterminate.prop="isGroupSomeSelected(entry.item)"
+                :disabled="Boolean(entry.item.executed)"
+                :title="entry.item.executed ? '该剧集本组全部子集均已真实执行完成' : '勾选或取消勾选整部剧全部子集'"
+                @change="toggleGroupSelection(entry.item)"
               />
               <v-icon v-else size="18" color="medium-emphasis" icon="mdi-minus-circle-outline" />
             </div>
             <div class="flex-grow-1" style="min-width: 0">
-              <div class="d-flex flex-wrap align-center ga-2 mb-1 cursor-pointer" @click="toggleGroupExpand(item.group_key)">
+              <div class="d-flex flex-wrap align-center ga-2 mb-1 cursor-pointer" @click="toggleGroupExpand(entry.item.group_key)">
                 <v-btn
                   size="small"
                   variant="tonal"
                   density="compact"
-                  :icon="expandedGroups[item.group_key] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
-                  @click.stop="toggleGroupExpand(item.group_key)"
+                  :icon="expandedGroups[entry.item.group_key] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+                  @click.stop="toggleGroupExpand(entry.item.group_key)"
                 />
                 <span class="text-subtitle-1 font-weight-bold pt115-wrap">
-                  {{ item.title }}<span v-if="item.year" class="text-body-2 font-weight-regular text-medium-emphasis ml-1">({{ item.year }})</span>
+                  {{ entry.item.title }}<span v-if="entry.item.year" class="text-body-2 font-weight-regular text-medium-emphasis ml-1">({{ entry.item.year }})</span>
                 </span>
-                <v-chip size="small" color="primary" variant="tonal">共 {{ item.episode_count }} 集</v-chip>
+                <v-chip size="small" color="primary" variant="tonal">共 {{ entry.item.episode_count }} 集</v-chip>
                 <v-chip
                   size="small"
-                  :color="decisionMeta(item).color"
-                  :prepend-icon="decisionMeta(item).icon"
-                  :variant="item.executed ? 'flat' : 'tonal'"
+                  :color="decisionMeta(entry.item).color"
+                  :prepend-icon="decisionMeta(entry.item).icon"
+                  :variant="entry.item.executed ? 'flat' : 'tonal'"
                 >
-                  {{ decisionMeta(item).label }}
+                  {{ decisionMeta(entry.item).label }}
                 </v-chip>
-                <v-chip v-if="item.total_size" size="small" variant="outlined">{{ formatBytes(item.total_size) }}</v-chip>
-                <v-chip v-if="item.resolution_label && item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
-                  {{ item.resolution_label }}
+                <v-chip v-if="entry.item.total_size" size="small" variant="outlined">{{ formatBytes(entry.item.total_size) }}</v-chip>
+                <v-chip v-if="entry.item.resolution_label && entry.item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
+                  {{ entry.item.resolution_label }}
                 </v-chip>
-                <v-chip v-if="item.priority_label && item.priority_label !== '未命中'" size="small" color="secondary" variant="tonal">
-                  {{ item.priority_label }}
+                <v-chip v-if="entry.item.priority_label && entry.item.priority_label !== '未命中'" size="small" color="secondary" variant="tonal">
+                  {{ entry.item.priority_label }}
                 </v-chip>
                 <v-btn
                   size="small"
@@ -893,23 +959,23 @@ onUnmounted(stopAllPolling)
                   color="primary"
                   prepend-icon="mdi-refresh"
                   class="ml-auto"
-                  :loading="recomputingKey === item.group_key"
-                  :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== item.group_key))"
-                  @click.stop="recomputeItemOrGroup(item)"
+                  :loading="recomputingKey === entry.item.group_key"
+                  :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== entry.item.group_key))"
+                  @click.stop="recomputeItemOrGroup(entry.item)"
                 >
                   重算本项
                 </v-btn>
               </div>
-              <div v-if="item.executed || !section.grouped" class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
-                {{ item.executed ? `共 ${item.episode_count} 集已真实迁移入库（已锁定防重复执行）` : item.reason }}
+              <div v-if="entry.item.executed || !entry.section.grouped" class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
+                {{ entry.item.executed ? `共 ${entry.item.episode_count} 集已真实迁移入库（已锁定防重复执行）` : entry.item.reason }}
               </div>
-              <div v-if="item.common_target_dir" class="pt115-path-text pt115-path-line pt115-wrap">
-                <strong>目录：</strong>{{ item.common_target_dir }}
+              <div v-if="entry.item.common_target_dir" class="pt115-path-text pt115-path-line pt115-wrap">
+                <strong>目录：</strong>{{ entry.item.common_target_dir }}
               </div>
 
-              <div v-if="expandedGroups[item.group_key]" class="mt-3 pt-2 border-t d-flex flex-column ga-2">
+              <div v-if="expandedGroups[entry.item.group_key]" class="mt-3 pt-2 border-t d-flex flex-column ga-2">
                 <div
-                  v-for="ep in item.episodes"
+                  v-for="ep in entry.item.episodes"
                   :key="ep.object_id"
                   class="d-flex align-start ga-2 pa-2 rounded-lg"
                   style="background: rgba(var(--v-theme-on-surface), 0.035)"
@@ -959,47 +1025,47 @@ onUnmounted(stopAllPolling)
         <div v-else class="d-flex align-start ga-3">
           <div class="pt-1">
             <input
-              v-if="isSelectable(item) || item.executed"
+              v-if="isSelectable(entry.item) || entry.item.executed"
               v-model="selectedIds"
               type="checkbox"
               class="pt115-checkbox"
-              :value="item.object_id"
-              :disabled="Boolean(item.executed)"
-              :title="item.executed ? '该条目已真实执行完成，已自动禁用防重复执行' : item.decision === 'KEEP_IN_PACKAGE' ? '手动勾选以强制迁移入库' : '勾选此项'"
+              :value="entry.item.object_id"
+              :disabled="Boolean(entry.item.executed)"
+              :title="entry.item.executed ? '该条目已真实执行完成，已自动禁用防重复执行' : entry.item.decision === 'KEEP_IN_PACKAGE' ? '手动勾选以强制迁移入库' : '勾选此项'"
             />
             <v-icon v-else size="18" color="medium-emphasis" icon="mdi-minus-circle-outline" />
           </div>
           <div class="flex-grow-1" style="min-width: 0">
             <div class="d-flex flex-wrap align-center ga-2 mb-1">
-              <span class="text-subtitle-1 font-weight-bold pt115-wrap">{{ item.name }}</span>
+              <span class="text-subtitle-1 font-weight-bold pt115-wrap">{{ entry.item.name }}</span>
               <v-chip
                 size="small"
-                :color="decisionMeta(item).color"
-                :prepend-icon="decisionMeta(item).icon"
-                :variant="item.executed ? 'flat' : 'tonal'"
+                :color="decisionMeta(entry.item).color"
+                :prepend-icon="decisionMeta(entry.item).icon"
+                :variant="entry.item.executed ? 'flat' : 'tonal'"
               >
-                {{ decisionMeta(item).label }}
+                {{ decisionMeta(entry.item).label }}
               </v-chip>
-              <v-chip v-if="item.size" size="small" variant="outlined">{{ formatBytes(item.size) }}</v-chip>
-              <v-chip v-if="item.resolution_label && item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
-                {{ item.resolution_label }}
+              <v-chip v-if="entry.item.size" size="small" variant="outlined">{{ formatBytes(entry.item.size) }}</v-chip>
+              <v-chip v-if="entry.item.resolution_label && entry.item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
+                {{ entry.item.resolution_label }}
               </v-chip>
-              <v-chip v-if="formatUpgradeDelta(item) !== '—'" size="small" color="secondary" variant="tonal">
-                {{ formatUpgradeDelta(item) }}
+              <v-chip v-if="formatUpgradeDelta(entry.item) !== '—'" size="small" color="secondary" variant="tonal">
+                {{ formatUpgradeDelta(entry.item) }}
               </v-chip>
-              <v-chip v-if="item.probe_info?.dolby_vision" size="small" color="deep-purple" variant="tonal">杜比视界</v-chip>
-              <v-chip v-else-if="item.probe_info?.hdr" size="small" color="amber-darken-2" variant="tonal">HDR</v-chip>
-              <v-chip v-if="item.probe_info?.has_chinese_sub" size="small" color="teal" variant="tonal">内封中字</v-chip>
+              <v-chip v-if="entry.item.probe_info?.dolby_vision" size="small" color="deep-purple" variant="tonal">杜比视界</v-chip>
+              <v-chip v-else-if="entry.item.probe_info?.hdr" size="small" color="amber-darken-2" variant="tonal">HDR</v-chip>
+              <v-chip v-if="entry.item.probe_info?.has_chinese_sub" size="small" color="teal" variant="tonal">内封中字</v-chip>
               <v-btn
-                v-if="canManualProbe(item)"
+                v-if="canManualProbe(entry.item)"
                 size="small"
                 variant="tonal"
                 color="info"
                 prepend-icon="mdi-waveform"
                 class="ml-auto"
-                :loading="probingId === item.object_id"
-                :disabled="Boolean((probingId && probingId !== item.object_id) || batchProbing)"
-                @click="probeItem(item)"
+                :loading="probingId === entry.item.object_id"
+                :disabled="Boolean((probingId && probingId !== entry.item.object_id) || batchProbing)"
+                @click="probeItem(entry.item)"
               >
                 探测媒体信息
               </v-btn>
@@ -1008,29 +1074,59 @@ onUnmounted(stopAllPolling)
                 variant="text"
                 color="primary"
                 prepend-icon="mdi-refresh"
-                :class="{ 'ml-auto': !canManualProbe(item) }"
-                :loading="recomputingKey === item.object_id"
-                :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== item.object_id))"
-                @click="recomputeItemOrGroup(item)"
+                :class="{ 'ml-auto': !canManualProbe(entry.item) }"
+                :loading="recomputingKey === entry.item.object_id"
+                :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== entry.item.object_id))"
+                @click="recomputeItemOrGroup(entry.item)"
               >
                 重算本项
               </v-btn>
             </div>
-            <div v-if="item.executed || !section.grouped" class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
-              {{ item.executed ? `已于批次 ${item.executed_run_id || ''} 完成真实迁移入库与 STRM 生成（已锁定防重复执行）` : item.reason }}
+            <div v-if="entry.item.executed || !entry.section.grouped" class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
+              {{ entry.item.executed ? `已于批次 ${entry.item.executed_run_id || ''} 完成真实迁移入库与 STRM 生成（已锁定防重复执行）` : entry.item.reason }}
             </div>
-            <div v-if="item.executed_target_path || item.target?.target_path || item.manual_target?.target_path" class="pt115-path-text pt115-path-line pt115-wrap">
-              <strong>{{ item.decision === 'KEEP_IN_PACKAGE' && !item.executed ? '强迁目标：' : '目标：' }}</strong>{{ item.executed_target_path || item.target?.target_path || item.manual_target?.target_path }}
+            <div v-if="entry.item.executed_target_path || entry.item.target?.target_path || entry.item.manual_target?.target_path" class="pt115-path-text pt115-path-line pt115-wrap">
+              <strong>{{ entry.item.decision === 'KEEP_IN_PACKAGE' && !entry.item.executed ? '强迁目标：' : '目标：' }}</strong>{{ entry.item.executed_target_path || entry.item.target?.target_path || entry.item.manual_target?.target_path }}
             </div>
-            <div v-if="item.staging_path && !item.executed" class="pt115-path-text text-warning pt115-wrap">
-              <strong>旧版暂存：</strong>{{ item.staging_path }}
+            <div v-if="entry.item.staging_path && !entry.item.executed" class="pt115-path-text text-warning pt115-wrap">
+              <strong>旧版暂存：</strong>{{ entry.item.staging_path }}
             </div>
           </div>
         </div>
       </v-card>
       </template>
+
+      <!-- 列表底部固定分页栏（每页上限 <= 100 项，跨页勾选完整保留） -->
+      <div class="pt115-list-pager">
+        <span class="pt115-meta-text text-medium-emphasis">
+          第 {{ pagedDisplay.page }} / {{ pagedDisplay.totalPages }} 页 · 显示 {{ pagedDisplay.start }}-{{ pagedDisplay.end }} / 共 {{ pagedDisplay.total }} 项
+        </span>
+        <div class="d-flex flex-wrap align-center ga-2 ms-auto">
+          <div class="d-flex align-center ga-1">
+            <span class="pt115-meta-text text-medium-emphasis">每页</span>
+            <v-btn
+              v-for="sz in PAGE_SIZE_OPTIONS"
+              :key="sz"
+              size="x-small"
+              :variant="pageSize === sz ? 'flat' : 'outlined'"
+              :color="pageSize === sz ? 'primary' : undefined"
+              @click="pageSize = sz"
+            >
+              {{ sz }}
+            </v-btn>
+          </div>
+          <v-pagination
+            v-if="pagedDisplay.totalPages > 1"
+            v-model="page"
+            :length="pagedDisplay.totalPages"
+            :total-visible="5"
+            density="compact"
+            aria-label="筛选列表分页"
+          />
+        </div>
+      </div>
     </div>
-    <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center">
+    <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center pt115-stage-placeholder">
       <v-icon size="38" color="medium-emphasis" icon="mdi-folder-search-outline" class="mb-2" />
       <p class="text-body-1 text-medium-emphasis mb-0">当前筛选下暂无条目，可切换筛选标签或点击「开始扫描筛选」。</p>
     </v-card>

@@ -257,3 +257,111 @@ export function buildCoreConfigPayload(form) {
     real_115_write_enabled: Boolean(form?.real_115_write_enabled),
   }
 }
+
+export const MAX_RENDER_PAGE_SIZE = 100
+export const DEFAULT_SCREEN_PAGE_SIZE = 50
+
+export function clampPageSize(pageSize, fallback = DEFAULT_SCREEN_PAGE_SIZE) {
+  const n = Number(pageSize)
+  if (!Number.isFinite(n) || n <= 0) return Math.min(MAX_RENDER_PAGE_SIZE, fallback)
+  return Math.max(1, Math.min(MAX_RENDER_PAGE_SIZE, Math.floor(n)))
+}
+
+/**
+ * 将分组后的筛选 section 扁平化为可分页的渲染节点列表：
+ * - 未展开的折叠组（section.grouped && !expandedReasonGroups[section.key]）仅产出 1 个组头节点，绝不挂载其子卡片 DOM；
+ * - 已展开的折叠组产出组头 + 子卡片节点，并受统一分页上限约束。
+ */
+export function flattenDisplayRows(sections, expandedReasonGroups = {}) {
+  const list = Array.isArray(sections) ? sections : []
+  const expanded = expandedReasonGroups || {}
+  const rows = []
+  for (const section of list) {
+    if (!section) continue
+    if (section.grouped) {
+      rows.push({
+        rowType: 'group-head',
+        key: `head:${section.key}`,
+        section,
+        showPartitionHead: Boolean(section.showPartitionHead),
+      })
+      if (expanded[section.key] && Array.isArray(section.items)) {
+        for (const item of section.items) {
+          const itemKey = item?.is_series_group ? item.group_key : item?.object_id
+          rows.push({
+            rowType: 'card',
+            key: `card:${section.key}:${itemKey}`,
+            section,
+            item,
+            showPartitionHead: false,
+          })
+        }
+      }
+    } else if (Array.isArray(section.items) && section.items.length) {
+      section.items.forEach((item, idx) => {
+        const itemKey = item?.is_series_group ? item.group_key : item?.object_id
+        rows.push({
+          rowType: 'card',
+          key: `card:${itemKey}`,
+          section,
+          item,
+          showPartitionHead: idx === 0 && Boolean(section.showPartitionHead),
+        })
+      })
+    }
+  }
+  return rows
+}
+
+/**
+ * 通用前端列表分页切片（单页硬上限 <= 100 项），保证渲染节点数有界。
+ */
+export function paginateRows(rows, page = 1, pageSize = DEFAULT_SCREEN_PAGE_SIZE) {
+  const list = Array.isArray(rows) ? rows : []
+  const size = clampPageSize(pageSize)
+  const total = list.length
+  const totalPages = Math.max(1, Math.ceil(total / size))
+  const safePage = Math.max(1, Math.min(totalPages, Math.floor(Number(page) || 1)))
+  const start = (safePage - 1) * size
+  const end = Math.min(total, start + size)
+  return {
+    items: list.slice(start, end),
+    page: safePage,
+    pageSize: size,
+    total,
+    totalPages,
+    start: total > 0 ? start + 1 : 0,
+    end,
+  }
+}
+
+/**
+ * 计算大包筛选结果的轻量指纹，供轮询刷新差分比对：数据未变化时跳过整表替换与重渲染。
+ */
+export function screeningResultSignature(res) {
+  if (!res || typeof res !== 'object') return ''
+  const items = Array.isArray(res.items) ? res.items : []
+  const s = res.summary || {}
+  let executedCount = 0
+  let probedCount = 0
+  for (let i = 0; i < items.length; i += 1) {
+    const row = items[i]
+    if (row?.executed) executedCount += 1
+    if (row?.probe_info) probedCount += 1
+  }
+  const firstId = items.length ? String(items[0]?.object_id || '') : ''
+  const lastId = items.length ? String(items[items.length - 1]?.object_id || '') : ''
+  return [
+    items.length,
+    Number(s.total ?? items.length),
+    Number(s.add ?? 0),
+    Number(s.upgrade ?? 0),
+    Number(s.keep_in_package ?? 0),
+    executedCount,
+    probedCount,
+    firstId,
+    lastId,
+    String(res.scan?.scanned_dirs ?? ''),
+    String(res.scan?.video_files ?? ''),
+  ].join('|')
+}

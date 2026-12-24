@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Feedback from './Feedback.vue'
+import { paginateRows } from './coreLoop.js'
 import { failure, request } from './feedback.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
@@ -9,7 +10,17 @@ const rolling = ref('')
 const feedback = ref(null)
 const activeJob = ref(null)
 const runs = ref([])
+const runsPage = ref(1)
+const stepPages = ref({})
 const expandedRuns = ref({})
+const pagedRuns = computed(() => paginateRows(runs.value, runsPage.value, 20))
+
+function pagedStepsFor(run) {
+  return paginateRows(run?.steps || [], stepPages.value[run.run_id] || 1, 50)
+}
+function setStepPage(runId, nextPage) {
+  stepPages.value = { ...stepPages.value, [runId]: nextPage }
+}
 
 let pollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
@@ -180,8 +191,8 @@ onUnmounted(stopPolling)
     <v-card v-if="loading && !runs.length" variant="tonal" rounded="lg" class="pa-5 pt115-stage-placeholder">
       <v-skeleton-loader type="list-item-two-line, list-item-two-line" class="bg-transparent" />
     </v-card>
-    <div v-else-if="runs.length" class="d-flex flex-column ga-2">
-      <v-card v-for="run in runs" :key="run.run_id" variant="outlined" rounded="lg" class="pa-3">
+    <div v-else-if="pagedRuns.items.length" class="d-flex flex-column ga-2">
+      <v-card v-for="run in pagedRuns.items" :key="run.run_id" variant="outlined" rounded="lg" class="pa-3">
         <div class="d-flex flex-wrap align-center justify-space-between ga-2">
           <div class="d-flex flex-wrap align-center ga-2 cursor-pointer" @click="toggleRun(run.run_id)">
             <v-btn
@@ -222,7 +233,7 @@ onUnmounted(stopPolling)
         </div>
 
         <div v-if="expandedRuns[run.run_id] && run.steps?.length" class="d-flex flex-column ga-2 mt-3 pt-3 border-t">
-          <v-card v-for="step in run.steps" :key="`${run.run_id}-${step.step_order}`" variant="tonal" rounded="lg" class="pa-3">
+          <v-card v-for="step in pagedStepsFor(run).items" :key="`${run.run_id}-${step.step_order}`" variant="tonal" rounded="lg" class="pa-3">
             <div class="d-flex flex-wrap align-center ga-2 mb-1">
               <v-chip size="small" variant="outlined">#{{ step.step_order }}</v-chip>
               <strong class="text-body-2">{{ step.work_key }}</strong>
@@ -236,8 +247,22 @@ onUnmounted(stopPolling)
             </div>
             <div v-if="step.error" class="pt115-path-text text-error pt115-wrap"><strong>错误：</strong>{{ step.error }}</div>
           </v-card>
+          <div v-if="pagedStepsFor(run).totalPages > 1" class="pt115-list-pager">
+            <span class="pt115-meta-text text-medium-emphasis">步骤第 {{ pagedStepsFor(run).page }} / {{ pagedStepsFor(run).totalPages }} 页（共 {{ pagedStepsFor(run).total }} 步）</span>
+            <v-pagination
+              :model-value="pagedStepsFor(run).page"
+              :length="pagedStepsFor(run).totalPages"
+              :total-visible="5"
+              density="compact"
+              @update:model-value="p => setStepPage(run.run_id, p)"
+            />
+          </div>
         </div>
       </v-card>
+      <div v-if="pagedRuns.totalPages > 1" class="pt115-list-pager">
+        <span class="pt115-meta-text text-medium-emphasis">第 {{ pagedRuns.page }} / {{ pagedRuns.totalPages }} 页（共 {{ pagedRuns.total }} 批次）</span>
+        <v-pagination v-model="runsPage" :length="pagedRuns.totalPages" :total-visible="5" density="compact" />
+      </div>
     </div>
     <v-card v-else variant="tonal" rounded="lg" class="pa-8 text-center pt115-stage-placeholder">
       <v-icon size="38" color="medium-emphasis" icon="mdi-history" class="mb-2" />

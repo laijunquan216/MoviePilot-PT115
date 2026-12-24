@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { paginateRows } from './coreLoop.js'
 import { apiFor, failure } from './feedback.js'
 import { pollPtJob } from './ptJobPoll.js'
 
@@ -63,6 +64,12 @@ const displayEligibleItems = computed(() => sortBySize.value
   ? [...eligibleItems.value].sort((a, b) => Number(b.estimated_freed_bytes || 0) - Number(a.estimated_freed_bytes || 0))
   : eligibleItems.value)
 const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
+const eligiblePage = ref(1)
+const blockedPage = ref(1)
+const runsPage = ref(1)
+const pagedEligible = computed(() => paginateRows(displayEligibleItems.value, eligiblePage.value, 50))
+const pagedBlocked = computed(() => paginateRows(blockedItems.value, blockedPage.value, 50))
+const pagedRuns = computed(() => paginateRows(runs.value, runsPage.value, 20))
 const selectedEligibleItems = computed(() => eligibleItems.value.filter(i => selectedIds.value.has(i.pipeline_id)))
 const selectedTotalBytes = computed(() =>
   selectedEligibleItems.value.reduce((acc, item) => acc + Number(item.estimated_freed_bytes || 0), 0),
@@ -394,7 +401,7 @@ onMounted(loadAll)
         当前没有满足全部安全条件、可立刻清理的项目。
       </v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
-        <v-card v-for="item in displayEligibleItems" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3 pt115-cleanup-row">
+        <v-card v-for="item in pagedEligible.items" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3 pt115-cleanup-row">
           <div class="d-flex flex-wrap align-center justify-space-between ga-3 pt-cleanup-row">
             <div class="d-flex align-center ga-3" style="min-width: 0; flex: 1;">
               <input
@@ -423,6 +430,10 @@ onMounted(loadAll)
             </div>
           </v-expand-transition>
         </v-card>
+        <div v-if="pagedEligible.totalPages > 1" class="pt115-list-pager">
+          <span class="pt115-meta-text text-medium-emphasis">第 {{ pagedEligible.page }} / {{ pagedEligible.totalPages }} 页（共 {{ pagedEligible.total }} 项）</span>
+          <v-pagination v-model="eligiblePage" :length="pagedEligible.totalPages" :total-visible="5" density="compact" />
+        </div>
       </div>
     </v-card>
 
@@ -440,7 +451,7 @@ onMounted(loadAll)
         暂无被安全规则拦截的项目。
       </v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
-        <v-card v-for="item in blockedItems" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3">
+        <v-card v-for="item in pagedBlocked.items" :key="item.pipeline_id" variant="outlined" rounded="lg" class="pa-3">
           <div class="d-flex flex-wrap align-center justify-space-between ga-3 pt-cleanup-row">
             <div style="min-width: 0; flex: 1;">
               <strong class="text-body-1 pt-wrap-text d-block">{{ item.title }}</strong>
@@ -472,6 +483,10 @@ onMounted(loadAll)
             </div>
           </v-expand-transition>
         </v-card>
+        <div v-if="pagedBlocked.totalPages > 1" class="pt115-list-pager">
+          <span class="pt115-meta-text text-medium-emphasis">第 {{ pagedBlocked.page }} / {{ pagedBlocked.totalPages }} 页（共 {{ pagedBlocked.total }} 项）</span>
+          <v-pagination v-model="blockedPage" :length="pagedBlocked.totalPages" :total-visible="5" density="compact" />
+        </div>
       </div>
     </v-card>
 
@@ -486,7 +501,7 @@ onMounted(loadAll)
       <v-divider />
       <v-card-text v-if="!runs.length" class="text-center py-5 text-medium-emphasis">暂无清理记录。</v-card-text>
       <div v-else class="pa-3 d-flex flex-column ga-2">
-        <v-card v-for="r in runs" :key="r.run_id" variant="outlined" rounded="lg" class="pa-3">
+        <v-card v-for="r in pagedRuns.items" :key="r.run_id" variant="outlined" rounded="lg" class="pa-3">
           <div class="d-flex flex-wrap align-center justify-space-between ga-2" role="button" tabindex="0" @click="toggleRunExpand(r.run_id)" @keydown.enter="toggleRunExpand(r.run_id)">
             <div class="d-flex flex-wrap align-center ga-2">
               <v-chip size="small" :color="r.mode === 'live' ? 'error' : 'info'" variant="flat">
@@ -519,6 +534,10 @@ onMounted(loadAll)
             </div>
           </v-expand-transition>
         </v-card>
+        <div v-if="pagedRuns.totalPages > 1" class="pt115-list-pager">
+          <span class="pt115-meta-text text-medium-emphasis">第 {{ pagedRuns.page }} / {{ pagedRuns.totalPages }} 页（共 {{ pagedRuns.total }} 条）</span>
+          <v-pagination v-model="runsPage" :length="pagedRuns.totalPages" :total-visible="5" density="compact" />
+        </div>
       </div>
     </v-card>
 
