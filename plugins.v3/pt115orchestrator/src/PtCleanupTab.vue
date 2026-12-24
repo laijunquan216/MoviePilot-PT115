@@ -834,11 +834,28 @@ onMounted(async () => {
             v-if="reconcileDiagnostics && reconcileDiagnostics.checked_tasks > 0"
             class="pt115-meta-text text-medium-emphasis pt-reconcile-diag"
           >
-            对账检查 {{ reconcileDiagnostics.checked_tasks }} 项：磁盘存在 {{ reconcileDiagnostics.exists_on_disk_count || 0 }} · qB仍在 {{ reconcileDiagnostics.qb_exists_count || 0 }} · 路径为空 {{ reconcileDiagnostics.empty_path_count || 0 }} · 容器不可见 {{ reconcileDiagnostics.container_invisible_count || 0 }}
+            对账检查 {{ reconcileDiagnostics.checked_tasks }} 项：磁盘存在 {{ reconcileDiagnostics.exists_on_disk_count || 0 }} · 整理目录残留 {{ reconcileDiagnostics.mp_library_hit_count || 0 }} · qB仍在 {{ reconcileDiagnostics.qb_exists_count || 0 }} · 路径为空 {{ reconcileDiagnostics.empty_path_count || 0 }} · 容器不可见 {{ reconcileDiagnostics.container_invisible_count || 0 }}
           </span>
           <v-chip size="small" color="success" variant="tonal">{{ completedItems.length }} 项</v-chip>
         </div>
       </v-card-title>
+      <div
+        v-if="reconcileDiagnostics && reconcileDiagnostics.container_invisible_count > 0 && (reconcileDiagnostics.sample_invisible_paths || []).length"
+        class="px-4 pb-2 pt115-meta-text text-medium-emphasis pt-reconcile-sample"
+      >
+        <div>
+          不可见路径样本：<code>{{ reconcileDiagnostics.sample_invisible_paths[0] }}</code>
+          <span v-if="!(reconcileDiagnostics.configured_path_maps || []).length">
+            （当前未配置路径映射 <code>path_maps</code>，若此路径为 qB 容器或宿主机路径，请在插件配置页补充「/来源 => /目标」映射）
+          </span>
+          <span v-else>
+            （已配置映射：{{ reconcileDiagnostics.configured_path_maps.join('；') }}）
+          </span>
+        </div>
+        <div v-if="(reconcileDiagnostics.detected_local_dirs || []).length">
+          容器内已探测本地目录：<code>{{ reconcileDiagnostics.detected_local_dirs.join('、') }}</code>
+        </div>
+      </div>
       <v-divider />
       <v-card-text v-if="!completedItems.length" class="text-center py-5 text-medium-emphasis">
         暂无已清理或已归档的完成记录。

@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.40"
+    plugin_version = "0.9.41"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -151,15 +151,15 @@ class PT115Orchestrator(_PluginBase):
             return
         self._collector = collector
         self._status = "configured"
+        self._resume_pt_verify_job(store)
         try:
+            # 先接管单任务 pt_verify，再清扫所有未在当前内存活跃执行的遗留 running 任务（含批量 pt_verify，防止重启后永久卡 running）
             core_jobs.mark_stale_running_jobs_interrupted(
                 store,
-                exclude_kinds=("pt_verify",),
                 exclude_job_ids=self._core_jobs.active_job_ids(),
             )
         except Exception:
             pass
-        self._resume_pt_verify_job(store)
 
     def _resume_pt_verify_job(self, store: Store) -> None:
         """宿主重启后接管上次未完成的单任务云端核验。"""
@@ -2259,6 +2259,7 @@ class PT115Orchestrator(_PluginBase):
             def _runner(report, cancel):
                 mode_lbl = "Dry-Run 模拟演练" if dry_run else "真实彻底清理"
                 report("cleaning", {"message": f"正在后台执行 {mode_lbl} ({phase})…"})
+                path_maps = getattr(self._settings, "path_maps", ()) or ()
                 with self._writable_store() as store:
                     res = pt_cleanup.execute_cleanup(
                         store,
@@ -2267,6 +2268,7 @@ class PT115Orchestrator(_PluginBase):
                         confirmed=confirmed,
                         allow_auto=explicit_auto,
                         pipeline_ids=pids,
+                        path_maps=path_maps,
                         cancel_event=cancel,
                         now=now_ms(),
                     )
@@ -2279,6 +2281,7 @@ class PT115Orchestrator(_PluginBase):
             except (StoreError, sqlite3.Error, OSError) as exc:
                 raise HTTPException(503, f"提交后台清理任务失败：{exc}") from exc
         try:
+            path_maps = getattr(self._settings, "path_maps", ()) or ()
             with self._writable_store() as store:
                 return pt_cleanup.execute_cleanup(
                     store,
@@ -2286,6 +2289,7 @@ class PT115Orchestrator(_PluginBase):
                     dry_run=dry_run,
                     confirmed=confirmed,
                     pipeline_ids=pids,
+                    path_maps=path_maps,
                     now=now_ms(),
                 )
         except PermissionError as exc:

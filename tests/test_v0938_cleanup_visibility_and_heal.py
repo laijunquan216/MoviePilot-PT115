@@ -164,7 +164,8 @@ class V0938CleanupVisibilityAndHealTests(unittest.TestCase):
         self.assertEqual(prev["completed_count"], 1)
         self.assertEqual(prev["completed_items"][0]["pipeline_id"], pid_cleaned)
         self.assertEqual(prev["completed_items"][0]["state"], "TORRENT_CLEANED")
-        self.assertEqual(prev["completed_items"][0]["freed_bytes"], 8192)
+        self.assertEqual(prev["completed_items"][0]["freed_bytes"], 0)
+        self.assertEqual(prev["completed_items"][0]["size_bytes"], 8192)
 
         # 卡在 SEEDING 且 upload_status='WAITING' 的项会被默认 strict verify_pending_tasks 捕获
         pid_stuck = "qb-main:" + "4" * 40

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from pathlib import PurePosixPath
 from threading import Lock
-from time import time
+from time import monotonic, sleep, time
 from typing import Any, Callable
 import uuid
 
@@ -442,9 +442,18 @@ def evaluate_cleanup_gates(
 
     has_files = len(file_rows) > 0
     qb_status = str(tt_row["status"]) if tt_row else "UNKNOWN"
+    is_reconciled_residual = (
+        qb_status == "MISSING"
+        and "此前误标已清理" in str(task.get("last_error") or "")
+        and any(
+            str(f.get("transfer_dest_path") or "").strip()
+            and _inode_info(str(f.get("transfer_dest_path") or "").strip())[0]
+            for f in file_rows
+        )
+    )
 
-    # 1. 下载任务已完成
-    g1_ok = qb_status in ("COMPLETE", "SELECTION_COMPLETE")
+    # 1. 下载任务已完成（或对账确认 qB 种子已移除、仅剩 MP 整理目录残留文件待清理）
+    g1_ok = qb_status in ("COMPLETE", "SELECTION_COMPLETE") or is_reconciled_residual
     # 2. 属于插件明确管理的范围
     g2_ok = bool(task.get("torrent_task_id") and task.get("downloader") and task.get("info_hash"))
     # 清理只要求上传和 STRM 证据。MP 整理记录、硬链数量、NFO、ffprobe 和 SHA1
@@ -751,6 +760,123 @@ def evaluate_cleanup_gates(
     }
 
 
+def _collect_local_library_roots(store) -> list[Path]:
+    """收集容器内可读的 MP 本地整理媒体库目录（排除本地 STRM 根目录）。"""
+    strm_root = ""
+    try:
+        strm_root = str(core_config.load_core_config(store).local_strm_root or "").strip().rstrip("/")
+    except Exception:
+        strm_root = ""
+    candidates: list[str] = ["/media/link", "/media"]
+    try:
+        from .core_mp_adapter import _detect_mp_library_dirs
+        for entry in _detect_mp_library_dirs():
+            lp = str(entry.get("library_path") or "").strip()
+            if lp:
+                candidates.append(lp)
+    except Exception:
+        pass
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        norm = raw.rstrip("/")
+        if not norm or norm in seen:
+            continue
+        if strm_root and (norm == strm_root or norm.startswith(strm_root + "/")):
+            continue
+        p = Path(norm)
+        if p.is_dir():
+            seen.add(norm)
+            roots.append(p)
+    return roots
+
+
+def _find_mp_organized_files(
+    db,
+    store,
+    task: dict[str, Any],
+    file_rows: list[dict[str, Any]],
+    *,
+    path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
+    library_roots: list[Path] | None = None,
+) -> list[str]:
+    """定位 MP 整理目录中仍占用磁盘空间的硬链/副本路径。
+
+    优先使用 pt_pipeline_files.transfer_dest_path 与 mp_observations(kind='transfer') 精确记录；
+    若两者均为空或不存在，再在 MP 本地整理目录中按「片名 + 年份 + 大小」保守匹配视频文件。
+    """
+    hits: list[str] = []
+    # 1. 尝试用 _match_mp_transfers 从 mp_observations 补齐 transfer_dest_path
+    enriched = [dict(f) for f in file_rows]
+    try:
+        _match_mp_transfers(db, task, enriched)
+    except Exception:
+        pass
+
+    candidate_dests: list[str] = []
+    for f in enriched:
+        d = str(f.get("transfer_dest_path") or "").strip()
+        if d and d not in candidate_dests:
+            candidate_dests.append(d)
+
+    # 也直接按 info_hash 查 mp_observations(kind='transfer')，防止 file_rows 为空时漏掉整理目标
+    task_hash = str(task.get("info_hash") or "").strip()
+    if task_hash:
+        try:
+            for r in db.execute(
+                "SELECT dest FROM mp_observations WHERE kind='transfer' AND success=1 AND LOWER(info_hash)=LOWER(?)",
+                (task_hash,),
+            ).fetchall():
+                d = str(r["dest"] or "").strip()
+                if d and d not in candidate_dests:
+                    candidate_dests.append(d)
+        except Exception:
+            pass
+
+    for raw_d in candidate_dests:
+        for cand in _expand_mapped_paths(raw_d, path_maps):
+            if _inode_info(cand)[0] and PurePosixPath(cand).suffix.lower() in VIDEO:
+                if cand not in hits:
+                    hits.append(cand)
+    if hits:
+        return hits
+
+    # 2. 保守兜底：在 MP 本地整理目录按「片名 (+年份)」目录与精确文件大小匹配重命名后的视频文件
+    title = str(task.get("title") or "").strip().lower()
+    year = str(task.get("year") or "").strip()
+    expected_sizes = {int(f.get("size") or 0) for f in file_rows if int(f.get("size") or 0) > 0}
+    if not title or len(title) < 2 or not expected_sizes:
+        return hits
+    roots = library_roots if library_roots is not None else _collect_local_library_roots(store)
+    visited = 0
+    for root in roots:
+        root_depth = len(root.parts)
+        try:
+            for directory, dirs, names in os.walk(root, followlinks=False):
+                cur_depth = len(Path(directory).parts) - root_depth
+                if cur_depth >= 4:
+                    dirs[:] = []
+                dir_low = Path(directory).name.lower()
+                for fname in names:
+                    visited += 1
+                    if visited > 8000:
+                        return hits
+                    if PurePosixPath(fname).suffix.lower() not in VIDEO:
+                        continue
+                    fname_low = fname.lower()
+                    if title not in fname_low and title not in dir_low:
+                        continue
+                    if year and year not in fname_low and year not in dir_low:
+                        continue
+                    full_p = os.path.join(directory, fname)
+                    ok, _d, _i, _n, sz = _inode_info(full_p)
+                    if ok and sz in expected_sizes and full_p not in hits:
+                        hits.append(full_p)
+        except OSError:
+            continue
+    return hits
+
+
 def preview_cleanup(
     store,
     *,
@@ -759,6 +885,7 @@ def preview_cleanup(
     path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
     qb_inspector: Callable[[str, list[str]], tuple[dict[str, dict[str, Any]] | None, str]] | None = None,
     download_roots: list[str] | tuple[str, ...] | None = None,
+    library_roots: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """扫描可进入清理评估的任务并输出清理预检结果。
 
@@ -770,7 +897,7 @@ def preview_cleanup(
     """
     cfg = pt_pipeline.load_pt_config(store)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
-    # 自动对账：若存在历史误标 TORRENT_CLEANED 但本地文件或 qB 种子仍在的任务，恢复为可清理候选并输出诊断（绝不自动删除）
+    # 自动对账：若存在历史误标 TORRENT_CLEANED 但本地文件、整理目录硬链或 qB 种子仍在的任务，恢复为可清理候选并输出诊断（绝不自动删除）
     reconcile_info: dict[str, Any] = {
         "reconciled_count": 0,
         "items": [],
@@ -781,8 +908,12 @@ def preview_cleanup(
             "exists_on_disk_count": 0,
             "qb_exists_count": 0,
             "qb_path_exists_count": 0,
+            "mp_library_hit_count": 0,
             "download_dir_hit_count": 0,
             "reconciled_count": 0,
+            "sample_invisible_paths": [],
+            "configured_path_maps": [f"{p[0]} => {p[1]}" for p in (path_maps or ())],
+            "detected_local_dirs": [],
             "qb_errors": [],
             "write_error": "",
         },
@@ -794,6 +925,7 @@ def preview_cleanup(
             path_maps=path_maps,
             qb_inspector=qb_inspector,
             download_roots=download_roots,
+            library_roots=library_roots,
         )
     except Exception as exc:
         err_msg = f"自动对账异常: {type(exc).__name__}: {exc}"
@@ -810,13 +942,34 @@ def preview_cleanup(
         ).fetchall()
         completed_rows = db.execute(
             """
-            SELECT pipeline_id, title, site_name, state, total_bytes, updated_at, last_error
-            FROM pt_pipeline_tasks
-            WHERE state IN ('TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED')
-            ORDER BY updated_at DESC
+            SELECT pt.pipeline_id, pt.title, pt.site_name, pt.state, pt.total_bytes, pt.updated_at, pt.last_error,
+                   tt.status AS qb_status,
+                   (SELECT COUNT(*) FROM pt_pipeline_files pf WHERE pf.pipeline_id = pt.pipeline_id) AS total_files,
+                   (SELECT COUNT(*) FROM pt_pipeline_files pf WHERE pf.pipeline_id = pt.pipeline_id AND pf.verify_status='VERIFIED') AS ready_files
+            FROM pt_pipeline_tasks pt
+            LEFT JOIN torrent_tasks tt ON tt.id = pt.torrent_task_id
+            WHERE pt.state IN ('TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED')
+            ORDER BY pt.updated_at DESC
             LIMIT 200
             """
         ).fetchall()
+        dismissed_ids = pt_pipeline._load_dismissed_ids(db)
+        # 从真实清理历史读取每项的实际清理时间与实际腾出字节数，避免使用被同步触碰过的 updated_at 或伪造 total_bytes
+        real_cleaned_at: dict[str, int] = {}
+        real_freed_bytes: dict[str, int] = {}
+        for run_row in db.execute(
+            "SELECT detail_json, created_at FROM pt_cleanup_runs WHERE mode='live' ORDER BY created_at DESC LIMIT 100"
+        ).fetchall():
+            try:
+                details = json.loads(run_row["detail_json"] or "[]")
+            except Exception:
+                details = []
+            for d in details if isinstance(details, list) else []:
+                if isinstance(d, dict) and d.get("action") == "cleaned":
+                    dpid = str(d.get("pipeline_id") or "")
+                    if dpid and dpid not in real_cleaned_at:
+                        real_cleaned_at[dpid] = int(run_row["created_at"] or 0)
+                        real_freed_bytes[dpid] = int(d.get("freed_bytes") or 0)
     items = [
         evaluate_cleanup_gates(store, str(r["pipeline_id"]), cfg, phase=phase_norm, now=now)
         for r in rows
@@ -829,18 +982,36 @@ def preview_cleanup(
         if item["reconciled_false_clean"] and not item.get("false_clean_note"):
             item["false_clean_note"] = last_err or "此前误标已清理，文件仍在"
     eligible = [x for x in items if x["eligible"]]
-    completed_items = [
-        {
-            "pipeline_id": str(r["pipeline_id"]),
-            "title": str(r["title"] or r["pipeline_id"]),
+    completed_items = []
+    for r in completed_rows:
+        cpid = str(r["pipeline_id"])
+        cst = str(r["state"] or "")
+        qb_st = str(r["qb_status"] or "").upper()
+        total_f = int(r["total_files"] or 0)
+        ready_f = int(r["ready_files"] or 0)
+        # 状态机自洽：若任务在 qB 已消失且无任何已核验入库文件、且既非人工忽略/归档也无插件真实清理记录，
+        # 它在任务进度页属于「有异常」，严禁同时出现在「已清理/已完成」制造双状态矛盾。
+        if (
+            cst == "TORRENT_CLEANED"
+            and cpid not in dismissed_ids
+            and cpid not in real_cleaned_at
+            and total_f > 0
+            and ready_f == 0
+            and qb_st in {"MISSING", "UNKNOWN", "ERROR"}
+        ):
+            continue
+        cleaned_ts = real_cleaned_at.get(cpid) or int(r["updated_at"] or 0)
+        completed_items.append({
+            "pipeline_id": cpid,
+            "title": str(r["title"] or cpid),
             "site_name": str(r["site_name"] or ""),
-            "state": str(r["state"] or ""),
-            "freed_bytes": int(r["total_bytes"] or 0),
-            "cleaned_at": int(r["updated_at"] or 0),
+            "state": cst,
+            "freed_bytes": real_freed_bytes.get(cpid, 0),
+            "size_bytes": int(r["total_bytes"] or 0),
+            "cleaned_at": cleaned_ts,
+            "cleaned_source": "plugin_cleanup" if cpid in real_cleaned_at else ("archived" if cst in {"DISMISSED", "ARCHIVED"} or cpid in dismissed_ids else "qb_removed"),
             "note": str(r["last_error"] or ""),
-        }
-        for r in completed_rows
-    ]
+        })
     return {
         "phase": phase_norm,
         "cleanup_enabled": cfg.cleanup_enabled,
@@ -1060,21 +1231,30 @@ def reconcile_false_cleaned_tasks(
     path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
     qb_inspector: Callable[[str, list[str]], tuple[dict[str, dict[str, Any]] | None, str]] | None = None,
     download_roots: list[str] | tuple[str, ...] | None = None,
+    library_roots: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """对账修复：扫描已标 TORRENT_CLEANED 的任务，任一判据成立即恢复为 VERIFIED（绝不自动删除）：
-    1. local_src_path / transfer_dest_path / save_path 直接或经宿主机↔容器路径映射后存在；
+    1. local_src_path / transfer_dest_path 直接或经宿主机↔容器路径映射后存在；
     2. qBittorrent 中该 info_hash 种子仍然存在，或 qB 报告的 content_path/save_path 经映射存在；
-    3. 已配置下载目录扫描命中对应视频文件名。
-    同时输出三类路径诊断计数与错误详情，禁止静默吞掉异常。
+    3. MP 整理目录（mp_observations.dest / /media/link / DirectoryHelper.library_path）中仍有硬链或副本残留；
+    4. 已配置下载目录扫描命中对应视频文件名。
+    同时输出三类路径诊断计数、样本不可见路径、已配置路径映射与容器已挂载目录，禁止静默吞掉异常。
     """
     stamp = int(time() * 1000) if now is None else int(now)
     cfg = pt_pipeline.load_pt_config(store)
+    scan_roots = _collect_download_scan_roots(cfg, extra_roots=download_roots)
+    lib_roots = (
+        [Path(str(r)) for r in library_roots if str(r or "").strip() and Path(str(r)).is_dir()]
+        if library_roots is not None
+        else _collect_local_library_roots(store)
+    )
+    detected_dirs = list(dict.fromkeys([*(str(p) for p in scan_roots), *(str(p) for p in lib_roots)]))
     with store.read() as db:
         cleaned_tasks = [
             dict(r)
             for r in db.execute(
                 """
-                SELECT pipeline_id, title, downloader, info_hash, save_path, verified_at
+                SELECT pipeline_id, title, year, downloader, info_hash, save_path, verified_at
                 FROM pt_pipeline_tasks
                 WHERE state='TORRENT_CLEANED'
                 ORDER BY updated_at DESC
@@ -1082,15 +1262,20 @@ def reconcile_false_cleaned_tasks(
             ).fetchall()
         ]
         files_by_pid: dict[str, list[dict[str, Any]]] = {}
+        mp_org_hits_by_pid: dict[str, list[str]] = {}
         for t in cleaned_tasks:
             pid = str(t["pipeline_id"])
-            files_by_pid[pid] = [
+            frows = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT id, file_key, local_src_path, transfer_dest_path, verify_status FROM pt_pipeline_files WHERE pipeline_id=?",
+                    "SELECT id, file_key, local_src_path, transfer_dest_path, size, verify_status FROM pt_pipeline_files WHERE pipeline_id=?",
                     (pid,),
                 ).fetchall()
             ]
+            files_by_pid[pid] = frows
+            mp_org_hits_by_pid[pid] = _find_mp_organized_files(
+                db, store, t, frows, path_maps=path_maps, library_roots=lib_roots,
+            )
 
     diagnostics: dict[str, Any] = {
         "checked_tasks": len(cleaned_tasks),
@@ -1099,8 +1284,12 @@ def reconcile_false_cleaned_tasks(
         "exists_on_disk_count": 0,
         "qb_exists_count": 0,
         "qb_path_exists_count": 0,
+        "mp_library_hit_count": 0,
         "download_dir_hit_count": 0,
         "reconciled_count": 0,
+        "sample_invisible_paths": [],
+        "configured_path_maps": [f"{p[0]} => {p[1]}" for p in (path_maps or ())],
+        "detected_local_dirs": detected_dirs[:8],
         "qb_errors": [],
         "write_error": "",
     }
@@ -1124,8 +1313,6 @@ def reconcile_false_cleaned_tasks(
             logger.warning("PT115 reconcile_false_cleaned_tasks: %s", qerr)
         if isinstance(qmap, dict):
             qb_maps[dl] = {str(k).lower(): v for k, v in qmap.items()}
-
-    scan_roots = _collect_download_scan_roots(cfg, extra_roots=download_roots)
 
     reconciled: list[dict[str, Any]] = []
     for t in cleaned_tasks:
@@ -1165,6 +1352,10 @@ def reconcile_false_cleaned_tasks(
             diagnostics["exists_on_disk_count"] += 1
         else:
             diagnostics["container_invisible_count"] += 1
+            if len(diagnostics["sample_invisible_paths"]) < 3:
+                sample = raw_paths_checked[0]
+                if sample not in diagnostics["sample_invisible_paths"]:
+                    diagnostics["sample_invisible_paths"].append(sample)
 
         # 判据 2：qB 种子仍在，或 qB 报告的 content_path / save_path 经映射存在
         qb_entry = (qb_maps.get(dl) or {}).get(ih) if (dl and ih) else None
@@ -1179,7 +1370,6 @@ def reconcile_false_cleaned_tasks(
                 ) if x
             ):
                 for cand in _expand_mapped_paths(qraw, path_maps):
-                    # 避免把空的下载根目录误当成单任务文件命中，要求 content_path 存在或 save_path 下命中文件名
                     if qraw == str(qb_entry.get("content_path") or "").strip() and os.path.exists(cand):
                         if cand not in existing_paths:
                             existing_paths.append(cand)
@@ -1194,7 +1384,17 @@ def reconcile_false_cleaned_tasks(
             if qb_path_hit:
                 diagnostics["qb_path_exists_count"] += 1
 
-        # 判据 3：若前两项未命中，尝试在配置的下载目录中按视频文件名扫描
+        # 判据 3：MP 整理目录（mp_observations.dest / /media/link / DirectoryHelper.library_path）硬链/副本残留
+        mp_org_hits = mp_org_hits_by_pid.get(pid) or []
+        mp_lib_hit = False
+        if mp_org_hits:
+            for mp_p in mp_org_hits:
+                if mp_p not in existing_paths:
+                    existing_paths.append(mp_p)
+            mp_lib_hit = True
+            diagnostics["mp_library_hit_count"] += 1
+
+        # 判据 4：若前三项未命中，尝试在配置的下载目录中按视频文件名扫描
         dir_hit = False
         if not existing_paths and not qb_exists and scan_roots and target_names:
             found_in_dir = _scan_download_roots_for_names(scan_roots, target_names)
@@ -1211,14 +1411,17 @@ def reconcile_false_cleaned_tasks(
         reasons: list[str] = []
         if qb_exists:
             reasons.append("qB 种子仍在")
-        if existing_paths:
-            reasons.append(f"本地文件仍在（共 {len(existing_paths)} 个路径）")
+        if mp_lib_hit:
+            reasons.append(f"MP 整理目录残留文件仍在（{mp_org_hits[0]}）")
+        elif existing_paths:
+            reasons.append(f"本地文件仍在（共 {len(existing_paths)} 个路径：{existing_paths[0]}）")
         if dir_hit and not qb_exists:
             reasons.append("下载目录扫描命中")
         reconciled.append({
             "pipeline_id": pid,
             "title": str(t.get("title") or pid),
             "existing_paths": existing_paths,
+            "mp_library_paths": mp_org_hits,
             "qb_exists": qb_exists,
             "reason": "、".join(reasons),
             "file_ids": existing_file_ids or [int(f["id"]) for f in files],
@@ -1229,7 +1432,7 @@ def reconcile_false_cleaned_tasks(
             with store.write() as db:
                 for rec in reconciled:
                     pid = rec["pipeline_id"]
-                    note = f"此前误标已清理，{rec['reason']}，请核对后重新勾选清理"
+                    note = f"此前误标已清理，{rec['reason']}，请核对后重新勾选清理"[:480]
                     db.execute(
                         "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error=?, updated_at=? WHERE pipeline_id=?",
                         (note, stamp, pid),
@@ -1238,6 +1441,12 @@ def reconcile_false_cleaned_tasks(
                         db.execute(
                             "UPDATE pt_pipeline_files SET local_cleaned=0, state='VERIFIED', updated_at=? WHERE id=?",
                             (stamp, fid),
+                        )
+                    # 若整理目录命中且原 transfer_dest_path 为空，顺手回填 transfer_dest_path 便于后续一键清理
+                    if rec["mp_library_paths"] and len(rec["file_ids"]) == 1:
+                        db.execute(
+                            "UPDATE pt_pipeline_files SET transfer_dest_path=CASE WHEN transfer_dest_path='' THEN ? ELSE transfer_dest_path END WHERE id=?",
+                            (rec["mp_library_paths"][0], rec["file_ids"][0]),
                         )
             diagnostics["reconciled_count"] = len(reconciled)
         except Exception as exc:
@@ -1251,15 +1460,17 @@ def reconcile_false_cleaned_tasks(
             }
 
     logger.info(
-        "PT115 对账完成: checked=%d reconciled=%d disk=%d qb=%d empty=%d invisible=%d dir_hit=%d qb_errors=%d",
+        "PT115 对账完成: checked=%d reconciled=%d disk=%d qb=%d mp_lib=%d empty=%d invisible=%d dir_hit=%d qb_errors=%d samples=%s",
         diagnostics["checked_tasks"],
         diagnostics["reconciled_count"],
         diagnostics["exists_on_disk_count"],
         diagnostics["qb_exists_count"],
+        diagnostics["mp_library_hit_count"],
         diagnostics["empty_path_count"],
         diagnostics["container_invisible_count"],
         diagnostics["download_dir_hit_count"],
         len(diagnostics["qb_errors"]),
+        diagnostics["sample_invisible_paths"],
     )
     return {
         "reconciled_count": len(reconciled),
@@ -1290,6 +1501,9 @@ def execute_cleanup(
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
     qb_checker: Callable[[str, str], bool | None] | None = None,
+    path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
+    delete_wait_timeout: float | None = None,
+    delete_poll_interval: float = 0.25,
     cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
@@ -1305,6 +1519,9 @@ def execute_cleanup(
             pipeline_ids=pipeline_ids,
             qb_deleter=qb_deleter,
             qb_checker=qb_checker,
+            path_maps=path_maps,
+            delete_wait_timeout=delete_wait_timeout,
+            delete_poll_interval=delete_poll_interval,
             cancel_event=cancel_event,
             now=now,
         )
@@ -1322,6 +1539,9 @@ def _execute_cleanup_locked(
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
     qb_checker: Callable[[str, str], bool | None] | None = None,
+    path_maps: tuple[tuple[PurePosixPath, PurePosixPath], ...] | list[tuple[str, str]] = (),
+    delete_wait_timeout: float | None = None,
+    delete_poll_interval: float = 0.25,
     cancel_event=None,
     now: int | None = None,
 ) -> dict[str, Any]:
@@ -1439,15 +1659,20 @@ def _execute_cleanup_locked(
             dest_to_unlink: list[str] = []
             scraped_folders: set[str] = set()
             for f in files:
-                src = str(f.get("local_src_path") or "").strip()
-                dest = str(f.get("transfer_dest_path") or "").strip()
+                raw_src = str(f.get("local_src_path") or "").strip()
+                raw_dest = str(f.get("transfer_dest_path") or "").strip()
+                src = next((c for c in _expand_mapped_paths(raw_src, path_maps) if _inode_info(c)[0]), raw_src)
+                dest = next((c for c in _expand_mapped_paths(raw_dest, path_maps) if _inode_info(c)[0]), raw_dest)
                 s_ok, s_dev, s_ino, s_nlink, s_sz = _inode_info(src)
-                hardlink_targets = _discover_hardlink_targets(src, dest) if s_ok else []
                 if s_ok:
+                    hardlink_targets = _discover_hardlink_targets(src, dest)
                     src_paths.append(src)
                     deleted_paths.append(src)
                     entry = inode_meta.setdefault((s_dev, s_ino), {"nlink": s_nlink, "size": s_sz, "paths": set()})
                     entry["paths"].add(src)
+                else:
+                    # 源文件已被 qB 删除或路径在容器内不可见时，仍须检查已确认的 MP 整理目标文件，避免遗留整理目录硬链继续占空间
+                    hardlink_targets = [dest] if (dest and dest != src and _inode_info(dest)[0]) else []
                 for target in hardlink_targets:
                     d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(target)
                     if not d_ok or target == src:
@@ -1462,21 +1687,55 @@ def _execute_cleanup_locked(
                 verify_notes: list[str] = []
                 residual_paths: list[str] = []
                 qb_failed_reason = ""
+                manual_unlink_src = False
                 deleter = qb_deleter or _default_qb_deleter
-                del_ret = deleter(str(task["downloader"]), str(task["info_hash"]), True)
-                if del_ret is False:
-                    qb_failed_reason = "qBittorrent 删种未成功（种子不存在或返回 False）"
+                checker = qb_checker if qb_checker is not None else (_default_qb_torrent_exists if qb_deleter is None else None)
+                wait_timeout = (
+                    max(0.0, float(delete_wait_timeout))
+                    if delete_wait_timeout is not None
+                    else (10.0 if qb_deleter is None else 0.0)
+                )
+                poll_step = max(0.02, float(delete_poll_interval or 0.25))
+                dl_name = str(task["downloader"])
+                ih_val = str(task["info_hash"])
 
-                # 复核 qB 种子是否确实已移除（使用默认 deleter 或显式传入 qb_checker 时执行）
-                if not qb_failed_reason:
-                    checker = qb_checker if qb_checker is not None else (_default_qb_torrent_exists if qb_deleter is None else None)
+                del_ret = deleter(dl_name, ih_val, True)
+                if del_ret is False:
+                    still_in_qb = checker(dl_name, ih_val) if checker is not None else None
+                    if still_in_qb is False and (src_paths or dest_to_unlink):
+                        # qB 明确确认种子已不存在，且本次已全部通过安全门禁：允许直接 unlink 本地残留源文件与硬链自愈，打破重试死锁
+                        manual_unlink_src = True
+                        verify_notes.append("qB 种子已不存在，门禁复核通过后已直接删除本地残留文件")
+                    elif not src_paths and dest_to_unlink and still_in_qb is not True:
+                        verify_notes.append("qB 种子此前已移除，本次继续清理 MP 整理目录残留文件")
+                    else:
+                        qb_failed_reason = "qBittorrent 删种未成功（种子不存在或返回 False）"
+
+                # qB 删种为异步操作：对大文件轮询等待种子消失且源文件从磁盘移除（受 wait_timeout 上限约束），避免立即复核误判残留
+                if not qb_failed_reason and not manual_unlink_src:
+                    deadline = monotonic() + wait_timeout
+                    while True:
+                        still_in_qb = checker(dl_name, ih_val) if checker is not None else None
+                        src_remaining = [p for p in src_paths if _inode_info(p)[0]]
+                        if still_in_qb is not True and not src_remaining:
+                            break
+                        if monotonic() >= deadline or (cancel_event is not None and cancel_event.is_set()):
+                            break
+                        sleep(min(poll_step, max(0.0, deadline - monotonic())))
                     if checker is not None:
-                        still_in_qb = checker(str(task["downloader"]), str(task["info_hash"]))
+                        still_in_qb = checker(dl_name, ih_val)
                         if still_in_qb is True:
                             qb_failed_reason = "复核发现 qBittorrent 种子仍然存在，未完成删种"
 
-                # 仅当删种成功时才继续删除整理目录硬链与刮削目录（防止删种失败留下断链）
+                # 仅当删种成功或确认种子已不存在（自愈路径）时，继续清理本地残留文件、整理目录硬链与刮削目录
                 if not qb_failed_reason:
+                    if manual_unlink_src:
+                        for p in src_paths:
+                            try:
+                                if os.path.exists(p):
+                                    os.unlink(p)
+                            except OSError as exc:
+                                verify_notes.append(f"删除残留源文件失败 {p}: {exc}")
                     for p in dest_to_unlink:
                         try:
                             if os.path.exists(p):

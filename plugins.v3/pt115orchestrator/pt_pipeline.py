@@ -1025,7 +1025,11 @@ def sync_pipeline_state(store, *, now: int | None = None, site_entries: list[Any
                         WHEN excluded.state='FAILED' THEN excluded.last_error
                         WHEN excluded.last_error LIKE '%此前误标已清理%' THEN excluded.last_error
                         ELSE '' END,
-                    updated_at=excluded.updated_at
+                    updated_at=CASE
+                        WHEN pt_pipeline_tasks.state IN ('TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED')
+                             AND excluded.state = pt_pipeline_tasks.state
+                        THEN pt_pipeline_tasks.updated_at
+                        ELSE excluded.updated_at END
                 """,
                 (
                     pipeline_id, work_key, media_type, tmdb_id, title, year,
@@ -1596,6 +1600,7 @@ def list_pipeline_tasks(
 
     state_counts: dict[str, int] = {}
     group_counts = {"all": len(rows), "in_progress": 0, "pending_verify": 0, "done_seeding": 0, "abnormal": 0}
+    in_progress_breakdown: dict[str, int] = {}
     for r in rows:
         st = str(r.get("state") or "UNKNOWN")
         state_counts[st] = state_counts.get(st, 0) + 1
@@ -1637,8 +1642,16 @@ def list_pipeline_tasks(
         qb_status = str(r.get("qb_status") or "").upper()
         is_archived_state = (st in {"DISMISSED", "ARCHIVED"}) or (str(r["pipeline_id"]) in dismissed_ids)
         is_settled_state = st in {"VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED", "DISMISSED", "ARCHIVED"}
-        # 已完成/已核验/做种中/已清理任务绝不被 qB PAUSED(如暂停做种) 拖回「进行中」
-        qb_active = (not is_settled_state) and (qb_status in _QB_ACTIVE_STATES or st in {"DOWNLOADING", "SUBSCRIBED"})
+        dl_complete = (
+            qb_status in {"COMPLETE", "SELECTION_COMPLETE"}
+            or (
+                qb_status == "PAUSED"
+                and int(r.get("total_bytes") or 0) > 0
+                and int(r.get("downloaded_bytes") or 0) >= int(r.get("total_bytes") or 0)
+            )
+        )
+        # 已完成/已核验/做种中/已清理任务，或已下载完仅暂停做种的任务，绝不被拖回「进行中」
+        qb_active = (not is_settled_state) and (not dl_complete) and (qb_status in _QB_ACTIVE_STATES or st in {"DOWNLOADING", "SUBSCRIBED"})
         projection_ids = [
             (str(f.get("cloud_fileid") or "").strip(), str(f.get("cloud_pickcode") or "").strip())
             for f in files
@@ -1785,6 +1798,8 @@ def list_pipeline_tasks(
             # 已核验/做种中任务不得仅因 ready_files==0 被误算进「有异常」
             grp = "done_seeding"
         group_counts[grp] = group_counts.get(grp, 0) + 1
+        if grp == "in_progress":
+            in_progress_breakdown[st] = in_progress_breakdown.get(st, 0) + 1
         if st_filter and st != st_filter:
             continue
         if site_filter and str(r.get("site_name") or "") != site_filter:
@@ -1844,6 +1859,7 @@ def list_pipeline_tasks(
         "items": filtered[start:start + page_size],
         "state_counts": state_counts,
         "group_counts": group_counts,
+        "in_progress_breakdown": in_progress_breakdown,
         "real_115_writes": 0,
     }
 
