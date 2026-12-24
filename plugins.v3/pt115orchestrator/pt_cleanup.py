@@ -574,6 +574,8 @@ def evaluate_cleanup_gates(
             else f"核验已过期（{age_sec / 86400.0:.1f} 天 > 7 天），需重新核验"
         )
 
+    delay_remaining_seconds = 0
+    delay_ready_at = 0
     if delay_min <= 0 or timing_policy == "after_verified" or replacement_ok:
         g13_ok = True
         g13_detail = "已满足延迟要求"
@@ -581,8 +583,13 @@ def evaluate_cleanup_gates(
         g13_ok = False
         g13_detail = f"缺少核验时间，未满足延迟清理 {delay_min} 分钟要求"
     else:
-        elapsed_min = max(0.0, (stamp - verified_at) / 60000.0)
-        g13_ok = elapsed_min >= delay_min
+        elapsed_sec = max(0.0, (stamp - verified_at) / 1000.0)
+        elapsed_min = elapsed_sec / 60.0
+        req_sec = delay_min * 60.0
+        g13_ok = elapsed_sec >= req_sec
+        if not g13_ok:
+            delay_remaining_seconds = max(1, int(req_sec - elapsed_sec + 0.999))
+            delay_ready_at = int(verified_at + delay_min * 60 * 1000)
         g13_detail = (
             f"核验后已过 {elapsed_min:.1f} 分钟 / 要求 {delay_min} 分钟"
         )
@@ -717,6 +724,9 @@ def evaluate_cleanup_gates(
         "seeding_hours": seed_hours,
         "required_seed_hours": req_hours,
         "timing_policy": timing_policy,
+        "delay_remaining_seconds": delay_remaining_seconds,
+        "delay_ready_at": delay_ready_at,
+        "waiting_delay_only": bool(blocked_keys == {"cleanup_delay_elapsed"}),
         "estimated_freed_bytes": est_freed,
         "verified_count": ready_count,
         "pending_count": pending_count,
@@ -754,11 +764,32 @@ def preview_cleanup(
             ORDER BY updated_at ASC
             """
         ).fetchall()
+        completed_rows = db.execute(
+            """
+            SELECT pipeline_id, title, site_name, state, total_bytes, updated_at, last_error
+            FROM pt_pipeline_tasks
+            WHERE state IN ('TORRENT_CLEANED', 'DISMISSED', 'ARCHIVED')
+            ORDER BY updated_at DESC
+            LIMIT 200
+            """
+        ).fetchall()
     items = [
         evaluate_cleanup_gates(store, str(r["pipeline_id"]), cfg, phase=phase_norm, now=now)
         for r in rows
     ]
     eligible = [x for x in items if x["eligible"]]
+    completed_items = [
+        {
+            "pipeline_id": str(r["pipeline_id"]),
+            "title": str(r["title"] or r["pipeline_id"]),
+            "site_name": str(r["site_name"] or ""),
+            "state": str(r["state"] or ""),
+            "freed_bytes": int(r["total_bytes"] or 0),
+            "cleaned_at": int(r["updated_at"] or 0),
+            "note": str(r["last_error"] or ""),
+        }
+        for r in completed_rows
+    ]
     return {
         "phase": phase_norm,
         "cleanup_enabled": cfg.cleanup_enabled,
@@ -769,10 +800,12 @@ def preview_cleanup(
         "total_candidates": len(items),
         "eligible_count": len(eligible),
         "blocked_count": len(items) - len(eligible),
+        "completed_count": len(completed_items),
         "items": [
             {k: v for k, v in item.items() if k not in ("files", "task")}
             for item in items
         ],
+        "completed_items": completed_items,
         "real_115_writes": 0,
     }
 

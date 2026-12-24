@@ -1103,9 +1103,13 @@ def verify_pipeline_task(
     circuit_broken = False
     circuit_reason = ""
     delay = 0.0 if use_local_fast else max(0.0, float(throttle_seconds or 0.0))
-    cached_strm_index = strm_index if strm_index is not None else (_build_strm_index(strm_root) if use_local_fast else None)
+    need_path_assist = use_local_fast or any(
+        not str(f.get("cloud_path") or "").strip() or not str(f.get("strm_path") or "").strip()
+        for f in file_rows
+    )
+    cached_strm_index = strm_index if strm_index is not None else (_build_strm_index(strm_root) if need_path_assist else None)
     cached_transfer_index = transfer_index
-    if use_local_fast and cached_transfer_index is None:
+    if need_path_assist and cached_transfer_index is None:
         try:
             raw_th = core_mp_adapter.load_mp_transfer_history_index()
             if isinstance(raw_th, dict):
@@ -1115,24 +1119,43 @@ def verify_pipeline_task(
     shared_cloud_cache = cloud_cache if cloud_cache is not None else {}
     task_remote_io_count = 0
 
+    def _should_heal_upload_status(orig: dict[str, Any], vr: dict[str, Any]) -> bool:
+        if use_local_fast or vr.get("verify_status") != "VERIFIED":
+            return False
+        if str(orig.get("upload_status") or "").upper() == "SUCCESS":
+            return False
+        det = vr.get("detail") or {}
+        strm_d = det.get("strm") or {}
+        return bool(
+            det.get("cloud_exists")
+            and det.get("size_ok")
+            and det.get("sha1_ok")
+            and strm_d.get("matches_cloud")
+            and strm_d.get("readable")
+        )
+
     def persist_file_result(fid: int, orig: dict[str, Any], vr: dict[str, Any]) -> None:
         f_state = (
             "VERIFIED" if vr["verify_status"] == "VERIFIED"
             else ("FAILED" if vr["verify_status"] == "FAILED" else str(orig.get("state") or "UPLOADED"))
         )
+        healed = _should_heal_upload_status(orig, vr)
+        next_upload_status = "SUCCESS" if healed else str(orig.get("upload_status") or "WAITING")
+        if healed:
+            vr["detail"]["upload_healed"] = True
         resolved_cpath = str(vr.get("cloud_path") if "cloud_path" in vr else (orig.get("cloud_path") or ""))
         with store.write() as db:
             db.execute(
                 """
                 UPDATE pt_pipeline_files
                 SET local_sha1=?, cloud_path=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
-                    cloud_sha1=?, strm_path=?, verify_status=?, verify_detail_json=?,
+                    cloud_sha1=?, strm_path=?, upload_status=?, verify_status=?, verify_detail_json=?,
                     strm_ok=?, ffprobe_ok=?, meta_ok=?, state=?, updated_at=?
                 WHERE id=?
                 """,
                 (
                     vr["local_sha1"], resolved_cpath, vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
-                    vr["cloud_sha1"], vr["strm_path"], vr["verify_status"],
+                    vr["cloud_sha1"], vr["strm_path"], next_upload_status, vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),
                     1 if (vr["detail"].get("strm") or {}).get("matches_cloud") else 0,
                     1 if (vr["detail"].get("ffprobe") or {}).get("ok") else 0,
@@ -1230,9 +1253,34 @@ def verify_pipeline_task(
             persist_file_result(int(f["id"]), f, vr)
             continue
         try:
+            # strict 模式若文件缺少 cloud_path/strm_path（例如上传日志缺失导致 upload_status 非 SUCCESS），
+            # 先按本地 STRM 索引与整理历史补全候选路径，再去 115 云端实锤验证，避免永久卡在「上传结果尚未确认」。
+            candidate_f = f
+            if not str(f.get("cloud_path") or "").strip() or not str(f.get("strm_path") or "").strip():
+                try:
+                    hint_vr = verify_pipeline_file_local_fast(
+                        store,
+                        task,
+                        f,
+                        library_roots=library_roots,
+                        strm_root=strm_root,
+                        strm_index=cached_strm_index,
+                        transfer_index=cached_transfer_index,
+                    )
+                    hint_cpath = str(hint_vr.get("cloud_path") or "").strip()
+                    hint_strm = str(hint_vr.get("strm_path") or "").strip()
+                    if hint_cpath or hint_strm:
+                        candidate_f = {
+                            **f,
+                            "cloud_path": str(f.get("cloud_path") or "").strip() or hint_cpath,
+                            "strm_path": str(f.get("strm_path") or "").strip() or hint_strm,
+                            "cloud_pickcode": str(f.get("cloud_pickcode") or "").strip() or str(hint_vr.get("cloud_pickcode") or ""),
+                        }
+                except Exception:
+                    candidate_f = f
             vr = verify_pipeline_file(
                 store,
-                f,
+                candidate_f,
                 library_roots=library_roots,
                 strm_root=strm_root,
                 storage_id=storage_id,
@@ -1242,6 +1290,8 @@ def verify_pipeline_task(
                 ffprobe_runner=ffprobe_runner,
                 enable_ffprobe=enable_ffprobe,
             )
+            if candidate_f is not f and candidate_f.get("cloud_path") and "cloud_path" not in vr:
+                vr = {**vr, "cloud_path": candidate_f["cloud_path"]}
             if vr.get("remote_io_used"):
                 last_used_remote_io = True
                 task_remote_io_count += 1
@@ -1296,18 +1346,22 @@ def verify_pipeline_task(
                 "VERIFIED" if vr["verify_status"] == "VERIFIED"
                 else ("FAILED" if vr["verify_status"] == "FAILED" else str(orig.get("state") or "UPLOADED"))
             )
+            healed = _should_heal_upload_status(orig, vr)
+            next_upload_status = "SUCCESS" if healed else str(orig.get("upload_status") or "WAITING")
+            if healed:
+                vr["detail"]["upload_healed"] = True
             resolved_cpath = str(vr.get("cloud_path") if "cloud_path" in vr else (orig.get("cloud_path") or ""))
             db.execute(
                 """
                 UPDATE pt_pipeline_files
                 SET local_sha1=?, cloud_path=?, cloud_fileid=?, cloud_pickcode=?, cloud_size=?,
-                    cloud_sha1=?, strm_path=?, verify_status=?, verify_detail_json=?,
+                    cloud_sha1=?, strm_path=?, upload_status=?, verify_status=?, verify_detail_json=?,
                     strm_ok=?, ffprobe_ok=?, meta_ok=?, state=?, updated_at=?
                 WHERE id=?
                 """,
                 (
                     vr["local_sha1"], resolved_cpath, vr["cloud_file_id"], vr["cloud_pickcode"], vr["cloud_size"],
-                    vr["cloud_sha1"], vr["strm_path"], vr["verify_status"],
+                    vr["cloud_sha1"], vr["strm_path"], next_upload_status, vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),
                     1 if (vr["detail"].get("strm") or {}).get("matches_cloud") else 0,
                     1 if (vr["detail"].get("ffprobe") or {}).get("ok") else 0,
@@ -1315,7 +1369,7 @@ def verify_pipeline_task(
                     f_state, stamp, fid,
                 ),
             )
-            merged = {**orig, **vr, "cloud_path": resolved_cpath, "state": f_state}
+            merged = {**orig, **vr, "cloud_path": resolved_cpath, "upload_status": next_upload_status, "state": f_state}
             updated_files.append(merged)
         # 仅当本次真正执行了核验（非全部跳过）且进入 VERIFIED 时才刷新 verified_at，跳过路径绝不刷新 verified_at
         actually_verified = (len(results) > 0 and skipped_files < len(results))
@@ -1411,7 +1465,7 @@ def verify_pending_tasks(
                         (*target_states, expire_cutoff, max_items),
                     ).fetchall()
                 else:
-                    # strict 云端核验：除 UPLOADED 与超期 VERIFIED 外，必须纳入存量 local_fast 或缺少真实云端证据的 VERIFIED 任务
+                    # strict 云端核验：覆盖 UPLOADED、超期 VERIFIED、存量 local_fast 以及卡在 SEEDING/LOCAL_CLEANED/FAILED 且缺上传或核验证据的任务
                     rows = db.execute(
                         f"""
                         SELECT pipeline_id FROM pt_pipeline_tasks
@@ -1425,6 +1479,17 @@ def verify_pending_tasks(
                                     OR f.verify_detail_json LIKE '%"local_fast_skipped"%'
                                     OR f.verify_detail_json NOT LIKE '%"cloud_exists": true%'
                                   )
+                           ))
+                           OR (state IN ('SEEDING', 'LOCAL_CLEANED', 'FAILED') AND (
+                                verified_at IS NULL OR verified_at<=0
+                                OR EXISTS (
+                                    SELECT 1 FROM pt_pipeline_files f
+                                    WHERE f.pipeline_id = pt_pipeline_tasks.pipeline_id
+                                      AND (
+                                        f.upload_status != 'SUCCESS'
+                                        OR f.verify_detail_json NOT LIKE '%"cloud_exists": true%'
+                                      )
+                                )
                            ))
                         ORDER BY updated_at ASC LIMIT ?
                         """,

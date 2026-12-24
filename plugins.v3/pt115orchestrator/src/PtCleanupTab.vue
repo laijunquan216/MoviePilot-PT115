@@ -16,12 +16,16 @@ const batchVerifying = ref(false)
 const batchVerifyJobId = ref('')
 const batchVerifyCancelling = ref(false)
 const batchVerifyProgress = ref({ processed: 0, total: 0, verified: 0, failed: 0, currentPath: '', message: '' })
+const verifySummary = ref(null)
+const nowTick = ref(Date.now())
 const confirmLiveDialog = ref(false)
 const settingsOpen = ref(false)
 const error = ref('')
 const notice = ref('')
 const jobMessage = ref('')
 let noticeTimer = null
+let countdownTimer = null
+let autoRefreshedReadyAt = 0
 
 watch(notice, value => {
   if (noticeTimer) {
@@ -41,12 +45,18 @@ onBeforeUnmount(() => {
     clearTimeout(noticeTimer)
     noticeTimer = null
   }
+  if (countdownTimer) {
+    clearInterval(countdownTimer)
+    countdownTimer = null
+  }
 })
 
 const preview = ref({
   items: [],
+  completed_items: [],
   eligible_count: 0,
   blocked_count: 0,
+  completed_count: 0,
   total_candidates: 0,
   cleanup_timing_policy: 'after_seed',
 })
@@ -68,13 +78,86 @@ const displayEligibleItems = computed(() => sortBySize.value
   ? [...eligibleItems.value].sort((a, b) => Number(b.estimated_freed_bytes || 0) - Number(a.estimated_freed_bytes || 0))
   : eligibleItems.value)
 const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
+const completedItems = computed(() => preview.value.completed_items || [])
 const eligiblePage = ref(1)
 const blockedPage = ref(1)
+const completedPage = ref(1)
 const runsPage = ref(1)
 const pagedEligible = computed(() => paginateRows(displayEligibleItems.value, eligiblePage.value, 50))
 const pagedBlocked = computed(() => paginateRows(blockedItems.value, blockedPage.value, 50))
+const pagedCompleted = computed(() => paginateRows(completedItems.value, completedPage.value, 20))
 const pagedRuns = computed(() => paginateRows(runs.value, runsPage.value, 20))
 const selectedEligibleItems = computed(() => eligibleItems.value.filter(i => selectedIds.value.has(i.pipeline_id)))
+
+function delayRemainingSec(item) {
+  const readyAt = Number(item?.delay_ready_at || 0)
+  if (readyAt > 0) {
+    return Math.max(0, Math.ceil((readyAt - nowTick.value) / 1000))
+  }
+  return Math.max(0, Number(item?.delay_remaining_seconds || 0))
+}
+
+function fmtCountdown(sec) {
+  const s = Math.max(0, Math.floor(Number(sec || 0)))
+  if (s <= 0) return '即将就绪'
+  const m = Math.floor(s / 60)
+  const r = s % 60
+  return m > 0 ? `${m}分${String(r).padStart(2, '0')}秒` : `${r}秒`
+}
+
+function fmtTime(ms) {
+  const n = Number(ms || 0)
+  if (!n) return '—'
+  try {
+    return new Date(n).toLocaleString('zh-CN', { hour12: false })
+  } catch {
+    return '—'
+  }
+}
+
+function completedStateLabel(state) {
+  if (state === 'TORRENT_CLEANED') return '已清理'
+  if (state === 'ARCHIVED') return '已洗版归档'
+  if (state === 'DISMISSED') return '已忽略'
+  return state || '已完成'
+}
+
+function scrollToSection(sectionId) {
+  try {
+    const el = document.getElementById(sectionId)
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  } catch {
+    // 忽略测试环境无 DOM
+  }
+}
+
+function syncCountdownTimer() {
+  const pendingReady = blockedItems.value
+    .map(item => Number(item?.delay_ready_at || 0))
+    .filter(ts => ts > 0)
+  if (!pendingReady.length) {
+    if (countdownTimer) {
+      clearInterval(countdownTimer)
+      countdownTimer = null
+    }
+    return
+  }
+  if (!countdownTimer) {
+    countdownTimer = setInterval(() => {
+      nowTick.value = Date.now()
+      const earliest = blockedItems.value
+        .map(item => Number(item?.delay_ready_at || 0))
+        .filter(ts => ts > 0)
+        .sort((a, b) => a - b)[0]
+      if (earliest && nowTick.value >= earliest && earliest !== autoRefreshedReadyAt && !loading.value) {
+        autoRefreshedReadyAt = earliest
+        loadAll()
+      }
+    }, 1000)
+  }
+}
+
+watch(blockedItems, syncCountdownTimer, { deep: false })
 const selectedTotalBytes = computed(() =>
   selectedEligibleItems.value.reduce((acc, item) => acc + Number(item.estimated_freed_bytes || 0), 0),
 )
@@ -256,6 +339,25 @@ async function followVerifyJob(jobId, fallbackTotal = 0) {
     const checked = Number(res?.checked ?? 0)
     const verified = Number(res?.verified ?? 0)
     const failed = Number(res?.failed ?? 0)
+    const outcomeIds = new Set((res?.items || []).map(x => x?.pipeline_id).filter(Boolean))
+    const eligHit = eligibleItems.value.filter(i => !outcomeIds.size || outcomeIds.has(i.pipeline_id))
+    const delayHit = blockedItems.value.filter(i => i.waiting_delay_only && (!outcomeIds.size || outcomeIds.has(i.pipeline_id)))
+    const compHit = completedItems.value.filter(i => outcomeIds.size && outcomeIds.has(i.pipeline_id))
+    const otherBlockedHit = blockedItems.value.filter(i => !i.waiting_delay_only && (!outcomeIds.size || outcomeIds.has(i.pipeline_id)))
+    const minDelayMin = delayHit.length
+      ? Math.max(1, Math.ceil(Math.min(...delayHit.map(delayRemainingSec)) / 60))
+      : 0
+    verifySummary.value = {
+      checked,
+      total: totalCount,
+      verified,
+      failed,
+      eligibleCount: eligHit.length,
+      waitingDelayCount: delayHit.length,
+      minDelayMin,
+      completedCount: compHit.length || completedItems.value.length,
+      otherBlockedCount: otherBlockedHit.length,
+    }
     if (job?.status === 'interrupted') {
       error.value = `批量核验任务因插件重启而中断（${job?.error || '请重新发起核验'}），清理列表已刷新`
     } else if (res?.circuit_broken) {
@@ -500,8 +602,32 @@ onMounted(async () => {
       </v-expand-transition>
     </v-card>
 
+    <!-- 批量核验结果去向汇总（点击可直达对应分区） -->
+    <v-card v-if="verifySummary" variant="tonal" color="info" rounded="lg" class="pa-3 mb-3 pt-verify-summary">
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
+        <strong class="text-body-2">
+          最近批量核验去向汇总（已核验 {{ verifySummary.checked }}/{{ verifySummary.total }} · 通过 {{ verifySummary.verified }} · 失败 {{ verifySummary.failed }}）
+        </strong>
+        <v-btn size="x-small" variant="text" icon="mdi-close" @click="verifySummary = null" />
+      </div>
+      <div class="d-flex flex-wrap ga-2">
+        <v-btn size="small" color="success" variant="tonal" prepend-icon="mdi-check-decagram-outline" @click="scrollToSection('pt-cleanup-eligible-sec')">
+          通过且可清理 ({{ verifySummary.eligibleCount }})
+        </v-btn>
+        <v-btn size="small" color="primary" variant="tonal" prepend-icon="mdi-timer-sand" @click="scrollToSection('pt-cleanup-blocked-sec')">
+          通过但等延迟缓冲 ({{ verifySummary.waitingDelayCount }}<span v-if="verifySummary.minDelayMin"> · 最短还差 {{ verifySummary.minDelayMin }} 分钟</span>)
+        </v-btn>
+        <v-btn size="small" color="secondary" variant="tonal" prepend-icon="mdi-archive-check-outline" @click="scrollToSection('pt-cleanup-completed-sec')">
+          已清理 / 已完成 ({{ completedItems.length }})
+        </v-btn>
+        <v-btn size="small" color="warning" variant="tonal" prepend-icon="mdi-shield-alert-outline" @click="scrollToSection('pt-cleanup-blocked-sec')">
+          失败 / 其他保护 ({{ verifySummary.otherBlockedCount }})
+        </v-btn>
+      </div>
+    </v-card>
+
     <!-- 分组 1：可安全清理（勾选 + 模拟预览 + 立即彻底清理已选） -->
-    <v-card variant="outlined" rounded="lg" class="mb-3">
+    <v-card id="pt-cleanup-eligible-sec" variant="outlined" rounded="lg" class="mb-3">
       <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
         <div class="d-flex align-center ga-2">
           <span class="pt115-icon-badge pt115-icon-badge--green"><v-icon size="16" icon="mdi-check-decagram-outline" /></span>
@@ -573,7 +699,7 @@ onMounted(async () => {
     </v-card>
 
     <!-- 分组 2：暂不能清理 -->
-    <v-card variant="outlined" rounded="lg" class="mb-3">
+    <v-card id="pt-cleanup-blocked-sec" variant="outlined" rounded="lg" class="mb-3">
       <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
         <div class="d-flex align-center ga-2">
           <span class="pt115-section-title">
@@ -644,6 +770,9 @@ onMounted(async () => {
               </div>
             </div>
             <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
+              <v-chip v-if="delayRemainingSec(item) > 0" size="small" color="info" variant="tonal" prepend-icon="mdi-timer-sand">
+                冷静期剩余 {{ fmtCountdown(delayRemainingSec(item)) }}
+              </v-chip>
               <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
               <v-btn
                 size="small"
@@ -670,6 +799,44 @@ onMounted(async () => {
         <div v-if="pagedBlocked.totalPages > 1" class="pt115-list-pager">
           <span class="pt115-meta-text text-medium-emphasis">第 {{ pagedBlocked.page }} / {{ pagedBlocked.totalPages }} 页（共 {{ pagedBlocked.total }} 项）</span>
           <v-pagination v-model="blockedPage" :length="pagedBlocked.totalPages" :total-visible="5" density="compact" />
+        </div>
+      </div>
+    </v-card>
+
+    <!-- 分组 3：已清理 / 已完成（TORRENT_CLEANED / ARCHIVED / DISMISSED） -->
+    <v-card id="pt-cleanup-completed-sec" variant="outlined" rounded="lg" class="mb-3">
+      <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
+        <span class="pt115-section-title">
+          <span class="pt115-icon-badge pt115-icon-badge--green"><v-icon size="16" icon="mdi-archive-check-outline" /></span>
+          <span>已清理 / 已完成</span>
+        </span>
+        <v-chip size="small" color="success" variant="tonal">{{ completedItems.length }} 项</v-chip>
+      </v-card-title>
+      <v-divider />
+      <v-card-text v-if="!completedItems.length" class="text-center py-5 text-medium-emphasis">
+        暂无已清理或已归档的完成记录。
+      </v-card-text>
+      <div v-else class="pa-3 d-flex flex-column ga-2">
+        <v-card v-for="item in pagedCompleted.items" :key="item.pipeline_id" variant="tonal" rounded="lg" class="pa-3">
+          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+            <div style="min-width: 0; flex: 1;">
+              <strong class="text-body-2 pt-wrap-text d-block">{{ item.title }}</strong>
+              <div class="pt115-meta-text text-medium-emphasis">
+                完成时间：{{ fmtTime(item.cleaned_at) }}
+              </div>
+            </div>
+            <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
+              <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
+              <v-chip size="small" :color="item.state === 'TORRENT_CLEANED' ? 'success' : 'info'" variant="tonal">
+                {{ completedStateLabel(item.state) }}
+              </v-chip>
+              <span class="pt115-meta-text">空间 <strong>{{ fmtBytes(item.freed_bytes) }}</strong></span>
+            </div>
+          </div>
+        </v-card>
+        <div v-if="pagedCompleted.totalPages > 1" class="pt115-list-pager">
+          <span class="pt115-meta-text text-medium-emphasis">第 {{ pagedCompleted.page }} / {{ pagedCompleted.totalPages }} 页（共 {{ pagedCompleted.total }} 项）</span>
+          <v-pagination v-model="completedPage" :length="pagedCompleted.totalPages" :total-visible="5" density="compact" />
         </div>
       </div>
     </v-card>
