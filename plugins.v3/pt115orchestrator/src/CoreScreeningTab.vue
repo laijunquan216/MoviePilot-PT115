@@ -88,7 +88,7 @@ const primaryViews = PRIMARY_VIEW_FILTERS
 const keepFilters = KEEP_SUB_FILTERS
 const showKeepSubFilters = computed(() => isKeepSubFilterVisible(decisionFilter.value))
 const isKeepViewActive = computed(() => decisionFilter.value === 'KEEP_ALL' || decisionFilter.value.startsWith('KEEP_'))
-const currentViewLabel = computed(() => resolveViewLabel(decisionFilter.value))
+const showExecuteActions = computed(() => !isKeepViewActive.value && decisionFilter.value !== 'EXECUTED')
 const pendingCount = computed(() => summaryStats.value.add + summaryStats.value.upgrade)
 function isPrimaryViewActive(val) {
   if (val === 'KEEP_ALL') return isKeepViewActive.value
@@ -789,66 +789,30 @@ onUnmounted(stopAllPolling)
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
     <div v-if="result && activeJob && (loading || activeJob.status === 'running')" class="pt115-inline-note mb-2">以下为上次扫描结果，扫描完成后自动更新。</div>
-    <!-- KPI 数字区与主视图筛选合一：全部卡片明确标注可点击筛选，点击即切换视图 -->
-    <div v-if="result" class="pt115-kpi-grid mb-3">
+    <!-- KPI 卡片作为唯一视图切换入口（紧凑高度，带计数与当前高亮） -->
+    <div v-if="result" class="pt115-kpi-grid pt115-kpi-compact mb-3">
       <v-card
         v-for="view in primaryViews"
         :key="view.value || 'all'"
         variant="tonal"
         rounded="lg"
-        class="pa-3 pt115-kpi-clickable"
+        class="pa-2 pt115-kpi-clickable"
         :class="{ 'pt115-kpi-active': isPrimaryViewActive(view.value) }"
         role="button"
         tabindex="0"
-        :title="`点击切换到「${view.label}」视图`"
         @click="setView(view.value)"
         @keydown.enter="setView(view.value)"
       >
-        <div class="d-flex align-center justify-space-between ga-1">
-          <span class="pt115-kpi-label">{{ view.label }}</span>
-          <span class="pt115-kpi-hint">
-            {{ isPrimaryViewActive(view.value) ? '当前' : '点击筛选' }}
-          </span>
-        </div>
+        <div class="pt115-kpi-label">{{ view.label }}</div>
         <div class="d-flex align-baseline ga-2">
           <span class="pt115-kpi-value">{{ primaryViewCount(view.value) }}</span>
-          <span v-if="view.value === '' && result.scan" class="pt115-kpi-sub text-medium-emphasis">已扫 {{ result.scan.scanned_dirs || 0 }} 目录</span>
+          <span v-if="view.value === '' && result.scan" class="pt115-kpi-sub text-medium-emphasis">{{ result.scan.scanned_dirs || 0 }} 目录</span>
           <span v-else-if="view.value === 'PENDING'" class="pt115-kpi-sub text-medium-emphasis">新增 {{ summaryStats.add }} + 洗版 {{ summaryStats.upgrade }}</span>
         </div>
       </v-card>
     </div>
 
-    <!-- 明确的主视图切换栏：任意视图均可一键直达「待处理」或其他主视图 -->
-    <div class="pt115-view-bar d-flex flex-wrap align-center justify-space-between ga-2 mb-2" aria-label="主视图切换">
-      <div class="d-flex flex-wrap align-center ga-2">
-        <span class="pt115-meta-text font-weight-bold text-medium-emphasis">视图：</span>
-        <v-btn
-          v-for="view in primaryViews"
-          :key="`tab-${view.value || 'all'}`"
-          class="pt115-pill-btn"
-          rounded="pill"
-          :prepend-icon="view.icon"
-          :color="isPrimaryViewActive(view.value) ? 'primary' : undefined"
-          :variant="isPrimaryViewActive(view.value) ? 'flat' : 'outlined'"
-          @click="setView(view.value)"
-        >
-          {{ view.label }} ({{ primaryViewCount(view.value) }})
-        </v-btn>
-      </div>
-      <div class="d-flex flex-wrap align-center ga-2">
-        <v-btn
-          class="pt115-pill-btn"
-          rounded="pill"
-          color="secondary"
-          :variant="grouped ? 'flat' : 'outlined'"
-          @click="grouped = !grouped"
-        >
-          {{ grouped ? '剧集按作品折叠' : '平铺全部单集' }}
-        </v-btn>
-      </div>
-    </div>
-
-    <!-- 留在原大包子类筛选：仅在「全部」或「留在原大包」视图下展示，明确标注子类 -->
+    <!-- 留在原大包子类筛选：仅在「全部」或「留在原大包」视图下展示 -->
     <div v-if="showKeepSubFilters" class="pt115-subfilter-bar d-flex flex-wrap align-center justify-space-between ga-2 mb-3" aria-label="留在原大包子类筛选">
       <div class="d-flex flex-wrap align-center ga-2">
         <span class="pt115-meta-text font-weight-bold text-medium-emphasis">留在原大包子类筛选：</span>
@@ -898,16 +862,38 @@ onUnmounted(stopAllPolling)
       </div>
     </div>
 
-    <!-- 当前视图列表头：明确展示当前视图名称、条数、一键回待处理与本视图全选操作 -->
-    <div class="pt115-list-header d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
+    <!-- 统一操作与执行栏（固定最小高度防跳动；执行按钮仅在待处理/待新增/待洗版/全部视图显示） -->
+    <div v-if="result" class="pt115-selection-bar pt115-action-toolbar d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
       <div class="d-flex flex-wrap align-center ga-2">
-        <span class="pt115-badge pt115-badge--blue">当前视图：{{ currentViewLabel }}</span>
-        <span class="pt115-meta-text text-medium-emphasis">
-          共 <strong>{{ visibleItems.length }}</strong> 个视频（{{ displayCards.length }} 部/项）
-        </span>
+        <template v-if="showExecuteActions">
+          <strong class="text-body-2">已选 {{ selectedTasks.length }} 项</strong>
+          <v-btn
+            class="pt115-action-btn"
+            color="secondary"
+            variant="tonal"
+            prepend-icon="mdi-play-box-outline"
+            :disabled="!selectedTasks.length || loading || executing"
+            :loading="executing && execJob?.status === 'running'"
+            @click="runExecute(false)"
+          >
+            沙箱演练已选 ({{ selectedTasks.length }})
+          </v-btn>
+          <v-btn
+            class="pt115-action-btn"
+            color="error"
+            variant="flat"
+            prepend-icon="mdi-rocket-launch-outline"
+            :disabled="!realWriteEnabled || !selectedTasks.length || loading || executing"
+            :loading="executing && execJob?.status === 'running'"
+            :title="realWriteEnabled ? '对所选文件执行真实 115 移动、STRM 生成与 MP 刮削' : '请先在「通用配置」中开启「启用真实 115 执行」开关并保存'"
+            @click="openLiveConfirm"
+          >
+            真实执行已选 ({{ selectedTasks.length }})
+          </v-btn>
+        </template>
         <v-btn
           v-if="decisionFilter !== 'PENDING' && pendingCount > 0"
-          size="x-small"
+          class="pt115-pill-btn"
           color="primary"
           variant="tonal"
           prepend-icon="mdi-arrow-left"
@@ -915,50 +901,37 @@ onUnmounted(stopAllPolling)
         >
           回到待处理 ({{ pendingCount }})
         </v-btn>
+        <span v-else-if="!showExecuteActions" class="pt115-meta-text text-medium-emphasis">
+          当前视图已隐藏执行操作，切换回「待处理」可执行入库
+        </span>
       </div>
-      <div v-if="visibleSelectableIds.length" class="d-flex flex-wrap align-center ga-2">
-        <label class="d-inline-flex align-center ga-2 text-body-2 cursor-pointer">
-          <input
-            type="checkbox"
-            class="pt115-checkbox"
-            :checked="allVisibleSelected"
-            :indeterminate.prop="someVisibleSelected"
-            aria-label="全选或取消全选"
-            @change="toggleAllVisible"
-          />
-          <span>本视图全选</span>
-        </label>
-        <v-btn class="pt115-pill-btn" variant="outlined" @click="selectAllVisible">全选</v-btn>
-        <v-btn class="pt115-pill-btn" variant="outlined" @click="clearSelection">取消全选</v-btn>
-        <v-btn class="pt115-pill-btn" variant="outlined" @click="invertSelection">反选</v-btn>
-      </div>
-    </div>
-
-    <div v-if="selectedTasks.length" class="pt115-selection-bar d-flex flex-wrap align-center ga-2 mb-3">
-      <strong class="text-body-2">已选 {{ selectedTasks.length }} 项</strong>
+      <div class="d-flex flex-wrap align-center ga-2 ms-auto">
+        <template v-if="showExecuteActions && visibleSelectableIds.length">
+          <label class="d-inline-flex align-center ga-2 text-body-2 cursor-pointer">
+            <input
+              type="checkbox"
+              class="pt115-checkbox"
+              :checked="allVisibleSelected"
+              :indeterminate.prop="someVisibleSelected"
+              aria-label="全选或取消全选"
+              @change="toggleAllVisible"
+            />
+            <span>本视图全选</span>
+          </label>
+          <v-btn class="pt115-pill-btn" variant="outlined" @click="selectAllVisible">全选</v-btn>
+          <v-btn class="pt115-pill-btn" variant="outlined" @click="clearSelection">取消全选</v-btn>
+          <v-btn class="pt115-pill-btn" variant="outlined" @click="invertSelection">反选</v-btn>
+        </template>
         <v-btn
-          class="pt115-action-btn"
+          class="pt115-pill-btn"
+          rounded="pill"
           color="secondary"
-          variant="tonal"
-          prepend-icon="mdi-play-box-outline"
-          :disabled="!selectedTasks.length || loading || executing"
-          :loading="executing && execJob?.status === 'running'"
-          @click="runExecute(false)"
+          :variant="grouped ? 'flat' : 'outlined'"
+          @click="grouped = !grouped"
         >
-          沙箱演练已选 ({{ selectedTasks.length }})
+          {{ grouped ? '剧集按作品折叠' : '平铺全部单集' }}
         </v-btn>
-        <v-btn
-          class="pt115-action-btn"
-          color="error"
-          variant="flat"
-          prepend-icon="mdi-rocket-launch-outline"
-          :disabled="!realWriteEnabled || !selectedTasks.length || loading || executing"
-          :loading="executing && execJob?.status === 'running'"
-          :title="realWriteEnabled ? '对所选文件执行真实 115 移动、STRM 生成与 MP 刮削' : '请先在「4. 通用配置」中开启「启用真实 115 执行」开关并保存'"
-          @click="openLiveConfirm"
-        >
-          真实执行已选 ({{ selectedTasks.length }})
-        </v-btn>
+      </div>
     </div>
 
     <div v-if="pagedDisplay.items.length" class="d-flex flex-column ga-2">

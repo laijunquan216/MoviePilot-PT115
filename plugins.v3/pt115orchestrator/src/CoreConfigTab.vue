@@ -288,156 +288,100 @@ onMounted(loadConfig)
 </script>
 
 <template>
-  <div class="pt115-config-split">
-    <!-- 左侧分组导航（图标 + 名称 + 状态徽标） -->
-    <aside class="pt115-config-rail" aria-label="通用配置分组导航">
-      <div class="pt115-rail-title">配置分组</div>
-      <button
-        v-for="sec in configSections"
-        :key="sec.key"
-        type="button"
-        class="pt115-rail-item"
-        :class="{ 'pt115-rail-item--active': activeSection === sec.key }"
-        @click="activeSection = sec.key"
-      >
-        <span class="pt115-icon-badge" :class="`pt115-icon-badge--${sec.tone}`">
-          <v-icon :icon="sec.icon" size="16" />
-        </span>
-        <span class="pt115-rail-label">{{ sec.label }}</span>
-        <span class="pt115-badge" :class="`pt115-badge--${sec.badgeTone}`">{{ sec.badge }}</span>
-      </button>
+  <div class="pt115-config-onepage">
+    <v-alert
+      v-if="feedback"
+      :type="feedback.type"
+      variant="tonal"
+      density="compact"
+      rounded="lg"
+      closable
+      class="mb-3"
+      @click:close="feedback = null"
+    >
+      {{ feedback.text }}
+    </v-alert>
 
-      <div class="mt-2 pt-2" style="border-top: 1px solid var(--pt115-border);">
-        <v-btn
-          block
-          size="small"
-          variant="tonal"
-          color="secondary"
-          prepend-icon="mdi-import"
-          :loading="importing"
-          @click="importFromHelper"
-        >
-          从 STRM 助手导入
-        </v-btn>
-      </div>
-    </aside>
+    <v-card v-if="loading && !loaded" variant="outlined" class="pa-5 pt115-stage-placeholder">
+      <v-skeleton-loader type="heading, paragraph, actions" class="bg-transparent" />
+    </v-card>
 
-    <!-- 右侧内容区 -->
-    <div class="pt115-config-main">
-      <v-alert
-        v-if="feedback"
-        :type="feedback.type"
-        variant="tonal"
-        density="compact"
-        rounded="lg"
-        closable
-        @click:close="feedback = null"
-      >
-        {{ feedback.text }}
-      </v-alert>
+    <template v-else>
+      <!-- 顶部紧凑概览：模块状态徽标 + 路径拓扑映射 + 一键导入 -->
+      <v-card variant="outlined" class="pa-3 mb-3">
+        <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
+          <div class="d-flex flex-wrap align-center ga-2">
+            <h2 class="pt115-section-title">
+              <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-sitemap-outline" /></span>
+              <span>通用核心配置与路径拓扑</span>
+            </h2>
+            <span
+              v-for="tile in moduleTiles"
+              :key="tile.title"
+              class="pt115-badge"
+              :class="tile.enabled ? 'pt115-badge--green' : 'pt115-badge--neutral'"
+            >
+              <span class="pt115-badge-dot" />
+              {{ tile.title }} · {{ tile.statusText }}
+            </span>
+          </div>
+          <v-btn
+            size="small"
+            variant="tonal"
+            color="secondary"
+            prepend-icon="mdi-import"
+            :loading="importing"
+            @click="importFromHelper"
+          >
+            一键从 115网盘STRM助手 导入
+          </v-btn>
+        </div>
 
-      <v-card v-if="loading && !loaded" variant="outlined" class="pa-5 pt115-stage-placeholder">
-        <v-skeleton-loader type="heading, paragraph, actions" class="bg-transparent" />
+        <div class="pt115-topology-flow">
+          <div class="pt115-topology-node">
+            <div class="pt115-topology-label">
+              <v-icon size="14" color="primary" icon="mdi-package-variant-closed" />
+              <span>115 源目录（大包 / 库）</span>
+            </div>
+            <div class="pt115-topology-path" :title="packageRootList[0] || libraryRootList[0] || '未配置'">
+              {{ packageRootList[0] || libraryRootList[0] || '尚未配置 115 目录' }}
+            </div>
+          </div>
+          <div class="pt115-topology-arrow"><v-icon size="18" icon="mdi-arrow-right-circle-outline" /></div>
+          <div class="pt115-topology-node">
+            <div class="pt115-topology-label">
+              <v-icon size="14" color="warning" icon="mdi-archive-outline" />
+              <span>洗版旧版暂存区</span>
+            </div>
+            <div class="pt115-topology-path" :title="form.u115_staging_root || '/PT115洗版暂存'">
+              {{ form.u115_staging_root || '/PT115洗版暂存' }}
+            </div>
+          </div>
+          <div class="pt115-topology-arrow"><v-icon size="18" icon="mdi-arrow-right-circle-outline" /></div>
+          <div class="pt115-topology-node">
+            <div class="pt115-topology-label">
+              <v-icon size="14" color="secondary" icon="mdi-folder-play-outline" />
+              <span>本地 STRM 输出根</span>
+            </div>
+            <div class="pt115-topology-path" :title="form.local_strm_root || '未配置'">
+              {{ form.local_strm_root || '尚未配置本地 STRM 根目录' }}
+            </div>
+          </div>
+        </div>
       </v-card>
 
-      <template v-else>
-        <!-- 分组 0：模块概览与路径拓扑 -->
-        <template v-if="activeSection === 'overview'">
-          <v-card variant="outlined" class="pa-4">
-            <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-              <h2 class="pt115-section-title">
-                <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-view-grid-outline" /></span>
-                <span>功能模块状态总览</span>
-              </h2>
-              <span class="pt115-badge pt115-badge--blue">点击模块直达配置</span>
-            </div>
-            <div class="pt115-module-grid">
-              <button
-                v-for="tile in moduleTiles"
-                :key="tile.title"
-                type="button"
-                class="pt115-module-tile"
-                @click="activeSection = tile.section"
-              >
-                <div class="d-flex align-center ga-3" style="min-width: 0;">
-                  <span class="pt115-icon-badge" :class="`pt115-icon-badge--${tile.tone}`">
-                    <v-icon :icon="tile.icon" size="17" />
-                  </span>
-                  <div style="min-width: 0;">
-                    <div class="text-body-2 font-weight-bold pt-wrap-text">{{ tile.title }}</div>
-                    <div class="pt115-path-text pt-wrap-text">{{ tile.desc }}</div>
-                  </div>
-                </div>
-                <span class="pt115-badge" :class="tile.enabled ? 'pt115-badge--green' : 'pt115-badge--neutral'">
-                  <span class="pt115-badge-dot" />
-                  {{ tile.statusText }}
-                </span>
-              </button>
-            </div>
-          </v-card>
-
-          <v-card variant="outlined" class="pa-4">
-            <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-              <h2 class="pt115-section-title">
-                <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-sitemap-outline" /></span>
-                <span>路径拓扑映射</span>
-              </h2>
-              <span class="pt115-badge" :class="helperDetected ? 'pt115-badge--green' : 'pt115-badge--neutral'">
-                <span class="pt115-badge-dot" />
-                {{ helperDetected ? '已检测到 STRM 助手' : '独立配置模式' }}
-              </span>
-            </div>
-            <div class="pt115-topology-flow">
-              <div class="pt115-topology-node">
-                <div class="pt115-topology-label">
-                  <v-icon size="14" color="primary" icon="mdi-package-variant-closed" />
-                  <span>115 源目录（大包 / 库）</span>
-                </div>
-                <div class="pt115-topology-path" :title="packageRootList[0] || libraryRootList[0] || '未配置'">
-                  {{ packageRootList[0] || libraryRootList[0] || '尚未配置 115 目录' }}
-                </div>
-              </div>
-              <div class="pt115-topology-arrow"><v-icon size="18" icon="mdi-arrow-right-circle-outline" /></div>
-              <div class="pt115-topology-node">
-                <div class="pt115-topology-label">
-                  <v-icon size="14" color="warning" icon="mdi-archive-outline" />
-                  <span>洗版旧版暂存区</span>
-                </div>
-                <div class="pt115-topology-path" :title="form.u115_staging_root || '/PT115洗版暂存'">
-                  {{ form.u115_staging_root || '/PT115洗版暂存' }}
-                </div>
-              </div>
-              <div class="pt115-topology-arrow"><v-icon size="18" icon="mdi-arrow-right-circle-outline" /></div>
-              <div class="pt115-topology-node">
-                <div class="pt115-topology-label">
-                  <v-icon size="14" color="secondary" icon="mdi-folder-play-outline" />
-                  <span>本地 STRM 输出根</span>
-                </div>
-                <div class="pt115-topology-path" :title="form.local_strm_root || '未配置'">
-                  {{ form.local_strm_root || '尚未配置本地 STRM 根目录' }}
-                </div>
-              </div>
-            </div>
-          </v-card>
-        </template>
-
-        <!-- 分组 1：115 存储与目录配置 -->
-        <v-card v-if="activeSection === 'storage'" variant="outlined" class="pa-4">
-          <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
-            <h2 class="pt115-section-title">
+      <!-- 一页全部可见：两列紧凑配置网格 -->
+      <div class="pt115-config-grid mb-3">
+        <!-- 左列：115 存储与目录配置 -->
+        <v-card variant="outlined" class="pa-3">
+          <div class="d-flex align-center justify-space-between ga-2 mb-3">
+            <h3 class="pt115-section-title">
               <span class="pt115-icon-badge"><v-icon size="16" icon="mdi-cloud-outline" /></span>
               <span>115 存储与目录配置</span>
-            </h2>
-            <v-btn
-              size="small"
-              variant="tonal"
-              color="secondary"
-              prepend-icon="mdi-import"
-              :loading="importing"
-              @click="importFromHelper"
-            >
-              一键从 115网盘STRM助手 导入
-            </v-btn>
+            </h3>
+            <span class="pt115-badge" :class="libraryRootList.length ? 'pt115-badge--green' : 'pt115-badge--amber'">
+              {{ libraryRootList.length ? `${libraryRootList.length} 库路径` : '待配置' }}
+            </span>
           </div>
           <div class="d-flex flex-column ga-3">
             <v-select
@@ -516,100 +460,107 @@ onMounted(loadConfig)
           </div>
         </v-card>
 
-        <!-- 分组 2：规则组与本地 STRM 输出 -->
-        <v-card v-if="activeSection === 'strm'" variant="outlined" class="pa-4">
-          <div class="d-flex align-center ga-2 mb-3">
-            <h2 class="pt115-section-title">
-              <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-tune-variant" /></span>
-              <span>规则组与本地 STRM 输出</span>
-            </h2>
-          </div>
-          <div class="d-flex flex-column ga-3">
-            <div class="d-flex align-start ga-2">
-              <v-text-field
-                v-model="form.local_strm_root"
-                label="本地 STRM 输出根目录（NAS 本地路径）"
+        <!-- 右列：规则组与 STRM 输出 + 安全与执行开关 -->
+        <div class="d-flex flex-column ga-3">
+          <v-card variant="outlined" class="pa-3">
+            <div class="d-flex align-center justify-space-between ga-2 mb-3">
+              <h3 class="pt115-section-title">
+                <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-tune-variant" /></span>
+                <span>规则组与本地 STRM 输出</span>
+              </h3>
+              <span class="pt115-badge" :class="form.local_strm_root ? 'pt115-badge--green' : 'pt115-badge--amber'">
+                {{ form.local_strm_root ? '已配置' : '待配置' }}
+              </span>
+            </div>
+            <div class="d-flex flex-column ga-3">
+              <div class="d-flex align-start ga-2">
+                <v-text-field
+                  v-model="form.local_strm_root"
+                  label="本地 STRM 输出根目录（NAS 本地路径）"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  class="flex-grow-1"
+                />
+                <v-btn
+                  size="small"
+                  variant="outlined"
+                  prepend-icon="mdi-folder-search-outline"
+                  class="mt-1"
+                  @click.stop="openPicker('local', 'local_strm_root', '选择 NAS 本地 STRM 输出根目录', false)"
+                >
+                  选择目录
+                </v-btn>
+              </div>
+
+              <v-select
+                v-model="form.priority_rule_group"
+                :items="ruleGroups.map(g => g.name)"
+                label="MoviePilot 优先级规则组（动态读取）"
                 density="compact"
                 variant="outlined"
                 hide-details
-                class="flex-grow-1"
               />
-              <v-btn
-                size="small"
+
+              <v-text-field
+                v-model="form.strm_helper_origin"
+                label="MoviePilot 访问地址（用于生成 .strm 302 播放链接，默认自动探测）"
+                density="compact"
                 variant="outlined"
-                prepend-icon="mdi-folder-search-outline"
-                class="mt-1"
-                @click.stop="openPicker('local', 'local_strm_root', '选择 NAS 本地 STRM 输出根目录', false)"
-              >
-                选择目录
-              </v-btn>
+                hide-details
+              />
+
+              <v-select
+                v-model="form.strm_url_format"
+                :items="['pickcode', 'pickname']"
+                label="P115StrmHelper .strm 链接格式"
+                density="compact"
+                variant="outlined"
+                hide-details
+              />
             </div>
+          </v-card>
 
-            <v-select
-              v-model="form.priority_rule_group"
-              :items="ruleGroups.map(g => g.name)"
-              label="MoviePilot 优先级规则组（动态读取）"
-              density="compact"
-              variant="outlined"
-              hide-details
-            />
-
-            <v-text-field
-              v-model="form.strm_helper_origin"
-              label="MoviePilot 访问地址（用于生成 .strm 302 播放链接，默认自动探测）"
-              density="compact"
-              variant="outlined"
-              hide-details
-            />
-
-            <v-select
-              v-model="form.strm_url_format"
-              :items="['pickcode', 'pickname']"
-              label="P115StrmHelper .strm 链接格式"
-              density="compact"
-              variant="outlined"
-              hide-details
-            />
-          </div>
-        </v-card>
-
-        <!-- 分组 3：安全与执行模式 -->
-        <v-card v-if="activeSection === 'safety'" variant="outlined" class="pa-4">
-          <div class="d-flex align-center ga-2 mb-3">
-            <h2 class="pt115-section-title">
-              <span class="pt115-icon-badge" :class="form.real_115_write_enabled ? 'pt115-icon-badge--red' : 'pt115-icon-badge--green'">
-                <v-icon size="16" icon="mdi-shield-lock-outline" />
+          <v-card variant="outlined" class="pa-3">
+            <div class="d-flex align-center justify-space-between ga-2 mb-2">
+              <h3 class="pt115-section-title">
+                <span class="pt115-icon-badge" :class="form.real_115_write_enabled ? 'pt115-icon-badge--red' : 'pt115-icon-badge--green'">
+                  <v-icon size="16" icon="mdi-shield-lock-outline" />
+                </span>
+                <span>安全护栏与真实执行开关</span>
+              </h3>
+              <span class="pt115-badge" :class="form.real_115_write_enabled ? 'pt115-badge--red' : 'pt115-badge--green'">
+                {{ form.real_115_write_enabled ? '真实写入' : '模拟安全' }}
               </span>
-              <span>安全护栏与真实执行开关</span>
-            </h2>
-          </div>
-          <v-switch
-            v-model="form.real_115_write_enabled"
-            color="error"
-            label="启用真实 115 执行（默认关闭为安全 Dry-Run 模拟；开启后仅执行所选移动重命名，洗版旧文件移入暂存区绝不硬删）"
-            density="compact"
-            hide-details
-          />
-        </v-card>
-      </template>
-
-      <!-- 底部固定操作栏（保存按钮固定右下角） -->
-      <div class="pt115-sticky-save">
-        <span class="pt115-inline-note">
-          {{ form.real_115_write_enabled ? '当前：真实执行模式（旧版移入暂存区）' : '当前：安全 Dry-Run 模拟模式' }}
-        </span>
-        <v-btn
-          class="pt115-action-btn ms-auto"
-          color="primary"
-          variant="flat"
-          prepend-icon="mdi-content-save-outline"
-          :loading="saving"
-          :disabled="saving || !loaded"
-          @click="saveConfig"
-        >
-          保存配置
-        </v-btn>
+            </div>
+            <v-switch
+              v-model="form.real_115_write_enabled"
+              color="error"
+              label="启用真实 115 执行（默认关闭为安全 Dry-Run 模拟；开启后仅执行所选移动重命名，洗版旧文件移入暂存区绝不硬删）"
+              density="compact"
+              hide-details
+            />
+          </v-card>
+        </div>
       </div>
+    </template>
+
+    <!-- 底部固定保存栏（保存按钮固定右下角） -->
+    <div class="pt115-sticky-save">
+      <span class="pt115-inline-note">
+        {{ form.real_115_write_enabled ? '当前：真实执行模式（旧版移入暂存区绝不硬删）' : '当前：安全 Dry-Run 模拟模式' }}
+      </span>
+      <v-btn
+        class="pt115-action-btn ms-auto"
+        color="primary"
+        variant="flat"
+        prepend-icon="mdi-content-save-outline"
+        :loading="saving"
+        :disabled="saving || !loaded"
+        @click="saveConfig"
+      >
+        保存配置
+      </v-btn>
     </div>
   </div>
 

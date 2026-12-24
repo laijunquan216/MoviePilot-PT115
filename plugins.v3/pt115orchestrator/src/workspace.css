@@ -729,6 +729,34 @@ html[data-theme="purple"] .pt115-workspace .pt115-main-tabs-bar {
     0 6px 16px -6px rgba(46, 184, 240, 0.28) !important;
 }
 
+.pt115-workspace .pt115-kpi-compact > .v-card {
+  min-height: 58px;
+  padding: 8px 12px !important;
+}
+
+.pt115-workspace .pt115-action-toolbar {
+  min-height: 48px;
+}
+
+.pt115-config-onepage {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.pt115-config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .pt115-config-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .pt115-kpi-hint {
   font-size: 0.68rem;
   font-weight: 600;

@@ -41,9 +41,8 @@ class V0932UiOverhaulTests(unittest.TestCase):
         self.assertIn("v-show=\"screeningSegment === 'screening'\"", page)
 
         core_cfg = (SRC / "CoreConfigTab.vue").read_text(encoding="utf-8")
-        self.assertIn("pt115-config-split", core_cfg)
-        self.assertIn("pt115-config-rail", core_cfg)
-        self.assertIn("pt115-module-grid", core_cfg)
+        self.assertIn("pt115-config-onepage", core_cfg)
+        self.assertIn("pt115-config-grid", core_cfg)
         self.assertIn("pt115-topology-flow", core_cfg)
         self.assertIn(':disabled="saving || !loaded"', core_cfg)
         self.assertIn("@click=\"saveConfig\"", core_cfg)

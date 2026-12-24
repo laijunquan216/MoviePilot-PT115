@@ -1284,6 +1284,7 @@ def verify_pending_tasks(
     store,
     *,
     limit: int = 100,
+    pipeline_ids: list[str] | None = None,
     cloud_lookup: Callable[[str], dict[str, Any] | None] | None = None,
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
     enable_ffprobe: bool = False,
@@ -1297,89 +1298,105 @@ def verify_pending_tasks(
     max_verify_age_seconds: int = 86400 * 7,
     force_reverify: bool = False,
 ) -> dict[str, Any]:
-    """批量核对待核验任务（默认纯本地毫秒级核对 0 次 115 请求；开启抽检时自动串行限速+熔断），同时纳入超期 VERIFIED 任务。"""
+    """批量核对待核验任务（默认纯本地毫秒级核对 0 次 115 请求；开启抽检或 strict 云端核验时自动串行限速+熔断）。"""
     stamp = int(time() * 1000) if now is None else int(now)
     use_local_fast = (cloud_lookup is None and not enable_ffprobe) if local_fast is None else bool(local_fast)
-    target_states = ("UPLOADED", "DOWNLOADED", "TRANSFERRED") if use_local_fast else ("UPLOADED",)
-    placeholders = ",".join("?" for _ in target_states)
-    expire_cutoff = stamp - int(max_verify_age_seconds) * 1000 if max_verify_age_seconds > 0 else 0
-    with store.read() as db:
-        if force_reverify:
-            rows = db.execute(
-                f"""
-                SELECT pipeline_id FROM pt_pipeline_tasks
-                WHERE state IN ({placeholders}, 'VERIFIED')
-                ORDER BY updated_at ASC LIMIT ?
-                """,
-                (*target_states, max(1, int(limit or 100))),
-            ).fetchall()
-        elif max_verify_age_seconds > 0:
-            if use_local_fast:
+    max_items = max(1, int(limit or 100))
+    if pipeline_ids is not None:
+        seen_pids: set[str] = set()
+        pids = []
+        for raw_pid in pipeline_ids:
+            pid_s = str(raw_pid or "").strip()
+            if pid_s and pid_s not in seen_pids:
+                seen_pids.add(pid_s)
+                pids.append(pid_s)
+                if len(pids) >= max_items:
+                    break
+    else:
+        target_states = ("UPLOADED", "DOWNLOADED", "TRANSFERRED") if use_local_fast else ("UPLOADED",)
+        placeholders = ",".join("?" for _ in target_states)
+        expire_cutoff = stamp - int(max_verify_age_seconds) * 1000 if max_verify_age_seconds > 0 else 0
+        with store.read() as db:
+            if force_reverify:
                 rows = db.execute(
                     f"""
                     SELECT pipeline_id FROM pt_pipeline_tasks
-                    WHERE state IN ({placeholders})
-                       OR (state='VERIFIED' AND (verified_at IS NULL OR verified_at<=0 OR verified_at<?))
+                    WHERE state IN ({placeholders}, 'VERIFIED')
                     ORDER BY updated_at ASC LIMIT ?
                     """,
-                    (*target_states, expire_cutoff, max(1, int(limit or 100))),
+                    (*target_states, max_items),
                 ).fetchall()
+            elif max_verify_age_seconds > 0:
+                if use_local_fast:
+                    rows = db.execute(
+                        f"""
+                        SELECT pipeline_id FROM pt_pipeline_tasks
+                        WHERE state IN ({placeholders})
+                           OR (state='VERIFIED' AND (verified_at IS NULL OR verified_at<=0 OR verified_at<?))
+                        ORDER BY updated_at ASC LIMIT ?
+                        """,
+                        (*target_states, expire_cutoff, max_items),
+                    ).fetchall()
+                else:
+                    # strict 云端核验：除 UPLOADED 与超期 VERIFIED 外，必须纳入存量 local_fast 或缺少真实云端证据的 VERIFIED 任务
+                    rows = db.execute(
+                        f"""
+                        SELECT pipeline_id FROM pt_pipeline_tasks
+                        WHERE state IN ({placeholders})
+                           OR (state='VERIFIED' AND (verified_at IS NULL OR verified_at<=0 OR verified_at<?))
+                           OR (state='VERIFIED' AND EXISTS (
+                                SELECT 1 FROM pt_pipeline_files f
+                                WHERE f.pipeline_id = pt_pipeline_tasks.pipeline_id
+                                  AND (
+                                    f.verify_detail_json LIKE '%"local_fast"%'
+                                    OR f.verify_detail_json LIKE '%"local_fast_skipped"%'
+                                    OR f.verify_detail_json NOT LIKE '%"cloud_exists": true%'
+                                  )
+                           ))
+                        ORDER BY updated_at ASC LIMIT ?
+                        """,
+                        (*target_states, expire_cutoff, max_items),
+                    ).fetchall()
             else:
-                # strict 云端核验：除 UPLOADED 与超期 VERIFIED 外，必须纳入存量 local_fast 或缺少真实云端证据的 VERIFIED 任务
-                rows = db.execute(
-                    f"""
-                    SELECT pipeline_id FROM pt_pipeline_tasks
-                    WHERE state IN ({placeholders})
-                       OR (state='VERIFIED' AND (verified_at IS NULL OR verified_at<=0 OR verified_at<?))
-                       OR (state='VERIFIED' AND EXISTS (
-                            SELECT 1 FROM pt_pipeline_files f
-                            WHERE f.pipeline_id = pt_pipeline_tasks.pipeline_id
-                              AND (
-                                f.verify_detail_json LIKE '%"local_fast"%'
-                                OR f.verify_detail_json LIKE '%"local_fast_skipped"%'
-                                OR f.verify_detail_json NOT LIKE '%"cloud_exists": true%'
-                              )
-                       ))
-                    ORDER BY updated_at ASC LIMIT ?
-                    """,
-                    (*target_states, expire_cutoff, max(1, int(limit or 100))),
-                ).fetchall()
-        else:
-            if use_local_fast:
-                rows = db.execute(
-                    f"""
-                    SELECT pipeline_id FROM pt_pipeline_tasks
-                    WHERE state IN ({placeholders})
-                    ORDER BY updated_at ASC LIMIT ?
-                    """,
-                    (*target_states, max(1, int(limit or 100))),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    f"""
-                    SELECT pipeline_id FROM pt_pipeline_tasks
-                    WHERE state IN ({placeholders})
-                       OR (state='VERIFIED' AND EXISTS (
-                            SELECT 1 FROM pt_pipeline_files f
-                            WHERE f.pipeline_id = pt_pipeline_tasks.pipeline_id
-                              AND (
-                                f.verify_detail_json LIKE '%"local_fast"%'
-                                OR f.verify_detail_json LIKE '%"local_fast_skipped"%'
-                                OR f.verify_detail_json NOT LIKE '%"cloud_exists": true%'
-                              )
-                       ))
-                    ORDER BY updated_at ASC LIMIT ?
-                    """,
-                    (*target_states, max(1, int(limit or 100))),
-                ).fetchall()
-    pids = [str(r["pipeline_id"]) for r in rows]
+                if use_local_fast:
+                    rows = db.execute(
+                        f"""
+                        SELECT pipeline_id FROM pt_pipeline_tasks
+                        WHERE state IN ({placeholders})
+                        ORDER BY updated_at ASC LIMIT ?
+                        """,
+                        (*target_states, max_items),
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        f"""
+                        SELECT pipeline_id FROM pt_pipeline_tasks
+                        WHERE state IN ({placeholders})
+                           OR (state='VERIFIED' AND EXISTS (
+                                SELECT 1 FROM pt_pipeline_files f
+                                WHERE f.pipeline_id = pt_pipeline_tasks.pipeline_id
+                                  AND (
+                                    f.verify_detail_json LIKE '%"local_fast"%'
+                                    OR f.verify_detail_json LIKE '%"local_fast_skipped"%'
+                                    OR f.verify_detail_json NOT LIKE '%"cloud_exists": true%'
+                                  )
+                           ))
+                        ORDER BY updated_at ASC LIMIT ?
+                        """,
+                        (*target_states, max_items),
+                    ).fetchall()
+        pids = [str(r["pipeline_id"]) for r in rows]
     outcomes: list[dict[str, Any]] = []
+    verified_so_far = 0
+    failed_so_far = 0
     circuit_broken = False
     circuit_reason = ""
+    cancelled = False
     delay = 0.0 if use_local_fast else max(0.0, float(throttle_seconds or 0.0))
 
     for idx, pid in enumerate(pids):
         if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
             break
         if idx > 0 and delay > 0:
             sleep_fn(delay)
@@ -1387,7 +1404,9 @@ def verify_pending_tasks(
             on_progress({
                 "processed_files": idx,
                 "total_files": len(pids),
-                "message": f"正在核对任务 {idx + 1}/{len(pids)}…",
+                "verified": verified_so_far,
+                "failed": failed_so_far,
+                "message": f"正在核对任务 {idx + 1}/{len(pids)}（已通过 {verified_so_far} · 失败 {failed_so_far}）…",
             })
         out = verify_pipeline_task(
             store,
@@ -1405,6 +1424,18 @@ def verify_pending_tasks(
             force_reverify=force_reverify,
         )
         outcomes.append(out)
+        if out.get("state") == "VERIFIED":
+            verified_so_far += 1
+        elif out.get("state") == "FAILED":
+            failed_so_far += 1
+        if on_progress is not None:
+            on_progress({
+                "processed_files": len(outcomes),
+                "total_files": len(pids),
+                "verified": verified_so_far,
+                "failed": failed_so_far,
+                "message": f"已核验 {len(outcomes)}/{len(pids)}（通过 {verified_so_far} · 失败 {failed_so_far}）",
+            })
         if out.get("circuit_broken"):
             circuit_broken = True
             circuit_reason = str(out.get("last_error") or "115 触发风控/限流已自动熔断")
@@ -1412,12 +1443,14 @@ def verify_pending_tasks(
 
     return {
         "checked": len(outcomes),
-        "verified": sum(1 for o in outcomes if o["state"] == "VERIFIED"),
-        "failed": sum(1 for o in outcomes if o["state"] == "FAILED"),
+        "total": len(pids),
+        "verified": verified_so_far,
+        "failed": failed_so_far,
         "ledger_synced": sum(int(o.get("ledger_synced") or 0) for o in outcomes),
         "mode": "local_fast" if use_local_fast else "strict",
         "circuit_broken": circuit_broken,
         "circuit_reason": circuit_reason,
+        "cancelled": cancelled,
         "items": outcomes,
         "real_115_writes": 0,
     }

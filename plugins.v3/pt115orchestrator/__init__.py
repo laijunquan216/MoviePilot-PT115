@@ -56,7 +56,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.35"
+    plugin_version = "0.9.36"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -2139,23 +2139,35 @@ class PT115Orchestrator(_PluginBase):
     def verify_pending_pt_tasks(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = body if isinstance(body, dict) else {}
         limit = max(1, min(200, int(opts.get("limit", 100) or 100)))
+        raw_pids = opts.get("pipeline_ids")
+        pipeline_ids = [str(p).strip() for p in raw_pids if str(p or "").strip()] if isinstance(raw_pids, list) else None
         # 默认纯本地毫秒级核对（关闭 ffprobe 与 115 API 调用，零风控、1秒内完成全部任务）；
         # 显式传入 cloud_verify=True 时透传 local_fast=False 执行串行限速 strict 云端核验。
         cloud_verify = opts.get("cloud_verify") is True
         enable_ffprobe = opts.get("enable_ffprobe", False) is True
         local_fast = False if cloud_verify else (not enable_ffprobe)
+        force_reverify = opts.get("force_reverify") is True or bool(cloud_verify and pipeline_ids)
         sync_ledger = opts.get("sync_ledger", True) is not False
         async_mode = opts.get("async_mode") is True and (enable_ffprobe or cloud_verify)
         if async_mode:
             def _runner(report, cancel):
                 mode_label = "strict 云端" if cloud_verify else "画质抽检"
-                report("verifying", {"message": f"正在后台串行批量校验（{mode_label}）最多 {limit} 条待核验任务…"})
+                target_count = len(pipeline_ids) if pipeline_ids is not None else limit
+                report("verifying", {
+                    "processed_files": 0,
+                    "total_files": target_count,
+                    "verified": 0,
+                    "failed": 0,
+                    "message": f"正在后台串行批量校验（{mode_label}）最多 {target_count} 条任务…",
+                })
                 with self._writable_store() as store:
                     res = pt_verifier.verify_pending_tasks(
                         store,
-                        limit=limit,
+                        limit=max(limit, len(pipeline_ids) if pipeline_ids else limit),
+                        pipeline_ids=pipeline_ids,
                         enable_ffprobe=enable_ffprobe,
                         local_fast=local_fast,
+                        force_reverify=force_reverify,
                         sync_ledger=sync_ledger,
                         on_progress=lambda p: report("verifying", p),
                         cancel_event=cancel,
@@ -2166,7 +2178,13 @@ class PT115Orchestrator(_PluginBase):
                     if res.get("circuit_broken")
                     else f"批量校验完成：检查 {res.get('checked', 0)}，通过 {res.get('verified', 0)}，失败 {res.get('failed', 0)}，回写账本 {res.get('ledger_synced', 0)}"
                 )
-                return res, {"processed_files": res.get("checked", 0), "total_files": res.get("checked", 0), "message": msg}
+                return res, {
+                    "processed_files": res.get("checked", 0),
+                    "total_files": res.get("total", res.get("checked", 0)),
+                    "verified": res.get("verified", 0),
+                    "failed": res.get("failed", 0),
+                    "message": msg,
+                }
             try:
                 return self._core_jobs.submit("pt_verify", _runner)
             except (StoreError, sqlite3.Error, OSError) as exc:
@@ -2175,9 +2193,11 @@ class PT115Orchestrator(_PluginBase):
             with self._writable_store() as store:
                 return pt_verifier.verify_pending_tasks(
                     store,
-                    limit=limit,
+                    limit=max(limit, len(pipeline_ids) if pipeline_ids else limit),
+                    pipeline_ids=pipeline_ids,
                     enable_ffprobe=enable_ffprobe,
                     local_fast=local_fast,
+                    force_reverify=force_reverify,
                     sync_ledger=sync_ledger,
                     now=now_ms(),
                 )

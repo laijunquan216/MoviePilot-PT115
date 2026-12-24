@@ -12,6 +12,10 @@ const loading = ref(false)
 const running = ref(false)
 const savingConfig = ref(false)
 const verifyingId = ref('')
+const batchVerifying = ref(false)
+const batchVerifyJobId = ref('')
+const batchVerifyCancelling = ref(false)
+const batchVerifyProgress = ref({ processed: 0, total: 0, verified: 0, failed: 0, message: '' })
 const confirmLiveDialog = ref(false)
 const settingsOpen = ref(false)
 const error = ref('')
@@ -232,6 +236,88 @@ async function quickVerify(item) {
   }
 }
 
+async function verifyAllBlocked() {
+  const targetIds = blockedItems.value.map(i => i.pipeline_id).filter(Boolean)
+  if (!targetIds.length || batchVerifying.value) return
+  batchVerifying.value = true
+  batchVerifyCancelling.value = false
+  batchVerifyJobId.value = ''
+  error.value = ''
+  notice.value = ''
+  batchVerifyProgress.value = {
+    processed: 0,
+    total: targetIds.length,
+    verified: 0,
+    failed: 0,
+    message: `正在准备串行限速 strict 云端核验全部 ${targetIds.length} 项暂不能清理记录…`,
+  }
+  try {
+    const start = await api.post(
+      url('/pt/tasks/verify-pending'),
+      {
+        cloud_verify: true,
+        force_reverify: true,
+        enable_ffprobe: false,
+        sync_ledger: true,
+        async_mode: true,
+        limit: Math.max(100, targetIds.length),
+        pipeline_ids: targetIds,
+      },
+      { feedback: 'silent' },
+    )
+    if (start?.job_id) {
+      batchVerifyJobId.value = String(start.job_id)
+    }
+    const job = start?.job_id
+      ? await pollPtJob(api, props.pluginId, start.job_id, p => {
+          batchVerifyProgress.value = {
+            processed: Number(p?.processed_files ?? 0),
+            total: Number(p?.total_files ?? targetIds.length),
+            verified: Number(p?.verified ?? 0),
+            failed: Number(p?.failed ?? 0),
+            message: p?.message || '正在串行限速执行 strict 云端核验…',
+          }
+        })
+      : { status: 'done', result: start }
+    const res = job?.result || start || {}
+    await loadAll()
+    const checked = Number(res?.checked ?? 0)
+    const verified = Number(res?.verified ?? 0)
+    const failed = Number(res?.failed ?? 0)
+    if (res?.circuit_broken) {
+      error.value = `批量核验触发 115 风控/限流熔断（已核验 ${checked}/${targetIds.length}，通过 ${verified}，失败 ${failed}）：${res?.circuit_reason || '请稍后重试'}`
+    } else if (job?.status === 'cancelled' || res?.cancelled) {
+      notice.value = `批量核验已取消：已完成 ${checked}/${targetIds.length}（通过 ${verified}，失败 ${failed}），清理列表已刷新`
+    } else if (failed > 0) {
+      error.value = `批量核验完成但有 ${failed} 项失败（共核验 ${checked}/${targetIds.length}，通过 ${verified}），请展开失败项查看技术详情`
+    } else {
+      notice.value = `批量 strict 云端核验完成：共核验 ${checked}/${targetIds.length}，通过 ${verified}，满足门禁的项已自动移入可安全清理（未触发任何删除）`
+    }
+  } catch (err) {
+    error.value = failure(err, '批量 strict 云端核验失败')
+  } finally {
+    batchVerifying.value = false
+    batchVerifyCancelling.value = false
+    batchVerifyJobId.value = ''
+  }
+}
+
+async function cancelBatchVerify() {
+  if (!batchVerifyJobId.value || batchVerifyCancelling.value) return
+  batchVerifyCancelling.value = true
+  try {
+    await api.post(url(`/core/jobs/${encodeURIComponent(batchVerifyJobId.value)}/cancel`), {}, { feedback: 'silent' })
+    batchVerifyProgress.value = {
+      ...batchVerifyProgress.value,
+      message: '已请求取消批量核验，当前项完成后立即停止…',
+    }
+  } catch (err) {
+    error.value = failure(err, '取消批量核验失败')
+  } finally {
+    batchVerifyCancelling.value = false
+  }
+}
+
 async function runCleanup(isDryRun) {
   confirmLiveDialog.value = false
   running.value = true
@@ -439,13 +525,61 @@ onMounted(loadAll)
 
     <!-- 分组 2：暂不能清理 -->
     <v-card variant="outlined" rounded="lg" class="mb-3">
-      <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
-        <span class="pt115-section-title">
-          <span class="pt115-icon-badge pt115-icon-badge--amber"><v-icon size="16" icon="mdi-shield-alert-outline" /></span>
-          <span>暂不能清理（安全保护中）</span>
-        </span>
-        <v-chip size="small" color="warning" variant="tonal">{{ blockedItems.length }} 项</v-chip>
+      <v-card-title class="d-flex flex-wrap align-center justify-space-between ga-2 py-3 px-4">
+        <div class="d-flex align-center ga-2">
+          <span class="pt115-section-title">
+            <span class="pt115-icon-badge pt115-icon-badge--amber"><v-icon size="16" icon="mdi-shield-alert-outline" /></span>
+            <span>暂不能清理（安全保护中）</span>
+          </span>
+          <v-chip size="small" color="warning" variant="tonal">{{ blockedItems.length }} 项</v-chip>
+        </div>
+        <div class="d-flex flex-wrap align-center ga-2">
+          <v-btn
+            v-if="blockedItems.length > 0 && !batchVerifying"
+            size="small"
+            color="primary"
+            variant="flat"
+            prepend-icon="mdi-shield-check"
+            class="pt115-action-btn"
+            :disabled="loading || running || Boolean(verifyingId)"
+            @click="verifyAllBlocked"
+          >
+            批量核验全部暂不能清理项 ({{ blockedItems.length }})
+          </v-btn>
+          <v-btn
+            v-else-if="batchVerifying"
+            size="small"
+            color="error"
+            variant="tonal"
+            prepend-icon="mdi-stop-circle-outline"
+            class="pt115-action-btn"
+            :loading="batchVerifyCancelling"
+            :disabled="!batchVerifyJobId"
+            @click="cancelBatchVerify"
+          >
+            取消核验
+          </v-btn>
+        </div>
       </v-card-title>
+      <div v-if="batchVerifying" class="px-4 pb-3">
+        <v-card variant="tonal" color="info" rounded="lg" class="pa-3">
+          <v-progress-linear
+            :indeterminate="!batchVerifyProgress.total"
+            :model-value="batchVerifyProgress.total ? Math.min(100, (batchVerifyProgress.processed / batchVerifyProgress.total) * 100) : 0"
+            color="primary"
+            rounded
+            height="6"
+            class="mb-2"
+          />
+          <div class="d-flex flex-wrap align-center ga-2 mb-1">
+            <v-chip size="small" color="primary" variant="flat">strict 云端核验中（仅核验不删除）</v-chip>
+            <v-chip size="small" variant="outlined">已核验 {{ batchVerifyProgress.processed }} / {{ batchVerifyProgress.total }}</v-chip>
+            <v-chip size="small" color="success" variant="tonal">通过 {{ batchVerifyProgress.verified }}</v-chip>
+            <v-chip v-if="batchVerifyProgress.failed" size="small" color="error" variant="tonal">失败 {{ batchVerifyProgress.failed }}</v-chip>
+          </div>
+          <div class="pt115-meta-text text-medium-emphasis pt-wrap-text">{{ batchVerifyProgress.message }}</div>
+        </v-card>
+      </div>
       <v-divider />
       <v-card-text v-if="!blockedItems.length" class="text-center py-5 text-medium-emphasis">
         暂无被安全规则拦截的项目。
@@ -462,12 +596,12 @@ onMounted(loadAll)
             <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
               <v-chip v-if="item.site_name" size="small" variant="tonal">{{ item.site_name }}</v-chip>
               <v-btn
-                v-if="item.quick_action === 'verify'"
                 size="small"
                 color="primary"
                 variant="flat"
                 prepend-icon="mdi-shield-check-outline"
                 :loading="verifyingId === item.pipeline_id"
+                :disabled="batchVerifying || (Boolean(verifyingId) && verifyingId !== item.pipeline_id)"
                 @click="quickVerify(item)"
               >去核验</v-btn>
               <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">
