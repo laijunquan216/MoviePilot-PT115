@@ -80,6 +80,13 @@ const displayEligibleItems = computed(() => sortBySize.value
 const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
 const reconciledItems = computed(() => (preview.value.items || []).filter(i => i.reconciled_false_clean))
 const reconcileDiagnostics = computed(() => preview.value.reconcile_diagnostics || null)
+const samplePathAlreadyMounted = computed(() => {
+  const diag = reconcileDiagnostics.value
+  const sample = String((diag?.sample_invisible_paths || [])[0] || '')
+  const dirs = diag?.detected_local_dirs || []
+  if (!sample || !dirs.length) return false
+  return dirs.some(d => sample === d || sample.startsWith(`${String(d).replace(/\/+$/, '')}/`))
+})
 const completedItems = computed(() => preview.value.completed_items || [])
 const eligiblePage = ref(1)
 const blockedPage = ref(1)
@@ -845,7 +852,10 @@ onMounted(async () => {
       >
         <div>
           不可见路径样本：<code>{{ reconcileDiagnostics.sample_invisible_paths[0] }}</code>
-          <span v-if="!(reconcileDiagnostics.configured_path_maps || []).length">
+          <span v-if="samplePathAlreadyMounted">
+            （该目录已在容器内挂载，当前文件不存在——已被 qB/整理/其他程序删除或移走，无需配置 path_maps）
+          </span>
+          <span v-else-if="!(reconcileDiagnostics.configured_path_maps || []).length">
             （当前未配置路径映射 <code>path_maps</code>，若此路径为 qB 容器或宿主机路径，请在插件配置页补充「/来源 => /目标」映射）
           </span>
           <span v-else>

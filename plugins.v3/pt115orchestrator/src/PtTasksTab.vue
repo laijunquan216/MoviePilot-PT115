@@ -69,6 +69,19 @@ const groupBadgeMap = {
 }
 
 const groupCounts = computed(() => data.value?.group_counts || {})
+const inProgressBreakdown = computed(() => {
+  const raw = data.value?.in_progress_breakdown || {}
+  const labels = {
+    DOWNLOADING: '下载中',
+    DOWNLOADED: '已下载待整理/传115',
+    TRANSFERRED: '已整理待传115',
+    UPLOADING: '上传115中',
+    SUBSCRIBED: '已订阅',
+  }
+  return Object.entries(raw)
+    .filter(([, cnt]) => Number(cnt) > 0)
+    .map(([st, cnt]) => `${labels[st] || st} ${cnt}`)
+})
 const items = computed(() => data.value?.items || [])
 
 function fmtBytes(n) {
@@ -324,6 +337,9 @@ onMounted(loadTasks)
       >
         一键忽略全部已删种/缺失异常
       </v-btn>
+      <div v-else-if="activeGroup === 'in_progress' && inProgressBreakdown.length" class="pt115-meta-text text-medium-emphasis">
+        进行中构成：{{ inProgressBreakdown.join(' · ') }}
+      </div>
     </div>
 
     <v-card v-if="!items.length && loading" variant="outlined" rounded="lg" class="pa-5 pt115-stage-placeholder">

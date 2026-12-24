@@ -1597,6 +1597,18 @@ def list_pipeline_tasks(
                 fd["verify_detail"] = {}
             files_by_pid.setdefault(fd["pipeline_id"], []).append(fd)
         dismissed_ids = _load_dismissed_ids(db)
+        real_cleaned_pids: set[str] = set()
+        if _table_exists(db, "pt_cleanup_runs"):
+            for run_row in db.execute(
+                "SELECT detail_json FROM pt_cleanup_runs WHERE mode='live' ORDER BY created_at DESC LIMIT 200"
+            ).fetchall():
+                try:
+                    details = json.loads(run_row["detail_json"] or "[]")
+                except Exception:
+                    details = []
+                for d in details if isinstance(details, list) else []:
+                    if isinstance(d, dict) and d.get("action") == "cleaned" and d.get("pipeline_id"):
+                        real_cleaned_pids.add(str(d["pipeline_id"]))
 
     state_counts: dict[str, int] = {}
     group_counts = {"all": len(rows), "in_progress": 0, "pending_verify": 0, "done_seeding": 0, "abnormal": 0}
@@ -1640,7 +1652,35 @@ def list_pipeline_tasks(
         r["failed_count"] = int(cleanup_eval.get("failed_count") or 0)
         qb_missing = str(r.get("qb_status") or "").upper() in {"MISSING", "UNKNOWN", "ERROR"}
         qb_status = str(r.get("qb_status") or "").upper()
-        is_archived_state = (st in {"DISMISSED", "ARCHIVED"}) or (str(r["pipeline_id"]) in dismissed_ids)
+        pid_str = str(r["pipeline_id"])
+        # 插件真实执行过清理（pt_cleanup_runs live cleaned）或人工忽略/归档的任务均属终态，不再被 qb_missing 拉回异常
+        is_archived_state = (
+            st in {"DISMISSED", "ARCHIVED"}
+            or pid_str in dismissed_ids
+            or (st == "TORRENT_CLEANED" and pid_str in real_cleaned_pids)
+        )
+        # 自愈：此前被旧版 task_converged 误将 TORRENT_CLEANED 写回 VERIFIED 的已清理项（qB 已缺失、有真实清理记录且非对账恢复）
+        if (
+            st == "VERIFIED"
+            and qb_missing
+            and "此前误标已清理" not in str(r.get("last_error") or "")
+            and (
+                pid_str in real_cleaned_pids
+                or (bool(files) and all(int(f.get("local_cleaned") or 0) == 1 for f in files))
+            )
+        ):
+            st = "TORRENT_CLEANED"
+            r["state"] = "TORRENT_CLEANED"
+            r["last_error"] = ""
+            is_archived_state = True
+            try:
+                with store.write() as db:
+                    db.execute(
+                        "UPDATE pt_pipeline_tasks SET state='TORRENT_CLEANED', last_error='' WHERE pipeline_id=?",
+                        (pid_str,),
+                    )
+            except StoreError:
+                pass
         is_settled_state = st in {"VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED", "DISMISSED", "ARCHIVED"}
         dl_complete = (
             qb_status in {"COMPLETE", "SELECTION_COMPLETE"}
@@ -1717,7 +1757,15 @@ def list_pipeline_tasks(
                     "replacement_note": archive_note,
                     "reasons": [],
                 }
-        task_converged = bool(files) and r["ready_files"] == len(files) and not duplicated_projection and not qb_active and not is_archived_state
+        # 严禁对已清理/做种/归档等终态（is_settled_state）触发 task_converged 回写为 VERIFIED！
+        task_converged = (
+            bool(files)
+            and r["ready_files"] == len(files)
+            and not duplicated_projection
+            and not qb_active
+            and not is_archived_state
+            and not is_settled_state
+        )
         if task_converged:
             r["needs_reverify"] = False
             r["data_quality_reason"] = ""

@@ -854,7 +854,7 @@ def _find_mp_organized_files(
         try:
             for directory, dirs, names in os.walk(root, followlinks=False):
                 cur_depth = len(Path(directory).parts) - root_depth
-                if cur_depth >= 4:
+                if cur_depth >= 6:
                     dirs[:] = []
                 dir_low = Path(directory).name.lower()
                 for fname in names:
