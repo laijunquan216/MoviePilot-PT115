@@ -12,6 +12,9 @@ const repairingWorkKey = ref('')
 const feedback = ref(null)
 const activeJob = ref(null)
 const repairJob = ref(null)
+const dvAuditJob = ref(null)
+const dvAuditing = ref(false)
+const dvAuditReportOpen = ref(true)
 const topCategory = ref('')
 const category = ref('')
 const strmFilter = ref('')
@@ -32,6 +35,7 @@ const expandedSeries = ref({})
 
 let pollTimer = null
 let repairPollTimer = null
+let dvAuditPollTimer = null
 const base = computed(() => `plugin/${props.pluginId}`)
 
 function isStrmPresent(status) {
@@ -82,6 +86,8 @@ const activeSubCategories = computed(() => {
 
 const jobProgress = computed(() => activeJob.value?.progress || {})
 const repairProgress = computed(() => repairJob.value?.progress || {})
+const dvAuditProgress = computed(() => dvAuditJob.value?.progress || {})
+const dvAuditItems = computed(() => Array.isArray(dvAuditJob.value?.result?.pure_dv_items) ? dvAuditJob.value.result.pure_dv_items : [])
 const jobStatusLabel = computed(() => {
   const status = activeJob.value?.status
   if (status === 'running') return '后台运行中'
@@ -109,9 +115,17 @@ function stopRepairPolling() {
   }
 }
 
+function stopDvAuditPolling() {
+  if (dvAuditPollTimer !== null) {
+    clearTimeout(dvAuditPollTimer)
+    dvAuditPollTimer = null
+  }
+}
+
 function stopAllPolling() {
   stopPolling()
   stopRepairPolling()
+  stopDvAuditPolling()
 }
 
 function toggleSeries(workKey) {
@@ -368,10 +382,85 @@ async function repairMissingStrm(workKeys = null) {
   }
 }
 
+async function pollDvAuditJob(jobId) {
+  stopDvAuditPolling()
+  try {
+    const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
+    dvAuditJob.value = job
+    if (job.status === 'running') {
+      dvAuditing.value = true
+      dvAuditPollTimer = setTimeout(() => pollDvAuditJob(jobId), 2000)
+      return
+    }
+    dvAuditing.value = false
+    const res = job.result || {}
+    if (job.status === 'failed') {
+      feedback.value = { type: 'error', text: `纯杜比 P5 漏网检查失败：${job.error || '未知错误'}` }
+    } else if (res.circuit_broken) {
+      feedback.value = { type: 'warning', text: job.progress?.message || '检查触发 115 限流熔断已暂停' }
+    } else {
+      feedback.value = {
+        type: (res.pure_dv_count || 0) > 0 ? 'warning' : 'success',
+        text: job.progress?.message || `检查完成：检出纯 DV P5 共 ${res.pure_dv_count || 0} 部（仅报告不自动删除）`,
+      }
+    }
+  } catch (error) {
+    dvAuditing.value = false
+    stopDvAuditPolling()
+    feedback.value = { type: 'error', text: failure(error, '查询纯杜比 P5 检查进度') }
+  }
+}
+
+async function restoreLatestDvAuditJob() {
+  try {
+    const data = await request(props.api.get(`${base.value}/core/jobs/latest`, { params: { kind: 'library_dv_audit' } }))
+    const job = data?.job || null
+    if (!job) return
+    dvAuditJob.value = job
+    if (job.status === 'running' && job.job_id) {
+      dvAuditing.value = true
+      dvAuditPollTimer = setTimeout(() => pollDvAuditJob(job.job_id), 2000)
+    }
+  } catch (_) {}
+}
+
+async function startDvAudit() {
+  dvAuditing.value = true
+  dvAuditReportOpen.value = true
+  feedback.value = null
+  try {
+    const job = await request(props.api.post(`${base.value}/core/library/dv-audit`, { async_mode: true }))
+    dvAuditJob.value = job
+    if (job.already_running) {
+      feedback.value = { type: 'info', text: '已有纯杜比 P5 漏网检查任务在后台运行，已自动续接进度。' }
+    }
+    if (job.status === 'running' && job.job_id) {
+      dvAuditPollTimer = setTimeout(() => pollDvAuditJob(job.job_id), 2000)
+    } else {
+      dvAuditing.value = false
+    }
+  } catch (error) {
+    dvAuditing.value = false
+    feedback.value = { type: 'error', text: failure(error, '启动纯杜比 P5 漏网检查') }
+  }
+}
+
+async function stopDvAudit() {
+  const jid = dvAuditJob.value?.job_id
+  if (!jid) return
+  try {
+    await request(props.api.post(`${base.value}/core/jobs/${encodeURIComponent(jid)}/cancel`, {}))
+    feedback.value = { type: 'info', text: '已请求停止纯杜比 P5 检查任务。' }
+  } catch (error) {
+    feedback.value = { type: 'error', text: failure(error, '停止纯杜比 P5 检查') }
+  }
+}
+
 onMounted(async () => {
   await loadLedger(false)
   await restoreLatestJob()
   await restoreLatestRepairJob()
+  await restoreLatestDvAuditJob()
 })
 
 onUnmounted(stopAllPolling)
@@ -399,6 +488,9 @@ onUnmounted(stopAllPolling)
           @click="repairMissingStrm(null)"
         >
           一键补齐缺失STRM并刮削 ({{ totalMissingStrm }})
+        </v-btn>
+        <v-btn class="pt115-action-btn" variant="outlined" color="secondary" prepend-icon="mdi-eye-check-outline" :loading="dvAuditing" @click="startDvAudit">
+          检查纯杜比 P5 漏网
         </v-btn>
         <v-btn class="pt115-action-btn" variant="outlined" color="primary" prepend-icon="mdi-reload" :disabled="scanning" @click="scanLibrary(true)">
           全量重扫
@@ -460,6 +552,39 @@ onUnmounted(stopAllPolling)
         <v-chip v-if="jobProgress.skipped_unchanged" size="small" variant="outlined">跳过未变 {{ jobProgress.skipped_unchanged }}</v-chip>
       </div>
       <p class="text-body-2 mb-0 pt115-wrap">{{ jobProgress.message || '后台正在递归扫描 115 资源库并识别入账本（每 2 秒刷新进度）…' }}</p>
+    </v-card>
+
+    <v-card v-if="dvAuditJob && (dvAuditing || dvAuditJob.status === 'running')" variant="tonal" color="secondary" rounded="lg" class="pa-3 mb-3">
+      <v-progress-linear indeterminate color="secondary" rounded class="mb-2" />
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-1">
+        <div class="d-flex flex-wrap align-center ga-2">
+          <v-chip size="small" color="secondary" variant="flat">纯杜比 P5 漏网检查运行中（只读）</v-chip>
+          <v-chip size="small" variant="outlined">进度 {{ dvAuditProgress.processed_files || 0 }}/{{ dvAuditProgress.total_files || 0 }}</v-chip>
+          <v-chip v-if="dvAuditProgress.cache_hits" size="small" variant="outlined">缓存命中 {{ dvAuditProgress.cache_hits }}</v-chip>
+          <v-chip size="small" :color="(dvAuditProgress.pure_dv_found || 0) > 0 ? 'warning' : 'success'" variant="tonal">已检出 {{ dvAuditProgress.pure_dv_found || 0 }} 部</v-chip>
+        </div>
+        <v-btn size="small" color="error" variant="tonal" prepend-icon="mdi-stop-circle-outline" @click="stopDvAudit">停止检查</v-btn>
+      </div>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ dvAuditProgress.message || '后台正在复用缓存并限速检查已入库作品的真实杜比 Profile…' }}</p>
+    </v-card>
+
+    <v-card v-if="dvAuditJob && !dvAuditing && dvAuditItems.length > 0 && dvAuditReportOpen" variant="outlined" color="warning" rounded="lg" class="pa-3 mb-3">
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
+        <div class="d-flex align-center ga-2">
+          <v-icon icon="mdi-alert-outline" color="warning" size="18" />
+          <strong class="text-subtitle-2">已入库纯杜比视界 P5 漏网清单（共 {{ dvAuditItems.length }} 部 · 仅报告不自动删除或替换）</strong>
+        </div>
+        <v-btn size="x-small" variant="text" icon="mdi-close" @click="dvAuditReportOpen = false" />
+      </div>
+      <div class="d-flex flex-column ga-1" style="max-height: 220px; overflow-y: auto">
+        <div v-for="dv in dvAuditItems" :key="`${dv.work_key}-${dv.cloud_path}`" class="d-flex flex-wrap align-center justify-space-between ga-2 pa-2 rounded bg-surface-variant">
+          <div style="min-width: 0">
+            <strong class="text-body-2">{{ dv.title }}<span v-if="dv.year"> ({{ dv.year }})</span></strong>
+            <div class="pt115-path-text text-medium-emphasis pt115-wrap">{{ dv.cloud_path }}</div>
+          </div>
+          <v-chip size="x-small" color="warning" variant="flat">{{ dv.profile_label }}</v-chip>
+        </div>
+      </div>
     </v-card>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />

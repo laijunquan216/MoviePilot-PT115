@@ -303,6 +303,14 @@ const selectedTasks = computed(() => {
 const selectedAddCount = computed(() => selectedTasks.value.filter(row => row.decision === 'ADD').length)
 const selectedUpgradeCount = computed(() => selectedTasks.value.filter(row => row.decision === 'UPGRADE').length)
 const selectedForceCount = computed(() => selectedTasks.value.filter(row => row.force_execute).length)
+const pendingVerifyActionableCount = computed(() => (
+  (result.value?.items || []).filter(
+    row => !row.executed && (row.decision === 'ADD' || row.decision === 'UPGRADE') && row.probe_verified === false
+  ).length
+))
+const selectedUnverifiedCount = computed(() => (
+  selectedTasks.value.filter(row => !row.force_execute && row.probe_verified === false).length
+))
 
 const summaryStats = computed(() => {
   const items = result.value?.items || []
@@ -435,13 +443,20 @@ function applyFinishedJob(job, { silentSuccess = false } = {}) {
         type: 'success',
         text: `实时扫描完成：已扫 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，待新增 ${summaryStats.value.add}、待洗版 ${summaryStats.value.upgrade}、已执行 ${summaryStats.value.executed}、留在原大包 ${summaryStats.value.keep}。`,
       }
-      if (screenTriggeredAutoProbe && autoProbeAfterScreen.value && missingUnmatchedCount.value > 0 && !batchProbing.value) {
+      if (pendingVerifyActionableCount.value > 0 && !batchProbing.value) {
+        screenTriggeredAutoProbe = false
+        feedback.value = {
+          type: 'info',
+          text: `扫描筛选完成，正在后台自动探测校验 ${pendingVerifyActionableCount.value} 项待入库资源（缓存免请求+限速+熔断，不阻塞浏览）…`,
+        }
+        startBatchProbe('actionable')
+      } else if (screenTriggeredAutoProbe && autoProbeAfterScreen.value && missingUnmatchedCount.value > 0 && !batchProbing.value) {
         screenTriggeredAutoProbe = false
         feedback.value = {
           type: 'info',
           text: `扫描筛选完成，已按「扫描后自动安全探测」开关自动启动批量安全探测（待探测 ${missingUnmatchedCount.value} 项）…`,
         }
-        startBatchProbe()
+        startBatchProbe('missing_unmatched')
       } else {
         screenTriggeredAutoProbe = false
       }
@@ -737,12 +752,12 @@ async function restoreLatestBatchProbeJob() {
   } catch (_) {}
 }
 
-async function startBatchProbe() {
+async function startBatchProbe(scope = 'missing_unmatched') {
   if (batchProbing.value) return
   batchProbing.value = true
   feedback.value = null
   try {
-    const job = await request(props.api.post(`${base.value}/core/screen/probe-batch`, {}))
+    const job = await request(props.api.post(`${base.value}/core/screen/probe-batch`, { scope }))
     batchProbeJob.value = job
     if (job.status === 'running' && job.job_id) {
       batchProbePollTimer = setTimeout(() => pollBatchProbeJob(job.job_id), 2000)
@@ -752,7 +767,7 @@ async function startBatchProbe() {
     }
   } catch (error) {
     batchProbing.value = false
-    feedback.value = { type: 'error', text: failure(error, '启动批量安全探测') }
+    feedback.value = { type: 'error', text: failure(error, scope === 'actionable' ? '启动待入库探测校验' : '启动批量安全探测') }
   }
 }
 
@@ -829,6 +844,13 @@ async function recomputeItemOrGroup(item) {
 
 function openLiveConfirm() {
   if (!realWriteEnabled.value || !selectedTasks.value.length) return
+  if (selectedUnverifiedCount.value > 0) {
+    feedback.value = {
+      type: 'warning',
+      text: `已选条目中有 ${selectedUnverifiedCount.value} 项尚未完成媒体流探测校验，校验通过前不可真实执行。请等待后台校验完成或点击「校验待入库项」。`,
+    }
+    return
+  }
   confirmLiveDialog.value = true
 }
 
@@ -1012,13 +1034,24 @@ onUnmounted(stopAllPolling)
       </div>
       <div class="d-flex flex-wrap align-center ga-2">
         <v-btn
+          v-if="pendingVerifyActionableCount > 0 && !batchProbing"
+          class="pt115-pill-btn"
+          color="warning"
+          variant="flat"
+          prepend-icon="mdi-shield-search"
+          :disabled="loading || executing"
+          @click="startBatchProbe('actionable')"
+        >
+          校验待入库项 ({{ pendingVerifyActionableCount }})
+        </v-btn>
+        <v-btn
           v-if="decisionFilter === 'KEEP_MISSING_NO_RULE' && missingUnmatchedCount > 0 && !batchProbing"
           class="pt115-pill-btn"
           color="info"
           variant="flat"
           prepend-icon="mdi-waveform"
           :disabled="loading || executing"
-          @click="startBatchProbe"
+          @click="startBatchProbe('missing_unmatched')"
         >
           一键安全探测（串行限速 3.5s/个）
         </v-btn>
@@ -1056,9 +1089,9 @@ onUnmounted(stopAllPolling)
             color="error"
             variant="flat"
             prepend-icon="mdi-rocket-launch-outline"
-            :disabled="!realWriteEnabled || !selectedTasks.length || loading || executing"
+            :disabled="!realWriteEnabled || !selectedTasks.length || selectedUnverifiedCount > 0 || loading || executing"
             :loading="executing && execJob?.status === 'running'"
-            :title="realWriteEnabled ? '对所选文件执行真实 115 移动、STRM 生成与 MP 刮削' : '请先在「通用配置」中开启「启用真实 115 执行」开关并保存'"
+            :title="selectedUnverifiedCount > 0 ? `有 ${selectedUnverifiedCount} 项尚未完成媒体探测校验，校验通过前不可真实执行` : (realWriteEnabled ? '对所选文件执行真实 115 移动、STRM 生成与 MP 刮削' : '请先在「通用配置」中开启「启用真实 115 执行」开关并保存')"
             @click="openLiveConfirm"
           >
             真实执行已选 ({{ selectedTasks.length }})
@@ -1250,6 +1283,24 @@ onUnmounted(stopAllPolling)
                 :variant="entry.item.executed ? 'flat' : 'tonal'"
               >
                 {{ decisionMeta(entry.item).label }}
+              </v-chip>
+              <v-chip
+                v-if="!entry.item.executed && (entry.item.decision === 'ADD' || entry.item.decision === 'UPGRADE') && entry.item.probe_verified === false"
+                size="small"
+                color="warning"
+                variant="tonal"
+                prepend-icon="mdi-clock-outline"
+              >
+                待校验
+              </v-chip>
+              <v-chip
+                v-else-if="!entry.item.executed && (entry.item.decision === 'ADD' || entry.item.decision === 'UPGRADE') && entry.item.probe_verified === true"
+                size="small"
+                color="success"
+                variant="tonal"
+                prepend-icon="mdi-shield-check-outline"
+              >
+                实测通过
               </v-chip>
               <v-chip v-if="entry.item.size" size="small" variant="outlined">{{ formatBytes(entry.item.size) }}</v-chip>
               <v-chip v-if="entry.item.resolution_label && entry.item.resolution_label !== '未知分辨率'" size="small" variant="outlined">

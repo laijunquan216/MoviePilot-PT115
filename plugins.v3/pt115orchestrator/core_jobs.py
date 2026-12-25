@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 VALID_JOB_KINDS = (
-    "library_scan", "library_strm_repair", "package_screen", "core_execute", "core_rollback", "batch_probe",
+    "library_scan", "library_strm_repair", "library_dv_audit", "package_screen", "core_execute", "core_rollback", "batch_probe",
     "pt_verify", "pt_cleanup", "pt_import", "pt_schedule",
 )
 

@@ -65,7 +65,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.56"
+    plugin_version = "0.9.57"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -507,6 +507,7 @@ class PT115Orchestrator(_PluginBase):
             ("/core/jobs/{job_id}/cancel", self.cancel_core_job, "取消指定运行中的后台任务"),
             ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
             ("/core/library/repair-strm", self.repair_core_library_strm, "后台异步补齐缺失本地 STRM 并触发 MP 原生刮削"),
+            ("/core/library/dv-audit", self.start_core_library_dv_audit, "后台只读检查已入库作品中的纯杜比视界 Profile 5 漏网清单"),
             ("/core/screen", self.run_core_screen, "实时递归扫描 115 大包目录并运行三态筛选"),
             ("/core/screen/recompute", self.recompute_core_screen, "免扫 115 基于缓存极速重算单个作品或全部大包规则与目标路径"),
             ("/core/screen/probe", self.probe_core_screen_item, "按需手动对单个未命中大包条目执行限速 115 直链与 ffprobe 媒体探测"),
@@ -831,6 +832,49 @@ class PT115Orchestrator(_PluginBase):
         except sqlite3.Error:
             raise HTTPException(503, "PT115 资源库账本暂不可读") from None
 
+    def start_core_library_dv_audit(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """启动后台只读检查：从台账取已入库视频，复用缓存+限速直链读头检出纯 DV Profile 5 清单，绝不自动删除或替换。"""
+        req_body = body if isinstance(body, dict) else {}
+        limit = max(0, int(req_body.get("limit") or 0))
+        async_mode = req_body.get("async_mode", True) is not False
+        try:
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+
+            def _runner(report, cancel):
+                report("auditing", {"message": "正在后台只读检查已入库纯杜比视界 P5 漏网作品…"})
+                with self._writable_store() as store:
+                    res = core_probe.audit_library_pure_dv(
+                        store,
+                        cfg,
+                        limit=limit,
+                        on_progress=lambda p: report("auditing", p),
+                        cancel_event=cancel,
+                    )
+                final_progress = {
+                    "processed_files": res["checked"],
+                    "total_files": res["total"],
+                    "cache_hits": res["cache_hits"],
+                    "pure_dv_found": res["pure_dv_count"],
+                    "errors": res["errors"],
+                    "current_path": "",
+                    "message": (
+                        f"纯杜比 P5 漏网检查因 115 限流熔断停止（已查 {res['checked']}/{res['total']}，检出 {res['pure_dv_count']} 部）"
+                        if res.get("circuit_broken")
+                        else f"纯杜比 P5 漏网检查完成：共查 {res['checked']}/{res['total']} 部（缓存命中 {res['cache_hits']}），检出纯 DV P5 共 {res['pure_dv_count']} 部（仅报告不自动删除）"
+                    ),
+                }
+                return res, final_progress
+
+            if not async_mode:
+                res, _ = _runner(lambda *_a: None, None)
+                return res
+            return self._core_jobs.submit("library_dv_audit", _runner)
+        except core_jobs.JobConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"启动纯杜比 P5 漏网检查失败：{exc}") from exc
+
     def repair_core_library_strm(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
             with self._writable_store() as store:
@@ -1133,12 +1177,55 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(503, f"PT115 媒体探测执行失败：{exc}") from exc
 
     def start_core_batch_probe(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        req_body = body if isinstance(body, dict) else {}
+        scope = str(req_body.get("scope") or "missing_unmatched").strip().lower()
         try:
             with self._writable_store() as store:
                 cfg = core_config.load_core_config(store)
             if not cfg.u115_storage:
                 raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
             core_probe.check_ffprobe_available()
+
+            if scope == "actionable":
+                def _actionable_runner(report, cancel):
+                    report("probing", {"scope": "actionable", "message": "正在后台校验待新增/待洗版项的真实流参数（缓存免请求+限速+熔断）…"})
+                    adapter = core_mp_adapter.MPNativeAdapter()
+                    with self._writable_store() as store:
+                        res = core_probe.run_actionable_verify_probe(
+                            store,
+                            cfg,
+                            adapter,
+                            on_progress=lambda p: report("probing", p),
+                            cancel_event=cancel,
+                        )
+                    if res["circuit_broken"]:
+                        msg = (
+                            f"待入库探测校验触发 115 限流熔断已暂停：已校验 {res['probed']}/{res['total_candidates']}"
+                            f"（通过 {res['verified']} / 降回大包 {res['demoted']}），原因：{res['circuit_reason']}"
+                        )
+                    elif res["stopped"]:
+                        msg = (
+                            f"待入库探测校验已停止：已校验 {res['probed']}/{res['total_candidates']}"
+                            f"（通过 {res['verified']} / 降回大包 {res['demoted']}）"
+                        )
+                    else:
+                        msg = (
+                            f"待入库探测校验完成：共校验 {res['probed']}/{res['total_candidates']} 项"
+                            f"（缓存命中 {res['cache_hits']} / 实测通过 {res['verified']} / 不符降回大包 {res['demoted']} / 失败 {res['failed']}）"
+                        )
+                    final_progress = {
+                        "scope": "actionable",
+                        "processed_files": res["probed"],
+                        "total_files": res["total_candidates"],
+                        "recognized": res["verified"],
+                        "unrecognized": res["failed"],
+                        "cache_hits": res["cache_hits"],
+                        "moved_excluded": res["demoted"],
+                        "message": msg,
+                    }
+                    return res, final_progress
+
+                return self._core_jobs.submit("batch_probe", _actionable_runner)
 
             def _runner(report, cancel):
                 report("probing", {"message": "正在启动串行安全批量探测（3.5s/个限速，已缓存免请求）…"})
@@ -1317,6 +1404,23 @@ class PT115Orchestrator(_PluginBase):
                     skipped_executed_count = matched_count - len(tasks)
                     if not tasks:
                         raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
+                    # 筛选阶段探测门禁：真实执行前，若非强迁项在筛选阶段明确标为待校验（probe_verified is False）且无缓存，禁止跳过校验直接真实执行
+                    unverified_tasks = [
+                        t for t in tasks
+                        if not t.get("force_execute")
+                        and t.get("probe_verified") is False
+                        and core_probe.get_cached_probe(
+                            store,
+                            sha1=str(t.get("sha1") or ""),
+                            pickcode=str(t.get("pickcode") or ""),
+                            source_path=str(t.get("source_path") or ""),
+                        ) is None
+                    ]
+                    if unverified_tasks:
+                        raise HTTPException(
+                            409,
+                            f"所选条目中有 {len(unverified_tasks)} 项尚未完成媒体流探测校验，校验通过前不可真实执行，请等待后台校验完成或点击「校验待入库项」",
+                        )
 
             batch_size = max(1, min(200, int(body.get("batch_size") or 100)))
             batches = [tasks[i:i + batch_size] for i in range(0, len(tasks), batch_size)]

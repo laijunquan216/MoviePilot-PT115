@@ -69,6 +69,7 @@ function stepStatusMeta(status) {
   if (key === 'pending_move' || key === 'pending') return { label: '待移动', color: 'warning' }
   if (key === 'running') return { label: '执行中', color: 'primary' }
   if (key === 'failed') return { label: '失败', color: 'error' }
+  if (key === 'blocked') return { label: '探测拦截', color: 'warning' }
   if (key === 'skipped') return { label: '已跳过', color: 'default' }
   if (key === 'cancelled') return { label: '已取消', color: 'warning' }
   return { label: status || '未知状态', color: 'default' }

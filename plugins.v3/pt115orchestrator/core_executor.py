@@ -26,10 +26,16 @@ from .core_ledger import (
     _load_ledger_maps,
     _pick_library_root,
     compute_local_strm_path,
+    detect_rule_group_exclusions,
     ensure_ledger_schema,
     infer_directory_categories,
     normalize_keep_reason_code,
 )
+
+# 由 core_probe 在加载时注册，避免循环导入与离线动态加载相对导入失败
+_PRE_EXEC_PROBE_HOOK = None
+_GET_CACHED_PROBE_HOOK = None
+_IS_RATE_LIMIT_HOOK = None
 from .core_mp_adapter import MPNativeAdapter, normalize_lower_ext
 
 _PICKCODE_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
@@ -705,6 +711,8 @@ def execute_core_tasks(
     now: int | None = None,
     on_progress=None,
     cancel_event=None,
+    pre_exec_probe: bool = False,
+    pre_exec_probe_fn=None,
 ) -> dict:
     """执行已选中的 ADD/UPGRADE 任务，支持 Dry-Run 模拟与显式开启后的真实 115 执行闭环。"""
     if not dry_run and not config.real_115_write_enabled:
@@ -740,8 +748,18 @@ def execute_core_tasks(
 
     _write_with_lock_retry(store, _insert_run)
 
-    done_count = failed_count = rolled_count = 0
+    done_count = failed_count = rolled_count = blocked_count = 0
     step_results: list[dict] = []
+    pre_probe_ledger_map = None
+    pre_probe_exclusions = None
+    should_pre_probe = bool(
+        pre_exec_probe
+        and not dry_run
+        and (is_real or pre_exec_probe_fn is not None)
+    )
+    if should_pre_probe:
+        pre_probe_ledger_map, _ = _load_ledger_maps(store)
+        pre_probe_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
 
     try:
         for idx, task in enumerate(tasks, 1):
@@ -798,6 +816,95 @@ def execute_core_tasks(
             target_path = normalize_lower_ext(target_path)
             if not work_key or not source_path or not target_path:
                 raise ValueError("执行任务缺少 work_key、source_path 或 target_path")
+
+            # 执行前强制探测门：真实执行非强迁 ADD/UPGRADE 项前校验真实分辨率/编码/DV Profile，
+            # 与规则判定不一致（如名称未写 DV 实为纯 P5、假 4K）时拦截留在大包，不影响其他项继续执行。
+            if not dry_run and not force_execute and pre_exec_probe and callable(_PRE_EXEC_PROBE_HOOK):
+                cached_p = (
+                    _GET_CACHED_PROBE_HOOK(
+                        store,
+                        sha1=str(task.get("sha1") or ""),
+                        pickcode=str(task.get("pickcode") or ""),
+                        source_path=source_path,
+                    )
+                    if callable(_GET_CACHED_PROBE_HOOK)
+                    else None
+                )
+                if should_pre_probe or cached_p is not None:
+                    if pre_probe_ledger_map is None:
+                        pre_probe_ledger_map, _ = _load_ledger_maps(store)
+                    if pre_probe_exclusions is None:
+                        pre_probe_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
+                    try:
+                        gate_ok, gate_reason, updated_task = _PRE_EXEC_PROBE_HOOK(
+                            store,
+                            task,
+                            config,
+                            adapter,
+                            probe_fn=pre_exec_probe_fn,
+                            ledger_by_work=pre_probe_ledger_map,
+                            rule_exclusions=pre_probe_exclusions,
+                            cancel_event=cancel_event,
+                        )
+                    except RuntimeError as exc:
+                        if callable(_IS_RATE_LIMIT_HOOK) and _IS_RATE_LIMIT_HOOK(str(exc)):
+                            # 探测触发 115 限流熔断：立即停止本批后续项，避免放大风控
+                            break
+                        gate_ok, gate_reason, updated_task = False, f"执行前探测异常：{exc}", None
+                    if not gate_ok:
+                        blocked_count += 1
+                        failed_count += 1
+                        def _insert_blocked_step(db) -> None:
+                            now_ts = int(time() * 1000)
+                            db.execute(
+                                """
+                                INSERT INTO core_execution_steps(
+                                    run_id, step_order, object_id, work_key, decision, status,
+                                    source_path, target_path, staging_path, old_cloud_path,
+                                    strm_path, scraped, error, old_ledger_json, new_ledger_json,
+                                    old_strm_path, old_strm_content, updated_at
+                                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                """,
+                                (
+                                    run_id, idx, str(task.get("object_id") or ""), work_key, decision, "blocked",
+                                    source_path, target_path, "", "",
+                                    "", 0, gate_reason, "", "", "", "", now_ts,
+                                ),
+                            )
+                            db.execute(
+                                """
+                                UPDATE core_execution_runs
+                                SET done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=?
+                                WHERE run_id=?
+                                """,
+                                (done_count, failed_count, rolled_count, real_writes, now_ts, run_id),
+                            )
+                        _write_with_lock_retry(store, _insert_blocked_step)
+                        step_results.append({
+                            "step_order": idx,
+                            "object_id": str(task.get("object_id") or ""),
+                            "work_key": work_key,
+                            "decision": decision,
+                            "status": "blocked",
+                            "source_path": source_path,
+                            "target_path": target_path,
+                            "staging_path": "",
+                            "strm_path": "",
+                            "scraped": False,
+                            "error": gate_reason,
+                        })
+                        if on_progress is not None:
+                            on_progress({
+                                "processed_files": idx,
+                                "total_files": len(tasks),
+                                "recognized": done_count,
+                                "unrecognized": failed_count,
+                                "current_path": source_path,
+                                "message": f"探测门已拦截 {PurePosixPath(source_path).name}：{gate_reason}",
+                            })
+                        continue
+                    if isinstance(updated_task, dict) and updated_task.get("probe_info"):
+                        task = {**task, "probe_info": updated_task["probe_info"]}
             old_cloud_path = str(existing.get("cloud_path") or "") if decision == "UPGRADE" else ""
             staging_root = (config.u115_staging_root or "/PT115洗版暂存").rstrip("/")
             staging_path = (
@@ -1049,6 +1156,7 @@ def execute_core_tasks(
             "done": done_count,
             "failed": failed_count,
             "rolled_back": rolled_count,
+            "blocked": blocked_count,
         },
         "steps": step_results,
     }

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import threading
@@ -10,6 +11,7 @@ from time import monotonic, sleep, time
 from typing import Callable
 
 from .core_config import CoreLoopConfig
+from . import core_executor as _core_executor_mod
 from .core_executor import build_p115_strm_url, enrich_screening_with_executions
 from .core_jobs import get_latest_done_job, update_job_result
 from .core_ledger import (
@@ -24,6 +26,9 @@ from .core_ledger import (
     screen_package_files,
 )
 from .core_mp_adapter import MPNativeAdapter
+
+_FAKE_HDR_TAG_RE = re.compile(r"(?<![a-z0-9])(?:hdr10\+|hdr10plus|hdr10|hdr|hlg)(?![a-z0-9])", re.IGNORECASE)
+_FAKE_RES_TAG_RE = re.compile(r"(?<![a-z0-9])(?:4320p|8k|2160p|4k|uhd|1080p|1080i|fhd|720p)(?![a-z0-9])", re.IGNORECASE)
 
 PROBE_MIN_INTERVAL_SECONDS = 2.0
 BATCH_PROBE_INTERVAL_SECONDS = 3.5
@@ -300,7 +305,7 @@ def run_ffprobe_on_url(url: str, headers: dict[str, str] | None = None, *, timeo
 
 
 def parse_ffprobe_json(payload: dict) -> dict:
-    """从 ffprobe JSON 中提取真实分辨率、视频编码、杜比视界/HDR 与内封中文字幕信息。"""
+    """从 ffprobe JSON 中提取真实分辨率、视频编码、精确杜比视界 Profile/HDR 兼容层与内封中文字幕信息。"""
     streams = payload.get("streams") if isinstance(payload, dict) else []
     if not isinstance(streams, list):
         streams = []
@@ -309,7 +314,10 @@ def parse_ffprobe_json(payload: dict) -> dict:
     height = 0
     codec = ""
     dolby_vision = False
-    hdr = False
+    dv_profile: int | None = None
+    dv_bl_compat_id: int | None = None
+    has_hdr_transfer = False
+    has_hdr_side_data = False
     subtitle_langs: list[str] = []
     has_chinese_sub = False
 
@@ -323,18 +331,30 @@ def parse_ffprobe_json(payload: dict) -> dict:
             codec = str(stream.get("codec_name") or "").lower()
             transfer = str(stream.get("color_transfer") or "").lower()
             if transfer in ("smpte2084", "arib-std-b67"):
-                hdr = True
+                has_hdr_transfer = True
             for sd in (stream.get("side_data_list") or []):
                 if not isinstance(sd, dict):
                     continue
                 sd_type = str(sd.get("side_data_type") or "").lower()
                 if "dovi" in sd_type or "dolby vision" in sd_type:
                     dolby_vision = True
-                    hdr = True
+                    raw_prof = sd.get("dv_profile")
+                    if raw_prof is not None and str(raw_prof).strip() != "":
+                        try:
+                            dv_profile = int(raw_prof)
+                        except (TypeError, ValueError):
+                            pass
+                    raw_compat = sd.get("dv_bl_signal_compatibility_id")
+                    if raw_compat is not None and str(raw_compat).strip() != "":
+                        try:
+                            dv_bl_compat_id = int(raw_compat)
+                        except (TypeError, ValueError):
+                            pass
+                elif "mastering display" in sd_type or "content light level" in sd_type:
+                    has_hdr_side_data = True
             codec_tag_str = str(stream.get("codec_tag_string") or "").lower()
             if codec_tag_str.startswith(("dvhe", "dvh1", "dva1", "dvav")):
                 dolby_vision = True
-                hdr = True
         elif stype == "subtitle":
             tags = stream.get("tags") or {}
             lang = str(tags.get("language") or "").strip().lower()
@@ -344,6 +364,29 @@ def parse_ffprobe_json(payload: dict) -> dict:
                 subtitle_langs.append(lang)
             if any(marker in combined for marker in _CHINESE_SUB_MARKERS):
                 has_chinese_sub = True
+
+    # 精确区分纯杜比视界 Profile 5（无 HDR10 基础层，播放偏紫绿）与 DV+HDR（如 Profile 8.1 compat=1 / Profile 7）：
+    # 1) 明确为 Profile 5 或 compatibility_id == 0 -> 强制 hdr=False, pure_dv=True；
+    # 2) 存在 HDR10/HLG 兼容基础层（compat in (1, 2, 4) 或 smpte2084/arib-std-b67 或 mastering display 实证）-> hdr=True, pure_dv=False；
+    # 3) 检出 DV 但既无兼容层标识也无 HDR10 传输特征 -> 保守判 hdr=False, pure_dv=True（宁可不入库，不可错入库）。
+    if dolby_vision:
+        if dv_profile == 5 or dv_bl_compat_id == 0:
+            hdr = False
+            pure_dv = True
+        elif (
+            dv_bl_compat_id in (1, 2, 4)
+            or has_hdr_transfer
+            or has_hdr_side_data
+            or (dv_profile in (7, 8) and dv_bl_compat_id is None)
+        ):
+            hdr = True
+            pure_dv = False
+        else:
+            hdr = False
+            pure_dv = True
+    else:
+        hdr = bool(has_hdr_transfer or has_hdr_side_data)
+        pure_dv = False
 
     if width >= 7000 or height >= 4000:
         res_level = 4320
@@ -381,7 +424,10 @@ def parse_ffprobe_json(payload: dict) -> dict:
         tags.append("480p")
     if codec_tag:
         tags.append(codec_tag)
-    if dolby_vision:
+    if dolby_vision and hdr:
+        # DV+HDR（如 Profile 8.1）同时输出 DV 与 HDR，确保文件名未写 HDR 时 (!DOLBY | HDR) 也能正确放行
+        tags.extend(["DV", "HDR"])
+    elif dolby_vision:
         tags.append("DV")
     elif hdr:
         tags.append("HDR")
@@ -396,11 +442,46 @@ def parse_ffprobe_json(payload: dict) -> dict:
         "codec": codec,
         "codec_tag": codec_tag,
         "dolby_vision": dolby_vision,
+        "dv_profile": dv_profile,
+        "dv_bl_signal_compatibility_id": dv_bl_compat_id,
+        "pure_dv": pure_dv,
         "hdr": hdr,
         "has_chinese_sub": has_chinese_sub,
         "subtitle_langs": subtitle_langs,
         "synthesized_tags": " ".join(tags),
     }
+
+
+def is_pure_dolby_vision_probe(probe: dict | None) -> bool:
+    """判断探测结果是否为无 HDR10/HLG 兜底的纯杜比视界（如 Profile 5, compat=0）。"""
+    if not isinstance(probe, dict):
+        return False
+    if probe.get("pure_dv") is True:
+        return True
+    if probe.get("dv_profile") == 5 or probe.get("dv_bl_signal_compatibility_id") == 0:
+        return True
+    return bool(probe.get("dolby_vision") and not probe.get("hdr"))
+
+
+def _sanitize_name_with_probe(name: str, probe: dict) -> str:
+    """用实测 ffprobe 参数修正文件名中的虚假标签（纯 P5 剥离伪 HDR、假 4K 替换虚标分辨率），防止误放行。"""
+    cleaned = str(name or "").strip()
+    if is_pure_dolby_vision_probe(probe):
+        cleaned = _FAKE_HDR_TAG_RE.sub("", cleaned)
+    probed_res = int(probe.get("resolution") or 0)
+    name_res = extract_resolution(cleaned)
+    if probed_res > 0 and name_res > 0 and name_res != probed_res:
+        cleaned = _FAKE_RES_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ._-")
+    synth = str(probe.get("synthesized_tags") or "").strip()
+    if is_pure_dolby_vision_probe(probe):
+        synth = _FAKE_HDR_TAG_RE.sub("", synth).strip()
+        if "DV" not in synth.upper():
+            synth = f"{synth} DV".strip()
+    elif probe.get("dolby_vision") and probe.get("hdr"):
+        if "HDR" not in synth.upper():
+            synth = f"{synth} HDR".strip()
+    return f"{cleaned} {synth}".strip()
 
 
 def _apply_probe_to_item(
@@ -426,7 +507,7 @@ def _apply_probe_to_item(
     size = int(item.get("size") or 0)
     parent_name = PurePosixPath(source_path).parent.name
     probed_res = int(probe.get("resolution") or 0) or extract_resolution(source_path)
-    probed_name = f"{name} {probe.get('synthesized_tags', '')}".strip()
+    probed_name = _sanitize_name_with_probe(name, probe)
 
     rec_stub = {
         "media_type": item.get("media_type") or ("tv" if work_key.startswith("tv:") else "movie"),
@@ -472,8 +553,18 @@ def _apply_probe_to_item(
     probe_desc_parts = [probe.get("resolution_label") or ""]
     if probe.get("codec_tag"):
         probe_desc_parts.append(str(probe["codec_tag"]))
-    if probe.get("dolby_vision"):
-        probe_desc_parts.append("杜比视界")
+    if is_pure_dolby_vision_probe(probe):
+        prof = probe.get("dv_profile")
+        probe_desc_parts.append(f"纯杜比视界 P{prof}(无HDR)" if prof is not None else "纯杜比视界(无HDR)")
+    elif probe.get("dolby_vision") and probe.get("hdr"):
+        prof = probe.get("dv_profile")
+        compat = probe.get("dv_bl_signal_compatibility_id")
+        if prof is not None and compat is not None:
+            probe_desc_parts.append(f"杜比视界 P{prof}.{compat}+HDR")
+        elif prof is not None:
+            probe_desc_parts.append(f"杜比视界 P{prof}+HDR")
+        else:
+            probe_desc_parts.append("杜比视界+HDR")
     elif probe.get("hdr"):
         probe_desc_parts.append("HDR")
     if probe.get("has_chinese_sub"):
@@ -503,11 +594,19 @@ def _apply_probe_to_item(
     if not prio:
         updated["decision"] = "KEEP_IN_PACKAGE"
         updated["decision_label"] = "留在原大包"
+        updated["probe_verified"] = True
+        updated["probe_verify_status"] = "demoted" if str(item.get("decision") or "") in ("ADD", "UPGRADE") else "verified"
         updated["target"] = None
         updated["manual_target"] = target_info
         updated["staging_path"] = ""
         updated["upgrade_compare"] = None
-        if probe.get("dolby_vision") and "dolby" in rule_exclusions:
+        if is_pure_dolby_vision_probe(probe) and ("dolby" in rule_exclusions or "dolby_pure" in rule_exclusions):
+            updated["keep_reason_code"] = "unrecognized_or_excluded"
+            updated["manual_eligible"] = False
+            updated["reason"] = (
+                f"媒体探测检出纯杜比视界无 HDR 基础层（{probe_summary}），触发规则组「{config.priority_rule_group}」排除项，已自动移入规则排除栏"
+            )
+        elif probe.get("dolby_vision") and "dolby" in rule_exclusions:
             updated["keep_reason_code"] = "unrecognized_or_excluded"
             updated["manual_eligible"] = False
             updated["reason"] = (
@@ -522,6 +621,8 @@ def _apply_probe_to_item(
     elif existing is None:
         updated["decision"] = "ADD"
         updated["decision_label"] = "新增入库"
+        updated["probe_verified"] = True
+        updated["probe_verify_status"] = "verified"
         updated["keep_reason_code"] = ""
         updated["manual_eligible"] = False
         updated["target"] = target_info
@@ -543,6 +644,8 @@ def _apply_probe_to_item(
         if allow_upgrade:
             updated["decision"] = "UPGRADE"
             updated["decision_label"] = "洗版替换"
+            updated["probe_verified"] = True
+            updated["probe_verify_status"] = "verified"
             updated["keep_reason_code"] = ""
             updated["manual_eligible"] = False
             updated["target"] = target_info
@@ -569,6 +672,8 @@ def _apply_probe_to_item(
         else:
             updated["decision"] = "KEEP_IN_PACKAGE"
             updated["decision_label"] = "留在原大包"
+            updated["probe_verified"] = True
+            updated["probe_verify_status"] = "demoted" if str(item.get("decision") or "") in ("ADD", "UPGRADE") else "verified"
             updated["keep_reason_code"] = "not_better_than_library"
             updated["manual_eligible"] = True
             updated["target"] = None
@@ -1016,3 +1121,380 @@ def recompute_cached_screening(
         "result": enriched,
         "real_115_writes": 0,
     }
+
+
+def _probe_single_media_payload(
+    store,
+    *,
+    cloud_path: str,
+    pickcode: str = "",
+    sha1: str = "",
+    config: CoreLoopConfig,
+    probe_fn: Callable[[dict], dict] | None = None,
+    interval_seconds: float = PROBE_MIN_INTERVAL_SECONDS,
+    sleep_fn=sleep,
+    cancel_event=None,
+) -> tuple[dict | None, bool, str]:
+    """统一探测单个 115 视频文件：优先命中 core_probe_cache（零 115 请求），未命中才限速探测并落盘缓存。
+    返回 (probe_dict, cache_hit, error_text)。若遇到 115 限流/403 抛出 RuntimeError 供上层熔断。
+    """
+    cached = get_cached_probe(store, sha1=sha1, pickcode=pickcode, source_path=cloud_path)
+    if isinstance(cached, dict) and cached:
+        return cached, True, ""
+
+    if probe_fn is not None:
+        raw_out = probe_fn({
+            "source_path": cloud_path,
+            "cloud_path": cloud_path,
+            "pickcode": pickcode,
+            "sha1": sha1,
+            "name": PurePosixPath(cloud_path).name if cloud_path else "",
+        })
+        if isinstance(raw_out, dict):
+            parsed = parse_ffprobe_json(raw_out) if "streams" in raw_out else dict(raw_out)
+            save_cached_probe(store, sha1=sha1, pickcode=pickcode, source_path=cloud_path, probe=parsed)
+            return parsed, False, ""
+        return None, False, "媒体探测未返回有效结果"
+
+    if not _enforce_probe_throttle(min_interval=interval_seconds, sleep_fn=sleep_fn, cancel_event=cancel_event):
+        return None, False, "已收到停止信号"
+
+    pc = _ensure_pickcode(config.u115_storage, cloud_path, pickcode)
+    fname = PurePosixPath(cloud_path).name if cloud_path else "video.mkv"
+    candidates = build_p115_probe_302_candidates(config, pc, fname)
+    last_err = ""
+    raw_json = None
+    for url, headers, _label in candidates:
+        try:
+            raw_json = run_ffprobe_on_url(url, headers=headers)
+            last_err = ""
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            if is_rate_limit_or_forbidden_error(last_err):
+                raise RuntimeError(f"115 限流/403 熔断：{last_err}") from exc
+
+    if raw_json is None and config.u115_storage:
+        try:
+            url, headers = resolve_115_stream_url(config.u115_storage, cloud_path, pickcode=pc)
+            raw_json = run_ffprobe_on_url(url, headers=headers)
+            last_err = ""
+        except Exception as exc:
+            last_err = str(exc)
+            if is_rate_limit_or_forbidden_error(last_err):
+                raise RuntimeError(f"115 限流/403 熔断：{last_err}") from exc
+
+    if raw_json is None:
+        return None, False, last_err or "媒体探测失败"
+
+    parsed = parse_ffprobe_json(raw_json)
+    save_cached_probe(store, sha1=sha1, pickcode=pc or pickcode, source_path=cloud_path, probe=parsed)
+    return parsed, False, ""
+
+
+def run_actionable_verify_probe(
+    store,
+    config: CoreLoopConfig,
+    adapter: MPNativeAdapter,
+    *,
+    interval_seconds: float = BATCH_PROBE_INTERVAL_SECONDS,
+    sleep_fn=sleep,
+    probe_fn: Callable[[dict], dict] | None = None,
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
+) -> dict:
+    """筛选阶段自动探测门：后台异步校验所有待新增/待洗版项的真实流参数（缓存+限速+熔断），
+    与规则判定不一致（如纯 DV P5、假 4K）直接降回留在原大包并写明原因，实时持久化到筛选结果。
+    """
+    latest_job = get_latest_done_job(store, kind="package_screen")
+    if not latest_job or not isinstance(latest_job.get("result"), dict):
+        raise ValueError("尚未有已完成的大包筛选结果，请先执行一次「开始扫描筛选」")
+    base_res = dict(latest_job["result"])
+    items = list(base_res.get("items") or [])
+    candidate_indices = [
+        idx for idx, row in enumerate(items)
+        if not row.get("executed")
+        and row.get("decision") in ("ADD", "UPGRADE")
+        and row.get("probe_verified") is not True
+    ]
+    total_candidates = len(candidate_indices)
+    if total_candidates == 0:
+        return {
+            "scope": "actionable",
+            "total_candidates": 0,
+            "probed": 0,
+            "cache_hits": 0,
+            "verified": 0,
+            "demoted": 0,
+            "failed": 0,
+            "circuit_broken": False,
+            "circuit_reason": "",
+            "stopped": False,
+            "real_115_writes": 0,
+        }
+
+    ledger_by_work, _ = _load_ledger_maps(store)
+    rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
+    probed = 0
+    cache_hits = 0
+    verified = 0
+    demoted = 0
+    failed = 0
+    circuit_broken = False
+    circuit_reason = ""
+
+    def _flush_screen_result() -> None:
+        summary = {
+            "total": len(items),
+            "add": sum(1 for r in items if not r.get("executed") and r.get("decision") == "ADD"),
+            "upgrade": sum(1 for r in items if not r.get("executed") and r.get("decision") == "UPGRADE"),
+            "keep_in_package": sum(1 for r in items if not r.get("executed") and r.get("decision") == "KEEP_IN_PACKAGE"),
+            "executed": sum(1 for r in items if r.get("executed")),
+            "pending_verify": sum(
+                1 for r in items
+                if not r.get("executed") and r.get("decision") in ("ADD", "UPGRADE") and r.get("probe_verified") is not True
+            ),
+        }
+        updated_res = {**base_res, "items": items, "summary": summary}
+        update_job_result(store, latest_job["job_id"], updated_res)
+
+    for pos, idx in enumerate(candidate_indices, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        row = items[idx]
+        cpath = str(row.get("source_path") or "").strip()
+        if on_progress is not None:
+            on_progress({
+                "scope": "actionable",
+                "processed_files": probed,
+                "total_files": total_candidates,
+                "cache_hits": cache_hits,
+                "recognized": verified,
+                "moved_excluded": demoted,
+                "current_path": cpath,
+                "message": f"正在校验待入库项 ({pos}/{total_candidates})：{row.get('name') or PurePosixPath(cpath).name}",
+            })
+        try:
+            probe_data, hit, err_txt = _probe_single_media_payload(
+                store,
+                cloud_path=cpath,
+                pickcode=str(row.get("pickcode") or ""),
+                sha1=str(row.get("sha1") or ""),
+                config=config,
+                probe_fn=probe_fn,
+                interval_seconds=interval_seconds,
+                sleep_fn=sleep_fn,
+                cancel_event=cancel_event,
+            )
+            if hit:
+                cache_hits += 1
+            if probe_data is None:
+                failed += 1
+                continue
+            probed += 1
+            updated_row = _apply_probe_to_item(
+                store,
+                row,
+                probe_data,
+                config,
+                adapter,
+                ledger_by_work=ledger_by_work,
+                rule_exclusions=rule_exclusions,
+            )
+            items[idx] = updated_row
+            if updated_row.get("decision") in ("ADD", "UPGRADE"):
+                verified += 1
+            else:
+                demoted += 1
+            if probed % 10 == 0:
+                _flush_screen_result()
+        except RuntimeError as exc:
+            if is_rate_limit_or_forbidden_error(str(exc)):
+                circuit_broken = True
+                circuit_reason = str(exc)
+                break
+            failed += 1
+        except Exception:
+            failed += 1
+
+    _flush_screen_result()
+    stopped = bool(cancel_event is not None and cancel_event.is_set())
+    return {
+        "scope": "actionable",
+        "total_candidates": total_candidates,
+        "probed": probed,
+        "cache_hits": cache_hits,
+        "verified": verified,
+        "demoted": demoted,
+        "failed": failed,
+        "circuit_broken": circuit_broken,
+        "circuit_reason": circuit_reason,
+        "stopped": stopped,
+        "real_115_writes": 0,
+    }
+
+
+def verify_task_before_live_execute(
+    store,
+    task: dict,
+    config: CoreLoopConfig,
+    adapter: MPNativeAdapter,
+    *,
+    probe_fn: Callable[[dict], dict] | None = None,
+    ledger_by_work: dict[str, dict] | None = None,
+    rule_exclusions: set[str] | None = None,
+    cancel_event=None,
+) -> tuple[bool, str, dict | None]:
+    """真实执行前强制探测门：校验真实分辨率/编码/DV Profile，与规则判定不一致（如纯 DV P5、假 4K）时拦截留在大包。"""
+    source_path = str(task.get("source_path") or "").strip()
+    pickcode = str(task.get("pickcode") or "").strip()
+    sha1 = str(task.get("sha1") or "").strip()
+
+    probe_data, _cache_hit, probe_err = _probe_single_media_payload(
+        store,
+        cloud_path=source_path,
+        pickcode=pickcode,
+        sha1=sha1,
+        config=config,
+        probe_fn=probe_fn,
+        interval_seconds=PROBE_MIN_INTERVAL_SECONDS,
+        cancel_event=cancel_event,
+    )
+    if probe_data is None:
+        return False, f"执行前强制探测未通过（无法确认真实流参数）：{probe_err}", None
+
+    updated = _apply_probe_to_item(
+        store,
+        task,
+        probe_data,
+        config,
+        adapter,
+        ledger_by_work=ledger_by_work,
+        rule_exclusions=rule_exclusions,
+    )
+    new_decision = str(updated.get("decision") or "")
+    if new_decision not in ("ADD", "UPGRADE"):
+        reason = str(updated.get("reason") or "真实媒体流参数与规则判定不一致")
+        return False, f"执行前探测门拦截：{reason}", updated
+    return True, "", updated
+
+
+def audit_library_pure_dv(
+    store,
+    config: CoreLoopConfig,
+    *,
+    limit: int = 0,
+    interval_seconds: float = BATCH_PROBE_INTERVAL_SECONDS,
+    sleep_fn=sleep,
+    probe_fn: Callable[[dict], dict] | None = None,
+    on_progress: Callable[[dict], None] | None = None,
+    cancel_event=None,
+) -> dict:
+    """已入库漏网检查（纯只读报告）：扫描 core_library_ledger，复用缓存+限速直链读头检出纯 DV Profile 5 清单，绝不自动删除或替换。"""
+    with store.read() as db:
+        has_ledger = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+        ).fetchone()
+        if not has_ledger:
+            rows: list[dict] = []
+        else:
+            sql = """
+                SELECT work_key, media_type, tmdb_id, title, year, season, episode,
+                       pickcode, sha1, size, cloud_path
+                FROM core_library_ledger
+                WHERE cloud_path <> ''
+                ORDER BY updated_at DESC
+            """
+            if int(limit or 0) > 0:
+                rows = [dict(r) for r in db.execute(sql + " LIMIT ?", (int(limit),)).fetchall()]
+            else:
+                rows = [dict(r) for r in db.execute(sql).fetchall()]
+
+    total = len(rows)
+    checked = 0
+    cache_hits = 0
+    errors = 0
+    pure_dv_items: list[dict] = []
+    circuit_broken = False
+    circuit_reason = ""
+
+    for idx, row in enumerate(rows, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        cpath = str(row.get("cloud_path") or "").strip()
+        if on_progress is not None:
+            on_progress({
+                "processed_files": idx - 1,
+                "total_files": total,
+                "cache_hits": cache_hits,
+                "pure_dv_found": len(pure_dv_items),
+                "current_path": cpath,
+                "message": f"正在检查已入库纯 DV P5 漏网 ({idx}/{total})：{row.get('title') or PurePosixPath(cpath).name}",
+            })
+        try:
+            probe_data, hit, err_txt = _probe_single_media_payload(
+                store,
+                cloud_path=cpath,
+                pickcode=str(row.get("pickcode") or ""),
+                sha1=str(row.get("sha1") or ""),
+                config=config,
+                probe_fn=probe_fn,
+                interval_seconds=interval_seconds,
+                sleep_fn=sleep_fn,
+                cancel_event=cancel_event,
+            )
+            if hit:
+                cache_hits += 1
+            if probe_data is None:
+                errors += 1
+                continue
+            checked += 1
+            if is_pure_dolby_vision_probe(probe_data):
+                prof = probe_data.get("dv_profile")
+                compat = probe_data.get("dv_bl_signal_compatibility_id")
+                pure_dv_items.append({
+                    "work_key": str(row.get("work_key") or ""),
+                    "media_type": str(row.get("media_type") or "movie"),
+                    "tmdb_id": str(row.get("tmdb_id") or ""),
+                    "title": str(row.get("title") or PurePosixPath(cpath).stem),
+                    "year": row.get("year"),
+                    "season": row.get("season"),
+                    "episode": row.get("episode"),
+                    "cloud_path": cpath,
+                    "dv_profile": prof,
+                    "dv_bl_signal_compatibility_id": compat,
+                    "profile_label": (
+                        f"Profile {prof} (compat={compat})" if (prof is not None and compat is not None)
+                        else (f"Profile {prof}" if prof is not None else "纯杜比视界(无HDR)")
+                    ),
+                    "resolution_label": str(probe_data.get("resolution_label") or ""),
+                    "codec_tag": str(probe_data.get("codec_tag") or ""),
+                })
+        except RuntimeError as exc:
+            if is_rate_limit_or_forbidden_error(str(exc)):
+                circuit_broken = True
+                circuit_reason = str(exc)
+                break
+            errors += 1
+        except Exception:
+            errors += 1
+
+    stopped = bool(cancel_event is not None and cancel_event.is_set())
+    return {
+        "total": total,
+        "checked": checked,
+        "cache_hits": cache_hits,
+        "errors": errors,
+        "pure_dv_count": len(pure_dv_items),
+        "pure_dv_items": pure_dv_items,
+        "circuit_broken": circuit_broken,
+        "circuit_reason": circuit_reason,
+        "stopped": stopped,
+        "real_115_writes": 0,
+    }
+
+
+# 注册执行前强制探测门钩子至 core_executor（避免循环导入）
+_core_executor_mod._PRE_EXEC_PROBE_HOOK = verify_task_before_live_execute
+_core_executor_mod._GET_CACHED_PROBE_HOOK = get_cached_probe
+_core_executor_mod._IS_RATE_LIMIT_HOOK = is_rate_limit_or_forbidden_error

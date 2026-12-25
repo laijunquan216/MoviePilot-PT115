@@ -27,6 +27,14 @@ _DOLBY_VISION_RE = re.compile(
     r"(?<![a-z0-9])(?:dv|dovi|dolby[ ._-]?vision)(?![a-z0-9])|杜比视界",
     re.IGNORECASE,
 )
+_HDR_TAG_RE = re.compile(
+    r"(?<![a-z0-9])(?:hdr10\+|hdr10plus|hdr10|hdr|hlg)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_COMPOUND_PURE_DV_RE = re.compile(
+    r"(?:!\s*(?:DOLBY|DV|DOVI)\b\s*\|\s*(?:HDR\w*|HLG)\b|\b(?:HDR\w*|HLG)\s*\|\s*!\s*(?:DOLBY|DV|DOVI)\b)",
+    re.IGNORECASE,
+)
 _BLURAY_DISC_RE = re.compile(
     r"(?<![a-z0-9])(?:bdmv|bd25|bd50|bd66|bd100|minibd)(?![a-z0-9])|蓝光原盘",
     re.IGNORECASE,
@@ -34,7 +42,7 @@ _BLURAY_DISC_RE = re.compile(
 
 
 def detect_rule_group_exclusions(adapter: MPNativeAdapter, rule_group_name: str) -> set[str]:
-    """检测所选 MP 优先级规则组是否包含 !DOLBY 或 !BLU 等明确排除项。"""
+    """检测所选 MP 优先级规则组是否包含 !DOLBY、(!DOLBY | HDR) 纯杜比排除或 !BLU 排除项。"""
     exclusions: set[str] = set()
     target_name = str(rule_group_name or "").strip()
     if not target_name:
@@ -49,8 +57,11 @@ def detect_rule_group_exclusions(adapter: MPNativeAdapter, rule_group_name: str)
         rule_str = str(grp.get("rule_string") or "")
         excl_list = grp.get("exclude") or []
         excl_joined = " ".join(str(x) for x in excl_list) if isinstance(excl_list, (list, tuple)) else str(excl_list)
+        if _COMPOUND_PURE_DV_RE.search(rule_str):
+            exclusions.add("dolby_pure")
+        stripped_rule = _COMPOUND_PURE_DV_RE.sub(" ", rule_str)
         if (
-            re.search(r"!\s*(?:DOLBY|DV|DOVI)\b", rule_str, re.IGNORECASE)
+            re.search(r"!\s*(?:DOLBY|DV|DOVI)\b", stripped_rule, re.IGNORECASE)
             or re.search(r"dolby|dovi|\bdv\b|杜比", excl_joined, re.IGNORECASE)
         ):
             exclusions.add("dolby")
@@ -2177,11 +2188,19 @@ def screen_package_files(
         )
         if not prio:
             counts["KEEP_IN_PACKAGE"] += 1
-            is_dv_excluded = "dolby" in rule_exclusions and bool(_DOLBY_VISION_RE.search(cloud_path))
+            has_dv_tag = bool(_DOLBY_VISION_RE.search(cloud_path))
+            has_hdr_tag = bool(_HDR_TAG_RE.search(cloud_path))
+            is_dv_excluded = (
+                ("dolby" in rule_exclusions and has_dv_tag)
+                or ("dolby_pure" in rule_exclusions and has_dv_tag and not has_hdr_tag)
+            )
             is_blu_excluded = "blu" in rule_exclusions and bool(_BLURAY_DISC_RE.search(cloud_path))
             if is_dv_excluded:
                 keep_code = "unrecognized_or_excluded"
-                keep_reason_text = f"触发规则组「{config.priority_rule_group}」排除项（!DOLBY：杜比视界已排除），留在原大包"
+                if "dolby" in rule_exclusions:
+                    keep_reason_text = f"触发规则组「{config.priority_rule_group}」排除项（!DOLBY：杜比视界已排除），留在原大包"
+                else:
+                    keep_reason_text = f"触发规则组「{config.priority_rule_group}」排除项（!DOLBY | HDR：纯杜比视界无 HDR 已排除），留在原大包"
                 manual_ok = False
             elif is_blu_excluded:
                 keep_code = "unrecognized_or_excluded"
@@ -2338,6 +2357,8 @@ def screen_package_files(
             "target": target_info if decision in ("ADD", "UPGRADE") else None,
             "manual_target": target_info if decision == "KEEP_IN_PACKAGE" else None,
             "staging_path": staging_path,
+            "probe_verified": False,
+            "probe_verify_status": "pending" if decision in ("ADD", "UPGRADE") else "",
             "real_115_writes": 0,
         })
         if on_progress is not None:
