@@ -34,13 +34,14 @@ const scheduleCfg = reactive({
   chart_auto_import_interval_hours: 24,
 })
 
-// 探索选片状态
+// 探索选片状态（支持跨页累积勾选、豆瓣图片代理、非影视排除、30/60/90 每页可选）
 const discoverOpen = ref(true)
 const discoverLoading = ref(false)
 const discoverEnqueuing = ref(false)
 const discoverError = ref('')
 const discoverItems = ref([])
-const discoverSelected = ref([])
+const discoverSelectedMap = ref({})
+const failedPosterKeys = ref({})
 const discoverFilters = reactive({
   provider: 'douban',
   media_type: 'movie',
@@ -49,8 +50,38 @@ const discoverFilters = reactive({
   genre: '',
   region: '',
   year: '',
+  exclude_genres: ['演唱会', '纪录片', '真人秀', '脱口秀', '短片'],
+  count: 60,
   page: 1,
 })
+
+const EXCLUDE_GENRE_OPTIONS = [
+  { title: '演唱会', value: '演唱会' },
+  { title: '纪录片', value: '纪录片' },
+  { title: '真人秀', value: '真人秀' },
+  { title: '脱口秀', value: '脱口秀' },
+  { title: '短片', value: '短片' },
+  { title: '音乐', value: '音乐' },
+]
+const DISCOVER_COUNT_OPTIONS = [
+  { title: '每页 30 部', value: 30 },
+  { title: '每页 60 部', value: 60 },
+  { title: '每页 90 部', value: 90 },
+]
+
+function posterSrc(rawUrl) {
+  const clean = String(rawUrl || '').trim()
+  if (!clean) return ''
+  if (clean.startsWith('/api/v1/system/img')) return clean
+  if (/doubanio\.com|douban\.com/i.test(clean)) {
+    return `/api/v1/system/img/0?imgurl=${encodeURIComponent(clean)}&cache=true`
+  }
+  return clean
+}
+
+function onPosterError(item) {
+  failedPosterKeys.value = { ...failedPosterKeys.value, [discoverKey(item)]: true }
+}
 
 const PROVIDER_OPTIONS = [
   { title: '豆瓣', value: 'douban' },
@@ -145,28 +176,44 @@ function isDiscoverSelectable(item) {
   return Boolean(item && !item.in_library && !item.in_queue && !item.subscribed)
 }
 
-const discoverSelectedSet = computed(() => new Set(discoverSelected.value))
+const discoverSelectedCount = computed(() => Object.keys(discoverSelectedMap.value).length)
 const selectableDiscoverItems = computed(() => discoverItems.value.filter(isDiscoverSelectable))
 const allDiscoverSelected = computed(() => (
   selectableDiscoverItems.value.length > 0
-  && selectableDiscoverItems.value.every(it => discoverSelectedSet.value.has(discoverKey(it)))
+  && selectableDiscoverItems.value.every(it => Boolean(discoverSelectedMap.value[discoverKey(it)]))
 ))
+
+function isDiscoverChecked(item) {
+  return Boolean(discoverSelectedMap.value[discoverKey(item)])
+}
 
 function toggleDiscoverSelect(item) {
   if (!isDiscoverSelectable(item)) return
   const key = discoverKey(item)
-  const next = new Set(discoverSelected.value)
-  if (next.has(key)) next.delete(key)
-  else next.add(key)
-  discoverSelected.value = Array.from(next)
+  const next = { ...discoverSelectedMap.value }
+  if (next[key]) delete next[key]
+  else next[key] = item
+  discoverSelectedMap.value = next
 }
 
 function selectAllDiscover() {
-  discoverSelected.value = selectableDiscoverItems.value.map(discoverKey)
+  const next = { ...discoverSelectedMap.value }
+  for (const it of selectableDiscoverItems.value) {
+    next[discoverKey(it)] = it
+  }
+  discoverSelectedMap.value = next
+}
+
+function unselectPageDiscover() {
+  const next = { ...discoverSelectedMap.value }
+  for (const it of selectableDiscoverItems.value) {
+    delete next[discoverKey(it)]
+  }
+  discoverSelectedMap.value = next
 }
 
 function clearDiscoverSelection() {
-  discoverSelected.value = []
+  discoverSelectedMap.value = {}
 }
 
 function chartInfo(key) {
@@ -206,10 +253,13 @@ async function loadQueue() {
 }
 
 async function runDiscover(resetPage = false) {
-  if (resetPage) discoverFilters.page = 1
+  if (resetPage) {
+    discoverFilters.page = 1
+    discoverSelectedMap.value = {}
+  }
   discoverLoading.value = true
   discoverError.value = ''
-  discoverSelected.value = []
+  failedPosterKeys.value = {}
   try {
     const res = await api.get(url('/pt/schedule/discover'), {
       params: {
@@ -220,8 +270,9 @@ async function runDiscover(resetPage = false) {
         genre: discoverFilters.genre,
         region: discoverFilters.region,
         year: discoverFilters.year,
+        exclude_genres: (discoverFilters.exclude_genres || []).join(','),
         page: discoverFilters.page,
-        count: 30,
+        count: discoverFilters.count || 60,
       },
       feedback: 'silent',
     })
@@ -235,8 +286,7 @@ async function runDiscover(resetPage = false) {
 }
 
 async function enqueueDiscoverSelected() {
-  const pickedSet = discoverSelectedSet.value
-  const picked = discoverItems.value.filter(it => pickedSet.has(discoverKey(it)) && isDiscoverSelectable(it))
+  const picked = Object.values(discoverSelectedMap.value).filter(isDiscoverSelectable)
   if (!picked.length) return
   discoverEnqueuing.value = true
   error.value = ''
@@ -261,9 +311,9 @@ async function enqueueDiscoverSelected() {
     const skipSub = Number(res?.skipped_subscribed ?? 0)
     const dups = Number(res?.duplicates ?? 0)
     notice.value = `探索选片入队完成：新增排队 ${added} 部，自动跳过 115 已有 ${skipLib} 部、已订阅 ${skipSub} 部、已在队列 ${dups} 部`
-    discoverSelected.value = []
-    // 即时更新当前海报墙条目的在队列状态
     const pickedKeys = new Set(picked.map(discoverKey))
+    discoverSelectedMap.value = {}
+    // 即时更新当前海报墙条目的在队列状态
     discoverItems.value = discoverItems.value.map(it => (
       pickedKeys.has(discoverKey(it)) ? { ...it, in_queue: true, queue_status: 'QUEUED' } : it
     ))
@@ -629,15 +679,44 @@ onMounted(loadQueue)
             </v-col>
           </v-row>
 
+          <v-row dense class="mb-2" align="center">
+            <v-col cols="12" sm="8" md="8">
+              <v-select
+                v-model="discoverFilters.exclude_genres"
+                :items="EXCLUDE_GENRE_OPTIONS"
+                label="默认排除非影视类型（防止演唱会/综艺霸榜）"
+                multiple
+                chips
+                closable-chips
+                variant="outlined"
+                density="compact"
+                hide-details
+              />
+            </v-col>
+            <v-col cols="12" sm="4" md="4">
+              <v-select
+                v-model="discoverFilters.count"
+                :items="DISCOVER_COUNT_OPTIONS"
+                label="每页加载数量"
+                variant="outlined"
+                density="compact"
+                hide-details
+              />
+            </v-col>
+          </v-row>
+
           <v-alert v-if="discoverError" type="warning" variant="tonal" density="compact" class="mb-2">{{ discoverError }}</v-alert>
 
           <div v-if="discoverItems.length" class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
             <div class="d-flex flex-wrap align-center ga-2">
               <span class="pt115-meta-text text-medium-emphasis">
-                本页 {{ discoverItems.length }} 部（可入队 {{ selectableDiscoverItems.length }} 部，已选 {{ discoverSelected.length }} 部）
+                本页 {{ discoverItems.length }} 部（可入队 {{ selectableDiscoverItems.length }} 部，累计已选 {{ discoverSelectedCount }} 部·支持跨页）
               </span>
-              <v-btn size="small" variant="outlined" :disabled="!selectableDiscoverItems.length" @click="allDiscoverSelected ? clearDiscoverSelection() : selectAllDiscover()">
-                {{ allDiscoverSelected ? '取消全选' : '全选本页可入队' }}
+              <v-btn size="small" variant="outlined" :disabled="!selectableDiscoverItems.length" @click="allDiscoverSelected ? unselectPageDiscover() : selectAllDiscover()">
+                {{ allDiscoverSelected ? '取消本页全选' : '全选本页可入队' }}
+              </v-btn>
+              <v-btn v-if="discoverSelectedCount > 0" size="small" variant="text" @click="clearDiscoverSelection">
+                清空全部已选
               </v-btn>
               <v-btn
                 size="small"
@@ -645,10 +724,10 @@ onMounted(loadQueue)
                 variant="flat"
                 prepend-icon="mdi-playlist-plus"
                 :loading="discoverEnqueuing"
-                :disabled="!discoverSelected.length"
+                :disabled="!discoverSelectedCount"
                 @click="enqueueDiscoverSelected"
               >
-                一键加入追片队列 ({{ discoverSelected.length }})
+                一键加入追片队列 ({{ discoverSelectedCount }})
               </v-btn>
             </div>
             <div class="d-flex align-center ga-1">
@@ -667,13 +746,21 @@ onMounted(loadQueue)
               :key="discoverKey(item)"
               class="pt115-poster-card"
               :class="{
-                'pt115-poster-card--selected': discoverSelectedSet.has(discoverKey(item)),
+                'pt115-poster-card--selected': isDiscoverChecked(item),
                 'pt115-poster-card--disabled': !isDiscoverSelectable(item),
               }"
               @click="toggleDiscoverSelect(item)"
             >
               <div class="pt115-poster-media">
-                <img v-if="item.poster_url" :src="item.poster_url" :alt="item.title" loading="lazy" class="pt115-poster-img" />
+                <img
+                  v-if="item.poster_url && !failedPosterKeys[discoverKey(item)]"
+                  :src="posterSrc(item.poster_url)"
+                  :alt="item.title"
+                  loading="lazy"
+                  referrerpolicy="no-referrer"
+                  class="pt115-poster-img"
+                  @error="onPosterError(item)"
+                />
                 <div v-else class="pt115-poster-fallback">
                   <v-icon icon="mdi-movie-open-outline" size="34" />
                 </div>
@@ -681,7 +768,7 @@ onMounted(loadQueue)
                   <input
                     type="checkbox"
                     class="pt115-checkbox"
-                    :checked="discoverSelectedSet.has(discoverKey(item))"
+                    :checked="isDiscoverChecked(item)"
                     :disabled="!isDiscoverSelectable(item)"
                     @click.stop
                     @change="toggleDiscoverSelect(item)"

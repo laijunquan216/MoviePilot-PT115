@@ -36,6 +36,25 @@ const execJob = ref(null)
 const execCancelling = ref(false)
 const lastExecFailedIds = ref([])
 const lastExecModeLive = ref(false)
+const EXEC_FAIL_DISMISS_KEY = 'pt115:dismissed_exec_fail_job'
+const dismissedExecFailJobId = ref('')
+try {
+  dismissedExecFailJobId.value = window?.sessionStorage?.getItem(EXEC_FAIL_DISMISS_KEY) || ''
+} catch (_) {}
+
+const showExecFailBanner = computed(() => (
+  !executing.value
+  && lastExecFailedIds.value.length > 0
+  && (!execJob.value?.job_id || execJob.value.job_id !== dismissedExecFailJobId.value)
+))
+
+function dismissExecFailBanner() {
+  const jid = String(execJob.value?.job_id || '__manual_dismiss__')
+  dismissedExecFailJobId.value = jid
+  try {
+    window?.sessionStorage?.setItem(EXEC_FAIL_DISMISS_KEY, jid)
+  } catch (_) {}
+}
 const AUTO_PROBE_STORAGE_KEY = 'pt115:auto_probe_after_screen'
 const autoProbeAfterScreen = ref(false)
 try {
@@ -907,9 +926,16 @@ onUnmounted(stopAllPolling)
       <p class="text-body-2 mb-0 pt115-wrap">{{ execProgress.message || '后台正在串行分批执行（切换页面/刷新不中断）…' }}</p>
     </v-card>
 
-    <v-alert v-if="!executing && lastExecFailedIds.length > 0" type="warning" variant="tonal" class="mb-3 pt-exec-retry-bar">
+    <v-alert
+      v-if="showExecFailBanner"
+      type="warning"
+      variant="tonal"
+      closable
+      class="mb-3 pt-exec-retry-bar"
+      @click:close="dismissExecFailBanner"
+    >
       <div class="d-flex flex-wrap align-center justify-space-between ga-2">
-        <span>上次执行有 <strong>{{ lastExecFailedIds.length }}</strong> 项失败（已完成项已安全保留，重试不会重复提交已完成项）。</span>
+        <span>上次执行有 <strong>{{ lastExecFailedIds.length }}</strong> 项失败（已完成项已安全保留，关闭后仍可在执行记录重试）。</span>
         <v-btn size="small" color="warning" variant="flat" prepend-icon="mdi-refresh" @click="retryFailedExecItems">
           仅重试失败项 ({{ lastExecFailedIds.length }})
         </v-btn>

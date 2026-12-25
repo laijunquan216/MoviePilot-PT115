@@ -1641,6 +1641,8 @@ def list_library_ledger(
     total = len(grouped_items)
     total_pages = (total + page_size - 1) // page_size if total > 0 else 0
     start = (page - 1) * page_size
+    page_items = grouped_items[start:start + page_size]
+    _backfill_page_posters(store, page_items)
     return {
         "total": total,
         "total_works": distinct_works,
@@ -1654,8 +1656,107 @@ def list_library_ledger(
         "top_categories": top_categories,
         "categories_by_top": categories_by_top,
         "categories_by_type": categories_by_type,
-        "items": grouped_items[start:start + page_size],
+        "items": page_items,
     }
+
+
+_POSTER_FALLBACK_CACHE: dict[str, str] = {}
+
+
+def _resolve_missing_poster_url(
+    media_type: str,
+    tmdb_id: str,
+    title: str = "",
+    year: int | None = None,
+    *,
+    poster_fetcher=None,
+) -> str:
+    """当账本条目缺少海报时，优先回退 TMDB、其次豆瓣补齐海报（带进程内缓存）。"""
+    tid = str(tmdb_id or "").strip()
+    mtype = "tv" if str(media_type or "").lower() == "tv" else "movie"
+    cache_key = f"{mtype}:{tid}" if tid else f"{mtype}:title:{title}:{year or ''}"
+    if cache_key in _POSTER_FALLBACK_CACHE:
+        return _POSTER_FALLBACK_CACHE[cache_key]
+
+    url = ""
+    try:
+        if poster_fetcher is not None:
+            url = str(poster_fetcher(mtype, tid, title, year) or "").strip()
+        else:
+            from app.chain.media import MediaChain
+            from app.schemas.types import MediaType
+
+            mp_mtype = MediaType.TV if mtype == "tv" else MediaType.MOVIE
+            info = None
+            if tid.isdigit():
+                try:
+                    info = MediaChain().recognize_media(mtype=mp_mtype, tmdbid=int(tid))
+                except Exception:
+                    info = None
+            if info is not None:
+                raw_p = str(
+                    getattr(info, "poster_path", "")
+                    or (getattr(info, "tmdb_info", None) or {}).get("poster_path", "")
+                    or ""
+                ).strip()
+                if raw_p:
+                    url = f"https://image.tmdb.org/t/p/w500{raw_p}" if raw_p.startswith("/") else raw_p
+            if not url and title:
+                try:
+                    from app.chain.douban import DoubanChain
+                    from app.sdk.media import MetaInfo
+
+                    hits = DoubanChain().search_medias(meta=MetaInfo(title=f"{title} {year}" if year else title)) or []
+                    for h in hits[:3]:
+                        h_poster = str(getattr(h, "poster_path", "") or "").strip()
+                        if h_poster:
+                            url = h_poster
+                            break
+                except Exception:
+                    pass
+    except Exception:
+        url = ""
+
+    if len(_POSTER_FALLBACK_CACHE) >= 4000:
+        _POSTER_FALLBACK_CACHE.clear()
+    _POSTER_FALLBACK_CACHE[cache_key] = url
+    return url
+
+
+def _backfill_page_posters(store, page_items: list[dict], *, max_lookups: int = 12, poster_fetcher=None) -> int:
+    """对当前页缺少海报的在库作品回退补齐 TMDB/豆瓣海报并持久化回写 core_library_ledger（仅补空不覆盖）。"""
+    filled = 0
+    updates: list[tuple[str, str, str]] = []
+    lookups = 0
+    for item in page_items:
+        if str(item.get("poster_url") or "").strip():
+            continue
+        tid = str(item.get("tmdb_id") or "").strip()
+        mtype = str(item.get("media_type") or "movie")
+        title = str(item.get("title") or "").strip()
+        year = item.get("year")
+        if not tid and not title:
+            continue
+        if lookups >= max_lookups:
+            break
+        lookups += 1
+        found = _resolve_missing_poster_url(mtype, tid, title, year, poster_fetcher=poster_fetcher)
+        if found:
+            item["poster_url"] = found
+            filled += 1
+            if tid:
+                updates.append((found, mtype, tid))
+    if updates:
+        try:
+            with store.write() as db:
+                for p_url, mtype, tid in updates:
+                    db.execute(
+                        "UPDATE core_library_ledger SET poster_url=? WHERE media_type=? AND tmdb_id=? AND poster_url=''",
+                        (p_url, mtype, tid),
+                    )
+        except Exception:
+            pass
+    return filled
 
 
 def _resolve_missing_pickcode(store, cloud_path: str, storage: str = "") -> str:
@@ -1937,8 +2038,15 @@ def screen_package_files(
             })
             continue
 
-        # 1b. .iso 蓝光原盘直接按规则排除，不再报「影视身份未确认」
-        if PurePosixPath(name).suffix.lower() == ".iso":
+        # 1b. 蓝光原盘（.iso 或 BDMV/STREAM/*.m2ts 流文件）直接按原盘规则排除，不再逐文件报「影视身份未确认」
+        lower_ext = PurePosixPath(name).suffix.lower()
+        upper_parts = {part.upper() for part in PurePosixPath(cloud_path).parts}
+        is_bdmv_m2ts = lower_ext == ".m2ts" and (
+            "BDMV" in upper_parts
+            or "STREAM" in upper_parts
+            or bool(re.fullmatch(r"\d{4,6}", PurePosixPath(name).stem))
+        )
+        if lower_ext == ".iso" or is_bdmv_m2ts:
             counts["KEEP_IN_PACKAGE"] += 1
             results.append({
                 "object_id": oid,
@@ -1955,7 +2063,7 @@ def screen_package_files(
                 "decision_label": "留在原大包",
                 "keep_reason_code": "unrecognized_or_excluded",
                 "manual_eligible": False,
-                "reason": "蓝光原盘已排除（.iso / !BLU 规则排除），留在原大包",
+                "reason": "蓝光原盘已排除（.iso / BDMV .m2ts / !BLU 规则排除），留在原大包",
                 "priority": None,
                 "existing": None,
                 "target": None,
@@ -1973,7 +2081,7 @@ def screen_package_files(
                 })
             continue
 
-        # 2. MP 原生识别
+        # 2. MP 原生识别（含严格置信度分级：疑似识别绝不自动入库）
         rec = adapter.recognize(cloud_path)
         work_key = build_work_key(rec) if rec else None
         if not rec or not work_key:
@@ -2008,6 +2116,39 @@ def screen_package_files(
                     "current_path": cloud_path,
                     "message": f"正在识别筛选 ({processed}/{total_candidates})：{name}",
                 })
+            continue
+        if str(rec.get("confidence") or "confirmed") == "suspected":
+            unrecognized += 1
+            counts["KEEP_IN_PACKAGE"] += 1
+            sus_title = str(rec.get("title") or name)
+            sus_year = f"({rec['year']})" if rec.get("year") else ""
+            results.append({
+                "object_id": oid,
+                "provider_id": provider_id,
+                "pickcode": pickcode,
+                "sha1": sha1,
+                "size": size,
+                "name": name,
+                "source_path": cloud_path,
+                "work_key": work_key,
+                "media_type": rec["media_type"],
+                "tmdb_id": rec["tmdb_id"],
+                "title": sus_title,
+                "year": rec.get("year"),
+                "confidence": "suspected",
+                "resolution": extract_resolution(cloud_path),
+                "resolution_label": resolution_label(extract_resolution(cloud_path)),
+                "decision": "KEEP_IN_PACKAGE",
+                "decision_label": "留在原大包",
+                "keep_reason_code": "unrecognized_or_excluded",
+                "manual_eligible": True,
+                "reason": f"疑似识别：《{sus_title}》{sus_year} [TMDB {rec['tmdb_id']}]（仅片名吻合缺年份双确认，不自动入库，请人工确认）",
+                "priority": None,
+                "existing": ledger_by_work.get(work_key),
+                "target": None,
+                "staging_path": "",
+                "real_115_writes": 0,
+            })
             continue
         recognized += 1
 

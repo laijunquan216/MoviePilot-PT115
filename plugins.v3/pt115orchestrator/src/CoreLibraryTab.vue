@@ -39,6 +39,16 @@ function isStrmPresent(status) {
   return s === 'present' || s === 'valid'
 }
 
+function posterSrc(rawUrl) {
+  const clean = String(rawUrl || '').trim()
+  if (!clean) return ''
+  if (clean.startsWith('/api/v1/system/img')) return clean
+  if (/doubanio\.com|douban\.com/i.test(clean)) {
+    return `/api/v1/system/img/0?imgurl=${encodeURIComponent(clean)}&cache=true`
+  }
+  return clean
+}
+
 function strmBadgeColor(row) {
   if (isStrmPresent(row?.strm_status)) return 'success'
   if (String(row?.strm_status || '').toLowerCase() === 'partial') return 'warning'
@@ -527,7 +537,7 @@ onUnmounted(stopAllPolling)
           <div class="pt115-poster-box flex-shrink-0">
             <img
               v-if="row.poster_url"
-              :src="row.poster_url"
+              :src="posterSrc(row.poster_url)"
               :alt="row.title"
               loading="lazy"
               class="pt115-poster-img"

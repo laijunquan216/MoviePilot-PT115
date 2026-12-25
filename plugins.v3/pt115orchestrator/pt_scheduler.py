@@ -468,6 +468,70 @@ def _extract_media_item(entry: Any, *, default_provider: str, default_mtype: str
     }
 
 
+DEFAULT_DISCOVER_EXCLUDE_GENRES = "演唱会,纪录片,真人秀,脱口秀,短片,音乐"
+
+_EXCLUDE_GENRE_RULES: dict[str, tuple[tuple[str, ...], tuple[int, ...]]] = {
+    "演唱会": (("演唱会", "巡回演唱会", "live", "concert", "音乐会", "舞台剧", "歌会", "跨年晚会", "春晚"), (10402,)),
+    "纪录片": (("纪录片", "记录片", "documentary"), (99,)),
+    "真人秀": (("真人秀", "综艺", "reality", "选秀"), (10764,)),
+    "脱口秀": (("脱口秀", "talk show", "单口喜剧"), (10767,)),
+    "短片": (("短片", "微电影", "short"), ()),
+    "音乐": (("音乐", "歌舞剧", "mv"), (10402,)),
+}
+
+
+def _matches_excluded_genre(entry: Any, item: dict[str, Any], excluded_tokens: list[str]) -> bool:
+    if not excluded_tokens:
+        return False
+    genre_ids: set[int] = set()
+    genre_texts: list[str] = [
+        str(item.get("title") or ""),
+        str(item.get("overview") or ""),
+    ]
+    if isinstance(entry, dict):
+        for g in (entry.get("genre_ids") or []):
+            if str(g).isdigit():
+                genre_ids.add(int(g))
+        for g in (entry.get("genres") or []):
+            if isinstance(g, dict):
+                if str(g.get("id") or "").isdigit():
+                    genre_ids.add(int(g["id"]))
+                if g.get("name"):
+                    genre_texts.append(str(g["name"]))
+            elif g:
+                genre_texts.append(str(g))
+        for key in ("category", "card_subtitle", "tags"):
+            v = entry.get(key)
+            if v:
+                genre_texts.append(str(v))
+    else:
+        for g in (getattr(entry, "genre_ids", None) or []):
+            if str(g).isdigit():
+                genre_ids.add(int(g))
+        for g in (getattr(entry, "genres", None) or []):
+            if isinstance(g, dict) and g.get("name"):
+                genre_texts.append(str(g["name"]))
+            elif g:
+                genre_texts.append(str(g))
+        for attr in ("category", "title", "original_title", "overview"):
+            v = getattr(entry, attr, None)
+            if v:
+                genre_texts.append(str(v))
+
+    hay = " ".join(genre_texts).lower()
+    for token in excluded_tokens:
+        rule = _EXCLUDE_GENRE_RULES.get(token)
+        if rule is not None:
+            kws, ids = rule
+            if any(gid in genre_ids for gid in ids):
+                return True
+            if any(kw in hay for kw in kws):
+                return True
+        elif token.lower() in hay:
+            return True
+    return False
+
+
 def _default_discover_fetcher(
     *,
     provider: str,
@@ -480,10 +544,13 @@ def _default_discover_fetcher(
     page: int,
     count: int,
 ) -> list[Any]:
-    """复用 MoviePilot 原生 DoubanChain.douban_discover / TmdbChain.tmdb_discover。"""
+    """复用 MoviePilot 原生 DoubanChain.douban_discover / TmdbChain.tmdb_discover（支持合并多子页凑齐 60/90 部）。"""
     from app.schemas.types import MediaType  # type: ignore
 
     mtype_enum = MediaType.TV if media_type == "tv" else MediaType.MOVIE
+    target_count = max(1, min(90, int(count or 60)))
+    req_page = max(1, int(page or 1))
+
     if provider == "tmdb":
         from app.chain.tmdb import TmdbChain  # type: ignore
 
@@ -498,31 +565,51 @@ def _default_discover_fetcher(
         with_lang = _TMDB_REGION_LANGS.get(region, region if len(region) == 2 and region.isalpha() else "")
         vote_count = 100 if (sort == "score" or min_rating >= 6.0) else 0
         release_date = year if re.fullmatch(r"\d{4}", year) else ""
-        return TmdbChain().tmdb_discover(
-            mtype=mtype_enum,
-            sort_by=sort_by,
-            with_genres=with_genres,
-            with_original_language=with_lang,
-            with_keywords="",
-            with_watch_providers="",
-            vote_average=float(min_rating or 0.0),
-            vote_count=vote_count,
-            release_date=release_date,
-            page=max(1, int(page or 1)),
-        ) or []
+        # TMDB 单页固定 20 条，按 target_count 自动合并 2~5 个子页
+        sub_pages = max(1, min(5, (target_count + 19) // 20))
+        start_sub = (req_page - 1) * sub_pages + 1
+        merged: list[Any] = []
+        tc = TmdbChain()
+        for sp in range(start_sub, start_sub + sub_pages):
+            batch = tc.tmdb_discover(
+                mtype=mtype_enum,
+                sort_by=sort_by,
+                with_genres=with_genres,
+                with_original_language=with_lang,
+                with_keywords="",
+                with_watch_providers="",
+                vote_average=float(min_rating or 0.0),
+                vote_count=vote_count,
+                release_date=release_date,
+                page=sp,
+            ) or []
+            merged.extend(batch)
+            if len(batch) < 15 or len(merged) >= target_count:
+                break
+        return merged
 
     from app.chain.douban import DoubanChain  # type: ignore
 
     douban_sort = {"score": "S", "hot": "U", "time": "R"}.get(sort, "S")
     tag_parts = [p for p in (genre, region, year) if p]
     tags = ",".join(tag_parts)
-    return DoubanChain().douban_discover(
-        mtype=mtype_enum,
-        sort=douban_sort,
-        tags=tags,
-        page=max(1, int(page or 1)),
-        count=max(1, min(50, int(count or 30))),
-    ) or []
+    per_sub = 30
+    sub_pages = max(1, min(3, (target_count + per_sub - 1) // per_sub))
+    start_sub = (req_page - 1) * sub_pages + 1
+    merged = []
+    dc = DoubanChain()
+    for sp in range(start_sub, start_sub + sub_pages):
+        batch = dc.douban_discover(
+            mtype=mtype_enum,
+            sort=douban_sort,
+            tags=tags,
+            page=sp,
+            count=per_sub,
+        ) or []
+        merged.extend(batch)
+        if len(batch) < 15 or len(merged) >= target_count:
+            break
+    return merged
 
 
 def discover_media(
@@ -535,12 +622,13 @@ def discover_media(
     genre: str = "",
     region: str = "",
     year: str = "",
+    exclude_genres: str = DEFAULT_DISCOVER_EXCLUDE_GENRES,
     page: int = 1,
-    count: int = 30,
+    count: int = 60,
     discover_fetcher: Callable[..., list[Any]] | None = None,
     subscribe_checker: Callable[[str, str], bool] | None = None,
 ) -> dict[str, Any]:
-    """探索选片接口：调用 MP 原生豆瓣/TMDB 发现能力，按评分下限过滤，并标注 115 在库/队列/订阅状态。"""
+    """探索选片接口：调用 MP 原生豆瓣/TMDB 发现能力，按评分下限与非影视排除过滤，并标注 115 在库/队列/订阅状态。"""
     prov = "tmdb" if str(provider or "").strip().lower() == "tmdb" else "douban"
     mtype = _normalize_media_type(media_type)
     sort_norm = str(sort or "score").strip().lower()
@@ -554,7 +642,13 @@ def discover_media(
     r_val = str(region or "").strip()
     y_val = str(year or "").strip()
     p_val = max(1, int(page or 1))
-    c_val = max(1, min(50, int(count or 30)))
+    c_val = max(1, min(90, int(count or 60)))
+    # 若用户显式选择了某类型（如纪录片），自动从排除列表剔除该项避免自相矛盾
+    excluded_tokens = [
+        tok.strip()
+        for tok in re.split(r"[,，\s]+", str(exclude_genres or ""))
+        if tok.strip() and tok.strip() != g_val
+    ]
 
     fetcher = discover_fetcher or _default_discover_fetcher
     error_msg = ""
@@ -576,6 +670,7 @@ def discover_media(
 
     normalized: list[dict[str, Any]] = []
     seen: set[str] = set()
+    excluded_count = 0
     for entry in raw_items:
         item = _extract_media_item(entry, default_provider=prov, default_mtype=mtype)
         if item is None:
@@ -585,8 +680,13 @@ def discover_media(
             continue
         if min_r > 0 and (item["rating"] is None or float(item["rating"]) < min_r):
             continue
+        if _matches_excluded_genre(entry, item, excluded_tokens):
+            excluded_count += 1
+            continue
         seen.add(key)
         normalized.append(item)
+        if len(normalized) >= c_val:
+            break
 
     with store.read() as db:
         queue_map: dict[tuple[str, str], str] = {}
@@ -623,6 +723,8 @@ def discover_media(
         "year": y_val,
         "page": p_val,
         "count": c_val,
+        "exclude_genres": excluded_tokens,
+        "excluded_count": excluded_count,
         "total": len(normalized),
         "items": normalized,
         "error": error_msg,

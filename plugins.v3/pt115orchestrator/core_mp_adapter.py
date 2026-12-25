@@ -14,9 +14,26 @@ _LEADING_RATING_RE = re.compile(
     r"^\s*(?:豆瓣\s*)?(?:[\(\（\[\【]\s*\d+(?:\.\d+)?\s*(?:分)?\s*[\)\）\]\】]|\d+\.\d+\s*分)\s*"
 )
 _BRACKET_TAG_RE = re.compile(r"\[[^\]]*\]|【[^】]*】")
+_PAREN_NOISE_RE = re.compile(r"[\(\（](?!\s*(?:19|20)\d{2}\s*[\)\）])[^)\）]{1,40}[\)\）]")
+_SITE_AD_TAIL_RE = re.compile(
+    r"(?:[-_\s\.]*(?:www\.[A-Za-z0-9\-]+\.[A-Za-z]{2,}|[A-Za-z0-9\-]+\.(?:com|cn|net|tv|cc|org|me|xyz)|"
+    r"电影天堂|阳光电影|高清电影天堂|飘花电影|迅雷电影|人人影视|字幕组|国粤双语|国英双语|国语中字|粤语中字|中英双字|中文字幕|"
+    r"高清修复|蓝光修复|未删减版|完整版|加长版|导演剪辑版|国语版|粤语版|原盘压制|高码率|珍藏版|"
+    r"(?:BD|HD|WEB|DVD|UHD|4K)?(?:2160p|1080p|720p|480p)|HDR10\+?|DV|DoVi|HEVC|H\.?265|H\.?264|x265|x264|AAC|DDP\d\.\d|Atmos|REMUX))\b",
+    re.IGNORECASE,
+)
 _SIZE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*(?:GB|MB|TB|GiB|MiB)(?![A-Za-z0-9])", re.IGNORECASE)
 _EN_TITLE_YEAR_RE = re.compile(r"([A-Za-z][A-Za-z0-9'&\-\.\s]{1,80}?)[.\s_\-\(\（]+((?:19|20)\d{2})(?![0-9])")
 _ANY_TITLE_YEAR_RE = re.compile(r"([^\[\]【】\(\)（）]{1,80}?)[.\s_\-\(\（]+((?:19|20)\d{2})(?![0-9])")
+_PREFIX_YEAR_ZH_RE = re.compile(r"^\s*((?:19|20)\d{2})[\s._\-]*([\u4e00-\u9fff][^\s]{0,40})")
+_SUFFIX_YEAR_ZH_RE = re.compile(r"([\u4e00-\u9fff][^\d]{0,40}?)[\s._\-]*((?:19|20)\d{2})(?![0-9])")
+
+_RECOGNIZE_CACHE: dict[str, dict | None] = {}
+_RECOGNIZE_CACHE_MAX = 5000
+
+
+def _norm_compare_title(text: str) -> str:
+    return re.sub(r"[\s·•・:：\-—_.,，。!！?？'\"《》<>()（）\[\]【】/\\]+", "", str(text or "")).lower()
 
 
 def _clean_media_noise(text: str) -> str:
@@ -27,14 +44,106 @@ def _clean_media_noise(text: str) -> str:
             break
         cleaned = updated
     cleaned = _BRACKET_TAG_RE.sub(" ", cleaned)
+    cleaned = _PAREN_NOISE_RE.sub(" ", cleaned)
     cleaned = _SIZE_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _SITE_AD_TAIL_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[._]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" -_.")
     return cleaned
 
 
+def extract_clean_title_year(cloud_path: str) -> tuple[str, int | None]:
+    """从中文/中英混合非标文件名提取清洗后的片名与年份（支持前缀/后缀年份粘连、括号演员名与广告尾巴清理）。"""
+    p = PurePosixPath(str(cloud_path or ""))
+    raw_stem = p.stem
+    cleaned = _clean_media_noise(raw_stem)
+    if not cleaned:
+        return "", None
+
+    # 1. 前缀年份粘连：如「1976少林木人巷」「1994 肖申克的救赎」
+    m_pre = _PREFIX_YEAR_ZH_RE.match(cleaned)
+    if m_pre:
+        yr = int(m_pre.group(1))
+        title = _clean_media_noise(m_pre.group(2))
+        if len(title) >= 2:
+            return title, yr
+
+    # 2. 后缀年份粘连：如「唐山大兄1971」「精武门 1972」
+    m_suf = _SUFFIX_YEAR_ZH_RE.search(cleaned)
+    if m_suf:
+        title = _clean_media_noise(m_suf.group(1))
+        yr = int(m_suf.group(2))
+        if len(title) >= 2:
+            return title, yr
+
+    # 3. 通用片名 + 年份
+    m_any = _ANY_TITLE_YEAR_RE.search(cleaned)
+    if m_any:
+        title = _clean_media_noise(m_any.group(1))
+        yr = int(m_any.group(2))
+        if len(title) >= 2:
+            return title, yr
+
+    # 4. 无年份纯中文/混合片名
+    pure = re.sub(r"[\(\（]\s*(?:19|20)\d{2}\s*[\)\）]", "", cleaned).strip(" -_.")
+    return pure, None
+
+
+def evaluate_recognition_confidence(
+    expected_title: str,
+    expected_year: int | None,
+    recognized: dict | None,
+) -> str:
+    """严格置信度分级（宁可不认、不可认错）：
+    - 'confirmed': 片名吻合且年份双吻合（±1 年内）；
+    - 'suspected': 仅片名吻合但源文件名缺年份（或目标缺年份）无法双确认，绝不自动入库；
+    - 'rejected': 片名不吻合或年份明确冲突（差 > 1 年），直接拒绝。
+    """
+    if not recognized or not recognized.get("tmdb_id"):
+        return "rejected"
+    exp_norm = _norm_compare_title(expected_title)
+    if len(exp_norm) < 2:
+        return "rejected"
+
+    cand_titles = [str(recognized.get("title") or "")]
+    mi = recognized.get("mediainfo")
+    if mi is not None:
+        for attr in ("title", "original_title", "en_title", "hk_title", "tw_title"):
+            v = getattr(mi, attr, None)
+            if v:
+                cand_titles.append(str(v))
+        names = getattr(mi, "names", None)
+        if isinstance(names, (list, tuple, set)):
+            cand_titles.extend(str(n) for n in names if n)
+
+    title_matched = False
+    for ct in cand_titles:
+        cn = _norm_compare_title(ct)
+        if not cn:
+            continue
+        if cn == exp_norm:
+            title_matched = True
+            break
+        # 允许简短副标题包含（仅当较短串 >= 3 字且占较长串 60% 以上，防止单字/短词误匹配）
+        shorter, longer = (exp_norm, cn) if len(exp_norm) <= len(cn) else (cn, exp_norm)
+        if len(shorter) >= 3 and shorter in longer and (len(shorter) / max(1, len(longer))) >= 0.6:
+            title_matched = True
+            break
+
+    if not title_matched:
+        return "rejected"
+
+    rec_year = recognized.get("year")
+    rec_year_int = int(rec_year) if str(rec_year or "").isdigit() else None
+    if expected_year is not None and rec_year_int is not None:
+        if abs(int(expected_year) - rec_year_int) <= 1:
+            return "confirmed"
+        return "rejected"
+    return "suspected"
+
+
 def build_fallback_recognize_candidates(cloud_path: str) -> list[str]:
-    """当 MP 原生首次识别失败时，清洗评分前缀/方括号标签并提取英文片名+年份作为二次兜底候选。"""
+    """当 MP 原生首次识别失败时，清洗评分前缀/方括号/括号演员名/广告尾巴并拆分粘连年份作为二次兜底候选。"""
     p = PurePosixPath(str(cloud_path or ""))
     stem = p.stem
     suffix = p.suffix
@@ -45,6 +154,13 @@ def build_fallback_recognize_candidates(cloud_path: str) -> list[str]:
         v = str(val or "").strip()
         if v and v not in candidates:
             candidates.append(v)
+
+    clean_title, clean_year = extract_clean_title_year(cloud_path)
+    if clean_title:
+        if clean_year:
+            _add(f"{clean_title} ({clean_year}){suffix}" if suffix else f"{clean_title} ({clean_year})")
+        elif clean_title != stem:
+            _add(f"{clean_title}{suffix}" if suffix else clean_title)
 
     cleaned_stem = _clean_media_noise(stem)
     if cleaned_stem and cleaned_stem != stem:
@@ -248,7 +364,99 @@ def _pack_recognition(meta, mediainfo) -> dict:
     }
 
 
+def _douban_bridge_recognize(
+    clean_title: str,
+    clean_year: int | None,
+    *,
+    douban_searcher: Callable[[str], list] | None = None,
+    imdb_resolver: Callable[[str, str], dict | None] | None = None,
+) -> dict | None:
+    """豆瓣兜底搜索 + IMDb 桥接 TMDB（宁可不认、不可认错：映射不到 TMDB ID 不自动入库，并做置信度分级）。"""
+    if not clean_title or len(_norm_compare_title(clean_title)) < 2:
+        return None
+    try:
+        if douban_searcher is not None:
+            hits = douban_searcher(clean_title) or []
+        else:
+            from app.chain.media import MediaChain
+            from app.sdk.media import MetaInfo
+
+            meta = MetaInfo(title=f"{clean_title} {clean_year}" if clean_year else clean_title)
+            _, hits = MediaChain().search(title=clean_title) if hasattr(MediaChain(), "search") else (None, [])
+            if not hits:
+                from app.chain.douban import DoubanChain
+                dc = DoubanChain()
+                if hasattr(dc, "search_medias"):
+                    hits = dc.search_medias(meta=meta) or []
+    except Exception:
+        hits = []
+
+    for hit in hits[:5]:
+        if isinstance(hit, dict):
+            h_title = str(hit.get("title") or "").strip()
+            h_year = hit.get("year")
+            h_tmdb = str(hit.get("tmdb_id") or "").strip()
+            h_imdb = str(hit.get("imdb_id") or "").strip()
+            h_type = str(hit.get("media_type") or hit.get("type") or "movie")
+            h_poster = _normalize_poster_url(hit.get("poster_path") or hit.get("poster_url") or "")
+        else:
+            h_title = str(getattr(hit, "title", "") or "").strip()
+            h_year = getattr(hit, "year", None)
+            h_tmdb = str(getattr(hit, "tmdb_id", "") or "").strip()
+            h_imdb = str(getattr(hit, "imdb_id", "") or "").strip()
+            raw_t = getattr(getattr(hit, "type", None), "value", None) or str(getattr(hit, "type", "movie"))
+            h_type = "tv" if "剧" in raw_t or raw_t.lower() == "tv" else "movie"
+            h_poster = _normalize_poster_url(getattr(hit, "poster_path", "") or "")
+
+        resolved_rec: dict | None = None
+        if h_tmdb.isdigit():
+            resolved_rec = {
+                "media_type": "tv" if "tv" in h_type.lower() or "剧" in h_type else "movie",
+                "tmdb_id": h_tmdb,
+                "title": h_title,
+                "year": int(h_year) if str(h_year or "").isdigit() else None,
+                "season": None,
+                "episode": None,
+                "category": "",
+                "original_language": "zh",
+                "poster_url": h_poster,
+                "recognition_source": "douban_bridge",
+            }
+        elif h_imdb:
+            if imdb_resolver is not None:
+                resolved_rec = imdb_resolver(h_imdb, h_type)
+            else:
+                try:
+                    from app.chain.media import MediaChain
+                    from app.sdk.media import MetaInfo
+
+                    bridged = MediaChain().recognize_media(meta=MetaInfo(title=h_title), imdbid=h_imdb)
+                    if bridged and getattr(bridged, "tmdb_id", None):
+                        resolved_rec = _pack_recognition(MetaInfo(title=h_title), bridged)
+                        resolved_rec["recognition_source"] = "douban_imdb_bridge"
+                except Exception:
+                    resolved_rec = None
+
+        if not resolved_rec or not resolved_rec.get("tmdb_id"):
+            continue
+        conf = evaluate_recognition_confidence(clean_title, clean_year, resolved_rec)
+        if conf in ("confirmed", "suspected"):
+            return {**resolved_rec, "confidence": conf}
+    return None
+
+
 def _default_recognize(cloud_path: str) -> dict | None:
+    cache_key = str(cloud_path or "").strip()
+    if cache_key in _RECOGNIZE_CACHE:
+        cached = _RECOGNIZE_CACHE[cache_key]
+        return dict(cached) if isinstance(cached, dict) else None
+
+    def _cache_return(val: dict | None) -> dict | None:
+        if len(_RECOGNIZE_CACHE) >= _RECOGNIZE_CACHE_MAX:
+            _RECOGNIZE_CACHE.clear()
+        _RECOGNIZE_CACHE[cache_key] = dict(val) if isinstance(val, dict) else None
+        return val
+
     try:
         from app.chain.media import MediaChain
         from app.sdk.media import MetaInfo, MetaInfoPath
@@ -257,9 +465,13 @@ def _default_recognize(cloud_path: str) -> dict | None:
         meta = MetaInfoPath(Path(cloud_path))
         mediainfo = chain.recognize_media(meta=meta)
         if mediainfo and getattr(mediainfo, "tmdb_id", None):
-            return _pack_recognition(meta, mediainfo)
+            packed = _pack_recognition(meta, mediainfo)
+            packed["confidence"] = "confirmed"
+            return _cache_return(packed)
 
-        # 二次兜底识别：清洗评分前缀、方括号标签或提取英文片名+年份二次调用 MediaChain.recognize_media
+        # 二次兜底识别：清洗粘连年份/评分前缀/括号演员名/广告尾巴后二次调用 MediaChain.recognize_media，
+        # 并执行严格置信度分级（片名+年份双吻合才 confirmed，仅片名吻合标 suspected 待人工确认，冲突直接拒绝）。
+        clean_title, clean_year = extract_clean_title_year(cloud_path)
         for cand in build_fallback_recognize_candidates(cloud_path):
             fb_meta = MetaInfo(title=cand)
             if getattr(fb_meta, "begin_season", None) is None and getattr(meta, "begin_season", None) is not None:
@@ -268,8 +480,20 @@ def _default_recognize(cloud_path: str) -> dict | None:
                 fb_meta.begin_episode = meta.begin_episode
             fb_info = chain.recognize_media(meta=fb_meta)
             if fb_info and getattr(fb_info, "tmdb_id", None):
-                return _pack_recognition(fb_meta, fb_info)
-        return None
+                packed = _pack_recognition(fb_meta, fb_info)
+                conf = evaluate_recognition_confidence(clean_title or cand, clean_year, packed) if clean_title else "confirmed"
+                if conf == "rejected":
+                    continue
+                packed["confidence"] = conf
+                packed["recognition_source"] = "cleaned_fallback"
+                return _cache_return(packed)
+
+        # 三次兜底：豆瓣搜索 + IMDb 桥接 TMDB（同样遵守严格置信度分级，映射不到 TMDB 不入库）
+        if clean_title:
+            bridged = _douban_bridge_recognize(clean_title, clean_year)
+            if bridged is not None:
+                return _cache_return(bridged)
+        return _cache_return(None)
     except Exception:
         return None
 
