@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-EXPECTED_VERSION = "0.9.57"
+EXPECTED_VERSION = "0.9.58"
 FORBIDDEN_PARTS = {"__pycache__", "node_modules", "runtime", ".git"}
 FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".sqlite", ".sqlite3", ".db", ".log"}
 

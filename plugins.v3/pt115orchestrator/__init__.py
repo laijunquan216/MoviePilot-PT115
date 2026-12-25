@@ -65,7 +65,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.57"
+    plugin_version = "0.9.58"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1404,18 +1404,49 @@ class PT115Orchestrator(_PluginBase):
                     skipped_executed_count = matched_count - len(tasks)
                     if not tasks:
                         raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
-                    # 筛选阶段探测门禁：真实执行前，若非强迁项在筛选阶段明确标为待校验（probe_verified is False）且无缓存，禁止跳过校验直接真实执行
-                    unverified_tasks = [
-                        t for t in tasks
-                        if not t.get("force_execute")
-                        and t.get("probe_verified") is False
-                        and core_probe.get_cached_probe(
+                    # 筛选阶段 + 执行前探测门禁：
+                    # 1) 非强迁项若 probe_verified is False 且无有效新版缓存（旧版缺 dv_profile/pure_dv 的 DV 缓存视为失效），直接 409；
+                    # 2) 若命中有效缓存，必须真正应用规则评估（_apply_probe_to_item），不符合规则组（如纯 P5/假 4K）直接 409 拦截，杜绝 API 直调绕过；
+                    # 3) 进入 execute_core_tasks 后继续透传 pre_exec_probe=True 做最终执行前防线。
+                    unverified_tasks: list[dict[str, Any]] = []
+                    blocked_tasks: list[tuple[dict[str, Any], str]] = []
+                    gate_adapter = None
+                    gate_ledger_map = None
+                    gate_exclusions = None
+                    for t in tasks:
+                        if t.get("force_execute"):
+                            continue
+                        cached = core_probe.get_cached_probe(
                             store,
                             sha1=str(t.get("sha1") or ""),
                             pickcode=str(t.get("pickcode") or ""),
                             source_path=str(t.get("source_path") or ""),
-                        ) is None
-                    ]
+                        )
+                        if t.get("probe_verified") is False and cached is None:
+                            unverified_tasks.append(t)
+                            continue
+                        if cached is not None:
+                            if gate_adapter is None:
+                                gate_adapter = core_mp_adapter.MPNativeAdapter()
+                                gate_ledger_map, _ = core_ledger._load_ledger_maps(store)
+                                gate_exclusions = core_ledger.detect_rule_group_exclusions(gate_adapter, cfg.priority_rule_group)
+                            evaluated = core_probe._apply_probe_to_item(
+                                store,
+                                t,
+                                cached,
+                                cfg,
+                                gate_adapter,
+                                ledger_by_work=gate_ledger_map,
+                                rule_exclusions=gate_exclusions,
+                            )
+                            if str(evaluated.get("decision") or "") not in ("ADD", "UPGRADE"):
+                                blocked_tasks.append((t, str(evaluated.get("reason") or "实测参数不符合规则组")))
+                    if blocked_tasks:
+                        sample_reason = blocked_tasks[0][1]
+                        raise HTTPException(
+                            409,
+                            f"所选条目中有 {len(blocked_tasks)} 项实测媒体参数不符合规则组要求，已被探测门拦截禁止真实执行（示例：{sample_reason}）",
+                        )
                     if unverified_tasks:
                         raise HTTPException(
                             409,
@@ -1479,6 +1510,7 @@ class PT115Orchestrator(_PluginBase):
                             store, batch, cfg, adapter, dry_run=dry_run,
                             on_progress=_on_batch_progress,
                             cancel_event=cancel,
+                            pre_exec_probe=not dry_run,
                         )
                         if not dry_run:
                             self._sync_latest_screen_job(store)

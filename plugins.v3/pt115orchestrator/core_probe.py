@@ -69,7 +69,23 @@ def _build_probe_cache_keys(*, sha1: str = "", pickcode: str = "", source_path: 
     return keys
 
 
-def get_cached_probe(store, *, sha1: str = "", pickcode: str = "", source_path: str = "") -> dict | None:
+def is_legacy_dv_probe_cache(probe: dict | None) -> bool:
+    """判断缓存是否为 v0.9.57 之前写入的旧版 DV 探测结果（dolby_vision=True 但缺少 dv_profile/pure_dv，无法区分 P5 与 P8.1）。"""
+    if not isinstance(probe, dict):
+        return False
+    if not probe.get("dolby_vision"):
+        return False
+    return ("pure_dv" not in probe) and ("dv_profile" not in probe)
+
+
+def get_cached_probe(
+    store,
+    *,
+    sha1: str = "",
+    pickcode: str = "",
+    source_path: str = "",
+    allow_legacy_dv: bool = False,
+) -> dict | None:
     keys = _build_probe_cache_keys(sha1=sha1, pickcode=pickcode, source_path=source_path)
     if not keys:
         return None
@@ -85,6 +101,8 @@ def get_cached_probe(store, *, sha1: str = "", pickcode: str = "", source_path: 
                 try:
                     data = json.loads(row["probe_json"])
                     if isinstance(data, dict):
+                        if not allow_legacy_dv and is_legacy_dv_probe_cache(data):
+                            return None
                         return data
                 except Exception:
                     continue
@@ -478,7 +496,7 @@ def _sanitize_name_with_probe(name: str, probe: dict) -> str:
         synth = _FAKE_HDR_TAG_RE.sub("", synth).strip()
         if "DV" not in synth.upper():
             synth = f"{synth} DV".strip()
-    elif probe.get("dolby_vision") and probe.get("hdr"):
+    elif probe.get("dolby_vision") and probe.get("hdr") and not is_legacy_dv_probe_cache(probe):
         if "HDR" not in synth.upper():
             synth = f"{synth} HDR".strip()
     return f"{cleaned} {synth}".strip()
