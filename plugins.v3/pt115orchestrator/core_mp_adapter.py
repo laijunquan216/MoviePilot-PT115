@@ -116,17 +116,11 @@ def evaluate_recognition_confidence(
         if isinstance(names, (list, tuple, set)):
             cand_titles.extend(str(n) for n in names if n)
 
+    # 严格精确相等（含别名表内精确相等），严禁子串包含匹配，防止「唐山大兄」误认成「唐山大兄续集」、「少林寺」误认成「少林寺传奇」
     title_matched = False
     for ct in cand_titles:
         cn = _norm_compare_title(ct)
-        if not cn:
-            continue
-        if cn == exp_norm:
-            title_matched = True
-            break
-        # 允许简短副标题包含（仅当较短串 >= 3 字且占较长串 60% 以上，防止单字/短词误匹配）
-        shorter, longer = (exp_norm, cn) if len(exp_norm) <= len(cn) else (cn, exp_norm)
-        if len(shorter) >= 3 and shorter in longer and (len(shorter) / max(1, len(longer))) >= 0.6:
+        if cn and cn == exp_norm:
             title_matched = True
             break
 

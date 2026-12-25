@@ -480,6 +480,26 @@ def _apply_probe_to_item(
         probe_desc_parts.append("内封中字")
     probe_summary = " / ".join(p for p in probe_desc_parts if p and p != "未知分辨率") or "已探测"
 
+    # 严格守卫「宁可不认、不可认错」：疑似识别（confidence=='suspected'）无论是否通过探测或命中优先级，
+    # 绝不允许自动升级为 ADD / UPGRADE，必须保持 KEEP_IN_PACKAGE 与疑似识别原因待人工确认。
+    if str(item.get("confidence") or "").lower() == "suspected":
+        sus_title = str(item.get("title") or name)
+        sus_year = f"({item['year']})" if item.get("year") else ""
+        sus_tmdb = str(item.get("tmdb_id") or "")
+        updated["confidence"] = "suspected"
+        updated["decision"] = "KEEP_IN_PACKAGE"
+        updated["decision_label"] = "留在原大包"
+        updated["keep_reason_code"] = "unrecognized_or_excluded"
+        updated["manual_eligible"] = True
+        updated["target"] = None
+        updated["manual_target"] = target_info
+        updated["staging_path"] = ""
+        updated["reason"] = (
+            f"疑似识别：《{sus_title}》{sus_year} [TMDB {sus_tmdb}]"
+            f"（仅片名吻合缺年份双确认，不自动入库，请人工确认；媒体探测：{probe_summary}）"
+        )
+        return updated
+
     if not prio:
         updated["decision"] = "KEEP_IN_PACKAGE"
         updated["decision_label"] = "留在原大包"
