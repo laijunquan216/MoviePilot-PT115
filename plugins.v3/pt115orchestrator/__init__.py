@@ -13,7 +13,7 @@ from time import monotonic, time
 from typing import Annotated, Any
 from zoneinfo import ZoneInfoNotFoundError
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
 
 from app.api.dependencies.auth import get_current_active_superuser_async
 from app.schemas.types import EventType
@@ -46,17 +46,26 @@ Search = Annotated[str, Query(max_length=256)]
 SourcePath = Annotated[str, Query(min_length=1, max_length=1024)]
 
 
-def require_bearer(token: Annotated[str | None, Depends(oauth2_scheme_manual_error)]) -> None:
-    # 宿主的 bear 路由也兼容实例级 API Key。观察数据要求管理员登录会话。
-    if not token:
-        raise HTTPException(401, "需要管理员登录", headers={"WWW-Authenticate": "Bearer"})
+def require_bearer(
+    request: Request,
+    token: Annotated[str | None, Depends(oauth2_scheme_manual_error)] = None,
+) -> None:
+    # 兼容管理员 Bearer JWT 与宿主实例级 API_TOKEN（X-API-KEY / apikey / token）；
+    # 真实凭据比对与超级管理员身份校验统一交由宿主 verify_token + get_current_active_superuser_async 执行。
+    has_api_cred = bool(
+        request.headers.get("X-API-KEY")
+        or request.query_params.get("apikey")
+        or request.query_params.get("token")
+    )
+    if not token and not has_api_cred:
+        raise HTTPException(401, "需要管理员登录或有效的 API Key", headers={"WWW-Authenticate": "Bearer"})
 
 
 class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.53"
+    plugin_version = "0.9.54"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1

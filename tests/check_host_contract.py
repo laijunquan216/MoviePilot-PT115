@@ -436,7 +436,10 @@ def run() -> None:
         async def verify_http():
             async with AsyncClient(transport=ASGITransport(app=api), base_url="http://pt115.test") as client:
                 assert (await client.get(base + "/status")).status_code == 401
-                assert (await client.get(base + "/status", headers={"X-API-KEY": credential})).status_code == 401
+                assert (await client.get(base + "/status", headers={"X-API-KEY": "invalid-key"})).status_code == 401
+                assert (await client.get(base + "/status", headers={"X-API-KEY": credential})).status_code == 200
+                assert (await client.get(base + "/status", params={"apikey": credential})).status_code == 200
+                assert (await client.get(base + "/status", params={"token": credential})).status_code == 200
                 for user, expected in ((2, 403), (3, 401), (1, 200)):
                     # Even administrator claims cannot override the currently loaded account role.
                     token = create_access_token(user, "actor", super_user=True)

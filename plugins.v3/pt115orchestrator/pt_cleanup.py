@@ -1990,20 +1990,22 @@ def _execute_cleanup_locked(
         details.append(detail_entry)
 
     mode = "live" if is_live else "dry_run"
-    with store.write() as db:
-        db.execute(
-            """
-            INSERT INTO pt_cleanup_runs(
-                run_id, phase, mode, status, eligible_count, cleaned_count,
-                blocked_count, logical_bytes, freed_bytes, detail_json, created_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                run_id, phase_norm, mode, "completed", eligible_count, cleaned_count,
-                blocked_count, logical_bytes, freed_bytes,
-                json.dumps(details, ensure_ascii=False), stamp,
-            ),
-        )
+    has_activity = bool(eligible_count > 0 or cleaned_count > 0 or blocked_count > 0 or details)
+    if has_activity:
+        with store.write() as db:
+            db.execute(
+                """
+                INSERT INTO pt_cleanup_runs(
+                    run_id, phase, mode, status, eligible_count, cleaned_count,
+                    blocked_count, logical_bytes, freed_bytes, detail_json, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    run_id, phase_norm, mode, "completed", eligible_count, cleaned_count,
+                    blocked_count, logical_bytes, freed_bytes,
+                    json.dumps(details, ensure_ascii=False), stamp,
+                ),
+            )
 
     return {
         "run_id": run_id,
@@ -2016,6 +2018,7 @@ def _execute_cleanup_locked(
         "logical_bytes": logical_bytes,
         "freed_bytes": freed_bytes,
         "items": details,
+        "skipped_empty_record": not has_activity,
         "real_115_writes": 0,
     }
 
@@ -2023,7 +2026,12 @@ def _execute_cleanup_locked(
 def list_cleanup_runs(store, *, limit: int = 30) -> dict[str, Any]:
     with store.read() as db:
         rows = db.execute(
-            "SELECT * FROM pt_cleanup_runs ORDER BY created_at DESC LIMIT ?",
+            """
+            SELECT * FROM pt_cleanup_runs
+            WHERE eligible_count > 0 OR cleaned_count > 0 OR blocked_count > 0
+               OR logical_bytes > 0 OR freed_bytes > 0
+            ORDER BY created_at DESC LIMIT ?
+            """,
             (max(1, int(limit or 30)),),
         ).fetchall()
     items = []

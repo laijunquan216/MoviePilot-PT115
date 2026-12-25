@@ -44,6 +44,7 @@ def load_plugin():
             self.status_code = status_code
     modules["fastapi"].HTTPException = HTTPException
     modules["fastapi"].Depends = lambda func: SimpleNamespace(dependency=func)
+    modules["fastapi"].Request = type("Request", (), {})
     with patch.dict(sys.modules, modules), patch.object(sys, "path", [str(ROOT / "plugins.v3"), *sys.path]):
         plugin = importlib.import_module("pt115orchestrator")
     return plugin, admin_dependency

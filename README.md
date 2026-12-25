@@ -4,7 +4,7 @@
 
 - 插件类名：`PT115Orchestrator`
 - 插件目录：`plugins.v3/pt115orchestrator`
-- 当前版本：**v0.9.53**（与 `package.v3.json` 保持同步）
+- 当前版本：**v0.9.54**（与 `package.v3.json` 保持同步）
 - 持久化存储：独立 SQLite 数据库（WAL 模式，向后兼容增量迁移）
 
 > 仅处理用户具有合法使用权限的资源，所有下载、保种与清理均须遵守对应 PT 站点规则。
