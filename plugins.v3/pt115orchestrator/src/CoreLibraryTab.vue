@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Feedback from './Feedback.vue'
 import { failure, request } from './feedback.js'
-import { formatBytes } from './coreLoop.js'
+import { formatBytes, formatRulePriorityLabel } from './coreLoop.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const loading = ref(false)
@@ -705,7 +705,7 @@ onUnmounted(stopAllPolling)
               </div>
               <div class="d-flex flex-wrap align-center ga-2">
                 <v-chip size="small" variant="outlined" prepend-icon="mdi-harddisk">{{ formatBytes(row.total_size || row.size) }}</v-chip>
-                <v-chip size="small" :color="row.priority_label === '未命中' ? 'default' : 'secondary'" variant="tonal">{{ row.priority_label }}</v-chip>
+                <v-chip size="small" :color="row.priority_label === '未命中' ? 'default' : 'secondary'" variant="tonal">{{ formatRulePriorityLabel(row.priority_label) }}</v-chip>
                 <v-chip
                   size="small"
                   :color="strmBadgeColor(row)"
@@ -740,7 +740,7 @@ onUnmounted(stopAllPolling)
                 <div v-for="ep in (row.episodes || [])" :key="ep.work_key" class="d-flex flex-wrap align-center ga-2 pt115-path-text">
                   <v-chip size="small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
                   <v-chip size="small" variant="outlined">{{ formatBytes(ep.size) }}</v-chip>
-                  <v-chip size="small" variant="tonal">{{ ep.priority_label }}</v-chip>
+                  <v-chip size="small" variant="tonal">{{ formatRulePriorityLabel(ep.priority_label) }}</v-chip>
                   <v-chip size="small" :color="isStrmPresent(ep.strm_status) ? 'success' : 'error'" variant="tonal">
                     {{ isStrmPresent(ep.strm_status) ? 'STRM正常' : '缺STRM' }}
                   </v-chip>

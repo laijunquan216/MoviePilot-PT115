@@ -10,6 +10,7 @@ import {
   filterScreenedItems,
   flattenDisplayRows,
   formatBytes,
+  formatRulePriorityLabel,
   formatUpgradeDelta,
   groupScreenedItems,
   isKeepSubFilterVisible,
@@ -698,7 +699,7 @@ async function probeItem(item) {
       ].filter(Boolean).join(' / ')
       feedback.value = {
         type: updated.decision === 'ADD' || updated.decision === 'UPGRADE' ? 'success' : 'info',
-        text: `媒体探测完成（${tags || '已读取流信息'}）：「${updated.name}」当前判定为「${decisionMeta(updated).label}」${updated.priority?.label ? `（命中 ${updated.priority.label}）` : ''}。`,
+        text: `媒体探测完成（${tags || '已读取流信息'}）：「${updated.name}」当前判定为「${decisionMeta(updated).label}」${updated.priority?.label ? `（命中 ${formatRulePriorityLabel(updated.priority.label)}）` : ''}。`,
       }
     }
   } catch (error) {
@@ -1007,7 +1008,7 @@ onUnmounted(stopAllPolling)
       </v-card>
     </div>
 
-    <!-- 留在原大包子类筛选：仅在「全部」或「留在原大包」视图下展示 -->
+    <!-- 留在原大包子类筛选：仅在「留在原大包」视图下展示 -->
     <div v-if="showKeepSubFilters" class="pt115-subfilter-bar d-flex flex-wrap align-center justify-space-between ga-2 mb-3" aria-label="留在原大包子类筛选">
       <div class="d-flex flex-wrap align-center ga-2">
         <span class="pt115-meta-text font-weight-bold text-medium-emphasis">留在原大包子类筛选：</span>
@@ -1189,7 +1190,7 @@ onUnmounted(stopAllPolling)
                   {{ entry.item.resolution_label }}
                 </v-chip>
                 <v-chip v-if="entry.item.priority_label && entry.item.priority_label !== '未命中'" size="small" color="secondary" variant="tonal">
-                  {{ entry.item.priority_label }}
+                  {{ formatRulePriorityLabel(entry.item.priority_label) }}
                 </v-chip>
                 <v-btn
                   size="small"
@@ -1308,6 +1309,18 @@ onUnmounted(stopAllPolling)
               </v-chip>
               <v-chip v-if="formatUpgradeDelta(entry.item) !== '—'" size="small" color="secondary" variant="tonal">
                 {{ formatUpgradeDelta(entry.item) }}
+              </v-chip>
+              <v-chip v-if="entry.item.probed || entry.item.probe_info" size="small" color="info" variant="tonal" prepend-icon="mdi-check-decagram-outline">
+                已探测
+              </v-chip>
+              <v-chip
+                v-for="uReason in (entry.item.unmatched_reasons || [])"
+                :key="uReason"
+                size="small"
+                color="warning"
+                variant="tonal"
+              >
+                {{ uReason }}
               </v-chip>
               <v-chip v-if="entry.item.probe_info?.dolby_vision" size="small" color="deep-purple" variant="tonal">杜比视界</v-chip>
               <v-chip v-else-if="entry.item.probe_info?.hdr" size="small" color="amber-darken-2" variant="tonal">HDR</v-chip>

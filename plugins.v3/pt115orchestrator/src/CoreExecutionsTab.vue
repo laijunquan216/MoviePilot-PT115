@@ -7,6 +7,7 @@ import { failure, request } from './feedback.js'
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const loading = ref(false)
 const rolling = ref('')
+const rollbackDialogRun = ref(null)
 const feedback = ref(null)
 const activeJob = ref(null)
 const runs = ref([])
@@ -147,6 +148,17 @@ async function restoreRunningJobs() {
   }
 }
 
+function requestRollback(run) {
+  rollbackDialogRun.value = run
+}
+
+async function confirmRollbackRun() {
+  const run = rollbackDialogRun.value
+  rollbackDialogRun.value = null
+  if (!run?.run_id) return
+  await rollbackRun(run.run_id)
+}
+
 async function rollbackRun(runId) {
   rolling.value = runId
   feedback.value = null
@@ -245,20 +257,25 @@ onUnmounted(stopPolling)
             >
               {{ expandedRuns[run.run_id] ? '收起明细' : `展开明细 (${run.steps.length})` }}
             </v-btn>
-            <v-btn
-              v-if="run.done_steps > 0 && run.status !== 'rolled_back' && run.status !== 'running'"
-              class="pt115-pill-btn"
-              variant="outlined"
-              prepend-icon="mdi-undo-variant"
-              :loading="rolling === run.run_id"
-              @click="rollbackRun(run.run_id)"
-            >
-              逆序回滚本批次
-            </v-btn>
           </div>
         </div>
 
         <div v-if="expandedRuns[run.run_id] && run.steps?.length" class="d-flex flex-column ga-2 mt-3 pt-3 border-t">
+          <div
+            v-if="run.done_steps > 0 && run.status !== 'rolled_back' && run.status !== 'running'"
+            class="d-flex flex-wrap align-center justify-end ga-2 pb-1"
+          >
+            <v-btn
+              size="small"
+              color="error"
+              variant="outlined"
+              prepend-icon="mdi-undo-variant"
+              :loading="rolling === run.run_id"
+              @click="requestRollback(run)"
+            >
+              逆序回滚本批次
+            </v-btn>
+          </div>
           <v-card v-for="step in pagedStepsFor(run).items" :key="`${run.run_id}-${step.step_order}`" variant="tonal" rounded="lg" class="pa-3">
             <div class="d-flex flex-wrap align-center ga-2 mb-1">
               <v-chip size="small" variant="outlined">#{{ step.step_order }}</v-chip>
@@ -294,6 +311,20 @@ onUnmounted(stopPolling)
       <v-icon size="38" color="medium-emphasis" icon="mdi-history" class="mb-2" />
       <p class="text-body-1 text-medium-emphasis mb-0">暂无执行记录。</p>
     </v-card>
+
+    <v-dialog :model-value="Boolean(rollbackDialogRun)" max-width="460" @update:model-value="v => { if (!v) rollbackDialogRun = null }">
+      <v-card rounded="lg" class="pa-4">
+        <div class="text-subtitle-1 font-weight-bold mb-2">确认逆序回滚本批次？</div>
+        <p class="text-body-2 text-medium-emphasis mb-3">
+          将逆序撤销批次「{{ rollbackDialogRun ? runTitle(rollbackDialogRun) : '' }}」（{{ rollbackDialogRun?.run_id }}）中已完成的
+          <strong>{{ rollbackDialogRun?.done_steps || 0 }}</strong> 项变更，并恢复旧版文件与账本。此操作不可撤销，请确认继续。
+        </p>
+        <div class="d-flex justify-end ga-2">
+          <v-btn variant="text" @click="rollbackDialogRun = null">取消</v-btn>
+          <v-btn color="error" variant="flat" prepend-icon="mdi-undo-variant" @click="confirmRollbackRun">确认逆序回滚</v-btn>
+        </div>
+      </v-card>
+    </v-dialog>
   </v-card>
 </template>
 

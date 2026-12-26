@@ -574,6 +574,25 @@ def _sanitize_name_with_probe(name: str, probe: dict) -> str:
     return f"{cleaned} {synth}".strip()
 
 
+def _explain_unmatched_probe_reasons(probe: dict, name: str, rule_exclusions: set[str]) -> list[str]:
+    """根据实测媒体流参数提炼人话未命中原因（无中字 / 分辨率不足 / 编码不符 / 纯杜比视界等），绝不放宽规则。"""
+    reasons: list[str] = []
+    if is_pure_dolby_vision_probe(probe) and ("dolby" in rule_exclusions or "dolby_pure" in rule_exclusions):
+        reasons.append("纯杜比视界无HDR")
+    elif probe.get("dolby_vision") and "dolby" in rule_exclusions:
+        reasons.append("杜比视界已排除")
+    has_zh_name = bool(re.search(r"中字|中英|简繁|简体|繁体|国语|双语|\b(?:chs|cht|zh)\b", str(name or ""), re.IGNORECASE))
+    if not probe.get("has_chinese_sub") and not has_zh_name:
+        reasons.append("无中文字幕")
+    res = int(probe.get("resolution") or 0)
+    if 0 < res < 2160:
+        reasons.append(f"分辨率不足({resolution_label(res)})")
+    codec = str(probe.get("codec") or "").lower()
+    if codec in ("h264", "avc", "mpeg4", "mpeg2video", "vc1", "vp8"):
+        reasons.append(f"编码不符({probe.get('codec_tag') or codec.upper()})")
+    return reasons
+
+
 def _apply_probe_to_item(
     store,
     item: dict,
@@ -630,6 +649,7 @@ def _apply_probe_to_item(
     )
 
     updated = dict(item)
+    updated["probed"] = True
     updated["probe_info"] = probe
     updated["resolution"] = probed_res
     updated["resolution_label"] = resolution_label(probed_res)
@@ -705,8 +725,11 @@ def _apply_probe_to_item(
         else:
             updated["keep_reason_code"] = "missing_unmatched" if existing is None else "not_better_than_library"
             updated["manual_eligible"] = True
+            unmatched_reasons = _explain_unmatched_probe_reasons(probe, name, rule_exclusions)
+            updated["unmatched_reasons"] = unmatched_reasons
+            reason_head = f"未命中原因：{'、'.join(unmatched_reasons)}；" if unmatched_reasons else ""
             updated["reason"] = (
-                f"媒体探测（{probe_summary}）后仍未命中优先级规则组「{config.priority_rule_group}」，留在原大包（可手动勾选强行迁移）"
+                f"{reason_head}实测参数（{probe_summary}）未命中规则组「{config.priority_rule_group}」，留在原大包（可手动勾选强行迁移）"
             )
     elif existing is None:
         updated["decision"] = "ADD"
@@ -941,6 +964,8 @@ def run_safe_batch_probe(
         and row.get("decision") == "KEEP_IN_PACKAGE"
         and row.get("work_key")
         and normalize_keep_reason_code(row) == "missing_unmatched"
+        and not row.get("probed")
+        and not row.get("probe_info")
     ]
 
     total = len(candidate_indices)

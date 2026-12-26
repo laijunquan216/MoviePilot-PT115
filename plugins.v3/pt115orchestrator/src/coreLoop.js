@@ -29,7 +29,14 @@ export const KEEP_SUB_FILTERS = [
 
 export function isKeepSubFilterVisible(decision = '') {
   const val = String(decision || '')
-  return val === '' || val === 'KEEP_ALL' || val.startsWith('KEEP_')
+  return val === 'KEEP_ALL' || val.startsWith('KEEP_')
+}
+
+export function formatRulePriorityLabel(label) {
+  const raw = String(label || '').trim()
+  if (!raw) return '未命中'
+  if (/^P\d+$/i.test(raw)) return `规则${raw.toUpperCase()}`
+  return raw
 }
 
 export function resolveViewLabel(decision = '') {
@@ -67,8 +74,8 @@ export function formatBytes(bytes) {
 
 export function formatUpgradeDelta(item) {
   const cmp = item?.upgrade_compare
-  if (!cmp) return item?.priority?.label || '—'
-  return `${cmp.old_label} → ${cmp.new_label}`
+  if (!cmp) return item?.priority?.label ? formatRulePriorityLabel(item.priority.label) : '—'
+  return `${formatRulePriorityLabel(cmp.old_label)} → ${formatRulePriorityLabel(cmp.new_label)}`
 }
 
 const KEEP_CODE_ALIASES = {

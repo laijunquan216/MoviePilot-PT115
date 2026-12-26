@@ -55,8 +55,8 @@ assert.equal(merged.local_strm_root, '/网盘/STRM')
 assert.equal(merged.strm_url_format, 'pickname')
 assert.equal(merged.u115_staging_root, '/PT115洗版暂存')
 assert.equal(merged.priority_rule_group, '用户已选优先级规则组')
-assert.equal(formatUpgradeDelta({ upgrade_compare: { old_label: 'P7', new_label: 'P1' } }), 'P7 → P1')
-assert.equal(formatUpgradeDelta({ priority: { label: 'P3' } }), 'P3')
+assert.equal(formatUpgradeDelta({ upgrade_compare: { old_label: 'P7', new_label: 'P1' } }), '规则P7 → 规则P1')
+assert.equal(formatUpgradeDelta({ priority: { label: 'P3' } }), '规则P3')
 
 assert.equal(formatBytes(0), '—')
 assert.equal(formatBytes(1024 * 1024 * 1024 * 18.5), '18.50 GB')
@@ -212,8 +212,8 @@ assert.equal(filterScreenedItems(hugeItems, 'ADD').length, 1305)
 assert.equal(filterScreenedItems(hugeItems, 'UPGRADE').length, 23)
 assert.equal(filterScreenedItems(hugeItems, 'EXECUTED').length, 0)
 
-// 子类筛选栏仅在「全部」与「留在原大包及子类」视图显示
-assert.equal(isKeepSubFilterVisible(''), true)
+// 子类筛选栏仅在「留在原大包及子类」视图显示（全部/待处理等视图不显示）
+assert.equal(isKeepSubFilterVisible(''), false)
 assert.equal(isKeepSubFilterVisible('KEEP_ALL'), true)
 assert.equal(isKeepSubFilterVisible('KEEP_MISSING_NO_RULE'), true)
 assert.equal(isKeepSubFilterVisible('PENDING'), false)

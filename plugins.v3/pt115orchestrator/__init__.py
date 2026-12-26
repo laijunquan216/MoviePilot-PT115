@@ -65,7 +65,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.65"
+    plugin_version = "0.9.66"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1414,16 +1414,18 @@ class PT115Orchestrator(_PluginBase):
                     if not tasks:
                         raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
                     # 筛选阶段 + 执行前探测门禁：
-                    # 1) 非强迁项若 probe_verified is False 且无有效新版缓存（旧版缺 dv_profile/pure_dv 的 DV 缓存视为失效），直接 409；
-                    # 2) 若命中有效缓存，必须真正应用规则评估（_apply_probe_to_item），不符合规则组（如纯 P5/假 4K）直接 409 拦截，杜绝 API 直调绕过；
-                    # 3) 进入 execute_core_tasks 后继续透传 pre_exec_probe=True 做最终执行前防线。
+                    # 1) 非强迁项若 probe_verified is False 且无有效新版缓存（旧版缺 dv_profile/pure_dv 的 DV 缓存视为失效），归入 unverified；
+                    # 2) 若命中有效缓存，实际应用规则评估（_apply_probe_to_item）；不通过的项自动剔除并降回大包，其余合格项继续执行（不再整批 409 阻断）；
+                    # 3) 仅当剔除后剩余可执行数为 0 时才返回 409；进入 execute_core_tasks 后继续透传 pre_exec_probe=True 做最终执行前防线。
                     unverified_tasks: list[dict[str, Any]] = []
-                    blocked_tasks: list[tuple[dict[str, Any], str]] = []
+                    blocked_tasks: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+                    executable_tasks: list[dict[str, Any]] = []
                     gate_adapter = None
                     gate_ledger_map = None
                     gate_exclusions = None
                     for t in tasks:
                         if t.get("force_execute"):
+                            executable_tasks.append(t)
                             continue
                         cached = core_probe.get_cached_probe(
                             store,
@@ -1449,18 +1451,44 @@ class PT115Orchestrator(_PluginBase):
                                 rule_exclusions=gate_exclusions,
                             )
                             if str(evaluated.get("decision") or "") not in ("ADD", "UPGRADE"):
-                                blocked_tasks.append((t, str(evaluated.get("reason") or "实测参数不符合规则组")))
+                                blocked_tasks.append((t, evaluated, str(evaluated.get("reason") or "实测参数不符合规则组")))
+                                continue
+                        executable_tasks.append(t)
+
+                    # 将被探测门拦截的项持久化降回大包，标注原因
                     if blocked_tasks:
-                        sample_reason = blocked_tasks[0][1]
-                        raise HTTPException(
-                            409,
-                            f"所选条目中有 {len(blocked_tasks)} 项实测媒体参数不符合规则组要求，已被探测门拦截禁止真实执行（示例：{sample_reason}）",
-                        )
-                    if unverified_tasks:
-                        raise HTTPException(
-                            409,
-                            f"所选条目中有 {len(unverified_tasks)} 项尚未完成媒体流探测校验，校验通过前不可真实执行，请等待后台校验完成或点击「校验待入库项」",
-                        )
+                        latest_scr = core_jobs.get_latest_done_job(store, kind="package_screen")
+                        if latest_scr and isinstance(latest_scr.get("result"), dict):
+                            eval_by_oid = {str(orig.get("object_id") or ""): ev for orig, ev, _ in blocked_tasks if orig.get("object_id")}
+                            eval_by_src = {str(orig.get("source_path") or ""): ev for orig, ev, _ in blocked_tasks if orig.get("source_path")}
+                            scr_res = dict(latest_scr["result"])
+                            updated_items = []
+                            for row in (scr_res.get("items") or []):
+                                ev = eval_by_oid.get(str(row.get("object_id") or "")) or eval_by_src.get(str(row.get("source_path") or ""))
+                                updated_items.append(ev if ev is not None else row)
+                            scr_res["items"] = updated_items
+                            enriched_scr = core_executor.enrich_screening_with_executions(store, scr_res)
+                            if enriched_scr is not None:
+                                core_jobs.update_job_result(store, latest_scr["job_id"], enriched_scr)
+
+                    if not executable_tasks:
+                        if blocked_tasks:
+                            sample_reason = blocked_tasks[0][2]
+                            raise HTTPException(
+                                409,
+                                f"所选条目中有 {len(blocked_tasks)} 项实测媒体参数不符合规则组要求，已被探测门拦截禁止真实执行并已降回原大包（示例：{sample_reason}）",
+                            )
+                        if unverified_tasks:
+                            raise HTTPException(
+                                409,
+                                f"所选条目中有 {len(unverified_tasks)} 项尚未完成媒体流探测校验，校验通过前不可真实执行，请等待后台校验完成或点击「校验待入库项」",
+                            )
+                    tasks = executable_tasks
+                    probe_blocked_count = len(blocked_tasks)
+                    probe_unverified_skipped = len(unverified_tasks)
+                else:
+                    probe_blocked_count = 0
+                    probe_unverified_skipped = 0
 
             batch_size = max(1, min(200, int(body.get("batch_size") or 100)))
             batches = [tasks[i:i + batch_size] for i in range(0, len(tasks), batch_size)]
@@ -1470,6 +1498,11 @@ class PT115Orchestrator(_PluginBase):
             def _runner(report, cancel):
                 mode_label = "真实执行" if not dry_run else "沙箱模拟"
                 mode_key = "live" if not dry_run else "dry_run"
+                demote_note = (
+                    f"（已自动剔除 {probe_blocked_count} 项不符规则条目降回大包）"
+                    if probe_blocked_count > 0
+                    else ""
+                )
                 report("executing", {
                     "mode": mode_key,
                     "batch_index": 1,
@@ -1478,8 +1511,9 @@ class PT115Orchestrator(_PluginBase):
                     "total_files": total_tasks,
                     "done": 0,
                     "failed": 0,
+                    "probe_blocked_count": probe_blocked_count,
                     "failed_object_ids": [],
-                    "message": f"正在后台分批启动{mode_label}（共 {batch_total} 批 / {total_tasks} 项）…",
+                    "message": f"正在后台分批启动{mode_label}（共 {batch_total} 批 / {total_tasks} 项）{demote_note}…",
                 })
                 adapter = core_mp_adapter.MPNativeAdapter()
                 total_done = 0

@@ -693,37 +693,40 @@ onMounted(loadQueue)
 
       <v-expand-transition>
         <div v-if="discoverOpen">
-          <v-row dense class="mb-2">
-            <v-col cols="6" sm="3" md="2">
+          <v-row dense class="mb-2 pt115-discover-filter-row" align="center">
+            <v-col cols="6" sm="3" md="3">
               <v-select v-model="discoverFilters.provider" :items="PROVIDER_OPTIONS" label="数据源" variant="outlined" density="compact" hide-details />
             </v-col>
-            <v-col cols="6" sm="3" md="2">
+            <v-col cols="6" sm="3" md="3">
               <v-select v-model="discoverFilters.media_type" :items="MEDIA_TYPE_OPTIONS" label="类型" variant="outlined" density="compact" hide-details />
             </v-col>
-            <v-col cols="6" sm="3" md="2">
+            <v-col cols="6" sm="3" md="3">
               <v-select v-model="discoverFilters.sort" :items="SORT_OPTIONS" label="排序" variant="outlined" density="compact" hide-details />
             </v-col>
-            <v-col cols="6" sm="3" md="2">
+            <v-col cols="6" sm="3" md="3">
               <v-select v-model="discoverFilters.min_rating" :items="RATING_OPTIONS" label="评分下限" variant="outlined" density="compact" hide-details />
-            </v-col>
-            <v-col cols="4" sm="4" md="1">
-              <v-select v-model="discoverFilters.genre" :items="GENRE_OPTIONS" label="风格" variant="outlined" density="compact" hide-details />
-            </v-col>
-            <v-col cols="4" sm="4" md="1">
-              <v-select v-model="discoverFilters.region" :items="REGION_OPTIONS" label="地区" variant="outlined" density="compact" hide-details />
-            </v-col>
-            <v-col cols="4" sm="4" md="2">
-              <div class="d-flex align-center ga-1">
-                <v-select v-model="discoverFilters.year" :items="YEAR_OPTIONS" label="年代" variant="outlined" density="compact" hide-details class="flex-grow-1" />
-                <v-btn color="primary" variant="flat" prepend-icon="mdi-magnify" class="pt115-action-btn" :loading="discoverLoading" @click="runDiscover(true)">
-                  探索
-                </v-btn>
-              </div>
             </v-col>
           </v-row>
 
-          <v-row dense class="mb-2" align="center">
-            <v-col cols="12" sm="8" md="8">
+          <v-row dense class="mb-2 pt115-discover-filter-row" align="center">
+            <v-col cols="6" sm="3" md="3">
+              <v-select v-model="discoverFilters.genre" :items="GENRE_OPTIONS" label="风格" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="6" sm="3" md="3">
+              <v-select v-model="discoverFilters.region" :items="REGION_OPTIONS" label="地区" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="6" sm="3" md="3">
+              <v-select v-model="discoverFilters.year" :items="YEAR_OPTIONS" label="年代" variant="outlined" density="compact" hide-details />
+            </v-col>
+            <v-col cols="6" sm="3" md="3">
+              <v-btn block color="primary" variant="flat" prepend-icon="mdi-magnify" class="pt115-action-btn pt115-discover-search-btn" :loading="discoverLoading" @click="runDiscover(true)">
+                探索选片
+              </v-btn>
+            </v-col>
+          </v-row>
+
+          <v-row dense class="mb-2 pt115-discover-exclude-row" align="stretch">
+            <v-col cols="12" sm="8" md="9">
               <v-select
                 v-model="discoverFilters.exclude_genres"
                 :items="EXCLUDE_GENRE_OPTIONS"
@@ -736,7 +739,7 @@ onMounted(loadQueue)
                 hide-details
               />
             </v-col>
-            <v-col cols="12" sm="4" md="4">
+            <v-col cols="12" sm="4" md="3">
               <v-select
                 v-model="discoverFilters.count"
                 :items="DISCOVER_COUNT_OPTIONS"
@@ -849,26 +852,11 @@ onMounted(loadQueue)
       </v-expand-transition>
     </v-card>
 
-    <!-- 快捷榜单增量导入 + 手动添加 -->
+    <!-- 手动添加追片（TMDB ID） -->
     <v-card variant="outlined" rounded="lg" class="pa-3 mb-3">
       <div class="pt115-section-title mb-2">
         <span class="pt115-icon-badge pt115-icon-badge--pink"><v-icon size="16" icon="mdi-movie-search-outline" /></span>
-        <span>快捷榜单增量导入（自动跳过 115 已有与已订阅，榜单更新可增量同步）</span>
-      </div>
-      <div class="d-flex flex-wrap ga-2 mb-3">
-        <v-btn
-          v-for="btn in CHART_BUTTONS"
-          :key="btn.key"
-          :color="chartInfo(btn.key).all_covered ? 'success' : btn.color"
-          :variant="chartInfo(btn.key).all_covered ? 'tonal' : 'tonal'"
-          :prepend-icon="chartInfo(btn.key).all_covered ? 'mdi-check-circle-outline' : btn.icon"
-          class="pt115-action-btn"
-          :loading="importing && importingSource === btn.key"
-          :disabled="importing && importingSource !== btn.key"
-          @click="importDouban(btn)"
-        >
-          {{ chartButtonText(btn) }}
-        </v-btn>
+        <span>手动添加追片（TMDB ID，自动跳过 115 已有与已订阅）</span>
       </div>
       <v-row dense align="stretch" class="schedule-add-row">
         <v-col cols="12" sm="3">
@@ -1051,5 +1039,23 @@ onMounted(loadQueue)
   font-size: 0.72rem;
   opacity: 0.7;
   margin-top: 2px;
+}
+.pt115-discover-filter-row {
+  padding-top: 4px;
+}
+.pt115-discover-filter-row :deep(.v-field) {
+  min-height: 42px;
+}
+.pt115-discover-search-btn {
+  min-height: 42px;
+}
+.pt115-discover-exclude-row {
+  padding-top: 4px;
+}
+.pt115-discover-exclude-row :deep(.v-input),
+.pt115-discover-exclude-row :deep(.v-input__control),
+.pt115-discover-exclude-row :deep(.v-field) {
+  height: 100%;
+  min-height: 44px;
 }
 </style>
