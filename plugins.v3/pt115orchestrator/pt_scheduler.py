@@ -606,21 +606,30 @@ def clear_discover_stream_cache() -> None:
         _DISCOVER_STREAM_CACHE.clear()
 
 
-def _get_or_create_discover_stream(cache_key: tuple[Any, ...], now_ts: float) -> dict[str, Any]:
+def _get_or_create_discover_stream(cache_key: tuple[Any, ...], now_ts: float, *, acquire_ref: bool = False) -> dict[str, Any]:
     with _DISCOVER_STREAM_LOCK:
+        # 绝不淘汰或过期任何正在被持有（active_refs > 0 或 lock 被占用）的活跃流，保证同 key 全程唯一流对象
         expired = [
             k for k, v in _DISCOVER_STREAM_CACHE.items()
             if (now_ts - float(v.get("ts") or 0.0)) > _DISCOVER_STREAM_TTL_SECONDS
+            and int(v.get("active_refs") or 0) <= 0
+            and not v["lock"].locked()
         ]
         for k in expired:
             _DISCOVER_STREAM_CACHE.pop(k, None)
         entry = _DISCOVER_STREAM_CACHE.get(cache_key)
         if entry is None:
             if len(_DISCOVER_STREAM_CACHE) >= _DISCOVER_STREAM_MAX_ENTRIES:
-                oldest_key = min(_DISCOVER_STREAM_CACHE, key=lambda k: float(_DISCOVER_STREAM_CACHE[k].get("ts") or 0.0))
-                _DISCOVER_STREAM_CACHE.pop(oldest_key, None)
+                idle_keys = [
+                    k for k, v in _DISCOVER_STREAM_CACHE.items()
+                    if int(v.get("active_refs") or 0) <= 0 and not v["lock"].locked()
+                ]
+                if idle_keys:
+                    oldest_key = min(idle_keys, key=lambda k: float(_DISCOVER_STREAM_CACHE[k].get("ts") or 0.0))
+                    _DISCOVER_STREAM_CACHE.pop(oldest_key, None)
             entry = {
                 "lock": threading.Lock(),
+                "active_refs": 0,
                 "valid_items": [],
                 "seen_raw": set(),
                 "seen_valid": set(),
@@ -633,7 +642,15 @@ def _get_or_create_discover_stream(cache_key: tuple[Any, ...], now_ts: float) ->
             _DISCOVER_STREAM_CACHE[cache_key] = entry
         else:
             entry["ts"] = now_ts
+        if acquire_ref:
+            entry["active_refs"] = int(entry.get("active_refs") or 0) + 1
         return entry
+
+
+def _release_discover_stream(entry: dict[str, Any]) -> None:
+    with _DISCOVER_STREAM_LOCK:
+        entry["active_refs"] = max(0, int(entry.get("active_refs") or 0) - 1)
+        entry["ts"] = time()
 
 
 def _default_discover_fetcher(
@@ -718,78 +735,81 @@ def discover_media(
         offset = (p_val - 1) * c_val
         need_total = offset + c_val
         stream_key = (prov, mtype, sort_norm, round(min_r, 2), g_val, r_val, y_val, tuple(excluded_tokens))
-        stream = _get_or_create_discover_stream(stream_key, time())
-        with stream["lock"]:
-            stream["ts"] = time()
-            chain_obj = None
-            if len(stream["valid_items"]) < need_total and not stream["exhausted"]:
-                try:
-                    if prov == "tmdb":
-                        from app.chain.tmdb import TmdbChain  # type: ignore
-                        chain_obj = TmdbChain()
-                    else:
-                        from app.chain.douban import DoubanChain  # type: ignore
-                        chain_obj = DoubanChain()
-                except Exception as exc:
-                    error_msg = f"探索数据源暂不可用：{exc}"
-                    chain_obj = None
-
-            if not error_msg and len(stream["valid_items"]) < need_total and not stream["exhausted"]:
-                per_call_budget = 100
-                for _ in range(per_call_budget):
-                    if len(stream["valid_items"]) >= need_total or stream["exhausted"]:
-                        break
-                    sp = int(stream["next_sub_page"])
+        stream = _get_or_create_discover_stream(stream_key, time(), acquire_ref=True)
+        try:
+            with stream["lock"]:
+                stream["ts"] = time()
+                chain_obj = None
+                if len(stream["valid_items"]) < need_total and not stream["exhausted"]:
                     try:
-                        batch = _fetch_discover_subpage(
-                            provider=prov,
-                            media_type=mtype,
-                            sort=sort_norm,
-                            min_rating=min_r,
-                            genre=g_val,
-                            region=r_val,
-                            year=y_val,
-                            sub_page=sp,
-                            per_sub=20,
-                            chain=chain_obj,
-                        ) or []
+                        if prov == "tmdb":
+                            from app.chain.tmdb import TmdbChain  # type: ignore
+                            chain_obj = TmdbChain()
+                        else:
+                            from app.chain.douban import DoubanChain  # type: ignore
+                            chain_obj = DoubanChain()
                     except Exception as exc:
-                        if sub_pages_fetched == 0 and len(stream["valid_items"]) == 0:
-                            error_msg = f"探索数据源暂不可用：{exc}"
-                        break
-                    stream["next_sub_page"] = sp + 1
-                    sub_pages_fetched += 1
-                    if not batch:
-                        stream["exhausted"] = True
-                        break
-                    stream["raw_fetched"] += len(batch)
-                    new_in_batch = 0
-                    for entry in batch:
-                        item = _extract_media_item(entry, default_provider=prov, default_mtype=mtype)
-                        if item is None:
-                            continue
-                        key = f"{item['media_type']}:{item['tmdb_id']}"
-                        if key in stream["seen_raw"]:
-                            continue
-                        stream["seen_raw"].add(key)
-                        new_in_batch += 1
-                        if min_r > 0 and (item["rating"] is None or float(item["rating"]) < min_r):
-                            continue
-                        if _matches_excluded_genre(entry, item, excluded_tokens):
-                            stream["excluded_count"] += 1
-                            continue
-                        if key not in stream["seen_valid"]:
-                            stream["seen_valid"].add(key)
-                            stream["valid_items"].append(item)
-                    if new_in_batch == 0:
-                        stream["exhausted"] = True
-                        break
-            raw_fetched = int(stream["raw_fetched"])
-            excluded_count = int(stream["excluded_count"])
-            stream_exhausted = bool(stream["exhausted"])
-            normalized = [dict(x) for x in stream["valid_items"][offset:offset + c_val]]
-            has_more = (not stream_exhausted) or (len(stream["valid_items"]) > offset + len(normalized))
-            truncated_by_budget = bool(len(normalized) < c_val and not stream_exhausted and not error_msg)
+                        error_msg = f"探索数据源暂不可用：{exc}"
+                        chain_obj = None
+
+                if not error_msg and len(stream["valid_items"]) < need_total and not stream["exhausted"]:
+                    per_call_budget = 100
+                    for _ in range(per_call_budget):
+                        if len(stream["valid_items"]) >= need_total or stream["exhausted"]:
+                            break
+                        sp = int(stream["next_sub_page"])
+                        try:
+                            batch = _fetch_discover_subpage(
+                                provider=prov,
+                                media_type=mtype,
+                                sort=sort_norm,
+                                min_rating=min_r,
+                                genre=g_val,
+                                region=r_val,
+                                year=y_val,
+                                sub_page=sp,
+                                per_sub=20,
+                                chain=chain_obj,
+                            ) or []
+                        except Exception as exc:
+                            if sub_pages_fetched == 0 and len(stream["valid_items"]) == 0:
+                                error_msg = f"探索数据源暂不可用：{exc}"
+                            break
+                        stream["next_sub_page"] = sp + 1
+                        sub_pages_fetched += 1
+                        if not batch:
+                            stream["exhausted"] = True
+                            break
+                        stream["raw_fetched"] += len(batch)
+                        new_in_batch = 0
+                        for entry in batch:
+                            item = _extract_media_item(entry, default_provider=prov, default_mtype=mtype)
+                            if item is None:
+                                continue
+                            key = f"{item['media_type']}:{item['tmdb_id']}"
+                            if key in stream["seen_raw"]:
+                                continue
+                            stream["seen_raw"].add(key)
+                            new_in_batch += 1
+                            if min_r > 0 and (item["rating"] is None or float(item["rating"]) < min_r):
+                                continue
+                            if _matches_excluded_genre(entry, item, excluded_tokens):
+                                stream["excluded_count"] += 1
+                                continue
+                            if key not in stream["seen_valid"]:
+                                stream["seen_valid"].add(key)
+                                stream["valid_items"].append(item)
+                        if new_in_batch == 0:
+                            stream["exhausted"] = True
+                            break
+                raw_fetched = int(stream["raw_fetched"])
+                excluded_count = int(stream["excluded_count"])
+                stream_exhausted = bool(stream["exhausted"])
+                normalized = [dict(x) for x in stream["valid_items"][offset:offset + c_val]]
+                has_more = (not stream_exhausted) or (len(stream["valid_items"]) > offset + len(normalized))
+                truncated_by_budget = bool(len(normalized) < c_val and not stream_exhausted and not error_msg)
+        finally:
+            _release_discover_stream(stream)
     else:
         # 注入 fetcher（单测/自定义源）：同样支持自动多页聚合，遇到空页或无新增条立即停（兼容静态单页 mock）
         max_sub_pages = 12

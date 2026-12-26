@@ -41,6 +41,11 @@ const discoverEnqueuing = ref(false)
 const discoverError = ref('')
 const discoverItems = ref([])
 const discoverSelectedMap = ref({})
+const discoverExhausted = ref(false)
+const discoverHasMore = ref(false)
+const discoverTruncatedByBudget = ref(false)
+const discoverStatusNote = ref('')
+let discoverReqSeq = 0
 const failedPosterKeys = ref({})
 const discoverFilters = reactive({
   provider: 'douban',
@@ -257,31 +262,69 @@ async function runDiscover(resetPage = false) {
     discoverFilters.page = 1
     discoverSelectedMap.value = {}
   }
+  const seq = ++discoverReqSeq
+  const targetCount = Number(discoverFilters.count || 60)
   discoverLoading.value = true
   discoverError.value = ''
+  discoverStatusNote.value = ''
+  discoverExhausted.value = false
+  discoverHasMore.value = false
+  discoverTruncatedByBudget.value = false
   failedPosterKeys.value = {}
   try {
-    const res = await api.get(url('/pt/schedule/discover'), {
-      params: {
-        provider: discoverFilters.provider,
-        media_type: discoverFilters.media_type,
-        sort: discoverFilters.sort,
-        min_rating: discoverFilters.min_rating,
-        genre: discoverFilters.genre,
-        region: discoverFilters.region,
-        year: discoverFilters.year,
-        exclude_genres: (discoverFilters.exclude_genres || []).join(','),
-        page: discoverFilters.page,
-        count: discoverFilters.count || 60,
-      },
-      feedback: 'silent',
-    })
-    discoverItems.value = Array.isArray(res?.items) ? res.items : []
-    if (res?.error) discoverError.value = res.error
+    const params = {
+      provider: discoverFilters.provider,
+      media_type: discoverFilters.media_type,
+      sort: discoverFilters.sort,
+      min_rating: discoverFilters.min_rating,
+      genre: discoverFilters.genre,
+      region: discoverFilters.region,
+      year: discoverFilters.year,
+      exclude_genres: (discoverFilters.exclude_genres || []).join(','),
+      page: discoverFilters.page,
+      count: targetCount,
+    }
+    let lastCount = -1
+    const maxAutoContinue = 4
+    for (let round = 0; round <= maxAutoContinue; round += 1) {
+      const res = await api.get(url('/pt/schedule/discover'), {
+        params,
+        feedback: 'silent',
+      })
+      if (seq !== discoverReqSeq) return
+      const items = Array.isArray(res?.items) ? res.items : []
+      discoverItems.value = items
+      discoverExhausted.value = Boolean(res?.exhausted)
+      discoverHasMore.value = Boolean(res?.has_more)
+      discoverTruncatedByBudget.value = Boolean(res?.truncated_by_budget)
+      if (res?.error) {
+        discoverError.value = res.error
+        discoverStatusNote.value = ''
+        break
+      }
+      if (!res?.truncated_by_budget || !res?.has_more || res?.exhausted || items.length >= targetCount) {
+        discoverStatusNote.value = ''
+        break
+      }
+      if (items.length <= lastCount) {
+        discoverStatusNote.value = `筛选条件较严格，当前已加载 ${items.length}/${targetCount} 部（上游仍有更多结果，可点击「继续加载本页」续拉）`
+        break
+      }
+      lastCount = items.length
+      if (round < maxAutoContinue) {
+        discoverStatusNote.value = `筛选条件较严格，正在自动续拉凑满本页（当前已找到 ${items.length}/${targetCount} 部）…`
+      } else {
+        discoverStatusNote.value = `筛选条件极严格，已自动续拉至 ${items.length}/${targetCount} 部（上游尚未耗尽，可点击「继续加载本页」继续搜索）`
+      }
+    }
   } catch (err) {
-    discoverError.value = failure(err, '探索选片查询失败')
+    if (seq === discoverReqSeq) {
+      discoverError.value = failure(err, '探索选片查询失败')
+    }
   } finally {
-    discoverLoading.value = false
+    if (seq === discoverReqSeq) {
+      discoverLoading.value = false
+    }
   }
 }
 
@@ -706,6 +749,20 @@ onMounted(loadQueue)
           </v-row>
 
           <v-alert v-if="discoverError" type="warning" variant="tonal" density="compact" class="mb-2">{{ discoverError }}</v-alert>
+          <v-alert v-if="discoverStatusNote" type="info" variant="tonal" density="compact" class="mb-2">
+            <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+              <span>{{ discoverStatusNote }}</span>
+              <v-btn
+                v-if="discoverTruncatedByBudget && discoverHasMore && !discoverLoading"
+                size="x-small"
+                color="primary"
+                variant="tonal"
+                @click="runDiscover(false)"
+              >
+                继续加载本页
+              </v-btn>
+            </div>
+          </v-alert>
 
           <div v-if="discoverItems.length" class="d-flex flex-wrap align-center justify-space-between ga-2 mb-2">
             <div class="d-flex flex-wrap align-center ga-2">
@@ -733,7 +790,7 @@ onMounted(loadQueue)
             <div class="d-flex align-center ga-1">
               <v-btn size="x-small" variant="outlined" :disabled="discoverFilters.page <= 1 || discoverLoading" @click="discoverFilters.page -= 1; runDiscover(false)">上一页</v-btn>
               <span class="pt115-meta-text px-1">第 {{ discoverFilters.page }} 页</span>
-              <v-btn size="x-small" variant="outlined" :disabled="discoverLoading" @click="discoverFilters.page += 1; runDiscover(false)">下一页</v-btn>
+              <v-btn size="x-small" variant="outlined" :disabled="discoverLoading || (discoverExhausted && !discoverHasMore)" @click="discoverFilters.page += 1; runDiscover(false)">下一页</v-btn>
             </div>
           </div>
 

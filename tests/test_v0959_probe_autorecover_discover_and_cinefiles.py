@@ -548,6 +548,46 @@ class V0959ProbeAutorecoverDiscoverAndCinefilesTests(unittest.TestCase):
             self.assertTrue(res_budget["has_more"])
             self.assertTrue(res_budget["truncated_by_budget"])
 
+    def test_8_active_stream_never_evicted_by_ttl_or_capacity_and_frontend_consumes_budget_flags(self) -> None:
+        pt_scheduler.clear_discover_stream_cache()
+        self.addCleanup(pt_scheduler.clear_discover_stream_cache)
+
+        t0 = 1_760_000_000.0
+        k0 = ("douban", "movie", "score", 8.0, "", "", "2025", ())
+        s0 = pt_scheduler._get_or_create_discover_stream(k0, t0, acquire_ref=True)
+        try:
+            with s0["lock"]:
+                # 1) 持有 k0 锁时插入 17 个不同筛选条件：k0 绝不可被容量淘汰
+                for i in range(1, 18):
+                    ki = ("douban", "movie", "score", 8.0, "", "", str(2000 + i), ())
+                    pt_scheduler._get_or_create_discover_stream(ki, t0 + i)
+                s0_after_cap = pt_scheduler._get_or_create_discover_stream(k0, t0 + 20)
+                self.assertIs(s0_after_cap, s0)
+
+                # 2) 持有 k0 锁且超过 300s TTL：k0 绝不可被 TTL 过期替换
+                s0_after_ttl = pt_scheduler._get_or_create_discover_stream(k0, t0 + 400.0)
+                self.assertIs(s0_after_ttl, s0)
+        finally:
+            pt_scheduler._release_discover_stream(s0)
+
+        # 3) 释放锁且超过 300s 后，空闲流正常可被 TTL 清理
+        s0_new = pt_scheduler._get_or_create_discover_stream(k0, float(s0["ts"]) + 400.0)
+        self.assertIsNot(s0_new, s0)
+
+        # 4) 前端 PtScheduleTab.vue 消费 truncated_by_budget / has_more / exhausted 并自动续拉+提供手动续拉入口
+        vue_text = (
+            Path(__file__).resolve().parents[1]
+            / "plugins.v3"
+            / "pt115orchestrator"
+            / "src"
+            / "PtScheduleTab.vue"
+        ).read_text(encoding="utf-8")
+        self.assertIn("truncated_by_budget", vue_text)
+        self.assertIn("discoverHasMore", vue_text)
+        self.assertIn("discoverExhausted", vue_text)
+        self.assertIn("maxAutoContinue", vue_text)
+        self.assertIn("继续加载本页", vue_text)
+
 
 if __name__ == "__main__":
     unittest.main()
