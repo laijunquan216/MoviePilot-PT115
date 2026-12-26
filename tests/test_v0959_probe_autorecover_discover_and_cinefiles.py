@@ -388,6 +388,166 @@ class V0959ProbeAutorecoverDiscoverAndCinefilesTests(unittest.TestCase):
         self.assertIn("第 1/4 次自动冷却退避（累计第 5/8 次）", msgs[0]["message"])
         self.assertNotIn("5/4", msgs[0]["message"])
 
+    def test_6_discover_concurrent_same_query_is_thread_safe(self) -> None:
+        import sys
+        import threading
+        from time import sleep
+        import types
+
+        pt_scheduler.clear_discover_stream_cache()
+        self.addCleanup(pt_scheduler.clear_discover_stream_cache)
+
+        with TemporaryDirectory() as tmp:
+            store = self._new_store(Path(tmp))
+
+            def slow_subpage(*, sub_page: int, per_sub: int = 20, **_kw):
+                sleep(0.02)
+                if sub_page > 20:
+                    return []
+                base = (sub_page - 1) * 20
+                return [
+                    {
+                        "tmdb_id": str(810000 + base + i),
+                        "title": f"并发片{base + i}",
+                        "year": "2025",
+                        "rating": 8.3,
+                        "genres": ["剧情"],
+                    }
+                    for i in range(1, 21)
+                ]
+
+            fake_douban_mod = types.ModuleType("app.chain.douban")
+            fake_douban_mod.DoubanChain = lambda: object()  # type: ignore[attr-defined]
+            orig_douban_mod = sys.modules.get("app.chain.douban")
+            sys.modules["app.chain.douban"] = fake_douban_mod
+            self.addCleanup(
+                lambda: sys.modules.__setitem__("app.chain.douban", orig_douban_mod)
+                if orig_douban_mod is not None
+                else sys.modules.pop("app.chain.douban", None)
+            )
+            orig_fetch = pt_scheduler._fetch_discover_subpage
+            pt_scheduler._fetch_discover_subpage = slow_subpage  # type: ignore[assignment]
+            self.addCleanup(setattr, pt_scheduler, "_fetch_discover_subpage", orig_fetch)
+
+            results: list[dict] = []
+            errors: list[Exception] = []
+            barrier = threading.Barrier(2)
+
+            def _worker():
+                try:
+                    barrier.wait()
+                    res = pt_scheduler.discover_media(
+                        store, provider="douban", media_type="movie", year="2025",
+                        page=1, count=60, subscribe_checker=lambda *_: False,
+                    )
+                    results.append(res)
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            # 两个并发请求必须均返回完整 60 条且结果完全一致、绝不误标 exhausted
+            self.assertEqual(results[0]["total"], 60)
+            self.assertEqual(results[1]["total"], 60)
+            self.assertFalse(results[0]["exhausted"])
+            self.assertFalse(results[1]["exhausted"])
+            self.assertEqual(
+                [x["tmdb_id"] for x in results[0]["items"]],
+                [x["tmdb_id"] for x in results[1]["items"]],
+            )
+            # 随后第 2 页必须仍能正常拉取 60 条且与第 1 页 0 重复
+            p2 = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025",
+                page=2, count=60, subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(p2["total"], 60)
+            self.assertEqual(
+                len({x["tmdb_id"] for x in results[0]["items"]} & {x["tmdb_id"] for x in p2["items"]}),
+                0,
+            )
+
+    def test_7_discover_heavy_filter_fills_90_and_reports_budget_status(self) -> None:
+        import sys
+        import types
+
+        pt_scheduler.clear_discover_stream_cache()
+        self.addCleanup(pt_scheduler.clear_discover_stream_cache)
+
+        with TemporaryDirectory() as tmp:
+            store = self._new_store(Path(tmp))
+            fake_douban_mod = types.ModuleType("app.chain.douban")
+            fake_douban_mod.DoubanChain = lambda: object()  # type: ignore[attr-defined]
+            orig_douban_mod = sys.modules.get("app.chain.douban")
+            sys.modules["app.chain.douban"] = fake_douban_mod
+            self.addCleanup(
+                lambda: sys.modules.__setitem__("app.chain.douban", orig_douban_mod)
+                if orig_douban_mod is not None
+                else sys.modules.pop("app.chain.douban", None)
+            )
+            orig_fetch = pt_scheduler._fetch_discover_subpage
+            self.addCleanup(setattr, pt_scheduler, "_fetch_discover_subpage", orig_fetch)
+
+            # A) 重过滤 5% 通过率（每子页 20 条仅 1 条 >=8.0）：单次 count=90 必须取满 90 部
+            def sparse_5pct_subpage(*, sub_page: int, per_sub: int = 20, **_kw):
+                if sub_page > 150:
+                    return []
+                base = (sub_page - 1) * 20
+                return [
+                    {
+                        "tmdb_id": str(820000 + base + i),
+                        "title": f"严选高分片{base + i}",
+                        "year": "2025",
+                        "rating": 8.6 if i == 1 else 6.2,
+                        "genres": ["剧情"],
+                    }
+                    for i in range(1, 21)
+                ]
+
+            pt_scheduler._fetch_discover_subpage = sparse_5pct_subpage  # type: ignore[assignment]
+            res90 = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025", min_rating=8.0,
+                page=1, count=90, subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(res90["total"], 90)
+            self.assertFalse(res90["truncated_by_budget"])
+            self.assertFalse(res90["exhausted"])
+            self.assertTrue(res90["has_more"])
+
+            # B) 极稀疏（每 2 子页才 1 条达标，100 子页预算内仅 50 条 < 90）：显式返回 truncated_by_budget=True & has_more=True & exhausted=False
+            pt_scheduler.clear_discover_stream_cache()
+
+            def ultra_sparse_subpage(*, sub_page: int, per_sub: int = 20, **_kw):
+                if sub_page > 300:
+                    return []
+                base = (sub_page - 1) * 20
+                return [
+                    {
+                        "tmdb_id": str(830000 + base + i),
+                        "title": f"极稀疏片{base + i}",
+                        "year": "2025",
+                        "rating": 8.8 if (sub_page % 2 == 1 and i == 1) else 5.5,
+                        "genres": ["剧情"],
+                    }
+                    for i in range(1, 21)
+                ]
+
+            pt_scheduler._fetch_discover_subpage = ultra_sparse_subpage  # type: ignore[assignment]
+            res_budget = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025", min_rating=8.0,
+                page=1, count=90, subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(res_budget["total"], 50)
+            self.assertFalse(res_budget["exhausted"])
+            self.assertTrue(res_budget["has_more"])
+            self.assertTrue(res_budget["truncated_by_budget"])
+
 
 if __name__ == "__main__":
     unittest.main()
