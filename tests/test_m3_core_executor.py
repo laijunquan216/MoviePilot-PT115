@@ -197,7 +197,17 @@ class M3CoreExecutorTests(unittest.TestCase):
                     old_alpha: {"path": old_alpha, "pickcode": "pkoldalpha0000001"},
                     pkg_alpha: {"path": pkg_alpha, "pickcode": "pknewalpha0000001"},
                 })
-                res = core_executor.execute_core_tasks(store, tasks, cfg_live, adapter, storage=sandbox, dry_run=False, now=200)
+                # v0.9.64 起 scrape_failed 降级保留 STRM 不回滚整项；此处用 STRM 写入异常验证原子逆序回滚不变量
+                orig_write_strm = core_executor.write_local_strm
+
+                def _fail_write_strm(*_a, **_kw):
+                    raise OSError("simulated_strm_write_error")
+
+                core_executor.write_local_strm = _fail_write_strm
+                try:
+                    res = core_executor.execute_core_tasks(store, tasks, cfg_live, adapter, storage=sandbox, dry_run=False, now=200)
+                finally:
+                    core_executor.write_local_strm = orig_write_strm
                 self.assertEqual(res["status"], "rolled_back")
                 self.assertEqual(res["counts"]["rolled_back"], 1)
                 self.assertTrue(sandbox.exists(old_alpha))

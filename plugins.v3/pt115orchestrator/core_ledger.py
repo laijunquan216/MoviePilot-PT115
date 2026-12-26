@@ -11,7 +11,7 @@ from typing import Callable
 
 from .cloud_provider import configured_storages
 from .core_config import CoreLoopConfig
-from .core_mp_adapter import MPNativeAdapter, load_mp_transfer_history_index
+from .core_mp_adapter import MPNativeAdapter, load_mp_transfer_history_index, normalize_lower_ext
 from .package_groups import _VIDEOS
 
 _VIDEO_EXTS = _VIDEOS | {"ts", "m2ts", "flv", "wmv", "rmvb", "iso"}
@@ -2000,6 +2000,11 @@ def screen_package_files(
 ) -> dict:
     """大包扫描三态筛选引擎：输出 ADD（新增入库）/ UPGRADE（洗版替换）/ KEEP_IN_PACKAGE（留在原大包）。"""
     ledger_by_work, ledger_exact = _load_ledger_maps(store)
+    existing_norm_paths = {
+        normalize_lower_ext(str(r.get("cloud_path") or ""))
+        for r in ledger_by_work.values()
+        if r.get("cloud_path")
+    }
     rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
     results: list[dict] = []
     counts = {"ADD": 0, "UPGRADE": 0, "KEEP_IN_PACKAGE": 0}
@@ -2244,6 +2249,42 @@ def screen_package_files(
                 "manual_eligible": manual_ok,
                 "reason": keep_reason_text,
                 "priority": None,
+                "existing": existing,
+                "target": None,
+                "manual_target": target_info,
+                "staging_path": "",
+                "real_115_writes": 0,
+            })
+            continue
+
+        norm_target = normalize_lower_ext(str((target_info or {}).get("target_path") or ""))
+        if existing is None and norm_target and norm_target in existing_norm_paths:
+            counts["KEEP_IN_PACKAGE"] += 1
+            results.append({
+                "object_id": oid,
+                "provider_id": provider_id,
+                "pickcode": pickcode,
+                "sha1": sha1,
+                "size": size,
+                "name": name,
+                "source_path": cloud_path,
+                "work_key": work_key,
+                "media_type": rec["media_type"],
+                "tmdb_id": str(rec["tmdb_id"]),
+                "title": rec["title"],
+                "year": rec.get("year"),
+                "season": rec.get("season"),
+                "episode": rec.get("episode"),
+                "category": item_cat,
+                "poster_url": item_poster,
+                "resolution": new_res,
+                "resolution_label": resolution_label(new_res),
+                "decision": "KEEP_IN_PACKAGE",
+                "decision_label": "留在原大包",
+                "keep_reason_code": "not_better_than_library",
+                "manual_eligible": False,
+                "reason": f"目标路径已在 115 资源库账本中存在（{norm_target}），视为已入库无需重复迁移",
+                "priority": prio,
                 "existing": existing,
                 "target": None,
                 "manual_target": target_info,

@@ -489,12 +489,25 @@ onUnmounted(stopAllPolling)
         >
           一键补齐缺失STRM并刮削 ({{ totalMissingStrm }})
         </v-btn>
-        <v-btn class="pt115-action-btn" variant="outlined" color="secondary" prepend-icon="mdi-eye-check-outline" :loading="dvAuditing" @click="startDvAudit">
-          检查纯杜比 P5 漏网
-        </v-btn>
         <v-btn class="pt115-action-btn" variant="outlined" color="primary" prepend-icon="mdi-reload" :disabled="scanning" @click="scanLibrary(true)">
           全量重扫
         </v-btn>
+        <v-menu location="bottom end">
+          <template #activator="{ props: menuProps }">
+            <v-btn v-bind="menuProps" class="pt115-action-btn" variant="outlined" color="secondary" prepend-icon="mdi-dots-horizontal" :loading="dvAuditing">
+              更多操作
+            </v-btn>
+          </template>
+          <v-list density="compact">
+            <v-list-item
+              prepend-icon="mdi-eye-check-outline"
+              title="检查纯杜比 P5 漏网"
+              subtitle="只读健康检查（绝不自动删除或替换）"
+              :disabled="dvAuditing"
+              @click="startDvAudit"
+            />
+          </v-list>
+        </v-menu>
         <v-btn class="pt115-action-btn" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadLedger(false)">刷新</v-btn>
       </div>
     </div>

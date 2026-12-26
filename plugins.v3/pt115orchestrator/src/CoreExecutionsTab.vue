@@ -65,6 +65,8 @@ function decisionMeta(decision) {
 function stepStatusMeta(status) {
   const key = String(status || '').toLowerCase()
   if (key === 'done' || key === 'completed') return { label: '已完成', color: 'success' }
+  if (key === 'skipped_exists') return { label: '目标已存在·已入库', color: 'success' }
+  if (key === 'source_missing') return { label: '源已缺失·已剔除', color: 'warning' }
   if (key === 'rolled_back') return { label: '已回滚', color: 'info' }
   if (key === 'pending_move' || key === 'pending') return { label: '待移动', color: 'warning' }
   if (key === 'running') return { label: '执行中', color: 'primary' }
