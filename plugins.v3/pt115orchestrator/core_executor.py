@@ -384,7 +384,11 @@ class MPStorageAdapter:
         return client
 
     def _lookup_by_file_id(self, client, src: str, file_id: str, pickcode: str = ""):
-        """通过 115 OpenAPI GET /open/folder/get_info?file_id=... 定位源文件，彻底绕过含 *** 打码路径无法按路径查询的问题。"""
+        """通过 115 OpenAPI GET /open/folder/get_info?file_id=... 定位源文件。
+        严格区分「确认不存在」与「查询失败/限流」：
+        - 接口抛异常或返回 None（非有效响应字典）时必须抛出异常，绝不静默返回 None 误判 source_missing；
+        - 仅当接口返回明确不存在的有效字典响应（如 code=20004/430004 或无 file_id）时才返回 None。
+        """
         clean_fid = str(file_id or "").strip()
         if not clean_fid.isdigit():
             return None
@@ -392,19 +396,18 @@ class MPStorageAdapter:
         if not callable(request_api):
             return None
         self._pace()
-        try:
-            info = request_api(
-                "GET",
-                "/open/folder/get_info",
-                "data",
-                params={"file_id": int(clean_fid)},
-                no_error_log=True,
-            )
-        except Exception:
-            return None
-        if isinstance(info, dict) and isinstance(info.get("data"), dict):
-            info = info["data"]
+        resp = request_api(
+            "GET",
+            "/open/folder/get_info",
+            params={"file_id": int(clean_fid)},
+            no_error_log=True,
+            accepted_codes=(0, 20004, 430004),
+        )
+        if resp is None or not isinstance(resp, dict):
+            raise RuntimeError(f"115 无法确认源文件状态（查询失败或限流）: file_id={clean_fid} ({src})")
+        info = resp.get("data") if isinstance(resp.get("data"), dict) else resp
         if not isinstance(info, dict) or not info.get("file_id"):
+            # 明确的业务不存在响应（如 20004/430004 或空 data）
             return None
         parent_cid = None
         paths = info.get("paths")
@@ -428,12 +431,13 @@ class MPStorageAdapter:
         )
 
     def _resolve_source_item(self, client, src: str, *, file_id: str = "", pickcode: str = ""):
-        """定位 115 源文件：打码路径（含 *）优先按 file_id 定位，普通路径优先按路径查询、查不到时回退按 file_id 定位。"""
+        """定位 115 源文件：
+        - 打码路径（含 *）且有数字 file_id：直接按 file_id 严格查询（查询异常直接向上抛出，绝不回退路径误判不存在）；
+        - 普通路径：先按路径严格查询，仅在确认不存在且有数字 file_id 时回退按 file_id 严格查询。
+        """
         clean_fid = str(file_id or "").strip()
         if "*" in str(src or "") and clean_fid.isdigit():
-            by_id = self._lookup_by_file_id(client, src, clean_fid, pickcode=pickcode)
-            if by_id is not None:
-                return by_id
+            return self._lookup_by_file_id(client, src, clean_fid, pickcode=pickcode)
         self._pace()
         found = client.get_item_strict(Path(src))
         if found is not None and getattr(found, "fileid", None):

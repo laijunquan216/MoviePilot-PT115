@@ -257,6 +257,84 @@ class V0964Batch11ExecErrorsMaskedPathAndP5MenuTests(unittest.TestCase):
         self.assertIn("目标已存在·已入库", exec_vue)
         self.assertIn("源已缺失·已剔除", exec_vue)
 
+    def test_5_rate_limit_or_query_error_never_marks_source_missing_or_demotes(self) -> None:
+        masked_src = "/刮削完电影/13【洪金宝】/1*******/八両金.mkv"
+        normal_src = "/大包/Normal.2024.mkv"
+        target_dst = "/影视资源/电影/华语电影/八两金 (1989)/八两金 (1989).mkv"
+
+        class RateLimitClient:
+            def __init__(self, mode: str = "raise"):
+                self.mode = mode
+
+            def get_item_strict(self, path_obj: Path):
+                return None
+
+            def _request_api(self, method: str, endpoint: str, *args, **kwargs):
+                if self.mode == "raise":
+                    raise RuntimeError("115 rate limit 403")
+                if self.mode == "none":
+                    return None
+                return {"state": False, "code": 20004, "data": {}}
+
+        # 1) _request_api 抛限流异常：打码路径与普通路径回退 file_id 均必须向上抛错，绝不返回 False
+        st_raise = core_executor.MPStorageAdapter("u115")
+        st_raise._pace = lambda: None  # type: ignore[method-assign]
+        st_raise._client = RateLimitClient("raise")
+        with self.assertRaises(RuntimeError):
+            st_raise.exists(masked_src, file_id="123456")
+        with self.assertRaises(RuntimeError):
+            st_raise.exists(normal_src, file_id="123456")
+
+        # 2) _request_api 返回 None（请求失败/状态未知）：同样抛错，绝不误判不存在
+        st_none = core_executor.MPStorageAdapter("u115")
+        st_none._pace = lambda: None  # type: ignore[method-assign]
+        st_none._client = RateLimitClient("none")
+        with self.assertRaises(RuntimeError):
+            st_none.exists(masked_src, file_id="123456")
+
+        # 3) _request_api 返回明确不存在业务码 20004 字典：返回 False（确认不存在）
+        st_notfound = core_executor.MPStorageAdapter("u115")
+        st_notfound._pace = lambda: None  # type: ignore[method-assign]
+        st_notfound._client = RateLimitClient("not_found")
+        self.assertFalse(st_notfound.exists(masked_src, file_id="123456"))
+
+        # 4) 端到端 execute_core_tasks + enrich：限流异常绝不产生 source_missing，且待处理项不被剔除
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            strm_root = root / "strm"
+            strm_root.mkdir()
+            store = self._new_store(root)
+            cfg = core_config.CoreLoopConfig(
+                u115_storage="115网盘",
+                u115_library_roots=["/影视资源"],
+                u115_package_roots=["/大包"],
+                local_strm_root=str(strm_root),
+                strm_helper_origin="http://127.0.0.1:3001",
+                priority_rule_group="PT115",
+                real_115_write_enabled=True,
+            )
+            adapter = core_mp_adapter.MPNativeAdapter()
+            tasks = [
+                {
+                    "object_id": "oid_rl", "provider_id": "123456", "work_key": "movie:88801",
+                    "media_type": "movie", "tmdb_id": "88801", "title": "八两金", "year": 1989,
+                    "decision": "ADD", "name": "八両金.mkv",
+                    "source_path": masked_src, "pickcode": "pcblj123456789", "sha1": "s_rl", "size": 4096,
+                    "target": {"target_path": target_dst},
+                }
+            ]
+            res = core_executor.execute_core_tasks(
+                store, tasks, cfg, adapter, storage=st_raise, dry_run=False, now=1_760_000_000_000,
+            )
+            self.assertEqual(res["counts"]["source_missing"], 0)
+            self.assertEqual(res["steps"][0]["status"], "rolled_back")
+            self.assertIn("115 rate limit 403", res["steps"][0]["error"])
+
+            enriched = core_executor.enrich_screening_with_executions(store, {"items": tasks, "summary": {}})
+            self.assertEqual(enriched["items"][0]["decision"], "ADD")
+            self.assertFalse(enriched["items"][0]["executed"])
+            self.assertEqual(enriched["summary"]["add"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
