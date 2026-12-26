@@ -199,12 +199,21 @@ def get_latest_job(store, kind: str = "") -> dict[str, Any] | None:
             return None
         if kind:
             row = db.execute(
-                "SELECT * FROM core_jobs WHERE kind=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                """
+                SELECT * FROM core_jobs
+                WHERE kind=?
+                ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, created_at DESC, rowid DESC
+                LIMIT 1
+                """,
                 (kind,),
             ).fetchone()
         else:
             row = db.execute(
-                "SELECT * FROM core_jobs ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                """
+                SELECT * FROM core_jobs
+                ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, created_at DESC, rowid DESC
+                LIMIT 1
+                """,
             ).fetchone()
     return _row_to_job(row) if row is not None else None
 

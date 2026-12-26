@@ -527,13 +527,22 @@ async function runScreen() {
   }
 }
 
+let execPollSeq = 0
+let execPollFailures = 0
+const isExecRunning = computed(() => Boolean(executing.value && execJob.value && execJob.value.status === 'running'))
 const execProgress = computed(() => execJob.value?.progress || {})
 
 function applyFinishedExecJob(job, { silent = false } = {}) {
+  execPollSeq += 1
+  execPollFailures = 0
   executing.value = false
   execCancelling.value = false
   stopExecPolling()
-  if (!job) return
+  if (!job) {
+    execJob.value = null
+    return
+  }
+  execJob.value = job
   const res = job.result || {}
   const failedIds = Array.isArray(res.failed_object_ids)
     ? res.failed_object_ids
@@ -567,46 +576,72 @@ function applyFinishedExecJob(job, { silent = false } = {}) {
   emit('executed', res)
 }
 
-async function pollExecJob(jobId) {
+async function pollExecJob(jobId, seq = execPollSeq) {
   stopExecPolling()
+  if (seq !== execPollSeq) return
   try {
     const job = await request(props.api.get(`${base.value}/core/jobs/${encodeURIComponent(jobId)}`))
+    if (seq !== execPollSeq) return
+    execPollFailures = 0
     execJob.value = job
     if (job.status === 'running') {
       executing.value = true
-      execPollTimer = setTimeout(() => pollExecJob(jobId), 2000)
+      execPollTimer = setTimeout(() => pollExecJob(jobId, seq), 2000)
       return
     }
     applyFinishedExecJob(job)
   } catch (error) {
+    if (seq !== execPollSeq) return
+    execPollFailures += 1
+    if (execPollFailures < 5) {
+      execPollTimer = setTimeout(() => pollExecJob(jobId, seq), 3000)
+      return
+    }
     executing.value = false
     stopExecPolling()
     feedback.value = { type: 'error', text: failure(error, '查询后台执行任务进度') }
   }
 }
 
-async function restoreLatestExecJob() {
+async function restoreLatestExecJob(retryLeft = 1) {
+  const seq = execPollSeq
   try {
     const data = await request(props.api.get(`${base.value}/core/jobs/latest`, { params: { kind: 'core_execute' } }))
+    if (seq !== execPollSeq) return
     const job = data?.job || null
-    if (!job) return
+    if (!job) {
+      executing.value = false
+      execJob.value = null
+      return
+    }
     execJob.value = job
     if (job.status === 'running' && job.job_id) {
+      const nextSeq = ++execPollSeq
+      execPollFailures = 0
       executing.value = true
-      execPollTimer = setTimeout(() => pollExecJob(job.job_id), 2000)
+      stopExecPolling()
+      execPollTimer = setTimeout(() => pollExecJob(job.job_id, nextSeq), 2000)
     } else if (job.status === 'interrupted') {
       applyFinishedExecJob(job)
     } else {
       applyFinishedExecJob(job, { silent: true })
     }
-  } catch (_) {}
+  } catch (_) {
+    if (retryLeft > 0 && seq === execPollSeq) {
+      execPollTimer = setTimeout(() => restoreLatestExecJob(retryLeft - 1), 2000)
+    }
+  }
 }
 
 async function submitExecutePayload({ objectIds, forceObjectIds = [], live = false }) {
   if (!objectIds.length || executing.value) return
   const isLive = live === true
+  const seq = ++execPollSeq
+  execPollFailures = 0
+  stopExecPolling()
   executing.value = true
   execCancelling.value = false
+  execJob.value = null
   lastExecFailedIds.value = []
   feedback.value = null
   try {
@@ -618,17 +653,20 @@ async function submitExecutePayload({ objectIds, forceObjectIds = [], live = fal
       dry_run: !isLive,
       batch_size: EXECUTE_BATCH_SIZE,
     }))
+    if (seq !== execPollSeq) return
     execJob.value = job
     if (job.already_running) {
       feedback.value = { type: 'info', text: '已有后台执行任务在运行，已自动接回实时进度（未重复提交）。' }
     }
     if (job.status === 'running' && job.job_id) {
-      execPollTimer = setTimeout(() => pollExecJob(job.job_id), 2000)
+      execPollTimer = setTimeout(() => pollExecJob(job.job_id, seq), 2000)
     } else {
       applyFinishedExecJob(job)
     }
   } catch (error) {
+    if (seq !== execPollSeq) return
     executing.value = false
+    execJob.value = null
     feedback.value = {
       type: 'error',
       text: failure(error, isLive ? '启动后台真实执行' : '启动后台沙箱演练'),
@@ -860,11 +898,15 @@ function confirmLiveExecute() {
   runExecute(true)
 }
 
+defineExpose({ restoreLatestExecJob })
+
 onMounted(async () => {
-  await loadCoreConfigFlag()
-  await restoreLatestJob()
-  await restoreLatestExecJob()
-  await restoreLatestBatchProbeJob()
+  await Promise.allSettled([
+    loadCoreConfigFlag(),
+    restoreLatestExecJob(),
+    restoreLatestBatchProbeJob(),
+    restoreLatestJob(),
+  ])
 })
 onUnmounted(stopAllPolling)
 </script>
@@ -918,7 +960,7 @@ onUnmounted(stopAllPolling)
       />
     </div>
 
-    <v-card v-if="executing && execJob" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3 pt-exec-batch-card">
+    <v-card v-if="isExecRunning" variant="tonal" color="warning" rounded="lg" class="pa-3 mb-3 pt-exec-batch-card">
       <v-progress-linear
         :indeterminate="!execProgress.total_files"
         :model-value="execProgress.total_files ? Math.min(100, ((execProgress.processed_files || 0) / execProgress.total_files) * 100) : 0"

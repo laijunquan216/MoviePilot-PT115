@@ -20,7 +20,13 @@ const tabLabels = {
   pt_auto: 'PT 站点流量、任务进度、空间清理与自动追片',
 }
 const screeningSegment = ref('screening')
+const screeningRef = ref(null)
 const executionsRef = ref(null)
+watch(screeningSegment, seg => {
+  if (seg === 'screening') {
+    screeningRef.value?.restoreLatestExecJob?.()
+  }
+})
 async function onCoreExecuted() {
   tab.value = 'screening'
   screeningSegment.value = 'executions'
@@ -143,7 +149,7 @@ onBeforeUnmount(() => {
           <v-tab value="executions" prepend-icon="mdi-history">执行记录</v-tab>
         </v-tabs>
         <div v-show="screeningSegment === 'screening'">
-          <CoreScreeningTab :key="`scr-${pluginId}`" :api="props.api" :plugin-id="pluginId" @executed="onCoreExecuted" />
+          <CoreScreeningTab ref="screeningRef" :key="`scr-${pluginId}`" :api="props.api" :plugin-id="pluginId" @executed="onCoreExecuted" />
         </div>
         <CoreExecutionsTab v-if="screeningSegment === 'executions'" ref="executionsRef" :key="`exe-${pluginId}`" :api="props.api" :plugin-id="pluginId" />
       </template>
