@@ -1,0 +1,246 @@
+"""v0.9.59 回归测试：
+1. 探测熔断无人值守自动恢复（递增冷却退避、不跳过熔断项、达上限优雅停止，覆盖安全批量探测/待入库校验/已入库 P5 检查）；
+2. 自动追片发现页多子页动态聚合：过滤演唱会/纪录片与评分下限后自动补拉后续子页，取满 60/90 部或直到上游真实耗尽；
+3. CineFiles（cinefiles.info / tracker.cinefiles.info / 历史 CineFiles 名称）默认归类到「观众」。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from support import load_plugin
+
+_PLUGIN, _ = load_plugin()
+Store = _PLUGIN.store.Store
+core_config = _PLUGIN.core_config
+core_jobs = _PLUGIN.core_jobs
+core_ledger = _PLUGIN.core_ledger
+core_mp_adapter = _PLUGIN.core_mp_adapter
+core_probe = _PLUGIN.core_probe
+pt_pipeline = _PLUGIN.pt_pipeline
+pt_scheduler = _PLUGIN.pt_scheduler
+
+
+_FFPROBE_OK_4K = {
+    "streams": [
+        {
+            "codec_type": "video",
+            "codec_name": "hevc",
+            "width": 3840,
+            "height": 2160,
+            "color_transfer": "smpte2084",
+        }
+    ]
+}
+
+
+def _ok_priority(name: str, **_kw):
+    if "2160P" in name.upper() or "4K" in name.upper():
+        return {"rule_group": "PT115", "priority_rank": 1, "pri_order": 100, "label": "P1 4K"}
+    return None
+
+
+class V0959ProbeAutorecoverDiscoverAndCinefilesTests(unittest.TestCase):
+    def _new_store(self, root: Path):
+        store = Store(root / "pt115.db")
+        store.start()
+        self.addCleanup(store.stop)
+        return store
+
+    def test_1_batch_probe_circuit_breaker_auto_recovers_and_stops_at_limit(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._new_store(Path(tmp))
+            now = 1_760_000_000_000
+            cfg = core_config.CoreLoopConfig(
+                u115_storage="115网盘",
+                u115_library_roots=["/影视资源"],
+                u115_package_roots=["/大包"],
+                priority_rule_group="PT115",
+            )
+            adapter = core_mp_adapter.MPNativeAdapter(
+                priority_fn=_ok_priority,
+                rule_groups_fn=lambda: [{"name": "PT115", "rule_string": "4K"}],
+            )
+            items = [
+                {
+                    "object_id": f"o{i}", "work_key": f"movie:{900 + i}", "media_type": "movie",
+                    "tmdb_id": str(900 + i), "title": f"影片{i}", "year": 2024,
+                    "decision": "KEEP_IN_PACKAGE", "keep_reason_code": "missing_unmatched",
+                    "name": f"Movie{i}.2024.mkv", "source_path": f"/大包/Movie{i}.2024.mkv",
+                    "pickcode": f"pc{i}", "sha1": f"sha{i}", "size": 5_000_000_000,
+                }
+                for i in range(1, 4)
+            ]
+            job = core_jobs.create_job(store, "package_screen", now=now)
+            core_jobs.finish_job(
+                store, job["job_id"], status="done", phase="done",
+                progress={"total_files": 3},
+                result={"items": items, "summary": {"total": 3, "keep_in_package": 3}},
+                now=now + 1000,
+            )
+
+            # A) 第 2 项连续触发 2 次 403 限流，经 900s -> 1800s 自动冷却后原地重试成功并跑完全部 3 项
+            attempts_on_pc2 = {"n": 0}
+            slept: list[float] = []
+            progress_msgs: list[str] = []
+
+            def flaky_ffprobe(url: str, hdrs: dict):
+                if "pc2" in url and attempts_on_pc2["n"] < 2:
+                    attempts_on_pc2["n"] += 1
+                    raise RuntimeError("HTTP 403 Forbidden: 115 限流")
+                return _FFPROBE_OK_4K
+
+            res = core_probe.run_safe_batch_probe(
+                store,
+                cfg,
+                adapter,
+                interval_seconds=0.0,
+                stream_url_fn=lambda sid, path, pc: (f"http://127.0.0.1/{pc}.mkv", {}),
+                ffprobe_fn=flaky_ffprobe,
+                sleep_fn=lambda sec: slept.append(sec),
+                on_progress=lambda p: progress_msgs.append(str(p.get("message") or "")),
+                max_circuit_recoveries=3,
+                cooldown_schedule_seconds=(900, 1800, 3600),
+            )
+            self.assertFalse(res["circuit_broken"])
+            self.assertEqual(res["probed"], 3)
+            self.assertEqual(res["promoted_add"], 3)
+            self.assertEqual(res["circuit_recoveries"], 2)
+            self.assertEqual(res["total_cooldown_seconds"], 2700)
+            self.assertEqual(slept, [900.0, 1800.0])
+            self.assertTrue(any("自动冷却退避" in m for m in progress_msgs))
+
+            # B) 持续 403 超过恢复上限（max_circuit_recoveries=2）：冷却 2 次后第 3 次触发才熔断停止
+            job2 = core_jobs.create_job(store, "package_screen", now=now + 5000)
+            fresh_items = [
+                {
+                    "object_id": "x1", "work_key": "movie:999", "media_type": "movie",
+                    "tmdb_id": "999", "title": "持续限流片", "year": 2024,
+                    "decision": "KEEP_IN_PACKAGE", "keep_reason_code": "missing_unmatched",
+                    "name": "Blocked.2024.mkv", "source_path": "/大包/Blocked.2024.mkv",
+                    "pickcode": "pc_block", "sha1": "sha_block", "size": 5_000_000_000,
+                }
+            ]
+            core_jobs.finish_job(
+                store, job2["job_id"], status="done", phase="done",
+                progress={"total_files": 1},
+                result={"items": fresh_items, "summary": {"total": 1, "keep_in_package": 1}},
+                now=now + 6000,
+            )
+            slept2: list[float] = []
+
+            def always_403(url: str, hdrs: dict):
+                raise RuntimeError("HTTP 403 Forbidden: 115 限流")
+
+            res2 = core_probe.run_safe_batch_probe(
+                store,
+                cfg,
+                adapter,
+                interval_seconds=0.0,
+                stream_url_fn=lambda sid, path, pc: (f"http://127.0.0.1/{pc}.mkv", {}),
+                ffprobe_fn=always_403,
+                sleep_fn=lambda sec: slept2.append(sec),
+                max_circuit_recoveries=2,
+                cooldown_schedule_seconds=(600, 1200, 2400),
+            )
+            self.assertTrue(res2["circuit_broken"])
+            self.assertEqual(res2["circuit_recoveries"], 2)
+            self.assertEqual(slept2, [600.0, 1200.0])
+
+    def test_2_discover_media_aggregates_multiple_subpages_to_fill_60_and_90(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._new_store(Path(tmp))
+
+            # 模拟豆瓣每子页返回 20 条：其中每页 8 条是演唱会/低分被过滤，12 条有效；共 10 页（120 条有效）
+            def paged_fetcher(*, page: int, count: int, **_kw):
+                if page > 10:
+                    return []
+                batch = []
+                base = (page - 1) * 20
+                for i in range(20):
+                    idx = base + i + 1
+                    if i % 5 == 0:
+                        # 演唱会，应被排除
+                        batch.append({
+                            "tmdb_id": str(50000 + idx), "title": f"巡回演唱会{idx}", "year": "2025",
+                            "rating": 9.2, "genres": ["演唱会", "音乐"],
+                        })
+                    elif i % 5 == 1:
+                        # 低分片，应被 min_rating=7.5 过滤
+                        batch.append({
+                            "tmdb_id": str(50000 + idx), "title": f"低分电影{idx}", "year": "2025",
+                            "rating": 5.8, "genres": ["剧情"],
+                        })
+                    else:
+                        batch.append({
+                            "tmdb_id": str(50000 + idx), "title": f"优质电影{idx}", "year": "2025",
+                            "rating": 8.1, "genres": ["剧情", "动作"],
+                        })
+                return batch
+
+            # 请求 60 部 + min_rating=7.5：自动拉取 >=5 个子页并凑满 60 部
+            res60 = pt_scheduler.discover_media(
+                store,
+                provider="douban",
+                media_type="movie",
+                year="2025",
+                min_rating=7.5,
+                page=1,
+                count=60,
+                discover_fetcher=paged_fetcher,
+                subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(res60["total"], 60)
+            self.assertGreaterEqual(res60["sub_pages_fetched"], 5)
+            self.assertTrue(all(float(it["rating"]) >= 7.5 for it in res60["items"]))
+            self.assertTrue(all("演唱会" not in it["title"] for it in res60["items"]))
+
+            # 请求 90 部 + 无最低评分：自动补拉凑满 90 部
+            res90 = pt_scheduler.discover_media(
+                store,
+                provider="douban",
+                media_type="movie",
+                year="2025",
+                min_rating=0.0,
+                page=1,
+                count=90,
+                discover_fetcher=paged_fetcher,
+                subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(res90["total"], 90)
+            self.assertGreaterEqual(res90["sub_pages_fetched"], 6)
+
+            # 上游真实只有 28 条有效时，拉到空页即停止，返回 28 条不死循环
+            def short_fetcher(*, page: int, **_kw):
+                if page > 2:
+                    return []
+                base = (page - 1) * 14
+                return [
+                    {"tmdb_id": str(80000 + base + i), "title": f"真实总量片{base + i}", "year": "2025", "rating": 8.0, "genres": ["科幻"]}
+                    for i in range(1, 15)
+                ]
+
+            res_short = pt_scheduler.discover_media(
+                store,
+                provider="douban",
+                media_type="movie",
+                year="2025",
+                page=1,
+                count=60,
+                discover_fetcher=short_fetcher,
+                subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(res_short["total"], 28)
+
+    def test_3_cinefiles_maps_to_audiences_by_default(self) -> None:
+        dmap = pt_pipeline._load_mp_site_domain_map(site_entries=[])
+        self.assertEqual(pt_pipeline.resolve_site_display_name("", "cinefiles.info", dmap), "观众")
+        self.assertEqual(pt_pipeline.resolve_site_display_name("", "tracker.cinefiles.info", dmap), "观众")
+        self.assertEqual(pt_pipeline.resolve_site_display_name("CineFiles", "", dmap), "观众")
+        self.assertEqual(pt_pipeline.resolve_site_display_name("cinefiles", "", dmap), "观众")
+        self.assertEqual(pt_pipeline.resolve_site_display_name("", "audiences.me", dmap), "观众")
+
+
+if __name__ == "__main__":
+    unittest.main()

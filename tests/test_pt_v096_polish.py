@@ -84,7 +84,7 @@ class PtV096PolishTests(unittest.TestCase):
         by_name = {s["site_name"]: s for s in stats["sites"]}
         self.assertIn("彩虹岛", by_name)
         self.assertEqual(by_name["彩虹岛"]["task_count"], 3)
-        self.assertIn("CineFiles", by_name)
+        self.assertIn("观众", by_name)
         self.assertIn("自定义私站", by_name)
 
     def test_3_qb_deleted_residual_task_auto_archived_out_of_in_progress(self):

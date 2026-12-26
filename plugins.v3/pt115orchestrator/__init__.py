@@ -65,7 +65,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.58"
+    plugin_version = "0.9.59"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -850,18 +850,21 @@ class PT115Orchestrator(_PluginBase):
                         limit=limit,
                         on_progress=lambda p: report("auditing", p),
                         cancel_event=cancel,
+                        max_circuit_recoveries=core_probe.DEFAULT_MAX_CIRCUIT_RECOVERIES,
                     )
+                rec_note = f"（期间自动冷却恢复 {res['circuit_recoveries']} 次）" if res.get("circuit_recoveries") else ""
                 final_progress = {
                     "processed_files": res["checked"],
                     "total_files": res["total"],
                     "cache_hits": res["cache_hits"],
                     "pure_dv_found": res["pure_dv_count"],
                     "errors": res["errors"],
+                    "circuit_recoveries": res.get("circuit_recoveries", 0),
                     "current_path": "",
                     "message": (
-                        f"纯杜比 P5 漏网检查因 115 限流熔断停止（已查 {res['checked']}/{res['total']}，检出 {res['pure_dv_count']} 部）"
+                        f"纯杜比 P5 漏网检查触发 115 限流熔断并达到自动恢复上限已暂停（已查 {res['checked']}/{res['total']}，检出 {res['pure_dv_count']} 部）{rec_note}"
                         if res.get("circuit_broken")
-                        else f"纯杜比 P5 漏网检查完成：共查 {res['checked']}/{res['total']} 部（缓存命中 {res['cache_hits']}），检出纯 DV P5 共 {res['pure_dv_count']} 部（仅报告不自动删除）"
+                        else f"纯杜比 P5 漏网检查完成：共查 {res['checked']}/{res['total']} 部（缓存命中 {res['cache_hits']}），检出纯 DV P5 共 {res['pure_dv_count']} 部（仅报告不自动删除）{rec_note}"
                     ),
                 }
                 return res, final_progress
@@ -1197,21 +1200,23 @@ class PT115Orchestrator(_PluginBase):
                             adapter,
                             on_progress=lambda p: report("probing", p),
                             cancel_event=cancel,
+                            max_circuit_recoveries=core_probe.DEFAULT_MAX_CIRCUIT_RECOVERIES,
                         )
+                    rec_note = f"（期间自动冷却恢复 {res['circuit_recoveries']} 次）" if res.get("circuit_recoveries") else ""
                     if res["circuit_broken"]:
                         msg = (
-                            f"待入库探测校验触发 115 限流熔断已暂停：已校验 {res['probed']}/{res['total_candidates']}"
-                            f"（通过 {res['verified']} / 降回大包 {res['demoted']}），原因：{res['circuit_reason']}"
+                            f"待入库探测校验触发 115 限流熔断且已达自动恢复上限：已校验 {res['probed']}/{res['total_candidates']}"
+                            f"（通过 {res['verified']} / 降回大包 {res['demoted']}）{rec_note}，原因：{res['circuit_reason']}"
                         )
                     elif res["stopped"]:
                         msg = (
                             f"待入库探测校验已停止：已校验 {res['probed']}/{res['total_candidates']}"
-                            f"（通过 {res['verified']} / 降回大包 {res['demoted']}）"
+                            f"（通过 {res['verified']} / 降回大包 {res['demoted']}）{rec_note}"
                         )
                     else:
                         msg = (
                             f"待入库探测校验完成：共校验 {res['probed']}/{res['total_candidates']} 项"
-                            f"（缓存命中 {res['cache_hits']} / 实测通过 {res['verified']} / 不符降回大包 {res['demoted']} / 失败 {res['failed']}）"
+                            f"（缓存命中 {res['cache_hits']} / 实测通过 {res['verified']} / 不符降回大包 {res['demoted']} / 失败 {res['failed']}）{rec_note}"
                         )
                     final_progress = {
                         "scope": "actionable",
@@ -1221,6 +1226,7 @@ class PT115Orchestrator(_PluginBase):
                         "unrecognized": res["failed"],
                         "cache_hits": res["cache_hits"],
                         "moved_excluded": res["demoted"],
+                        "circuit_recoveries": res.get("circuit_recoveries", 0),
                         "message": msg,
                     }
                     return res, final_progress
@@ -1228,7 +1234,7 @@ class PT115Orchestrator(_PluginBase):
                 return self._core_jobs.submit("batch_probe", _actionable_runner)
 
             def _runner(report, cancel):
-                report("probing", {"message": "正在启动串行安全批量探测（3.5s/个限速，已缓存免请求）…"})
+                report("probing", {"message": "正在启动串行安全批量探测（3.5s/个限速，已缓存免请求，遇限流自动冷却续探）…"})
                 adapter = core_mp_adapter.MPNativeAdapter()
                 with self._writable_store() as store:
                     res = core_probe.run_safe_batch_probe(
@@ -1237,21 +1243,23 @@ class PT115Orchestrator(_PluginBase):
                         adapter,
                         on_progress=lambda p: report("probing", p),
                         cancel_event=cancel,
+                        max_circuit_recoveries=core_probe.DEFAULT_MAX_CIRCUIT_RECOVERIES,
                     )
+                rec_note = f"（期间自动冷却恢复 {res['circuit_recoveries']} 次）" if res.get("circuit_recoveries") else ""
                 if res["circuit_broken"]:
                     msg = (
-                        f"检测到 115 限流或 403，已自动熔断停止批量探测："
-                        f"已探测 {res['probed']}/{res['total_candidates']}（新增入库 {res['promoted_add']} / 规则排除 {res['moved_excluded']}），原因：{res['circuit_reason']}"
+                        f"检测到 115 限流或 403 且已达自动恢复上限，已暂停批量探测："
+                        f"已探测 {res['probed']}/{res['total_candidates']}（新增入库 {res['promoted_add']} / 规则排除 {res['moved_excluded']}）{rec_note}，原因：{res['circuit_reason']}"
                     )
                 elif res["stopped"]:
                     msg = (
                         f"批量探测已手动停止：已探测 {res['probed']}/{res['total_candidates']}"
-                        f"（缓存命中 {res['cache_hits']} / 新增入库 {res['promoted_add']} / 规则排除 {res['moved_excluded']}）"
+                        f"（缓存命中 {res['cache_hits']} / 新增入库 {res['promoted_add']} / 规则排除 {res['moved_excluded']}）{rec_note}"
                     )
                 else:
                     msg = (
                         f"批量安全探测完成：共处理 {res['probed']}/{res['total_candidates']} 项"
-                        f"（缓存命中 {res['cache_hits']} / 新增入库 {res['promoted_add']} / 洗版 {res['promoted_upgrade']} / 规则排除 {res['moved_excluded']} / 仍未命中 {res['still_unmatched']}）"
+                        f"（缓存命中 {res['cache_hits']} / 新增入库 {res['promoted_add']} / 洗版 {res['promoted_upgrade']} / 规则排除 {res['moved_excluded']} / 仍未命中 {res['still_unmatched']}）{rec_note}"
                     )
                 final_progress = {
                     "processed_files": res["probed"],
@@ -1260,6 +1268,7 @@ class PT115Orchestrator(_PluginBase):
                     "unrecognized": res["failed"],
                     "cache_hits": res["cache_hits"],
                     "moved_excluded": res["moved_excluded"],
+                    "circuit_recoveries": res.get("circuit_recoveries", 0),
                     "message": msg,
                 }
                 return res, final_progress

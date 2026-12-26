@@ -33,6 +33,9 @@ _FAKE_RES_TAG_RE = re.compile(r"(?<![a-z0-9])(?:4320p|8k|2160p|4k|uhd|1080p|1080
 PROBE_MIN_INTERVAL_SECONDS = 2.0
 BATCH_PROBE_INTERVAL_SECONDS = 3.5
 PROBE_TIMEOUT_SECONDS = 25
+# 探测熔断无人值守退避恢复序列（秒）：15分钟 → 30分钟 → 60分钟 → 120分钟
+CIRCUIT_COOLDOWN_SCHEDULE_SECONDS: tuple[int, ...] = (900, 1800, 3600, 7200)
+DEFAULT_MAX_CIRCUIT_RECOVERIES = 4
 DEFAULT_PROBE_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -135,6 +138,70 @@ def save_cached_probe(store, *, sha1: str = "", pickcode: str = "", source_path:
 def is_rate_limit_or_forbidden_error(err_text: str) -> bool:
     low = str(err_text or "").lower()
     return any(marker in low for marker in _RATE_LIMIT_MARKERS)
+
+
+def _wait_circuit_cooldown(
+    wait_seconds: float,
+    *,
+    attempt: int,
+    max_attempts: int,
+    remaining_items: int,
+    err_reason: str,
+    sleep_fn=sleep,
+    cancel_event=None,
+    on_progress: Callable[[dict], None] | None = None,
+    progress_base: dict | None = None,
+    flush_fn: Callable[[], None] | None = None,
+) -> bool:
+    """熔断冷却退避等待：等待前先落盘当前进度，支持取消，等待期间定期汇报倒计时；被取消返回 False，冷却完成返回 True。"""
+    if callable(flush_fn):
+        try:
+            flush_fn()
+        except Exception:
+            pass
+    total_wait = max(0.0, float(wait_seconds))
+    base = dict(progress_base or {})
+
+    def _emit(rem: float) -> None:
+        if on_progress is None:
+            return
+        mins = max(1, int((rem + 59) // 60)) if rem >= 60 else 0
+        rem_label = f"约 {mins} 分钟" if mins > 0 else f"{int(max(1, round(rem)))} 秒"
+        on_progress({
+            **base,
+            "cooldown_active": True,
+            "cooldown_remaining_seconds": int(max(0, round(rem))),
+            "circuit_recoveries": attempt,
+            "max_circuit_recoveries": max_attempts,
+            "message": (
+                f"检测到 115 限流/403，进入第 {attempt}/{max_attempts} 次自动冷却退避"
+                f"（{rem_label}后自动续探剩余 {remaining_items} 项；原因：{err_reason}）"
+            ),
+        })
+
+    _emit(total_wait)
+    if total_wait <= 0:
+        return not (cancel_event is not None and cancel_event.is_set())
+
+    # 单测注入自定义 sleep_fn 时单次调用便于断言退避秒数；生产 sleep 分片等待以随时响应取消并刷新倒计时
+    if sleep_fn is not sleep:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        sleep_fn(total_wait)
+        return not (cancel_event is not None and cancel_event.is_set())
+
+    remaining = total_wait
+    last_report = total_wait
+    while remaining > 0:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        step = min(5.0, remaining)
+        sleep_fn(step)
+        remaining -= step
+        if remaining > 0 and (last_report - remaining) >= 30.0:
+            _emit(remaining)
+            last_report = remaining
+    return not (cancel_event is not None and cancel_event.is_set())
 
 
 def check_ffprobe_available() -> str:
@@ -850,8 +917,10 @@ def run_safe_batch_probe(
     stream_url_fn: Callable[[str, str, str], tuple[str, dict[str, str]]] | None = None,
     ffprobe_fn: Callable[[str, dict[str, str]], dict] | None = None,
     sleep_fn=sleep,
+    max_circuit_recoveries: int = 0,
+    cooldown_schedule_seconds: tuple[int, ...] = CIRCUIT_COOLDOWN_SCHEDULE_SECONDS,
 ) -> dict:
-    """串行安全批量探测：仅针对「库内缺失·未命中规则」条目，3.5s/个限速、命中永久缓存免请求、遇 115 限流/403 立即熔断。"""
+    """串行安全批量探测：仅针对「库内缺失·未命中规则」条目，3.5s/个限速、命中永久缓存免请求、遇 115 限流/403 自动冷却退避续探（达到上限才停止）。"""
     latest_job = get_latest_done_job(store, kind="package_screen")
     if not latest_job or not isinstance(latest_job.get("result"), dict):
         raise ValueError("暂无已完成的大包筛选结果，请先点击「开始扫描筛选」")
@@ -879,10 +948,17 @@ def run_safe_batch_probe(
     failed = 0
     circuit_broken = False
     circuit_reason = ""
+    circuit_recoveries = 0
+    total_cooldown_seconds = 0
     stopped_by_user = False
 
     ledger_by_work, _ = _load_ledger_maps(store)
     rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
+    schedule = tuple(max(0, int(s)) for s in (cooldown_schedule_seconds or CIRCUIT_COOLDOWN_SCHEDULE_SECONDS)) or (900,)
+    max_rec = max(0, int(max_circuit_recoveries or 0))
+    max_total_rec = max(max_rec, max_rec * 2)
+    consecutive_breaks = 0
+    fresh_success_since_break = 0
 
     def _flush_screen_result() -> dict | None:
         res_copy["items"] = items_list
@@ -892,21 +968,29 @@ def run_safe_batch_probe(
             return enriched.get("summary")
         return None
 
-    for seq, idx in enumerate(candidate_indices, 1):
+    pos = 0
+    while pos < total:
         if cancel_event is not None and cancel_event.is_set():
             stopped_by_user = True
             break
+        idx = candidate_indices[pos]
+        seq = pos + 1
         row = items_list[idx]
         name = str(row.get("name") or "")
+        progress_snapshot = {
+            "processed_files": seq - 1,
+            "total_files": total,
+            "recognized": promoted_add + promoted_upgrade,
+            "unrecognized": failed,
+            "cache_hits": cache_hits,
+            "moved_excluded": moved_excluded,
+            "circuit_recoveries": circuit_recoveries,
+            "current_path": str(row.get("source_path") or ""),
+        }
         if on_progress is not None:
             on_progress({
-                "processed_files": seq - 1,
-                "total_files": total,
-                "recognized": promoted_add + promoted_upgrade,
-                "unrecognized": failed,
-                "cache_hits": cache_hits,
-                "moved_excluded": moved_excluded,
-                "current_path": str(row.get("source_path") or ""),
+                **progress_snapshot,
+                "cooldown_active": False,
                 "message": f"正在安全探测 ({seq}/{total}，串行限速 {interval_seconds:.1f}s/个)：{name}",
             })
         try:
@@ -934,6 +1018,10 @@ def run_safe_batch_probe(
             probed += 1
             if from_cache:
                 cache_hits += 1
+            else:
+                fresh_success_since_break += 1
+                if fresh_success_since_break >= 10:
+                    consecutive_breaks = 0
             if updated["decision"] == "ADD":
                 promoted_add += 1
             elif updated["decision"] == "UPGRADE":
@@ -943,16 +1031,42 @@ def run_safe_batch_probe(
             else:
                 still_unmatched += 1
             _flush_screen_result()
+            pos += 1
         except InterruptedError:
             stopped_by_user = True
             break
         except Exception as exc:
             err_msg = str(exc)
-            failed += 1
             if is_rate_limit_or_forbidden_error(err_msg):
+                if consecutive_breaks < max_rec and circuit_recoveries < max_total_rec:
+                    wait_sec = schedule[min(consecutive_breaks, len(schedule) - 1)]
+                    consecutive_breaks += 1
+                    circuit_recoveries += 1
+                    fresh_success_since_break = 0
+                    total_cooldown_seconds += wait_sec
+                    resumed = _wait_circuit_cooldown(
+                        wait_sec,
+                        attempt=circuit_recoveries,
+                        max_attempts=max_rec,
+                        remaining_items=total - pos,
+                        err_reason=err_msg,
+                        sleep_fn=sleep_fn,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
+                        progress_base=progress_snapshot,
+                        flush_fn=_flush_screen_result,
+                    )
+                    if not resumed:
+                        stopped_by_user = True
+                        break
+                    # 冷却结束，原地重试当前项并继续剩余池
+                    continue
+                failed += 1
                 circuit_broken = True
                 circuit_reason = err_msg
                 break
+            failed += 1
+            pos += 1
 
     final_summary = _flush_screen_result()
     return {
@@ -966,6 +1080,8 @@ def run_safe_batch_probe(
         "failed": failed,
         "circuit_broken": circuit_broken,
         "circuit_reason": circuit_reason,
+        "circuit_recoveries": circuit_recoveries,
+        "total_cooldown_seconds": total_cooldown_seconds,
         "stopped": stopped_by_user,
         "summary": final_summary,
         "real_115_writes": 0,
@@ -1220,8 +1336,10 @@ def run_actionable_verify_probe(
     probe_fn: Callable[[dict], dict] | None = None,
     on_progress: Callable[[dict], None] | None = None,
     cancel_event=None,
+    max_circuit_recoveries: int = 0,
+    cooldown_schedule_seconds: tuple[int, ...] = CIRCUIT_COOLDOWN_SCHEDULE_SECONDS,
 ) -> dict:
-    """筛选阶段自动探测门：后台异步校验所有待新增/待洗版项的真实流参数（缓存+限速+熔断），
+    """筛选阶段自动探测门：后台异步校验所有待新增/待洗版项的真实流参数（缓存+限速+熔断自动冷却恢复），
     与规则判定不一致（如纯 DV P5、假 4K）直接降回留在原大包并写明原因，实时持久化到筛选结果。
     """
     latest_job = get_latest_done_job(store, kind="package_screen")
@@ -1247,6 +1365,8 @@ def run_actionable_verify_probe(
             "failed": 0,
             "circuit_broken": False,
             "circuit_reason": "",
+            "circuit_recoveries": 0,
+            "total_cooldown_seconds": 0,
             "stopped": False,
             "real_115_writes": 0,
         }
@@ -1260,6 +1380,13 @@ def run_actionable_verify_probe(
     failed = 0
     circuit_broken = False
     circuit_reason = ""
+    circuit_recoveries = 0
+    total_cooldown_seconds = 0
+    schedule = tuple(max(0, int(s)) for s in (cooldown_schedule_seconds or CIRCUIT_COOLDOWN_SCHEDULE_SECONDS)) or (900,)
+    max_rec = max(0, int(max_circuit_recoveries or 0))
+    max_total_rec = max(max_rec, max_rec * 2)
+    consecutive_breaks = 0
+    fresh_success_since_break = 0
 
     def _flush_screen_result() -> None:
         summary = {
@@ -1276,21 +1403,29 @@ def run_actionable_verify_probe(
         updated_res = {**base_res, "items": items, "summary": summary}
         update_job_result(store, latest_job["job_id"], updated_res)
 
-    for pos, idx in enumerate(candidate_indices, 1):
+    pos = 0
+    while pos < total_candidates:
         if cancel_event is not None and cancel_event.is_set():
             break
+        idx = candidate_indices[pos]
+        seq = pos + 1
         row = items[idx]
         cpath = str(row.get("source_path") or "").strip()
+        progress_snapshot = {
+            "scope": "actionable",
+            "processed_files": probed,
+            "total_files": total_candidates,
+            "cache_hits": cache_hits,
+            "recognized": verified,
+            "moved_excluded": demoted,
+            "circuit_recoveries": circuit_recoveries,
+            "current_path": cpath,
+        }
         if on_progress is not None:
             on_progress({
-                "scope": "actionable",
-                "processed_files": probed,
-                "total_files": total_candidates,
-                "cache_hits": cache_hits,
-                "recognized": verified,
-                "moved_excluded": demoted,
-                "current_path": cpath,
-                "message": f"正在校验待入库项 ({pos}/{total_candidates})：{row.get('name') or PurePosixPath(cpath).name}",
+                **progress_snapshot,
+                "cooldown_active": False,
+                "message": f"正在校验待入库项 ({seq}/{total_candidates})：{row.get('name') or PurePosixPath(cpath).name}",
             })
         try:
             probe_data, hit, err_txt = _probe_single_media_payload(
@@ -1308,8 +1443,13 @@ def run_actionable_verify_probe(
                 cache_hits += 1
             if probe_data is None:
                 failed += 1
+                pos += 1
                 continue
             probed += 1
+            if not hit:
+                fresh_success_since_break += 1
+                if fresh_success_since_break >= 10:
+                    consecutive_breaks = 0
             updated_row = _apply_probe_to_item(
                 store,
                 row,
@@ -1326,14 +1466,39 @@ def run_actionable_verify_probe(
                 demoted += 1
             if probed % 10 == 0:
                 _flush_screen_result()
+            pos += 1
         except RuntimeError as exc:
-            if is_rate_limit_or_forbidden_error(str(exc)):
+            err_msg = str(exc)
+            if is_rate_limit_or_forbidden_error(err_msg):
+                if consecutive_breaks < max_rec and circuit_recoveries < max_total_rec:
+                    wait_sec = schedule[min(consecutive_breaks, len(schedule) - 1)]
+                    consecutive_breaks += 1
+                    circuit_recoveries += 1
+                    fresh_success_since_break = 0
+                    total_cooldown_seconds += wait_sec
+                    resumed = _wait_circuit_cooldown(
+                        wait_sec,
+                        attempt=circuit_recoveries,
+                        max_attempts=max_rec,
+                        remaining_items=total_candidates - pos,
+                        err_reason=err_msg,
+                        sleep_fn=sleep_fn,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
+                        progress_base=progress_snapshot,
+                        flush_fn=_flush_screen_result,
+                    )
+                    if not resumed:
+                        break
+                    continue
                 circuit_broken = True
-                circuit_reason = str(exc)
+                circuit_reason = err_msg
                 break
             failed += 1
+            pos += 1
         except Exception:
             failed += 1
+            pos += 1
 
     _flush_screen_result()
     stopped = bool(cancel_event is not None and cancel_event.is_set())
@@ -1347,6 +1512,8 @@ def run_actionable_verify_probe(
         "failed": failed,
         "circuit_broken": circuit_broken,
         "circuit_reason": circuit_reason,
+        "circuit_recoveries": circuit_recoveries,
+        "total_cooldown_seconds": total_cooldown_seconds,
         "stopped": stopped,
         "real_115_writes": 0,
     }
@@ -1407,6 +1574,8 @@ def audit_library_pure_dv(
     probe_fn: Callable[[dict], dict] | None = None,
     on_progress: Callable[[dict], None] | None = None,
     cancel_event=None,
+    max_circuit_recoveries: int = 0,
+    cooldown_schedule_seconds: tuple[int, ...] = CIRCUIT_COOLDOWN_SCHEDULE_SECONDS,
 ) -> dict:
     """已入库漏网检查（纯只读报告）：扫描 core_library_ledger，复用缓存+限速直链读头检出纯 DV Profile 5 清单，绝不自动删除或替换。"""
     with store.read() as db:
@@ -1435,19 +1604,34 @@ def audit_library_pure_dv(
     pure_dv_items: list[dict] = []
     circuit_broken = False
     circuit_reason = ""
+    circuit_recoveries = 0
+    total_cooldown_seconds = 0
+    schedule = tuple(max(0, int(s)) for s in (cooldown_schedule_seconds or CIRCUIT_COOLDOWN_SCHEDULE_SECONDS)) or (900,)
+    max_rec = max(0, int(max_circuit_recoveries or 0))
+    max_total_rec = max(max_rec, max_rec * 2)
+    consecutive_breaks = 0
+    fresh_success_since_break = 0
 
-    for idx, row in enumerate(rows, 1):
+    pos = 0
+    while pos < total:
         if cancel_event is not None and cancel_event.is_set():
             break
+        row = rows[pos]
+        seq = pos + 1
         cpath = str(row.get("cloud_path") or "").strip()
+        progress_snapshot = {
+            "processed_files": seq - 1,
+            "total_files": total,
+            "cache_hits": cache_hits,
+            "pure_dv_found": len(pure_dv_items),
+            "circuit_recoveries": circuit_recoveries,
+            "current_path": cpath,
+        }
         if on_progress is not None:
             on_progress({
-                "processed_files": idx - 1,
-                "total_files": total,
-                "cache_hits": cache_hits,
-                "pure_dv_found": len(pure_dv_items),
-                "current_path": cpath,
-                "message": f"正在检查已入库纯 DV P5 漏网 ({idx}/{total})：{row.get('title') or PurePosixPath(cpath).name}",
+                **progress_snapshot,
+                "cooldown_active": False,
+                "message": f"正在检查已入库纯 DV P5 漏网 ({seq}/{total})：{row.get('title') or PurePosixPath(cpath).name}",
             })
         try:
             probe_data, hit, err_txt = _probe_single_media_payload(
@@ -1465,8 +1649,13 @@ def audit_library_pure_dv(
                 cache_hits += 1
             if probe_data is None:
                 errors += 1
+                pos += 1
                 continue
             checked += 1
+            if not hit:
+                fresh_success_since_break += 1
+                if fresh_success_since_break >= 10:
+                    consecutive_breaks = 0
             if is_pure_dolby_vision_probe(probe_data):
                 prof = probe_data.get("dv_profile")
                 compat = probe_data.get("dv_bl_signal_compatibility_id")
@@ -1488,14 +1677,38 @@ def audit_library_pure_dv(
                     "resolution_label": str(probe_data.get("resolution_label") or ""),
                     "codec_tag": str(probe_data.get("codec_tag") or ""),
                 })
+            pos += 1
         except RuntimeError as exc:
-            if is_rate_limit_or_forbidden_error(str(exc)):
+            err_msg = str(exc)
+            if is_rate_limit_or_forbidden_error(err_msg):
+                if consecutive_breaks < max_rec and circuit_recoveries < max_total_rec:
+                    wait_sec = schedule[min(consecutive_breaks, len(schedule) - 1)]
+                    consecutive_breaks += 1
+                    circuit_recoveries += 1
+                    fresh_success_since_break = 0
+                    total_cooldown_seconds += wait_sec
+                    resumed = _wait_circuit_cooldown(
+                        wait_sec,
+                        attempt=circuit_recoveries,
+                        max_attempts=max_rec,
+                        remaining_items=total - pos,
+                        err_reason=err_msg,
+                        sleep_fn=sleep_fn,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
+                        progress_base=progress_snapshot,
+                    )
+                    if not resumed:
+                        break
+                    continue
                 circuit_broken = True
-                circuit_reason = str(exc)
+                circuit_reason = err_msg
                 break
             errors += 1
+            pos += 1
         except Exception:
             errors += 1
+            pos += 1
 
     stopped = bool(cancel_event is not None and cancel_event.is_set())
     return {
@@ -1507,6 +1720,8 @@ def audit_library_pure_dv(
         "pure_dv_items": pure_dv_items,
         "circuit_broken": circuit_broken,
         "circuit_reason": circuit_reason,
+        "circuit_recoveries": circuit_recoveries,
+        "total_cooldown_seconds": total_cooldown_seconds,
         "stopped": stopped,
         "real_115_writes": 0,
     }

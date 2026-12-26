@@ -532,6 +532,67 @@ def _matches_excluded_genre(entry: Any, item: dict[str, Any], excluded_tokens: l
     return False
 
 
+def _fetch_discover_subpage(
+    *,
+    provider: str,
+    media_type: str,
+    sort: str,
+    min_rating: float,
+    genre: str,
+    region: str,
+    year: str,
+    sub_page: int,
+    per_sub: int = 20,
+    chain=None,
+) -> list[Any]:
+    """拉取单个上游发现子页（豆瓣按 20 条对齐原生接口防跳条，TMDB 原生每页 20 条）。"""
+    from app.schemas.types import MediaType  # type: ignore
+
+    mtype_enum = MediaType.TV if media_type == "tv" else MediaType.MOVIE
+    sp = max(1, int(sub_page or 1))
+    if provider == "tmdb":
+        if chain is None:
+            from app.chain.tmdb import TmdbChain  # type: ignore
+            chain = TmdbChain()
+        if sort == "score":
+            sort_by = "vote_average.desc"
+        elif sort == "time":
+            sort_by = "first_air_date.desc" if media_type == "tv" else "primary_release_date.desc"
+        else:
+            sort_by = "popularity.desc"
+        genre_map = _TMDB_TV_GENRE_IDS if media_type == "tv" else _TMDB_MOVIE_GENRE_IDS
+        with_genres = genre_map.get(genre, genre if genre.isdigit() else "")
+        with_lang = _TMDB_REGION_LANGS.get(region, region if len(region) == 2 and region.isalpha() else "")
+        vote_count = 100 if (sort == "score" or min_rating >= 6.0) else 0
+        release_date = year if re.fullmatch(r"\d{4}", year) else ""
+        return chain.tmdb_discover(
+            mtype=mtype_enum,
+            sort_by=sort_by,
+            with_genres=with_genres,
+            with_original_language=with_lang,
+            with_keywords="",
+            with_watch_providers="",
+            vote_average=float(min_rating or 0.0),
+            vote_count=vote_count,
+            release_date=release_date,
+            page=sp,
+        ) or []
+
+    if chain is None:
+        from app.chain.douban import DoubanChain  # type: ignore
+        chain = DoubanChain()
+    douban_sort = {"score": "S", "hot": "U", "time": "R"}.get(sort, "S")
+    tag_parts = [p for p in (genre, region, year) if p]
+    tags = ",".join(tag_parts)
+    return chain.douban_discover(
+        mtype=mtype_enum,
+        sort=douban_sort,
+        tags=tags,
+        page=sp,
+        count=max(1, min(30, int(per_sub or 20))),
+    ) or []
+
+
 def _default_discover_fetcher(
     *,
     provider: str,
@@ -544,72 +605,18 @@ def _default_discover_fetcher(
     page: int,
     count: int,
 ) -> list[Any]:
-    """复用 MoviePilot 原生 DoubanChain.douban_discover / TmdbChain.tmdb_discover（支持合并多子页凑齐 60/90 部）。"""
-    from app.schemas.types import MediaType  # type: ignore
-
-    mtype_enum = MediaType.TV if media_type == "tv" else MediaType.MOVIE
-    target_count = max(1, min(90, int(count or 60)))
-    req_page = max(1, int(page or 1))
-
-    if provider == "tmdb":
-        from app.chain.tmdb import TmdbChain  # type: ignore
-
-        if sort == "score":
-            sort_by = "vote_average.desc"
-        elif sort == "time":
-            sort_by = "first_air_date.desc" if media_type == "tv" else "primary_release_date.desc"
-        else:
-            sort_by = "popularity.desc"
-        genre_map = _TMDB_TV_GENRE_IDS if media_type == "tv" else _TMDB_MOVIE_GENRE_IDS
-        with_genres = genre_map.get(genre, genre if genre.isdigit() else "")
-        with_lang = _TMDB_REGION_LANGS.get(region, region if len(region) == 2 and region.isalpha() else "")
-        vote_count = 100 if (sort == "score" or min_rating >= 6.0) else 0
-        release_date = year if re.fullmatch(r"\d{4}", year) else ""
-        # TMDB 单页固定 20 条，按 target_count 自动合并 2~5 个子页
-        sub_pages = max(1, min(5, (target_count + 19) // 20))
-        start_sub = (req_page - 1) * sub_pages + 1
-        merged: list[Any] = []
-        tc = TmdbChain()
-        for sp in range(start_sub, start_sub + sub_pages):
-            batch = tc.tmdb_discover(
-                mtype=mtype_enum,
-                sort_by=sort_by,
-                with_genres=with_genres,
-                with_original_language=with_lang,
-                with_keywords="",
-                with_watch_providers="",
-                vote_average=float(min_rating or 0.0),
-                vote_count=vote_count,
-                release_date=release_date,
-                page=sp,
-            ) or []
-            merged.extend(batch)
-            if len(batch) < 15 or len(merged) >= target_count:
-                break
-        return merged
-
-    from app.chain.douban import DoubanChain  # type: ignore
-
-    douban_sort = {"score": "S", "hot": "U", "time": "R"}.get(sort, "S")
-    tag_parts = [p for p in (genre, region, year) if p]
-    tags = ",".join(tag_parts)
-    per_sub = 30
-    sub_pages = max(1, min(3, (target_count + per_sub - 1) // per_sub))
-    start_sub = (req_page - 1) * sub_pages + 1
-    merged = []
-    dc = DoubanChain()
-    for sp in range(start_sub, start_sub + sub_pages):
-        batch = dc.douban_discover(
-            mtype=mtype_enum,
-            sort=douban_sort,
-            tags=tags,
-            page=sp,
-            count=per_sub,
-        ) or []
-        merged.extend(batch)
-        if len(batch) < 15 or len(merged) >= target_count:
-            break
-    return merged
+    """向后兼容包装：按单子页拉取上游数据。"""
+    return _fetch_discover_subpage(
+        provider=provider,
+        media_type=media_type,
+        sort=sort,
+        min_rating=min_rating,
+        genre=genre,
+        region=region,
+        year=year,
+        sub_page=max(1, int(page or 1)),
+        per_sub=20,
+    )
 
 
 def discover_media(
@@ -628,7 +635,7 @@ def discover_media(
     discover_fetcher: Callable[..., list[Any]] | None = None,
     subscribe_checker: Callable[[str, str], bool] | None = None,
 ) -> dict[str, Any]:
-    """探索选片接口：调用 MP 原生豆瓣/TMDB 发现能力，按评分下限与非影视排除过滤，并标注 115 在库/队列/订阅状态。"""
+    """探索选片接口：动态多子页聚合 MP 原生豆瓣/TMDB 发现结果，在聚合全集上做评分与非影视过滤，尽量取满 60/90 部直到真实耗尽。"""
     prov = "tmdb" if str(provider or "").strip().lower() == "tmdb" else "douban"
     mtype = _normalize_media_type(media_type)
     sort_norm = str(sort or "score").strip().lower()
@@ -650,43 +657,121 @@ def discover_media(
         if tok.strip() and tok.strip() != g_val
     ]
 
-    fetcher = discover_fetcher or _default_discover_fetcher
     error_msg = ""
-    try:
-        raw_items = fetcher(
-            provider=prov,
-            media_type=mtype,
-            sort=sort_norm,
-            min_rating=min_r,
-            genre=g_val,
-            region=r_val,
-            year=y_val,
-            page=p_val,
-            count=c_val,
-        ) or []
-    except Exception as exc:
-        raw_items = []
-        error_msg = f"探索数据源暂不可用：{exc}"
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    valid_all: list[dict[str, Any]] = []
+    seen_valid: set[str] = set()
+    seen_raw: set[str] = set()
     excluded_count = 0
-    for entry in raw_items:
-        item = _extract_media_item(entry, default_provider=prov, default_mtype=mtype)
-        if item is None:
-            continue
-        key = f"{item['media_type']}:{item['tmdb_id']}"
-        if key in seen:
-            continue
-        if min_r > 0 and (item["rating"] is None or float(item["rating"]) < min_r):
-            continue
-        if _matches_excluded_genre(entry, item, excluded_tokens):
-            excluded_count += 1
-            continue
-        seen.add(key)
-        normalized.append(item)
-        if len(normalized) >= c_val:
-            break
+    raw_fetched = 0
+    sub_pages_fetched = 0
+
+    if discover_fetcher is None:
+        # 生产路径：动态持续拉取上游子页（豆瓣 per_sub=20 / TMDB 每页 20），直到过滤后数量凑齐 offset + c_val 或上游真正耗尽
+        offset = (p_val - 1) * c_val
+        need_total = offset + c_val
+        max_sub_pages = min(25, max(12, ((need_total + 19) // 20) * 3 + 4))
+        chain_obj = None
+        try:
+            if prov == "tmdb":
+                from app.chain.tmdb import TmdbChain  # type: ignore
+                chain_obj = TmdbChain()
+            else:
+                from app.chain.douban import DoubanChain  # type: ignore
+                chain_obj = DoubanChain()
+        except Exception as exc:
+            error_msg = f"探索数据源暂不可用：{exc}"
+            chain_obj = None
+
+        if not error_msg:
+            for sp in range(1, max_sub_pages + 1):
+                try:
+                    batch = _fetch_discover_subpage(
+                        provider=prov,
+                        media_type=mtype,
+                        sort=sort_norm,
+                        min_rating=min_r,
+                        genre=g_val,
+                        region=r_val,
+                        year=y_val,
+                        sub_page=sp,
+                        per_sub=20,
+                        chain=chain_obj,
+                    ) or []
+                except Exception as exc:
+                    if sub_pages_fetched == 0:
+                        error_msg = f"探索数据源暂不可用：{exc}"
+                    break
+                sub_pages_fetched += 1
+                if not batch:
+                    break
+                raw_fetched += len(batch)
+                new_in_batch = 0
+                for entry in batch:
+                    item = _extract_media_item(entry, default_provider=prov, default_mtype=mtype)
+                    if item is None:
+                        continue
+                    key = f"{item['media_type']}:{item['tmdb_id']}"
+                    if key in seen_raw:
+                        continue
+                    seen_raw.add(key)
+                    new_in_batch += 1
+                    if min_r > 0 and (item["rating"] is None or float(item["rating"]) < min_r):
+                        continue
+                    if _matches_excluded_genre(entry, item, excluded_tokens):
+                        excluded_count += 1
+                        continue
+                    if key not in seen_valid:
+                        seen_valid.add(key)
+                        valid_all.append(item)
+                if len(valid_all) >= need_total or new_in_batch == 0:
+                    break
+        normalized = valid_all[offset:offset + c_val]
+    else:
+        # 注入 fetcher（单测/自定义源）：同样支持自动多页聚合，遇到空页或无新增条立即停（兼容静态单页 mock）
+        max_sub_pages = 12
+        for step in range(max_sub_pages):
+            sp = p_val + step
+            try:
+                batch = discover_fetcher(
+                    provider=prov,
+                    media_type=mtype,
+                    sort=sort_norm,
+                    min_rating=min_r,
+                    genre=g_val,
+                    region=r_val,
+                    year=y_val,
+                    page=sp,
+                    count=c_val,
+                ) or []
+            except Exception as exc:
+                if sub_pages_fetched == 0:
+                    error_msg = f"探索数据源暂不可用：{exc}"
+                break
+            sub_pages_fetched += 1
+            if not batch:
+                break
+            raw_fetched += len(batch)
+            new_in_batch = 0
+            for entry in batch:
+                item = _extract_media_item(entry, default_provider=prov, default_mtype=mtype)
+                if item is None:
+                    continue
+                key = f"{item['media_type']}:{item['tmdb_id']}"
+                if key in seen_raw:
+                    continue
+                seen_raw.add(key)
+                new_in_batch += 1
+                if min_r > 0 and (item["rating"] is None or float(item["rating"]) < min_r):
+                    continue
+                if _matches_excluded_genre(entry, item, excluded_tokens):
+                    excluded_count += 1
+                    continue
+                if key not in seen_valid:
+                    seen_valid.add(key)
+                    valid_all.append(item)
+            if len(valid_all) >= c_val or new_in_batch == 0:
+                break
+        normalized = valid_all[:c_val]
 
     with store.read() as db:
         queue_map: dict[tuple[str, str], str] = {}
@@ -725,6 +810,8 @@ def discover_media(
         "count": c_val,
         "exclude_genres": excluded_tokens,
         "excluded_count": excluded_count,
+        "raw_fetched": raw_fetched,
+        "sub_pages_fetched": sub_pages_fetched,
         "total": len(normalized),
         "items": normalized,
         "error": error_msg,
