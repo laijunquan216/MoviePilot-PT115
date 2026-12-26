@@ -145,6 +145,8 @@ def _wait_circuit_cooldown(
     *,
     attempt: int,
     max_attempts: int,
+    total_recoveries: int = 0,
+    max_total_recoveries: int = 0,
     remaining_items: int,
     err_reason: str,
     sleep_fn=sleep,
@@ -161,20 +163,23 @@ def _wait_circuit_cooldown(
             pass
     total_wait = max(0.0, float(wait_seconds))
     base = dict(progress_base or {})
+    tot_rec = max(attempt, int(total_recoveries or attempt))
+    max_tot = max(max_attempts, int(max_total_recoveries or max_attempts))
 
     def _emit(rem: float) -> None:
         if on_progress is None:
             return
         mins = max(1, int((rem + 59) // 60)) if rem >= 60 else 0
         rem_label = f"约 {mins} 分钟" if mins > 0 else f"{int(max(1, round(rem)))} 秒"
+        tot_suffix = f"（累计第 {tot_rec}/{max_tot} 次）" if tot_rec > attempt else ""
         on_progress({
             **base,
             "cooldown_active": True,
             "cooldown_remaining_seconds": int(max(0, round(rem))),
-            "circuit_recoveries": attempt,
-            "max_circuit_recoveries": max_attempts,
+            "circuit_recoveries": tot_rec,
+            "max_circuit_recoveries": max_tot,
             "message": (
-                f"检测到 115 限流/403，进入第 {attempt}/{max_attempts} 次自动冷却退避"
+                f"检测到 115 限流/403，进入第 {attempt}/{max_attempts} 次自动冷却退避{tot_suffix}"
                 f"（{rem_label}后自动续探剩余 {remaining_items} 项；原因：{err_reason}）"
             ),
         })
@@ -1046,8 +1051,10 @@ def run_safe_batch_probe(
                     total_cooldown_seconds += wait_sec
                     resumed = _wait_circuit_cooldown(
                         wait_sec,
-                        attempt=circuit_recoveries,
+                        attempt=consecutive_breaks,
                         max_attempts=max_rec,
+                        total_recoveries=circuit_recoveries,
+                        max_total_recoveries=max_total_rec,
                         remaining_items=total - pos,
                         err_reason=err_msg,
                         sleep_fn=sleep_fn,
@@ -1478,8 +1485,10 @@ def run_actionable_verify_probe(
                     total_cooldown_seconds += wait_sec
                     resumed = _wait_circuit_cooldown(
                         wait_sec,
-                        attempt=circuit_recoveries,
+                        attempt=consecutive_breaks,
                         max_attempts=max_rec,
+                        total_recoveries=circuit_recoveries,
+                        max_total_recoveries=max_total_rec,
                         remaining_items=total_candidates - pos,
                         err_reason=err_msg,
                         sleep_fn=sleep_fn,
@@ -1689,8 +1698,10 @@ def audit_library_pure_dv(
                     total_cooldown_seconds += wait_sec
                     resumed = _wait_circuit_cooldown(
                         wait_sec,
-                        attempt=circuit_recoveries,
+                        attempt=consecutive_breaks,
                         max_attempts=max_rec,
+                        total_recoveries=circuit_recoveries,
+                        max_total_recoveries=max_total_rec,
                         remaining_items=total - pos,
                         err_reason=err_msg,
                         sleep_fn=sleep_fn,

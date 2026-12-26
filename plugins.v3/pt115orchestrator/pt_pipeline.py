@@ -18,6 +18,10 @@ _cleanup_evaluator = None
 # 清理策略只保留三种用户可理解的模式。fast_replenish 是旧版本别名，读取时归一化为 after_verified。
 VALID_TIMING_POLICIES = ("after_verified", "after_seed", "manual_only")
 
+_BUILTIN_SITE_NAME_ALIASES: dict[str, str] = {
+    "cinefiles": "观众",
+}
+
 _BUILTIN_TRACKER_SITES: dict[str, str] = {
     "hdsky.me": "天空",
     "ptchdbits.co": "彩虹岛",
@@ -329,6 +333,7 @@ def _load_mp_site_domain_map(
             rss = str(getattr(s, "rss", "") or "").strip()
         if not name:
             continue
+        canonical_name = _BUILTIN_SITE_NAME_ALIASES.get(name.lower(), name)
         hosts: set[str] = set()
         if domain:
             hosts.add(domain)
@@ -344,7 +349,7 @@ def _load_mp_site_domain_map(
                     pass
         for h in hosts:
             if h:
-                mapping[h] = name
+                mapping[h] = canonical_name
     # 用户自定义别名优先级最高，支持精确域名或根域名归并
     for k, v in (custom_aliases or {}).items():
         dk = str(k or "").strip().lower()
@@ -370,10 +375,12 @@ def resolve_site_display_name(
             continue
         low = val.lower()
         if low in dmap:
-            return dmap[low]
+            resolved = dmap[low]
+            return dmap.get(resolved.lower(), resolved) if resolved.lower() != low else resolved
         rd = _root_domain(low)
         if rd and rd in dmap:
-            return dmap[rd]
+            resolved = dmap[rd]
+            return dmap.get(resolved.lower(), resolved) if resolved.lower() != rd else resolved
         # 若原值不是域名（不含点号），直接作为中文/自定义站点名返回
         if "." not in val:
             return val

@@ -234,12 +234,101 @@ class V0959ProbeAutorecoverDiscoverAndCinefilesTests(unittest.TestCase):
             self.assertEqual(res_short["total"], 28)
 
     def test_3_cinefiles_maps_to_audiences_by_default(self) -> None:
+        # 1) 空 SiteOper 映射
         dmap = pt_pipeline._load_mp_site_domain_map(site_entries=[])
         self.assertEqual(pt_pipeline.resolve_site_display_name("", "cinefiles.info", dmap), "观众")
         self.assertEqual(pt_pipeline.resolve_site_display_name("", "tracker.cinefiles.info", dmap), "观众")
         self.assertEqual(pt_pipeline.resolve_site_display_name("CineFiles", "", dmap), "观众")
         self.assertEqual(pt_pipeline.resolve_site_display_name("cinefiles", "", dmap), "观众")
         self.assertEqual(pt_pipeline.resolve_site_display_name("", "audiences.me", dmap), "观众")
+
+        # 2) 生产条件：MP SiteOper 中存在 name=CineFiles, domain=cinefiles.info 时，tracker-only 记录同样归类「观众」
+        mp_dmap = pt_pipeline._load_mp_site_domain_map(
+            site_entries=[{"name": "CineFiles", "domain": "cinefiles.info", "url": "https://cinefiles.info/"}],
+        )
+        self.assertEqual(pt_pipeline.resolve_site_display_name("", "tracker.cinefiles.info", mp_dmap), "观众")
+        self.assertEqual(pt_pipeline.resolve_site_display_name("tracker.cinefiles.info", "tracker.cinefiles.info", mp_dmap), "观众")
+        self.assertEqual(pt_pipeline.resolve_site_display_name("CineFiles", "tracker.cinefiles.info", mp_dmap), "观众")
+
+        # 3) 用户自定义别名优先级仍高于内置归类
+        custom_dmap = pt_pipeline._load_mp_site_domain_map(
+            site_entries=[{"name": "CineFiles", "domain": "cinefiles.info"}],
+            custom_aliases={"cinefiles.info": "自定义电影站"},
+        )
+        self.assertEqual(pt_pipeline.resolve_site_display_name("", "tracker.cinefiles.info", custom_dmap), "自定义电影站")
+
+    def test_4_discover_production_path_deep_pagination_not_truncated(self) -> None:
+        import sys
+        import types
+
+        with TemporaryDirectory() as tmp:
+            store = self._new_store(Path(tmp))
+            seen_sub_pages: list[int] = []
+
+            def fake_subpage(*, sub_page: int, per_sub: int = 20, **_kw):
+                seen_sub_pages.append(sub_page)
+                if sub_page > 60:
+                    return []
+                base = (sub_page - 1) * 20
+                return [
+                    {
+                        "tmdb_id": str(900000 + base + i),
+                        "title": f"深分页电影{base + i}",
+                        "year": "2025",
+                        "rating": 8.2,
+                        "genres": ["剧情"],
+                    }
+                    for i in range(1, 21)
+                ]
+
+            # 构造最小桩 app.chain.douban.DoubanChain 走真实 discover_fetcher=None 生产分支
+            fake_douban_mod = types.ModuleType("app.chain.douban")
+            fake_douban_mod.DoubanChain = lambda: object()  # type: ignore[attr-defined]
+            orig_douban_mod = sys.modules.get("app.chain.douban")
+            sys.modules["app.chain.douban"] = fake_douban_mod
+            self.addCleanup(
+                lambda: sys.modules.__setitem__("app.chain.douban", orig_douban_mod)
+                if orig_douban_mod is not None
+                else sys.modules.pop("app.chain.douban", None)
+            )
+            orig_fetch = pt_scheduler._fetch_discover_subpage
+            pt_scheduler._fetch_discover_subpage = fake_subpage  # type: ignore[assignment]
+            self.addCleanup(setattr, pt_scheduler, "_fetch_discover_subpage", orig_fetch)
+
+            # count=90 第 7 页（起始子页 31）：不应被 25 页上限截断为空，必须取满 90 部
+            res_p7 = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025",
+                page=7, count=90, subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(res_p7["total"], 90)
+            self.assertEqual(seen_sub_pages[0], 31)
+
+            # count=60 第 10 页（起始子页 28）：必须取满 60 部
+            seen_sub_pages.clear()
+            res_p10 = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025",
+                page=10, count=60, subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(res_p10["total"], 60)
+            self.assertEqual(seen_sub_pages[0], 28)
+
+    def test_5_cooldown_progress_message_never_exceeds_denominator(self) -> None:
+        msgs: list[dict] = []
+        ok = core_probe._wait_circuit_cooldown(
+            900,
+            attempt=1,
+            max_attempts=4,
+            total_recoveries=5,
+            max_total_recoveries=8,
+            remaining_items=100,
+            err_reason="HTTP 403",
+            sleep_fn=lambda _s: None,
+            on_progress=lambda p: msgs.append(p),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("第 1/4 次自动冷却退避（累计第 5/8 次）", msgs[0]["message"])
+        self.assertNotIn("5/4", msgs[0]["message"])
 
 
 if __name__ == "__main__":

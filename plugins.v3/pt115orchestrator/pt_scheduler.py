@@ -666,10 +666,10 @@ def discover_media(
     sub_pages_fetched = 0
 
     if discover_fetcher is None:
-        # 生产路径：动态持续拉取上游子页（豆瓣 per_sub=20 / TMDB 每页 20），直到过滤后数量凑齐 offset + c_val 或上游真正耗尽
-        offset = (p_val - 1) * c_val
-        need_total = offset + c_val
-        max_sub_pages = min(25, max(12, ((need_total + 19) // 20) * 3 + 4))
+        # 生产路径：按页对齐起始子页（豆瓣/TMDB 每子页 20 条），并动态补拉后续子页直到过滤后凑满 c_val 或上游真正耗尽（不设全局深分页截断上限）
+        base_sub_per_page = max(1, (c_val + 19) // 20)
+        start_sub = (p_val - 1) * base_sub_per_page + 1
+        max_fetch_pages = max(12, base_sub_per_page * 3 + 4)
         chain_obj = None
         try:
             if prov == "tmdb":
@@ -683,7 +683,7 @@ def discover_media(
             chain_obj = None
 
         if not error_msg:
-            for sp in range(1, max_sub_pages + 1):
+            for sp in range(start_sub, start_sub + max_fetch_pages):
                 try:
                     batch = _fetch_discover_subpage(
                         provider=prov,
@@ -723,9 +723,9 @@ def discover_media(
                     if key not in seen_valid:
                         seen_valid.add(key)
                         valid_all.append(item)
-                if len(valid_all) >= need_total or new_in_batch == 0:
+                if len(valid_all) >= c_val or new_in_batch == 0:
                     break
-        normalized = valid_all[offset:offset + c_val]
+        normalized = valid_all[:c_val]
     else:
         # 注入 fetcher（单测/自定义源）：同样支持自动多页聚合，遇到空页或无新增条立即停（兼容静态单页 mock）
         max_sub_pages = 12
