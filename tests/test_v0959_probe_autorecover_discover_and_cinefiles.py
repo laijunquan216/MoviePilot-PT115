@@ -250,23 +250,79 @@ class V0959ProbeAutorecoverDiscoverAndCinefilesTests(unittest.TestCase):
         self.assertEqual(pt_pipeline.resolve_site_display_name("tracker.cinefiles.info", "tracker.cinefiles.info", mp_dmap), "观众")
         self.assertEqual(pt_pipeline.resolve_site_display_name("CineFiles", "tracker.cinefiles.info", mp_dmap), "观众")
 
-        # 3) 用户自定义别名优先级仍高于内置归类
+        # 3) 用户自定义别名优先级仍高于内置归类（即使显式设回 CineFiles 也不得被二次覆写回观众）
         custom_dmap = pt_pipeline._load_mp_site_domain_map(
             site_entries=[{"name": "CineFiles", "domain": "cinefiles.info"}],
             custom_aliases={"cinefiles.info": "自定义电影站"},
         )
         self.assertEqual(pt_pipeline.resolve_site_display_name("", "tracker.cinefiles.info", custom_dmap), "自定义电影站")
+        keep_cf_dmap = pt_pipeline._load_mp_site_domain_map(
+            site_entries=[{"name": "CineFiles", "domain": "cinefiles.info"}],
+            custom_aliases={"cinefiles.info": "CineFiles"},
+        )
+        self.assertEqual(pt_pipeline.resolve_site_display_name("", "tracker.cinefiles.info", keep_cf_dmap), "CineFiles")
 
     def test_4_discover_production_path_deep_pagination_not_truncated(self) -> None:
         import sys
         import types
 
+        pt_scheduler.clear_discover_stream_cache()
+        self.addCleanup(pt_scheduler.clear_discover_stream_cache)
+
         with TemporaryDirectory() as tmp:
             store = self._new_store(Path(tmp))
-            seen_sub_pages: list[int] = []
 
-            def fake_subpage(*, sub_page: int, per_sub: int = 20, **_kw):
-                seen_sub_pages.append(sub_page)
+            # 场景 A：过滤场景（每子页 20 条仅 10 条 >=8.0），count=60 第 1 页拉子页 1-6、第 2 页拉子页 7-12，0 重复 0 漏条
+            seen_filtered_sp: list[int] = []
+
+            def fake_filtered_subpage(*, sub_page: int, per_sub: int = 20, **_kw):
+                seen_filtered_sp.append(sub_page)
+                if sub_page > 60:
+                    return []
+                base = (sub_page - 1) * 20
+                return [
+                    {
+                        "tmdb_id": str(700000 + base + i),
+                        "title": f"高分筛选片{base + i}",
+                        "year": "2025",
+                        "rating": 8.5 if i % 2 == 1 else 6.0,
+                        "genres": ["剧情"],
+                    }
+                    for i in range(1, 21)
+                ]
+
+            fake_douban_mod = types.ModuleType("app.chain.douban")
+            fake_douban_mod.DoubanChain = lambda: object()  # type: ignore[attr-defined]
+            orig_douban_mod = sys.modules.get("app.chain.douban")
+            sys.modules["app.chain.douban"] = fake_douban_mod
+            self.addCleanup(
+                lambda: sys.modules.__setitem__("app.chain.douban", orig_douban_mod)
+                if orig_douban_mod is not None
+                else sys.modules.pop("app.chain.douban", None)
+            )
+            orig_fetch = pt_scheduler._fetch_discover_subpage
+            pt_scheduler._fetch_discover_subpage = fake_filtered_subpage  # type: ignore[assignment]
+            self.addCleanup(setattr, pt_scheduler, "_fetch_discover_subpage", orig_fetch)
+
+            f_p1 = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025", min_rating=8.0,
+                page=1, count=60, subscribe_checker=lambda *_: False,
+            )
+            f_p2 = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025", min_rating=8.0,
+                page=2, count=60, subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(f_p1["total"], 60)
+            self.assertEqual(f_p2["total"], 60)
+            ids_p1 = {it["tmdb_id"] for it in f_p1["items"]}
+            ids_p2 = {it["tmdb_id"] for it in f_p2["items"]}
+            self.assertEqual(len(ids_p1 & ids_p2), 0)
+            self.assertEqual(seen_filtered_sp, list(range(1, 13)))
+
+            # 场景 B：无过滤 count=90（非 20 倍数），第 1 页取 1..90、第 2 页紧接取 91..180（0 漏条 0 重复），且深分页第 7 页与 count=60 第 10 页均满页不截断
+            pt_scheduler.clear_discover_stream_cache()
+
+            def fake_unfiltered_subpage(*, sub_page: int, per_sub: int = 20, **_kw):
                 if sub_page > 60:
                     return []
                 base = (sub_page - 1) * 20
@@ -281,36 +337,38 @@ class V0959ProbeAutorecoverDiscoverAndCinefilesTests(unittest.TestCase):
                     for i in range(1, 21)
                 ]
 
-            # 构造最小桩 app.chain.douban.DoubanChain 走真实 discover_fetcher=None 生产分支
-            fake_douban_mod = types.ModuleType("app.chain.douban")
-            fake_douban_mod.DoubanChain = lambda: object()  # type: ignore[attr-defined]
-            orig_douban_mod = sys.modules.get("app.chain.douban")
-            sys.modules["app.chain.douban"] = fake_douban_mod
-            self.addCleanup(
-                lambda: sys.modules.__setitem__("app.chain.douban", orig_douban_mod)
-                if orig_douban_mod is not None
-                else sys.modules.pop("app.chain.douban", None)
+            pt_scheduler._fetch_discover_subpage = fake_unfiltered_subpage  # type: ignore[assignment]
+            u_p1 = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025",
+                page=1, count=90, subscribe_checker=lambda *_: False,
             )
-            orig_fetch = pt_scheduler._fetch_discover_subpage
-            pt_scheduler._fetch_discover_subpage = fake_subpage  # type: ignore[assignment]
-            self.addCleanup(setattr, pt_scheduler, "_fetch_discover_subpage", orig_fetch)
+            u_p2 = pt_scheduler.discover_media(
+                store, provider="douban", media_type="movie", year="2025",
+                page=2, count=90, subscribe_checker=lambda *_: False,
+            )
+            self.assertEqual(u_p1["total"], 90)
+            self.assertEqual(u_p2["total"], 90)
+            self.assertEqual(u_p1["items"][0]["tmdb_id"], "900001")
+            self.assertEqual(u_p1["items"][-1]["tmdb_id"], "900090")
+            self.assertEqual(u_p2["items"][0]["tmdb_id"], "900091")
+            self.assertEqual(u_p2["items"][-1]["tmdb_id"], "900180")
 
-            # count=90 第 7 页（起始子页 31）：不应被 25 页上限截断为空，必须取满 90 部
+            # 深分页：count=90 第 7 页（541..630）与 count=60 第 10 页（541..600）均不被 25 页上限截断
             res_p7 = pt_scheduler.discover_media(
                 store, provider="douban", media_type="movie", year="2025",
                 page=7, count=90, subscribe_checker=lambda *_: False,
             )
             self.assertEqual(res_p7["total"], 90)
-            self.assertEqual(seen_sub_pages[0], 31)
+            self.assertEqual(res_p7["items"][0]["tmdb_id"], "900541")
+            self.assertEqual(res_p7["items"][-1]["tmdb_id"], "900630")
 
-            # count=60 第 10 页（起始子页 28）：必须取满 60 部
-            seen_sub_pages.clear()
             res_p10 = pt_scheduler.discover_media(
                 store, provider="douban", media_type="movie", year="2025",
                 page=10, count=60, subscribe_checker=lambda *_: False,
             )
             self.assertEqual(res_p10["total"], 60)
-            self.assertEqual(seen_sub_pages[0], 28)
+            self.assertEqual(res_p10["items"][0]["tmdb_id"], "900541")
+            self.assertEqual(res_p10["items"][-1]["tmdb_id"], "900600")
 
     def test_5_cooldown_progress_message_never_exceeds_denominator(self) -> None:
         msgs: list[dict] = []

@@ -375,12 +375,10 @@ def resolve_site_display_name(
             continue
         low = val.lower()
         if low in dmap:
-            resolved = dmap[low]
-            return dmap.get(resolved.lower(), resolved) if resolved.lower() != low else resolved
+            return dmap[low]
         rd = _root_domain(low)
         if rd and rd in dmap:
-            resolved = dmap[rd]
-            return dmap.get(resolved.lower(), resolved) if resolved.lower() != rd else resolved
+            return dmap[rd]
         # 若原值不是域名（不含点号），直接作为中文/自定义站点名返回
         if "." not in val:
             return val
