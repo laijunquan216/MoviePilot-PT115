@@ -444,20 +444,20 @@ function applyFinishedJob(job, { silentSuccess = false } = {}) {
         type: 'success',
         text: `实时扫描完成：已扫 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，待新增 ${summaryStats.value.add}、待洗版 ${summaryStats.value.upgrade}、已执行 ${summaryStats.value.executed}、留在原大包 ${summaryStats.value.keep}。`,
       }
-      if (pendingVerifyActionableCount.value > 0 && !batchProbing.value) {
+      if (screenTriggeredAutoProbe && autoProbeAfterScreen.value && (missingUnmatchedCount.value > 0 || pendingVerifyActionableCount.value > 0) && !batchProbing.value) {
+        screenTriggeredAutoProbe = false
+        feedback.value = {
+          type: 'info',
+          text: `扫描筛选完成，已按「扫描后自动安全探测」启动后台自动探测（校验待入库 ${pendingVerifyActionableCount.value} 项 + 探测未命中规则池 ${missingUnmatchedCount.value} 项，缓存免请求+限速+熔断自动续探）…`,
+        }
+        startBatchProbe('auto_all')
+      } else if (pendingVerifyActionableCount.value > 0 && !batchProbing.value) {
         screenTriggeredAutoProbe = false
         feedback.value = {
           type: 'info',
           text: `扫描筛选完成，正在后台自动探测校验 ${pendingVerifyActionableCount.value} 项待入库资源（缓存免请求+限速+熔断，不阻塞浏览）…`,
         }
         startBatchProbe('actionable')
-      } else if (screenTriggeredAutoProbe && autoProbeAfterScreen.value && missingUnmatchedCount.value > 0 && !batchProbing.value) {
-        screenTriggeredAutoProbe = false
-        feedback.value = {
-          type: 'info',
-          text: `扫描筛选完成，已按「扫描后自动安全探测」开关自动启动批量安全探测（待探测 ${missingUnmatchedCount.value} 项）…`,
-        }
-        startBatchProbe('missing_unmatched')
       } else {
         screenTriggeredAutoProbe = false
       }
@@ -1055,16 +1055,6 @@ onUnmounted(stopAllPolling)
           @click="startBatchProbe('missing_unmatched')"
         >
           一键安全探测（串行限速 3.5s/个）
-        </v-btn>
-        <v-btn
-          v-else-if="batchProbing"
-          class="pt115-pill-btn"
-          color="error"
-          variant="tonal"
-          prepend-icon="mdi-stop-circle-outline"
-          @click="stopBatchProbe"
-        >
-          停止探测
         </v-btn>
       </div>
     </div>

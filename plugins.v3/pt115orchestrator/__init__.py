@@ -65,7 +65,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.66"
+    plugin_version = "0.9.67"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1188,6 +1188,97 @@ class PT115Orchestrator(_PluginBase):
             if not cfg.u115_storage:
                 raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
             core_probe.check_ffprobe_available()
+
+            if scope == "auto_all":
+                def _auto_all_runner(report, cancel):
+                    report("probing", {"scope": "auto_all", "message": "正在后台执行自动安全探测：阶段 1/2 校验待入库项，阶段 2/2 探测未命中规则池未探测项…"})
+                    adapter = core_mp_adapter.MPNativeAdapter()
+                    with self._writable_store() as store:
+                        res_act = core_probe.run_actionable_verify_probe(
+                            store,
+                            cfg,
+                            adapter,
+                            on_progress=lambda p: report("probing", {**p, "scope": "auto_all", "stage": "actionable"}),
+                            cancel_event=cancel,
+                            max_circuit_recoveries=core_probe.DEFAULT_MAX_CIRCUIT_RECOVERIES,
+                        )
+                    stopped = bool(res_act.get("stopped")) or (cancel is not None and cancel.is_set())
+                    circuit_broken = bool(res_act.get("circuit_broken"))
+                    circuit_reason = str(res_act.get("circuit_reason") or "")
+                    if not stopped and not circuit_broken:
+                        with self._writable_store() as store:
+                            res_miss = core_probe.run_safe_batch_probe(
+                                store,
+                                cfg,
+                                adapter,
+                                on_progress=lambda p: report("probing", {**p, "scope": "auto_all", "stage": "missing_unmatched"}),
+                                cancel_event=cancel,
+                                max_circuit_recoveries=core_probe.DEFAULT_MAX_CIRCUIT_RECOVERIES,
+                            )
+                        stopped = bool(res_miss.get("stopped")) or (cancel is not None and cancel.is_set())
+                        circuit_broken = bool(res_miss.get("circuit_broken"))
+                        circuit_reason = str(res_miss.get("circuit_reason") or "")
+                    else:
+                        res_miss = {
+                            "total_candidates": 0, "probed": 0, "cache_hits": 0,
+                            "promoted_add": 0, "promoted_upgrade": 0, "moved_excluded": 0,
+                            "still_unmatched": 0, "failed": 0, "circuit_recoveries": 0,
+                        }
+
+                    total_probed = int(res_act.get("probed") or 0) + int(res_miss.get("probed") or 0)
+                    total_candidates = int(res_act.get("total_candidates") or 0) + int(res_miss.get("total_candidates") or 0)
+                    total_cache_hits = int(res_act.get("cache_hits") or 0) + int(res_miss.get("cache_hits") or 0)
+                    total_recoveries = int(res_act.get("circuit_recoveries") or 0) + int(res_miss.get("circuit_recoveries") or 0)
+                    rec_note = f"（期间自动冷却恢复 {total_recoveries} 次）" if total_recoveries else ""
+                    if circuit_broken:
+                        msg = (
+                            f"自动安全探测触发 115 限流熔断且达恢复上限已暂停：待入库校验 {res_act['probed']}/{res_act['total_candidates']}、"
+                            f"未命中池探测 {res_miss['probed']}/{res_miss['total_candidates']}（新升入库 {res_miss['promoted_add'] + res_miss['promoted_upgrade']}）{rec_note}，原因：{circuit_reason}"
+                        )
+                    elif stopped:
+                        msg = (
+                            f"自动安全探测已手动停止：待入库校验 {res_act['probed']}/{res_act['total_candidates']}、"
+                            f"未命中池探测 {res_miss['probed']}/{res_miss['total_candidates']}（新升入库 {res_miss['promoted_add'] + res_miss['promoted_upgrade']}）{rec_note}"
+                        )
+                    else:
+                        msg = (
+                            f"自动安全探测完成：待入库校验 {res_act['probed']}/{res_act['total_candidates']}（通过 {res_act['verified']} / 降回 {res_act['demoted']}），"
+                            f"未命中池探测 {res_miss['probed']}/{res_miss['total_candidates']}（新升新增 {res_miss['promoted_add']} / 洗版 {res_miss['promoted_upgrade']} / 规则排除 {res_miss['moved_excluded']}，缓存命中 {total_cache_hits}）{rec_note}"
+                        )
+                    combined = {
+                        "scope": "auto_all",
+                        "total_candidates": total_candidates,
+                        "probed": total_probed,
+                        "cache_hits": total_cache_hits,
+                        "verified": int(res_act.get("verified") or 0),
+                        "demoted": int(res_act.get("demoted") or 0),
+                        "promoted_add": int(res_miss.get("promoted_add") or 0),
+                        "promoted_upgrade": int(res_miss.get("promoted_upgrade") or 0),
+                        "moved_excluded": int(res_act.get("demoted") or 0) + int(res_miss.get("moved_excluded") or 0),
+                        "still_unmatched": int(res_miss.get("still_unmatched") or 0),
+                        "failed": int(res_act.get("failed") or 0) + int(res_miss.get("failed") or 0),
+                        "circuit_broken": circuit_broken,
+                        "circuit_reason": circuit_reason,
+                        "circuit_recoveries": total_recoveries,
+                        "stopped": stopped,
+                        "actionable": res_act,
+                        "missing_unmatched": res_miss,
+                        "real_115_writes": 0,
+                    }
+                    final_progress = {
+                        "scope": "auto_all",
+                        "processed_files": total_probed,
+                        "total_files": total_candidates,
+                        "recognized": combined["verified"] + combined["promoted_add"] + combined["promoted_upgrade"],
+                        "unrecognized": combined["failed"],
+                        "cache_hits": total_cache_hits,
+                        "moved_excluded": combined["moved_excluded"],
+                        "circuit_recoveries": total_recoveries,
+                        "message": msg,
+                    }
+                    return combined, final_progress
+
+                return self._core_jobs.submit("batch_probe", _auto_all_runner)
 
             if scope == "actionable":
                 def _actionable_runner(report, cancel):

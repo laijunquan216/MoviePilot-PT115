@@ -8,7 +8,7 @@ export const DECISION_FILTERS = [
   { value: 'KEEP_MISSING_NO_RULE', label: '库内缺失·未命中规则' },
   { value: 'KEEP_INTRA_DUP', label: '大包内重复·已有更优' },
   { value: 'KEEP_NOT_BETTER', label: '不优于现库' },
-  { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 规则排除（原盘·杜比）' },
+  { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 规则排除' },
 ]
 
 export const PRIMARY_VIEW_FILTERS = [
@@ -24,7 +24,7 @@ export const KEEP_SUB_FILTERS = [
   { value: 'KEEP_MISSING_NO_RULE', label: '库内缺失·未命中规则' },
   { value: 'KEEP_INTRA_DUP', label: '大包内重复·已有更优' },
   { value: 'KEEP_NOT_BETTER', label: '不优于现库' },
-  { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 规则排除（原盘·杜比）' },
+  { value: 'KEEP_UNRECOGNIZED', label: '未识别 / 规则排除' },
 ]
 
 export function isKeepSubFilterVisible(decision = '') {
