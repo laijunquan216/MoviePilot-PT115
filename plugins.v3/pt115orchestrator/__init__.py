@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.83"
+    plugin_version = "0.9.84"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1886,6 +1886,12 @@ class PT115Orchestrator(_PluginBase):
                     "message": f"正在后台分批启动{mode_label}（共 {batch_total} 批 / {total_tasks} 项）{demote_note}…",
                 })
                 adapter = core_mp_adapter.MPNativeAdapter()
+                # 跨批次复用同一个 MPStorageAdapter 实例，保持目录缓存与季级列举缓存贯穿整次执行
+                shared_storage = (
+                    core_executor.MPStorageAdapter(cfg.u115_storage)
+                    if (not dry_run and cfg.u115_storage)
+                    else None
+                )
                 total_done = 0
                 total_failed = 0
                 total_rolled_back = 0
@@ -1920,7 +1926,9 @@ class PT115Orchestrator(_PluginBase):
 
                     with self._writable_store() as store:
                         res = core_executor.execute_core_tasks(
-                            store, batch, cfg, adapter, dry_run=dry_run,
+                            store, batch, cfg, adapter,
+                            storage=shared_storage,
+                            dry_run=dry_run,
                             on_progress=_on_batch_progress,
                             cancel_event=cancel,
                             pre_exec_probe=not dry_run,

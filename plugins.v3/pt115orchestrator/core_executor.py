@@ -332,6 +332,9 @@ class MPStorageAdapter:
         self._min_interval = max(0.0, float(min_interval_seconds))
         self._last_call = 0.0
         self._dir_cache: dict[str, object] = {}
+        self._src_dir_cache: dict[str, tuple[str | None, dict[str, object]]] = {}
+        self._dst_dir_cache: dict[str, dict[str, object]] = {}
+        self._resolved_item_cache: dict[str, object] = {}
 
     def _pace(self) -> None:
         if self._min_interval <= 0:
@@ -434,18 +437,105 @@ class MPStorageAdapter:
     def _resolve_source_item(self, client, src: str, *, file_id: str = "", pickcode: str = ""):
         """定位 115 源文件：
         - 打码路径（含 *）且有数字 file_id：直接按 file_id 严格查询（查询异常直接向上抛出，绝不回退路径误判不存在）；
-        - 普通路径：先按路径严格查询，仅在确认不存在且有数字 file_id 时回退按 file_id 严格查询。
+        - 普通路径：优先命中同次执行内已解析缓存或同源目录批量列举缓存（0 额外请求），未命中再按路径严格查询，仅在确认不存在且有数字 file_id 时回退按 file_id 严格查询。
         """
         clean_fid = str(file_id or "").strip()
         if "*" in str(src or "") and clean_fid.isdigit():
             return self._lookup_by_file_id(client, src, clean_fid, pickcode=pickcode)
+        cached_single = self._resolved_item_cache.get(src)
+        if cached_single is not None and getattr(cached_single, "fileid", None):
+            if not clean_fid.isdigit() or str(getattr(cached_single, "fileid", "")) == clean_fid:
+                return cached_single
+        src_posix = PurePosixPath(src)
+        src_dir_str = str(src_posix.parent)
+        src_dir_entry = self._src_dir_cache.get(src_dir_str)
+        if src_dir_entry is not None:
+            dir_fid, children_map = src_dir_entry
+            hit = children_map.get(src_posix.name.lower())
+            if hit is not None and getattr(hit, "fileid", None):
+                if not clean_fid.isdigit() or str(getattr(hit, "fileid", "")) == clean_fid:
+                    if dir_fid and not getattr(hit, "parent_cid", None):
+                        try:
+                            setattr(hit, "parent_cid", dir_fid)
+                        except Exception:
+                            pass
+                    self._resolved_item_cache[src] = hit
+                    return hit
         self._pace()
         found = client.get_item_strict(Path(src))
         if found is not None and getattr(found, "fileid", None):
+            self._resolved_item_cache[src] = found
             return found
         if clean_fid.isdigit():
-            return self._lookup_by_file_id(client, src, clean_fid, pickcode=pickcode)
+            found_id = self._lookup_by_file_id(client, src, clean_fid, pickcode=pickcode)
+            if found_id is not None:
+                self._resolved_item_cache[src] = found_id
+            return found_id
         return None
+
+    def prefetch_src_dir(self, src_dir: str) -> bool:
+        """按源季目录一次列举缓存全部子文件，消除同季多集重复查源与查 parent_cid（纯只读）。"""
+        clean_dir = str(src_dir or "").strip()
+        if not clean_dir or clean_dir == "/" or "*" in clean_dir or clean_dir in self._src_dir_cache:
+            return clean_dir in self._src_dir_cache
+        client = self._get_client(probe_path=clean_dir)
+        list_fn = getattr(client, "list", None)
+        if not callable(list_fn):
+            return False
+        dir_item = self._dir_cache.get(clean_dir)
+        if dir_item is None:
+            self._pace()
+            dir_item = client.get_item_strict(Path(clean_dir))
+            if dir_item is not None and getattr(dir_item, "type", "") == "dir":
+                self._dir_cache[clean_dir] = dir_item
+        if dir_item is None or not getattr(dir_item, "fileid", None):
+            return False
+        self._pace()
+        children = list_fn(dir_item)
+        if not isinstance(children, (list, tuple)):
+            return False
+        dir_fid = str(getattr(dir_item, "fileid", "") or "")
+        cmap: dict[str, object] = {}
+        for child in children:
+            cname = str(getattr(child, "name", "") or "").lower()
+            if cname and getattr(child, "fileid", None):
+                cmap[cname] = child
+        self._src_dir_cache[clean_dir] = (dir_fid or None, cmap)
+        return True
+
+    def prefetch_dst_dir(self, dst_dir: str) -> bool:
+        """按目标季目录确保目录存在并一次列举缓存已有文件，消除同季多集重复目标冲突查询（纯只读）。"""
+        clean_dir = str(dst_dir or "").strip()
+        if not clean_dir or clean_dir == "/" or clean_dir in self._dst_dir_cache:
+            return clean_dir in self._dst_dir_cache
+        dest_item = self.ensure_dir(clean_dir)
+        # 若 ensure_dir 刚新建该叶子目录，已直接写入空缓存，无需额外 list
+        if clean_dir in self._dst_dir_cache:
+            return True
+        client = self._get_client(probe_path=clean_dir)
+        list_fn = getattr(client, "list", None)
+        if not callable(list_fn) or dest_item is None:
+            return False
+        self._pace()
+        children = list_fn(dest_item)
+        if not isinstance(children, (list, tuple)):
+            return False
+        cmap: dict[str, object] = {}
+        for child in children:
+            cname = str(getattr(child, "name", "") or "").lower()
+            if cname and getattr(child, "fileid", None):
+                cmap[cname] = child
+        self._dst_dir_cache[clean_dir] = cmap
+        return True
+
+    def exists_target(self, target_path: str) -> bool:
+        """目标路径存在性检查：命中已预取的目标目录缓存时 0 次 115 请求。"""
+        dst_norm = normalize_lower_ext(target_path)
+        dst_posix = PurePosixPath(dst_norm)
+        parent_str = str(dst_posix.parent)
+        if parent_str in self._dst_dir_cache:
+            return dst_posix.name.lower() in self._dst_dir_cache[parent_str]
+        return self.exists(target_path)
 
     def exists(self, path: str, *, file_id: str = "", pickcode: str = "") -> bool:
         if path == "/":
@@ -492,7 +582,10 @@ class MPStorageAdapter:
             created = client.create_folder(cur_item, folder.name)
             if created is None:
                 raise RuntimeError(f"创建 115 目录失败: {folder}")
-            self._dir_cache[str(folder)] = created
+            folder_str = str(folder)
+            self._dir_cache[folder_str] = created
+            # 刚新建的目录必为空，直接写入空目标缓存避免紧接着多发一次 list
+            self._dst_dir_cache[folder_str] = {}
             cur_item = created
         return cur_item
 
@@ -532,7 +625,16 @@ class MPStorageAdapter:
                         return child
         return None
 
-    def move_and_rename(self, src: str, dst: str, *, file_id: str = "", pickcode: str = "") -> dict:
+    def move_and_rename(
+        self,
+        src: str,
+        dst: str,
+        *,
+        file_id: str = "",
+        pickcode: str = "",
+        skip_target_check: bool = False,
+        defer_verify: bool = False,
+    ) -> dict:
         probe_hint = "" if "*" in str(src or "") else src
         client = self._get_client(probe_path=probe_hint)
         source = self._resolve_source_item(client, src, file_id=file_id, pickcode=pickcode)
@@ -540,28 +642,41 @@ class MPStorageAdapter:
             raise FileNotFoundError(f"115 源文件不存在: {src}")
         dst_norm = normalize_lower_ext(dst)
         dst_posix = PurePosixPath(dst_norm)
-        dest_dir = self.ensure_dir(str(dst_posix.parent))
+        dst_parent_str = str(dst_posix.parent)
+        dest_dir = self.ensure_dir(dst_parent_str)
         dest_cid = getattr(dest_dir, "fileid", None)
 
         request_api = getattr(client, "_request_api", None)
         rename_fn = getattr(client, "rename", None)
+        deferred_meta = None
         if callable(request_api) and callable(rename_fn) and dest_cid:
             # 拆步限速调用 U115Pan，避免 U115Pan.move_item 内部连续 6 次无间隔请求触发 115 非 VIP 账号 QPS 风控。
             orig_name = str(getattr(source, "name", "") or PurePosixPath(src).name)
             orig_parent_cid = getattr(source, "parent_cid", None)
+            src_parent_str = str(PurePosixPath(src).parent)
+            if not orig_parent_cid and src_parent_str in self._src_dir_cache:
+                orig_parent_cid = self._src_dir_cache[src_parent_str][0]
             if not orig_parent_cid and "*" not in str(src or ""):
-                orig_parent_path = str(PurePosixPath(src).parent)
-                orig_parent_item = None
-                try:
-                    orig_parent_item = client.get_item_strict(Path(orig_parent_path))
-                except Exception:
-                    orig_parent_item = None
+                orig_parent_item = self._dir_cache.get(src_parent_str)
+                if orig_parent_item is None:
+                    try:
+                        self._pace()
+                        orig_parent_item = client.get_item_strict(Path(src_parent_str))
+                        if orig_parent_item is not None and getattr(orig_parent_item, "type", "") == "dir":
+                            self._dir_cache[src_parent_str] = orig_parent_item
+                    except Exception:
+                        orig_parent_item = None
                 orig_parent_cid = getattr(orig_parent_item, "fileid", None) if orig_parent_item is not None else None
-            intermediate_path = f"{str(dst_posix.parent).rstrip('/')}/{orig_name}"
+            intermediate_path = f"{dst_parent_str.rstrip('/')}/{orig_name}"
 
-            self._pace()
-            if client.get_item_strict(Path(dst_norm)) is not None:
-                raise FileExistsError(f"115 目标文件已存在: {dst_norm}")
+            if not skip_target_check:
+                if dst_parent_str in self._dst_dir_cache:
+                    if dst_posix.name.lower() in self._dst_dir_cache[dst_parent_str]:
+                        raise FileExistsError(f"115 目标文件已存在: {dst_norm}")
+                else:
+                    self._pace()
+                    if client.get_item_strict(Path(dst_norm)) is not None:
+                        raise FileExistsError(f"115 目标文件已存在: {dst_norm}")
             self._pace()
             resp = request_api(
                 "POST",
@@ -616,24 +731,102 @@ class MPStorageAdapter:
                         f"115 移动后重命名失败: {src} -> {dst_norm} (intermediate={intermediate_path}, compensate={comp})"
                     )
                 renamed = True
-            moved = self._verify_moved_target(client, dest_dir, dst_posix, str(source.fileid))
-            if moved is None:
-                comp = _compensate_move(renamed)
-                raise RuntimeError(
-                    f"115 移动目标身份核验失败: {dst_norm} (intermediate={intermediate_path}, compensate={comp})"
-                )
+
+            # 清理源缓存，防止同批次内残留已移走的旧条目
+            self._resolved_item_cache.pop(src, None)
+            if src_parent_str in self._src_dir_cache:
+                self._src_dir_cache[src_parent_str][1].pop(PurePosixPath(src).name.lower(), None)
+
+            if defer_verify:
+                moved = source
+                deferred_meta = {
+                    "dest_dir": dest_dir,
+                    "dst_posix": dst_posix,
+                    "dst_norm": dst_norm,
+                    "expected_fileid": str(source.fileid),
+                    "compensate": lambda: _compensate_move(renamed),
+                    "intermediate_path": intermediate_path,
+                }
+                if dst_parent_str in self._dst_dir_cache:
+                    self._dst_dir_cache[dst_parent_str][dst_posix.name.lower()] = source
+            else:
+                moved = self._verify_moved_target(client, dest_dir, dst_posix, str(source.fileid))
+                if moved is None:
+                    comp = _compensate_move(renamed)
+                    raise RuntimeError(
+                        f"115 移动目标身份核验失败: {dst_norm} (intermediate={intermediate_path}, compensate={comp})"
+                    )
+                if dst_parent_str in self._dst_dir_cache:
+                    self._dst_dir_cache[dst_parent_str][dst_posix.name.lower()] = moved
         else:
             self._pace()
-            moved = client.move_item(source, Path(str(dst_posix.parent)), dst_posix.name)
+            moved = client.move_item(source, Path(dst_parent_str), dst_posix.name)
             if moved is None:
                 raise RuntimeError(f"115 移动重命名失败: {src} -> {dst_norm}")
+            self._resolved_item_cache.pop(src, None)
+            src_parent_str = str(PurePosixPath(src).parent)
+            if src_parent_str in self._src_dir_cache:
+                self._src_dir_cache[src_parent_str][1].pop(PurePosixPath(src).name.lower(), None)
+            if dst_parent_str in self._dst_dir_cache:
+                self._dst_dir_cache[dst_parent_str][dst_posix.name.lower()] = moved
 
-        return {
+        result = {
             "path": dst_norm,
             "fileid": str(getattr(moved, "fileid", "") or getattr(source, "fileid", "")),
             "pickcode": str(getattr(moved, "pickcode", "") or getattr(source, "pickcode", "")),
             "size": int(getattr(moved, "size", 0) or getattr(source, "size", 0) or 0),
         }
+        if deferred_meta is not None:
+            result["_deferred_verify"] = deferred_meta
+        return result
+
+    def verify_moved_batch(self, dst_dir: str, pending_metas: list[dict]) -> dict[str, tuple[object | None, str]]:
+        """按目标季目录 1 次 list 批量核验全部已移动项（未命中单条自动回退单文件重试核验，失败触发原补偿）。"""
+        if not pending_metas:
+            return {}
+        client = self._get_client(probe_path=dst_dir)
+        dest_dir_item = pending_metas[0].get("dest_dir") or self._dir_cache.get(dst_dir)
+        list_fn = getattr(client, "list", None)
+        by_id_and_name: dict[tuple[str, str], object] = {}
+        if callable(list_fn) and dest_dir_item is not None:
+            self._pace()
+            children = list_fn(dest_dir_item)
+            if isinstance(children, (list, tuple)):
+                fresh_map: dict[str, object] = {}
+                for child in children:
+                    cid = str(getattr(child, "fileid", "") or "")
+                    cname = str(getattr(child, "name", "") or "").lower()
+                    if cid and cname:
+                        by_id_and_name[(cid, cname)] = child
+                        fresh_map[cname] = child
+                self._dst_dir_cache[dst_dir] = fresh_map
+
+        results: dict[str, tuple[object | None, str]] = {}
+        for meta in pending_metas:
+            fid = str(meta.get("expected_fileid") or "")
+            dst_posix = meta["dst_posix"]
+            dst_norm = str(meta.get("dst_norm") or str(dst_posix))
+            hit = by_id_and_name.get((fid, dst_posix.name.lower()))
+            if hit is not None:
+                results[fid] = (hit, "")
+                continue
+            # 115 最终一致性偶发延迟：对未在批量 list 命中的单条回退单文件重试核验
+            fallback_hit = self._verify_moved_target(client, dest_dir_item, dst_posix, fid)
+            if fallback_hit is not None:
+                if dst_dir in self._dst_dir_cache:
+                    self._dst_dir_cache[dst_dir][dst_posix.name.lower()] = fallback_hit
+                results[fid] = (fallback_hit, "")
+            else:
+                comp = ""
+                comp_fn = meta.get("compensate")
+                if callable(comp_fn):
+                    comp = str(comp_fn() or "")
+                err = (
+                    f"115 移动目标身份核验失败: {dst_norm} "
+                    f"(intermediate={meta.get('intermediate_path') or ''}, compensate={comp})"
+                )
+                results[fid] = (None, err)
+        return results
 
     def list_files_recursive(
         self,
@@ -823,10 +1016,277 @@ def execute_core_tasks(
             return bool(storage.exists(path_str, file_id=file_id, pickcode=pickcode))
         return bool(storage.exists(path_str))
 
-    def _storage_move(src_str: str, dst_str: str, *, file_id: str = "", pickcode: str = "") -> dict:
-        if isinstance(storage, (MPStorageAdapter, SandboxCloudStorage)):
+    def _storage_exists_target(path_str: str) -> bool:
+        if isinstance(storage, MPStorageAdapter):
+            return bool(storage.exists_target(path_str))
+        return _storage_exists(path_str)
+
+    def _storage_move(
+        src_str: str,
+        dst_str: str,
+        *,
+        file_id: str = "",
+        pickcode: str = "",
+        skip_target_check: bool = False,
+        defer_verify: bool = False,
+    ) -> dict:
+        if isinstance(storage, MPStorageAdapter):
+            return storage.move_and_rename(
+                src_str,
+                dst_str,
+                file_id=file_id,
+                pickcode=pickcode,
+                skip_target_check=skip_target_check,
+                defer_verify=defer_verify,
+            )
+        if isinstance(storage, SandboxCloudStorage):
             return storage.move_and_rename(src_str, dst_str, file_id=file_id, pickcode=pickcode)
         return storage.move_and_rename(src_str, dst_str)
+
+    # 方案 A（纯只读/去重优化，不改写接口）：统计同源/同目标季目录的 ADD 任务数，用于按季一次 list 批查与批核验
+    src_dir_counts: dict[str, int] = {}
+    dst_dir_counts: dict[str, int] = {}
+    dst_dir_remaining: dict[str, int] = {}
+    can_batch_read = isinstance(storage, MPStorageAdapter) and not dry_run
+    if can_batch_read:
+        for t in tasks:
+            if str(t.get("decision") or "") != "ADD" or t.get("force_execute") is True:
+                continue
+            sp = str(t.get("source_path") or "")
+            tp = normalize_lower_ext(str(((t.get("target") or t.get("manual_target") or {}).get("target_path")) or ""))
+            if sp and "*" not in sp:
+                sd = str(PurePosixPath(sp).parent)
+                if sd and sd != "/":
+                    src_dir_counts[sd] = src_dir_counts.get(sd, 0) + 1
+            if tp:
+                dd = str(PurePosixPath(tp).parent)
+                if dd and dd != "/":
+                    dst_dir_counts[dd] = dst_dir_counts.get(dd, 0) + 1
+                    dst_dir_remaining[dd] = dst_dir_remaining.get(dd, 0) + 1
+
+    pending_verify_by_dir: dict[str, list[dict]] = {}
+
+    def _finalize_post_move(rec: dict, *, verified_item=None, verify_error: str = "") -> None:
+        nonlocal done_count, failed_count, rolled_count
+        idx_i = rec["idx"]
+        task_i = rec["task"]
+        work_key_i = rec["work_key"]
+        decision_i = rec["decision"]
+        source_path_i = rec["source_path"]
+        target_path_i = rec["target_path"]
+        staging_path_i = rec["staging_path"]
+        old_cloud_path_i = rec["old_cloud_path"]
+        old_ledger_json_i = rec["old_ledger_json"]
+        old_strm_path_i = rec["old_strm_path"]
+        old_strm_content_i = rec["old_strm_content"]
+        intent_step_id_i = rec["intent_step_id"]
+        staged_old_i = rec["staged_old"]
+        moved_meta_i = rec["moved_meta"]
+
+        wrote_strm_i = False
+        removed_old_strm_i = False
+        strm_path_i = ""
+        scraped_i = False
+        error_msg_i = ""
+        new_ledger_entry_i = None
+
+        if verify_error:
+            step_status_i = "rolled_back"
+            error_msg_i = verify_error
+            failed_count += 1
+            rolled_count += 1
+        else:
+            try:
+                effective_pickcode = str(
+                    getattr(verified_item, "pickcode", "")
+                    or (moved_meta_i or {}).get("pickcode")
+                    or task_i.get("pickcode")
+                    or ""
+                )
+                # 3. 计算本地 .strm 路径
+                strm_path_i = compute_local_strm_path(target_path_i, config.u115_library_roots, config.local_strm_root)
+                if dry_run:
+                    if config.local_strm_root and config.strm_helper_origin and effective_pickcode:
+                        build_p115_strm_url(
+                            config.strm_helper_origin,
+                            effective_pickcode,
+                            PurePosixPath(target_path_i).name,
+                            url_format=config.strm_url_format,
+                        )
+                    scraped_i = False
+                    wrote_strm_i = False
+                else:
+                    if config.local_strm_root and config.strm_helper_origin:
+                        strm_url = build_p115_strm_url(
+                            config.strm_helper_origin,
+                            effective_pickcode,
+                            PurePosixPath(target_path_i).name,
+                            url_format=config.strm_url_format,
+                        )
+                        write_local_strm(strm_path_i, config.local_strm_root, strm_url)
+                        wrote_strm_i = True
+                    if (
+                        decision_i == "UPGRADE"
+                        and old_strm_path_i
+                        and config.local_strm_root
+                        and (not strm_path_i or Path(old_strm_path_i).resolve() != Path(strm_path_i).resolve())
+                    ):
+                        cleanup_old_version_strm_and_nfo(
+                            old_strm_path_i,
+                            config.local_strm_root,
+                            keep_dir=str(Path(strm_path_i).parent) if strm_path_i else "",
+                        )
+                        removed_old_strm_i = True
+
+                    # 4. 触发 MP 原生二次刮削（失败重试一次；仍失败则降级保留已入库 115 文件与 STRM，不回滚整项）
+                    scrape_payload = {
+                        "media_type": task_i.get("media_type"),
+                        "tmdb_id": task_i.get("tmdb_id"),
+                        "title": task_i.get("title"),
+                        "year": task_i.get("year"),
+                        "season": task_i.get("season"),
+                        "episode": task_i.get("episode"),
+                    }
+                    scrape_err = ""
+                    scraped_i = False
+                    for _attempt in range(2):
+                        try:
+                            scrape_res = adapter.scrape_strm(strm_path_i, scrape_payload)
+                            if (scrape_res or {}).get("scraped", False):
+                                scraped_i = True
+                                scrape_err = ""
+                                break
+                            scrape_err = str((scrape_res or {}).get("error") or "unknown")
+                        except Exception as s_exc:
+                            scrape_err = str(s_exc)
+                    if not scraped_i:
+                        error_msg_i = f"刮削失败已降级保留STRM（可稍后在资源库补刮削）: {scrape_err}"
+
+                # 5. 更新 115 资源库账本
+                if not dry_run:
+                    prio = task_i.get("priority") or {}
+                    new_ledger_entry_i = {
+                        "work_key": work_key_i,
+                        "media_type": str(task_i.get("media_type") or "movie"),
+                        "tmdb_id": str(task_i.get("tmdb_id") or ""),
+                        "title": str(task_i.get("title") or PurePosixPath(target_path_i).stem),
+                        "year": task_i.get("year"),
+                        "season": task_i.get("season"),
+                        "episode": task_i.get("episode"),
+                        "object_id": str(task_i.get("object_id") or ""),
+                        "provider_id": str(task_i.get("provider_id") or task_i.get("object_id") or ""),
+                        "pickcode": str(effective_pickcode or task_i.get("pickcode") or ""),
+                        "sha1": str(task_i.get("sha1") or "").lower(),
+                        "size": int(task_i.get("size") or 0),
+                        "cloud_path": target_path_i,
+                        "rule_group": str(prio.get("rule_group") or config.priority_rule_group),
+                        "priority_rank": int(prio.get("rank") or 999),
+                        "priority_label": str(prio.get("label") or "未命中"),
+                        "pri_order": int(prio.get("pri_order") or 0),
+                        "strm_path": strm_path_i,
+                        "strm_status": "present" if wrote_strm_i else "missing",
+                        "top_category": infer_directory_categories(
+                            target_path_i, config.u115_library_roots, title=str(task_i.get("title") or ""),
+                        )[0],
+                        "category": (
+                            infer_directory_categories(
+                                target_path_i, config.u115_library_roots, title=str(task_i.get("title") or ""),
+                            )[1]
+                            or str(task_i.get("category") or "")
+                        ),
+                        "poster_url": str(task_i.get("poster_url") or ""),
+                        "original_name": PurePosixPath(source_path_i).name,
+                        "updated_at": stamp,
+                    }
+                    _write_with_lock_retry(
+                        store,
+                        lambda db: _restore_ledger_row(db, work_key_i, json.dumps(new_ledger_entry_i, ensure_ascii=False)),
+                    )
+                step_status_i = "done"
+                done_count += 1
+            except Exception as exc:
+                error_msg_i = str(exc)
+                if wrote_strm_i and strm_path_i:
+                    cleanup_local_strm_artifacts(strm_path_i, config.local_strm_root)
+                if (removed_old_strm_i or (wrote_strm_i and old_strm_path_i and strm_path_i and Path(old_strm_path_i).resolve() == Path(strm_path_i).resolve())) and old_strm_path_i and old_strm_content_i and config.local_strm_root:
+                    write_local_strm(old_strm_path_i, config.local_strm_root, old_strm_content_i)
+                if _storage_exists(target_path_i):
+                    _storage_move(target_path_i, source_path_i)
+                if staged_old_i and staging_path_i and _storage_exists(staging_path_i):
+                    _storage_move(staging_path_i, old_cloud_path_i)
+                if not dry_run:
+                    _write_with_lock_retry(
+                        store,
+                        lambda db: _restore_ledger_row(db, work_key_i, old_ledger_json_i),
+                    )
+                step_status_i = "rolled_back"
+                failed_count += 1
+                rolled_count += 1
+
+        new_ledger_json_i = json.dumps(new_ledger_entry_i, ensure_ascii=False) if new_ledger_entry_i and step_status_i == "done" else ""
+
+        def _update_step_and_run_i(db) -> None:
+            now_ts = int(time() * 1000)
+            db.execute(
+                """
+                UPDATE core_execution_steps
+                SET status=?, strm_path=?, scraped=?, error=?,
+                    new_ledger_json=?, old_strm_path=?, old_strm_content=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    step_status_i, strm_path_i, int(scraped_i), error_msg_i,
+                    new_ledger_json_i, old_strm_path_i, old_strm_content_i, now_ts,
+                    intent_step_id_i,
+                ),
+            )
+            db.execute(
+                """
+                UPDATE core_execution_runs
+                SET done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=?
+                WHERE run_id=?
+                """,
+                (done_count, failed_count, rolled_count, real_writes, now_ts, run_id),
+            )
+
+        _write_with_lock_retry(store, _update_step_and_run_i)
+        step_results.append({
+            "step_order": idx_i,
+            "object_id": str(task_i.get("object_id") or ""),
+            "work_key": work_key_i,
+            "decision": decision_i,
+            "status": step_status_i,
+            "source_path": source_path_i,
+            "target_path": target_path_i,
+            "staging_path": staging_path_i,
+            "strm_path": strm_path_i,
+            "scraped": scraped_i,
+            "error": error_msg_i,
+        })
+        if on_progress is not None:
+            on_progress({
+                "processed_files": idx_i,
+                "total_files": len(tasks),
+                "recognized": done_count,
+                "unrecognized": failed_count,
+                "current_path": target_path_i,
+                "message": f"正在执行批次 {run_id} ({idx_i}/{len(tasks)})：完成 {done_count} / 失败 {failed_count}",
+            })
+
+    def _flush_pending_verify_dir(dst_dir: str) -> None:
+        pending_recs = pending_verify_by_dir.pop(dst_dir, None)
+        if not pending_recs:
+            return
+        if not isinstance(storage, MPStorageAdapter):
+            for rec in pending_recs:
+                _finalize_post_move(rec)
+            return
+        metas = [rec["moved_meta"]["_deferred_verify"] for rec in pending_recs]
+        verified_map = storage.verify_moved_batch(dst_dir, metas)
+        for rec in pending_recs:
+            fid = str(rec["moved_meta"]["_deferred_verify"].get("expected_fileid") or "")
+            hit_item, v_err = verified_map.get(fid, (None, f"115 移动目标身份核验缺失: {rec['target_path']}"))
+            _finalize_post_move(rec, verified_item=hit_item, verify_error=v_err)
     pre_probe_ledger_map = None
     pre_probe_exclusions = None
     should_pre_probe = bool(
@@ -1043,14 +1503,27 @@ def execute_core_tasks(
             try:
                 source_file_id = str(task.get("provider_id") or task.get("object_id") or "").strip()
                 source_pickcode = str(task.get("pickcode") or "").strip()
+                src_dir_str = str(PurePosixPath(source_path).parent) if source_path else ""
+                dst_dir_str = str(PurePosixPath(target_path).parent) if target_path else ""
+                use_season_batch = bool(
+                    can_batch_read
+                    and decision == "ADD"
+                    and not force_execute
+                    and dst_dir_counts.get(dst_dir_str, 0) >= 2
+                )
+                if can_batch_read and decision == "ADD" and not force_execute:
+                    if src_dir_counts.get(src_dir_str, 0) >= 2:
+                        storage.prefetch_src_dir(src_dir_str)
+                    if dst_dir_counts.get(dst_dir_str, 0) >= 2:
+                        storage.prefetch_dst_dir(dst_dir_str)
 
-                # 0a. 目标文件已存在预判（ADD 场景）：视为已入库跳过，不回滚、不计失败
-                if decision == "ADD" and _storage_exists(target_path):
+                # 0a. 目标文件已存在预判（ADD 场景）：命中目标目录缓存时 0 次 115 请求
+                if decision == "ADD" and _storage_exists_target(target_path):
                     step_status = "skipped_exists"
                     error_msg = f"115 目标文件已存在（视为已入库跳过）: {target_path}"
                     skipped_exists_count += 1
                     done_count += 1
-                # 0b. 源文件存在性预检（打码路径自动按 file_id 定位）：不存在则自动剔除出待处理，不占批次反复失败
+                # 0b. 源文件存在性预检（打码路径自动按 file_id 定位；同源目录命中批量列举缓存时 0 次 115 请求）
                 elif not _storage_exists(source_path, file_id=source_file_id, pickcode=source_pickcode):
                     step_status = "source_missing"
                     error_msg = f"115 源文件不存在（已自动剔除出待处理）: {source_path}"
@@ -1065,9 +1538,16 @@ def execute_core_tasks(
                         if is_real:
                             real_writes += 1
 
-                    # 2. 移动并重命名新文件到资源库目标路径（仅云端源定位阶段捕获源缺失，不吞本地 IO 异常）
+                    # 2. 移动并重命名新文件到资源库目标路径（0a 已检查目标存在，skip_target_check 去重；同季多集延迟到季末 1 次 list 批量核验）
                     try:
-                        moved_meta = _storage_move(source_path, target_path, file_id=source_file_id, pickcode=source_pickcode)
+                        moved_meta = _storage_move(
+                            source_path,
+                            target_path,
+                            file_id=source_file_id,
+                            pickcode=source_pickcode,
+                            skip_target_check=(decision == "ADD" and isinstance(storage, MPStorageAdapter)),
+                            defer_verify=use_season_batch,
+                        )
                     except FileNotFoundError as src_exc:
                         if staged_old and staging_path and _storage_exists(staging_path):
                             _storage_move(staging_path, old_cloud_path)
@@ -1087,111 +1567,35 @@ def execute_core_tasks(
                                 (int(time() * 1000), intent_step_id),
                             ),
                         )
-                        effective_pickcode = str((moved_meta or {}).get("pickcode") or task.get("pickcode") or "")
-
-                        # 3. 计算本地 .strm 路径
-                        strm_path = compute_local_strm_path(target_path, config.u115_library_roots, config.local_strm_root)
-                        if dry_run:
-                            # 沙箱模拟严格零磁盘写入与零真实刮削：仅校验 URL 格式，纯内存瞬间完成
-                            if config.local_strm_root and config.strm_helper_origin and effective_pickcode:
-                                build_p115_strm_url(
-                                    config.strm_helper_origin,
-                                    effective_pickcode,
-                                    PurePosixPath(target_path).name,
-                                    url_format=config.strm_url_format,
-                                )
-                            scraped = False
-                            wrote_strm = False
-                        else:
-                            # 真实执行：原子写入本地 .strm，洗版时同步清理旧版 .strm 与同名前缀 .nfo
-                            if config.local_strm_root and config.strm_helper_origin:
-                                strm_url = build_p115_strm_url(
-                                    config.strm_helper_origin,
-                                    effective_pickcode,
-                                    PurePosixPath(target_path).name,
-                                    url_format=config.strm_url_format,
-                                )
-                                write_local_strm(strm_path, config.local_strm_root, strm_url)
-                                wrote_strm = True
-                            if (
-                                decision == "UPGRADE"
-                                and old_strm_path
-                                and config.local_strm_root
-                                and (not strm_path or Path(old_strm_path).resolve() != Path(strm_path).resolve())
-                            ):
-                                cleanup_old_version_strm_and_nfo(
-                                    old_strm_path,
-                                    config.local_strm_root,
-                                    keep_dir=str(Path(strm_path).parent) if strm_path else "",
-                                )
-                                removed_old_strm = True
-
-                            # 4. 触发 MP 原生二次刮削（失败重试一次；仍失败则降级保留已入库 115 文件与 STRM，不回滚整项）
-                            scrape_payload = {
-                                "media_type": task.get("media_type"),
-                                "tmdb_id": task.get("tmdb_id"),
-                                "title": task.get("title"),
-                                "year": task.get("year"),
-                                "season": task.get("season"),
-                                "episode": task.get("episode"),
-                            }
-                            scrape_err = ""
-                            scraped = False
-                            for _attempt in range(2):
-                                try:
-                                    scrape_res = adapter.scrape_strm(strm_path, scrape_payload)
-                                    if (scrape_res or {}).get("scraped", False):
-                                        scraped = True
-                                        scrape_err = ""
-                                        break
-                                    scrape_err = str((scrape_res or {}).get("error") or "unknown")
-                                except Exception as s_exc:
-                                    scrape_err = str(s_exc)
-                            if not scraped:
-                                error_msg = f"刮削失败已降级保留STRM（可稍后在资源库补刮削）: {scrape_err}"
-
-                        # 5. 更新 115 资源库账本（仅真实执行写入正式账本，沙箱模拟不污染真实账本）
-                        if not dry_run:
-                            prio = task.get("priority") or {}
-                            new_ledger_entry = {
-                                "work_key": work_key,
-                                "media_type": str(task.get("media_type") or "movie"),
-                                "tmdb_id": str(task.get("tmdb_id") or ""),
-                                "title": str(task.get("title") or PurePosixPath(target_path).stem),
-                                "year": task.get("year"),
-                                "season": task.get("season"),
-                                "episode": task.get("episode"),
-                                "object_id": str(task.get("object_id") or ""),
-                                "provider_id": str(task.get("provider_id") or task.get("object_id") or ""),
-                                "pickcode": str(effective_pickcode or task.get("pickcode") or ""),
-                                "sha1": str(task.get("sha1") or "").lower(),
-                                "size": int(task.get("size") or 0),
-                                "cloud_path": target_path,
-                                "rule_group": str(prio.get("rule_group") or config.priority_rule_group),
-                                "priority_rank": int(prio.get("rank") or 999),
-                                "priority_label": str(prio.get("label") or "未命中"),
-                                "pri_order": int(prio.get("pri_order") or 0),
-                                "strm_path": strm_path,
-                                "strm_status": "present" if wrote_strm else "missing",
-                                "top_category": infer_directory_categories(
-                                    target_path, config.u115_library_roots, title=str(task.get("title") or ""),
-                                )[0],
-                                "category": (
-                                    infer_directory_categories(
-                                        target_path, config.u115_library_roots, title=str(task.get("title") or ""),
-                                    )[1]
-                                    or str(task.get("category") or "")
-                                ),
-                                "poster_url": str(task.get("poster_url") or ""),
-                                "original_name": PurePosixPath(source_path).name,
-                                "updated_at": stamp,
-                            }
-                            _write_with_lock_retry(
-                                store,
-                                lambda db: _restore_ledger_row(db, work_key, json.dumps(new_ledger_entry, ensure_ascii=False)),
-                            )
-                        step_status = "done"
-                        done_count += 1
+                        rec_payload = {
+                            "idx": idx,
+                            "task": task,
+                            "work_key": work_key,
+                            "decision": decision,
+                            "source_path": source_path,
+                            "target_path": target_path,
+                            "staging_path": staging_path,
+                            "old_cloud_path": old_cloud_path,
+                            "old_ledger_json": old_ledger_json,
+                            "old_strm_path": old_strm_path,
+                            "old_strm_content": old_strm_content,
+                            "intent_step_id": intent_step_id,
+                            "staged_old": staged_old,
+                            "moved_meta": moved_meta,
+                        }
+                        if use_season_batch and isinstance(moved_meta.get("_deferred_verify"), dict):
+                            pending_verify_by_dir.setdefault(dst_dir_str, []).append(rec_payload)
+                            if dst_dir_str in dst_dir_remaining:
+                                dst_dir_remaining[dst_dir_str] = max(0, dst_dir_remaining[dst_dir_str] - 1)
+                                if dst_dir_remaining[dst_dir_str] == 0:
+                                    _flush_pending_verify_dir(dst_dir_str)
+                            continue
+                        _finalize_post_move(rec_payload)
+                        if dst_dir_str in dst_dir_remaining and decision == "ADD" and not force_execute:
+                            dst_dir_remaining[dst_dir_str] = max(0, dst_dir_remaining[dst_dir_str] - 1)
+                            if dst_dir_remaining[dst_dir_str] == 0:
+                                _flush_pending_verify_dir(dst_dir_str)
+                        continue
             except FileExistsError as exc:
                 # 竞态下目标文件已存在：若洗版已暂存旧文件则先归位，不回滚新文件、不计失败，标记为已入库跳过
                 if staged_old and staging_path and _storage_exists(staging_path):
@@ -1260,6 +1664,10 @@ def execute_core_tasks(
                 "scraped": scraped,
                 "error": error_msg,
             })
+            if dst_dir_str in dst_dir_remaining and decision == "ADD" and not force_execute:
+                dst_dir_remaining[dst_dir_str] = max(0, dst_dir_remaining[dst_dir_str] - 1)
+                if dst_dir_remaining[dst_dir_str] == 0:
+                    _flush_pending_verify_dir(dst_dir_str)
             if on_progress is not None:
                 on_progress({
                     "processed_files": idx,
@@ -1270,6 +1678,11 @@ def execute_core_tasks(
                     "message": f"正在执行批次 {run_id} ({idx}/{len(tasks)})：完成 {done_count} / 失败 {failed_count}",
                 })
     finally:
+        for rem_dir in list(pending_verify_by_dir.keys()):
+            try:
+                _flush_pending_verify_dir(rem_dir)
+            except Exception:
+                pass
         handled_ok = done_count + skipped_missing_count
         run_status = "completed" if (failed_count == 0 and handled_ok == len(tasks)) else ("partial" if handled_ok > 0 else "rolled_back")
         _write_with_lock_retry(
