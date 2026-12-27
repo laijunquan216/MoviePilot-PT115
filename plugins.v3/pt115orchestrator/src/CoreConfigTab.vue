@@ -225,16 +225,16 @@ onMounted(loadConfig)
     </v-alert>
 
     <!-- 顶部栏：PT115 / 通用配置 + 从 STRM 助手导入 + 刷新状态 -->
-    <div class="pt115-flow-topbar mb-3">
+    <div class="pt115-flow-topbar mb-1">
       <div class="d-flex align-center ga-2">
         <span class="pt115-flow-brand-icon">
-          <v-icon icon="mdi-cloud-outline" size="18" />
+          <v-icon icon="mdi-cloud-outline" size="16" />
         </span>
         <h2 class="pt115-flow-title">PT115 / 通用配置</h2>
       </div>
       <div class="d-flex flex-wrap align-center ga-2">
         <v-btn
-          size="small"
+          size="x-small"
           variant="tonal"
           color="secondary"
           rounded="pill"
@@ -246,7 +246,7 @@ onMounted(loadConfig)
           从 STRM 助手导入
         </v-btn>
         <v-btn
-          size="small"
+          size="x-small"
           variant="outlined"
           rounded="pill"
           prepend-icon="mdi-refresh"
@@ -263,24 +263,26 @@ onMounted(loadConfig)
     </v-card>
 
     <template v-else>
-      <!-- 双泳道流程图：左（大包整理·存量） / 右（PT 追片·新增） -->
+      <!-- 双泳道流程图：左（大包整理·存量） / 右（PT 追片·新增），紧凑一屏排布 -->
       <div class="pt115-swimlanes">
         <!-- 左泳道：大包整理 · 存量 -->
         <div class="pt115-lane">
           <div class="pt115-lane-banner pt115-lane-banner--blue">
-            <v-icon icon="mdi-cube-outline" size="18" />
+            <v-icon icon="mdi-cube-outline" size="15" />
             <span>大包整理 · 存量</span>
           </div>
 
           <!-- 节点 1：115 存储实例 -->
           <div class="pt115-flow-node">
             <div class="pt115-node-icon pt115-node-icon--blue">
-              <v-icon icon="mdi-server-network" size="22" />
+              <v-icon icon="mdi-server-network" size="16" />
             </div>
             <div class="pt115-node-body">
-              <div class="pt115-node-title">115 存储实例</div>
-              <div class="pt115-node-desc">选择用于资源库和大包整理的 115 网盘</div>
-              <div class="d-flex align-center ga-2 mt-2">
+              <div class="pt115-node-head">
+                <span class="pt115-node-title">115 存储实例</span>
+                <span class="pt115-node-desc">选择用于资源库和大包整理的 115 网盘</span>
+              </div>
+              <div class="d-flex align-center ga-1 mt-1">
                 <v-select
                   v-model="form.u115_storage"
                   :items="displayStorageOptions"
@@ -296,7 +298,7 @@ onMounted(loadConfig)
                   class="pt115-conn-chip"
                   :class="isStorageConnected ? 'pt115-conn-chip--ok' : 'pt115-conn-chip--idle'"
                 >
-                  <v-icon :icon="isStorageConnected ? 'mdi-check-circle' : 'mdi-alert-circle-outline'" size="14" />
+                  <v-icon :icon="isStorageConnected ? 'mdi-check-circle' : 'mdi-alert-circle-outline'" size="13" />
                   <span>{{ isStorageConnected ? '已连接' : '未配置' }}</span>
                 </span>
               </div>
@@ -304,18 +306,20 @@ onMounted(loadConfig)
           </div>
 
           <div class="pt115-arrow pt115-arrow--blue" aria-hidden="true">
-            <v-icon icon="mdi-arrow-down" size="18" />
+            <v-icon icon="mdi-arrow-down" size="14" />
           </div>
 
           <!-- 节点 2：115 大包目录 -->
           <div class="pt115-flow-node">
             <div class="pt115-node-icon pt115-node-icon--blue">
-              <v-icon icon="mdi-folder-outline" size="22" />
+              <v-icon icon="mdi-folder-outline" size="16" />
             </div>
             <div class="pt115-node-body">
-              <div class="pt115-node-title">115 大包目录</div>
-              <div class="pt115-node-desc">存量文件入口（每行一个 115 路径，自动读取 MP 已配置存储）</div>
-              <div class="d-flex align-start ga-2 mt-2">
+              <div class="pt115-node-head">
+                <span class="pt115-node-title">115 大包目录</span>
+                <span class="pt115-node-desc">存量文件入口（每行一个 115 路径）</span>
+              </div>
+              <div class="d-flex align-start ga-1 mt-1">
                 <v-textarea
                   v-model="form.u115_package_roots_text"
                   rows="1"
@@ -327,7 +331,7 @@ onMounted(loadConfig)
                   class="flex-grow-1"
                 />
                 <v-btn
-                  size="small"
+                  size="x-small"
                   color="primary"
                   variant="tonal"
                   prepend-icon="mdi-magnify"
@@ -341,18 +345,20 @@ onMounted(loadConfig)
           </div>
 
           <div class="pt115-arrow pt115-arrow--blue" aria-hidden="true">
-            <v-icon icon="mdi-arrow-down" size="18" />
+            <v-icon icon="mdi-arrow-down" size="14" />
           </div>
 
           <!-- 节点 3：优先级规则组 -->
           <div class="pt115-flow-node">
             <div class="pt115-node-icon pt115-node-icon--blue">
-              <v-icon icon="mdi-cog-outline" size="22" />
+              <v-icon icon="mdi-cog-outline" size="16" />
             </div>
             <div class="pt115-node-body">
-              <div class="pt115-node-title">优先级规则组</div>
-              <div class="pt115-node-desc">按规则处理资源，不符合规则的文件留在原目录</div>
-              <div class="mt-2">
+              <div class="pt115-node-head">
+                <span class="pt115-node-title">优先级规则组</span>
+                <span class="pt115-node-desc">不符合规则的文件留在原目录</span>
+              </div>
+              <div class="mt-1">
                 <v-select
                   v-model="form.priority_rule_group"
                   :items="ruleGroups.map(g => g.name)"
@@ -367,11 +373,11 @@ onMounted(loadConfig)
 
           <!-- 蓝线分叉连接器 -->
           <div class="pt115-fork-connector" aria-hidden="true">
-            <svg viewBox="0 0 240 28" preserveAspectRatio="none" class="pt115-fork-svg">
-              <path d="M120 0 V10 Q120 14 112 14 H62 Q54 14 54 18 V26" fill="none" stroke="currentColor" stroke-width="2" />
-              <path d="M120 10 Q120 14 128 14 H178 Q186 14 186 18 V26" fill="none" stroke="currentColor" stroke-width="2" />
-              <polyline points="49,21 54,26 59,21" fill="none" stroke="currentColor" stroke-width="2" />
-              <polyline points="181,21 186,26 191,21" fill="none" stroke="currentColor" stroke-width="2" />
+            <svg viewBox="0 0 240 20" preserveAspectRatio="none" class="pt115-fork-svg">
+              <path d="M120 0 V7 Q120 10 112 10 H62 Q54 10 54 13 V19" fill="none" stroke="currentColor" stroke-width="2" />
+              <path d="M120 7 Q120 10 128 10 H178 Q186 10 186 13 V19" fill="none" stroke="currentColor" stroke-width="2" />
+              <polyline points="50,15 54,19 58,15" fill="none" stroke="currentColor" stroke-width="2" />
+              <polyline points="182,15 186,19 190,15" fill="none" stroke="currentColor" stroke-width="2" />
             </svg>
           </div>
 
@@ -379,12 +385,14 @@ onMounted(loadConfig)
           <div class="pt115-fork-grid">
             <div class="pt115-flow-node pt115-flow-node--compact">
               <div class="pt115-node-icon pt115-node-icon--blue">
-                <v-icon icon="mdi-archive-outline" size="20" />
+                <v-icon icon="mdi-archive-outline" size="15" />
               </div>
               <div class="pt115-node-body">
-                <div class="pt115-node-title">洗版旧文件目录</div>
-                <div class="pt115-node-desc">仅暂存旧版，不删除</div>
-                <div class="d-flex align-center ga-1 mt-2">
+                <div class="pt115-node-head">
+                  <span class="pt115-node-title">洗版旧文件目录</span>
+                  <span class="pt115-node-desc">仅暂存，不删除</span>
+                </div>
+                <div class="d-flex align-center ga-1 mt-1">
                   <v-text-field
                     v-model="form.u115_staging_root"
                     placeholder="/PT115洗版暂存"
@@ -394,7 +402,7 @@ onMounted(loadConfig)
                     class="flex-grow-1"
                   />
                   <v-btn
-                    size="small"
+                    size="x-small"
                     color="primary"
                     variant="tonal"
                     prepend-icon="mdi-magnify"
@@ -409,7 +417,7 @@ onMounted(loadConfig)
 
             <div class="pt115-flow-node pt115-flow-node--compact">
               <div class="pt115-node-icon pt115-node-icon--blue">
-                <v-icon icon="mdi-layers-triple-outline" size="20" />
+                <v-icon icon="mdi-layers-triple-outline" size="15" />
               </div>
               <div class="pt115-node-body">
                 <div class="pt115-node-title">入库资源</div>
@@ -422,59 +430,67 @@ onMounted(loadConfig)
         <!-- 右泳道：PT 追片 · 新增 -->
         <div class="pt115-lane">
           <div class="pt115-lane-banner pt115-lane-banner--pink">
-            <v-icon icon="mdi-movie-open-play-outline" size="18" />
+            <v-icon icon="mdi-movie-open-play-outline" size="15" />
             <span>PT 追片 · 新增</span>
           </div>
 
           <div class="pt115-flow-node pt115-flow-node--static">
             <div class="pt115-node-icon pt115-node-icon--pink">
-              <v-icon icon="mdi-clapperboard-open-outline" size="22" />
+              <v-icon icon="mdi-clapperboard-open-outline" size="16" />
             </div>
             <div class="pt115-node-body">
-              <div class="pt115-node-title">订阅追片</div>
-              <div class="pt115-node-desc">MoviePilot 自动追片 / 手动订阅</div>
+              <div class="pt115-node-head">
+                <span class="pt115-node-title">订阅追片</span>
+                <span class="pt115-node-desc">MoviePilot 自动追片 / 手动订阅</span>
+              </div>
             </div>
           </div>
 
           <div class="pt115-arrow pt115-arrow--pink" aria-hidden="true">
-            <v-icon icon="mdi-arrow-down" size="18" />
+            <v-icon icon="mdi-arrow-down" size="14" />
           </div>
 
           <div class="pt115-flow-node pt115-flow-node--static">
             <div class="pt115-node-icon pt115-node-icon--pink">
-              <v-icon icon="mdi-download-outline" size="22" />
+              <v-icon icon="mdi-download-outline" size="16" />
             </div>
             <div class="pt115-node-body">
-              <div class="pt115-node-title">qBittorrent 下载</div>
-              <div class="pt115-node-desc">本地源文件，自动观察下载状态</div>
+              <div class="pt115-node-head">
+                <span class="pt115-node-title">qBittorrent 下载</span>
+                <span class="pt115-node-desc">本地源文件，自动观察下载状态</span>
+              </div>
             </div>
           </div>
 
           <div class="pt115-arrow pt115-arrow--pink" aria-hidden="true">
-            <v-icon icon="mdi-arrow-down" size="18" />
+            <v-icon icon="mdi-arrow-down" size="14" />
           </div>
 
           <div class="pt115-flow-node pt115-flow-node--static">
             <div class="pt115-node-icon pt115-node-icon--pink">
-              <v-icon icon="mdi-layers-outline" size="22" />
+              <v-icon icon="mdi-layers-outline" size="16" />
             </div>
             <div class="pt115-node-body">
-              <div class="pt115-node-title">资源源文件</div>
-              <div class="pt115-node-desc">本地下载目录，插件自动观察文件状态</div>
+              <div class="pt115-node-head">
+                <span class="pt115-node-title">资源源文件</span>
+                <span class="pt115-node-desc">本地下载目录，插件自动观察文件状态</span>
+              </div>
             </div>
           </div>
 
           <div class="pt115-arrow pt115-arrow--pink" aria-hidden="true">
-            <v-icon icon="mdi-arrow-down" size="18" />
+            <v-icon icon="mdi-arrow-down" size="14" />
           </div>
 
           <div class="pt115-flow-node pt115-flow-node--static">
             <div class="pt115-node-icon pt115-node-icon--pink">
-              <v-icon icon="mdi-link-variant" size="22" />
+              <v-icon icon="mdi-link-variant" size="16" />
             </div>
             <div class="pt115-node-body">
-              <div class="pt115-node-title">硬链接和刮削</div>
-              <div class="pt115-node-desc">MoviePilot 硬链接与刮削，115 STRM 助手上传</div>
+              <div class="pt115-node-head">
+                <span class="pt115-node-title">硬链接和刮削</span>
+                <span class="pt115-node-desc">MoviePilot 硬链接与刮削，115 STRM 助手上传</span>
+              </div>
             </div>
           </div>
         </div>
@@ -482,7 +498,7 @@ onMounted(loadConfig)
 
       <!-- 双泳道汇入中心箭头 -->
       <div class="pt115-merge-connector" aria-hidden="true">
-        <svg viewBox="0 0 600 30" preserveAspectRatio="none" class="pt115-merge-svg">
+        <svg viewBox="0 0 600 20" preserveAspectRatio="none" class="pt115-merge-svg">
           <defs>
             <linearGradient id="pt115MergeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
               <stop offset="0%" stop-color="#2563eb" />
@@ -490,21 +506,23 @@ onMounted(loadConfig)
               <stop offset="100%" stop-color="#ec4899" />
             </linearGradient>
           </defs>
-          <path d="M225 0 V10 Q225 16 237 16 H292 Q300 16 300 22 V28" fill="none" stroke="url(#pt115MergeGrad)" stroke-width="2.2" />
-          <path d="M450 0 V10 Q450 16 438 16 H308 Q300 16 300 22 V28" fill="none" stroke="url(#pt115MergeGrad)" stroke-width="2.2" />
-          <polyline points="294,22 300,28 306,22" fill="none" stroke="#6366f1" stroke-width="2.2" />
+          <path d="M225 0 V7 Q225 11 237 11 H292 Q300 11 300 15 V19" fill="none" stroke="url(#pt115MergeGrad)" stroke-width="2" />
+          <path d="M450 0 V7 Q450 11 438 11 H308 Q300 11 300 15 V19" fill="none" stroke="url(#pt115MergeGrad)" stroke-width="2" />
+          <polyline points="295,15 300,19 305,15" fill="none" stroke="#6366f1" stroke-width="2" />
         </svg>
       </div>
 
       <!-- 汇合通栏节点：115 资源库 -->
       <div class="pt115-flow-node pt115-flow-node--library">
         <div class="pt115-node-icon pt115-node-icon--blue">
-          <v-icon icon="mdi-server-outline" size="24" />
+          <v-icon icon="mdi-server-outline" size="18" />
         </div>
         <div class="pt115-node-body">
-          <div class="pt115-node-title">115 资源库</div>
-          <div class="pt115-node-desc">两条线的最终落点，媒体库本体（支持多根目录，每行一个）</div>
-          <div class="d-flex flex-wrap align-start ga-2 mt-2">
+          <div class="pt115-node-head">
+            <span class="pt115-node-title">115 资源库</span>
+            <span class="pt115-node-desc">两条线的最终落点，媒体库本体（支持多根目录，每行一个）</span>
+          </div>
+          <div class="d-flex flex-wrap align-start ga-2 mt-1">
             <span class="pt115-field-label">资源库根目录</span>
             <v-textarea
               v-model="form.u115_library_roots_text"
@@ -517,7 +535,7 @@ onMounted(loadConfig)
               class="flex-grow-1"
             />
             <v-btn
-              size="small"
+              size="x-small"
               color="primary"
               variant="tonal"
               prepend-icon="mdi-magnify"
@@ -531,18 +549,20 @@ onMounted(loadConfig)
       </div>
 
       <div class="pt115-arrow pt115-arrow--blue" aria-hidden="true">
-        <v-icon icon="mdi-arrow-down" size="18" />
+        <v-icon icon="mdi-arrow-down" size="14" />
       </div>
 
       <!-- 下游通栏节点：本地 STRM 输出 -->
       <div class="pt115-flow-node">
         <div class="pt115-node-icon pt115-node-icon--purple">
-          <v-icon icon="mdi-link-variant-plus" size="24" />
+          <v-icon icon="mdi-link-variant-plus" size="18" />
         </div>
         <div class="pt115-node-body">
-          <div class="pt115-node-title">本地 STRM 输出</div>
-          <div class="pt115-node-desc">生成 .strm 播放链接，供本地播放器读取</div>
-          <div class="pt115-strm-row mt-2">
+          <div class="pt115-node-head">
+            <span class="pt115-node-title">本地 STRM 输出</span>
+            <span class="pt115-node-desc">生成 .strm 播放链接，供本地播放器读取</span>
+          </div>
+          <div class="pt115-strm-row mt-1">
             <div class="pt115-strm-field pt115-strm-field--dir">
               <span class="pt115-field-label">输出目录</span>
               <v-text-field
@@ -554,7 +574,7 @@ onMounted(loadConfig)
                 class="flex-grow-1"
               />
               <v-btn
-                size="small"
+                size="x-small"
                 color="primary"
                 variant="tonal"
                 prepend-icon="mdi-folder-search-outline"
@@ -583,7 +603,7 @@ onMounted(loadConfig)
                 density="compact"
                 variant="outlined"
                 hide-details
-                style="min-width: 118px;"
+                style="min-width: 108px;"
               />
             </div>
           </div>
@@ -591,15 +611,15 @@ onMounted(loadConfig)
       </div>
 
       <!-- 底部操作栏：真实执行开关 + 保存配置 -->
-      <div class="pt115-flow-footer mt-3">
-        <div class="d-flex flex-wrap align-center ga-3">
-          <div class="d-flex align-center ga-2">
+      <div class="pt115-flow-footer mt-2">
+        <div class="d-flex flex-wrap align-center ga-2">
+          <div class="d-flex align-center ga-1">
             <v-icon
               icon="mdi-shield-alert-outline"
               :color="form.real_115_write_enabled ? 'error' : 'primary'"
-              size="22"
+              size="18"
             />
-            <strong class="text-body-1">真实执行</strong>
+            <strong class="text-body-2">真实执行</strong>
             <v-switch
               v-model="form.real_115_write_enabled"
               color="error"
@@ -610,11 +630,12 @@ onMounted(loadConfig)
             />
           </div>
           <span class="pt115-footer-divider d-none d-sm-inline" />
-          <span class="text-body-2 text-medium-emphasis">
+          <span class="text-caption text-medium-emphasis">
             关闭时仅模拟，洗版旧文件仅移入暂存区。
           </span>
         </div>
         <v-btn
+          size="small"
           class="pt115-action-btn pt115-save-gradient-btn ms-auto"
           color="primary"
           variant="flat"
@@ -683,35 +704,45 @@ onMounted(loadConfig)
 .pt115-flow-config {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 0;
+}
+.pt115-flow-config :deep(.v-field) {
+  --v-input-control-height: 30px;
+  min-height: 30px;
+  font-size: 0.8rem;
+}
+.pt115-flow-config :deep(.v-field__input) {
+  min-height: 30px;
+  padding-top: 3px;
+  padding-bottom: 3px;
 }
 .pt115-flow-topbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 .pt115-flow-brand-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
   background: linear-gradient(135deg, #3b82f6, #60a5fa);
   color: #fff;
-  box-shadow: 0 4px 10px rgba(59, 130, 246, 0.28);
+  box-shadow: 0 3px 8px rgba(59, 130, 246, 0.24);
 }
 .pt115-flow-title {
   margin: 0;
-  font-size: 1.05rem;
+  font-size: 0.94rem;
   font-weight: 700;
 }
 .pt115-swimlanes {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  gap: 10px;
   align-items: stretch;
 }
 .pt115-lane {
@@ -722,12 +753,12 @@ onMounted(loadConfig)
 .pt115-lane-banner {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  border-radius: 12px;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
   font-weight: 700;
-  font-size: 0.92rem;
-  margin-bottom: 10px;
+  font-size: 0.8rem;
+  margin-bottom: 6px;
 }
 .pt115-lane-banner--blue {
   background: linear-gradient(90deg, rgba(59, 130, 246, 0.16), rgba(96, 165, 250, 0.24));
@@ -742,20 +773,20 @@ onMounted(loadConfig)
 .pt115-flow-node {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 16px;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
   background: rgba(var(--v-theme-surface), 0.9);
   border: 1px solid rgba(var(--v-theme-on-surface), 0.1);
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
 }
 .pt115-flow-node--static {
   flex: 1 1 auto;
   align-items: center;
 }
 .pt115-flow-node--compact {
-  padding: 10px 12px;
-  gap: 8px;
+  padding: 6px 8px;
+  gap: 6px;
 }
 .pt115-flow-node--library {
   border-color: rgba(59, 130, 246, 0.45);
@@ -765,9 +796,9 @@ onMounted(loadConfig)
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 11px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   flex-shrink: 0;
 }
 .pt115-node-icon--blue {
@@ -786,23 +817,30 @@ onMounted(loadConfig)
   flex: 1 1 auto;
   min-width: 0;
 }
+.pt115-node-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
 .pt115-node-title {
   font-weight: 700;
-  font-size: 0.95rem;
-  line-height: 1.3;
+  font-size: 0.84rem;
+  line-height: 1.25;
+  white-space: nowrap;
 }
 .pt115-node-desc {
-  font-size: 0.78rem;
+  font-size: 0.72rem;
   opacity: 0.72;
-  margin-top: 2px;
+  line-height: 1.2;
 }
 .pt115-conn-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 10px;
+  gap: 3px;
+  padding: 2px 8px;
   border-radius: 999px;
-  font-size: 0.76rem;
+  font-size: 0.72rem;
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
@@ -821,34 +859,34 @@ onMounted(loadConfig)
   display: flex;
   justify-content: center;
   align-items: center;
-  height: 22px;
+  height: 12px;
 }
 .pt115-arrow--blue { color: #3b82f6; }
 .pt115-arrow--pink { color: #ec4899; }
 .pt115-fork-connector {
-  height: 24px;
+  height: 14px;
   color: #3b82f6;
 }
 .pt115-fork-svg {
   width: 100%;
-  height: 24px;
+  height: 14px;
   display: block;
 }
 .pt115-fork-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  gap: 10px;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.9fr);
+  gap: 8px;
 }
 .pt115-merge-connector {
-  height: 28px;
+  height: 16px;
 }
 .pt115-merge-svg {
   width: 100%;
-  height: 28px;
+  height: 16px;
   display: block;
 }
 .pt115-field-label {
-  font-size: 0.82rem;
+  font-size: 0.76rem;
   font-weight: 600;
   white-space: nowrap;
   align-self: center;
@@ -856,42 +894,42 @@ onMounted(loadConfig)
 }
 .pt115-browse-btn {
   flex-shrink: 0;
-  height: 38px !important;
+  height: 30px !important;
 }
 .pt115-strm-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
 .pt115-strm-field {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
-.pt115-strm-field--dir { flex: 1.5 1 280px; }
-.pt115-strm-field--origin { flex: 1 1 200px; }
+.pt115-strm-field--dir { flex: 1.5 1 260px; }
+.pt115-strm-field--origin { flex: 1 1 180px; }
 .pt115-strm-field--fmt { flex: 0 0 auto; }
 .pt115-flow-footer {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 16px;
-  border-radius: 16px;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 10px;
   background: rgba(var(--v-theme-surface), 0.92);
   border: 1px solid rgba(var(--v-theme-on-surface), 0.1);
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
 }
 .pt115-footer-divider {
   width: 1px;
-  height: 18px;
+  height: 14px;
   background: rgba(var(--v-theme-on-surface), 0.18);
 }
 .pt115-save-gradient-btn {
-  min-width: 128px;
+  min-width: 112px;
   background: linear-gradient(135deg, #2563eb, #3b82f6) !important;
   color: #fff !important;
 }

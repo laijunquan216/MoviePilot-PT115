@@ -79,9 +79,17 @@ const expandedSingleIds = ref({})
 const expandedReasonGroups = ref({})
 const result = shallowRef(null)
 const currentScreenJobId = ref('')
+const PROBE_FAIL_DISMISS_KEY = 'pt115:dismissed_probe_fail_sig'
+const dismissedProbeFailSig = ref('')
+try {
+  dismissedProbeFailSig.value = window?.localStorage?.getItem(PROBE_FAIL_DISMISS_KEY) || ''
+} catch (_) {}
+
 const serverPaged = ref(false)
 const serverItems = shallowRef([])
 const serverTotal = ref(0)
+const serverTotalGroups = ref(0)
+const serverPageGroups = ref(0)
 const serverSelectableTotal = ref(0)
 const serverTotalPages = ref(1)
 const pageLoading = ref(false)
@@ -251,11 +259,14 @@ function toggleReasonGroup(key) {
 const flatDisplayRows = computed(() => flattenDisplayRows(displaySections.value, expandedReasonGroups.value))
 const pagedDisplay = computed(() => {
   if (serverPaged.value) {
-    const start = serverTotal.value > 0 ? (page.value - 1) * pageSize.value + 1 : 0
-    const end = serverTotal.value > 0 ? Math.min(serverTotal.value, start + (serverItems.value?.length || 0) - 1) : 0
+    const totalWorks = grouped.value ? serverTotalGroups.value : serverTotal.value
+    const shownWorks = grouped.value ? serverPageGroups.value : (serverItems.value?.length || 0)
+    const start = totalWorks > 0 ? (page.value - 1) * pageSize.value + 1 : 0
+    const end = totalWorks > 0 && shownWorks > 0 ? Math.min(totalWorks, start + shownWorks - 1) : 0
     return {
       items: flatDisplayRows.value,
-      total: serverTotal.value,
+      total: totalWorks,
+      totalFiles: serverTotal.value,
       start,
       end,
       page: page.value,
@@ -263,7 +274,11 @@ const pagedDisplay = computed(() => {
       totalPages: Math.max(1, serverTotalPages.value),
     }
   }
-  return paginateRows(flatDisplayRows.value, page.value, pageSize.value)
+  const clientPaged = paginateRows(flatDisplayRows.value, page.value, pageSize.value)
+  return {
+    ...clientPaged,
+    totalFiles: visibleItems.value.length,
+  }
 })
 const selectedIdSet = computed(() => new Set(selectedIds.value))
 
@@ -278,10 +293,13 @@ async function loadServerPage() {
         view: viewParam,
         page: page.value,
         page_size: pageSize.value,
+        group_by_work: grouped.value ? 1 : 0,
       },
     }))
     serverItems.value = Array.isArray(data?.items) ? data.items : []
     serverTotal.value = Number(data?.total ?? serverItems.value.length)
+    serverTotalGroups.value = Number(data?.total_groups ?? serverTotal.value)
+    serverPageGroups.value = Number(data?.page_groups ?? serverItems.value.length)
     serverSelectableTotal.value = Number(data?.selectable_total ?? 0)
     serverTotalPages.value = Math.max(1, Number(data?.total_pages ?? 1))
     if (data?.summary && result.value) {
@@ -380,6 +398,31 @@ const probeFailedSamples = computed(() => {
   if (pc && Array.isArray(pc.failed_samples)) return pc.failed_samples
   return []
 })
+const probeFailSignature = computed(() => {
+  const jid = String(currentScreenJobId.value || '')
+  const bjid = String(batchProbeJob.value?.job_id || '')
+  const cnt = Number(probeFailedMissingCount.value || 0)
+  const sampleKey = probeFailedSamples.value
+    .slice(0, 5)
+    .map(s => `${s.sample_name || s.title || ''}:${s.count || 0}:${s.reason || ''}`)
+    .join('|')
+  return `${jid}#${bjid}#${cnt}#${sampleKey}`
+})
+const showProbeFailBanner = computed(() => (
+  Boolean(result.value)
+  && !loading.value
+  && !executing.value
+  && !batchProbing.value
+  && probeFailedMissingCount.value > 0
+  && dismissedProbeFailSig.value !== probeFailSignature.value
+))
+function dismissProbeFailBanner() {
+  const sig = probeFailSignature.value
+  dismissedProbeFailSig.value = sig
+  try {
+    window?.localStorage?.setItem(PROBE_FAIL_DISMISS_KEY, sig)
+  } catch (_) {}
+}
 
 function toggleSingleExpand(oid) {
   expandedSingleIds.value = {
@@ -1009,6 +1052,11 @@ async function startBatchProbe(scope = 'missing_unmatched') {
   if (batchProbing.value) return
   batchProbing.value = true
   feedback.value = null
+  // 启动新一轮探测时清除旧失败横幅的关闭状态，若本轮再有失败可重新提示
+  dismissedProbeFailSig.value = ''
+  try {
+    window?.localStorage?.removeItem(PROBE_FAIL_DISMISS_KEY)
+  } catch (_) {}
   try {
     const job = await request(props.api.post(`${base.value}/core/screen/probe-batch`, { scope }))
     batchProbeJob.value = job
@@ -1275,7 +1323,7 @@ onUnmounted(stopAllPolling)
       安全探测已完成：库内缺失·未命中规则池已全部探测完成（仍未命中 {{ probedMissingCount }} 项，均已标注具体原因）。
     </v-alert>
     <v-alert
-      v-if="result && !loading && !executing && !batchProbing && probeFailedMissingCount > 0"
+      v-if="showProbeFailBanner"
       type="warning"
       variant="tonal"
       density="compact"
@@ -1284,14 +1332,24 @@ onUnmounted(stopAllPolling)
       <div class="d-flex flex-column ga-1">
         <div class="d-flex flex-wrap align-center justify-space-between ga-2">
           <strong>{{ probeFailedMissingCount }} 项媒体探测失败（已与真未探测区分，不再重复死循环）</strong>
-          <v-btn
-            size="x-small"
-            variant="tonal"
-            color="warning"
-            @click="decisionFilter = 'KEEP_MISSING_PROBE_FAILED'"
-          >
-            查看失败项 ({{ probeFailedMissingCount }})
-          </v-btn>
+          <div class="d-flex align-center ga-1">
+            <v-btn
+              size="x-small"
+              variant="tonal"
+              color="warning"
+              @click="decisionFilter = 'KEEP_MISSING_PROBE_FAILED'"
+            >
+              查看失败项 ({{ probeFailedMissingCount }})
+            </v-btn>
+            <v-btn
+              icon="mdi-close"
+              size="x-small"
+              variant="text"
+              color="warning"
+              aria-label="关闭探测失败提示"
+              @click="dismissProbeFailBanner"
+            />
+          </div>
         </div>
         <div v-for="(fs, idx) in probeFailedSamples.slice(0, 3)" :key="idx" class="pt115-meta-text pt115-wrap">
           · <strong>{{ fs.title || fs.sample_name }}</strong>（{{ fs.count }} 项，样本：{{ fs.sample_name }}）：{{ fs.reason }}
@@ -1734,10 +1792,10 @@ onUnmounted(stopAllPolling)
       </v-card>
       </template>
 
-      <!-- 列表底部固定分页栏（每页上限 <= 100 项，跨页勾选完整保留） -->
+      <!-- 列表底部固定分页栏（按作品/分组分页，每页 25/50/100 部，跨页勾选与全选执行语义不变） -->
       <div class="pt115-list-pager">
         <span class="pt115-meta-text text-medium-emphasis">
-          第 {{ pagedDisplay.page }} / {{ pagedDisplay.totalPages }} 页 · 显示 {{ pagedDisplay.start }}-{{ pagedDisplay.end }} / 共 {{ pagedDisplay.total }} 项
+          第 {{ pagedDisplay.page }} / {{ pagedDisplay.totalPages }} 页 · 显示 {{ pagedDisplay.start }}-{{ pagedDisplay.end }} / 共 {{ pagedDisplay.total }} 部<template v-if="pagedDisplay.totalFiles && pagedDisplay.totalFiles !== pagedDisplay.total">（共 {{ pagedDisplay.totalFiles }} 项）</template>
         </span>
         <div class="d-flex flex-wrap align-center ga-2 ms-auto">
           <div class="d-flex align-center ga-1">
@@ -1750,7 +1808,7 @@ onUnmounted(stopAllPolling)
               :color="pageSize === sz ? 'primary' : undefined"
               @click="pageSize = sz"
             >
-              {{ sz }}
+              {{ sz }} 部
             </v-btn>
           </div>
           <v-pagination

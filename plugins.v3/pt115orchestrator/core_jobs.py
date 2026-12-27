@@ -589,6 +589,45 @@ def _item_matches_filter_py(row: dict[str, Any], view: str, search: str) -> bool
     return True
 
 
+_SCREEN_WORK_GROUP_SQL = """(
+CASE
+  WHEN media_type = 'tv' AND work_key LIKE 'tv:%' THEN
+    (CASE WHEN instr(substr(work_key, 4), ':') > 0
+      THEN substr(work_key, 1, instr(substr(work_key, 4), ':') + 2)
+      ELSE work_key
+    END) || ':' || (
+      CASE
+        WHEN executed = 1 THEN 'EXECUTED'
+        WHEN decision IN ('ADD', 'UPGRADE') THEN decision
+        ELSE 'KEEP:' || keep_code
+      END
+    )
+  ELSE 'single:' || object_id
+END
+)"""
+
+
+def _screen_work_group_key_py(row: dict[str, Any]) -> str:
+    """与 SQL _SCREEN_WORK_GROUP_SQL 及前端 groupScreenedItems 一致的作品分组键。"""
+    mtype = str(row.get("media_type") or "")
+    wk = str(row.get("work_key") or "").strip()
+    tmdb_id = str(row.get("tmdb_id") or "").strip()
+    if mtype == "tv" and (wk.startswith("tv:") or tmdb_id):
+        if wk.startswith("tv:"):
+            rest = wk[3:]
+            series_part = f"tv:{rest.split(':', 1)[0]}"
+        else:
+            series_part = f"tv:{tmdb_id}"
+        if row.get("executed"):
+            bucket = "EXECUTED"
+        elif row.get("decision") in ("ADD", "UPGRADE"):
+            bucket = str(row.get("decision"))
+        else:
+            bucket = f"KEEP:{_resolve_keep_code(row)}"
+        return f"{series_part}:{bucket}"
+    return f"single:{row.get('object_id') or ''}"
+
+
 def query_screen_items_page(
     store,
     job_id: str = "",
@@ -597,8 +636,9 @@ def query_screen_items_page(
     search: str = "",
     page: int = 1,
     page_size: int = 50,
+    group_by_work: bool = False,
 ) -> dict[str, Any]:
-    """服务端分页查询大包筛选明细（66,522 条数据单页查询 < 20ms，响应体 < 100KB）。"""
+    """服务端分页查询大包筛选明细（支持按文件分页与按作品/分组分页）。"""
     safe_page = max(1, int(page or 1))
     safe_size = max(1, min(200, int(page_size or 50)))
     job = get_job(store, job_id, include_items=False) if job_id else get_latest_done_job(store, kind="package_screen", include_items=False)
@@ -607,10 +647,13 @@ def query_screen_items_page(
             "job_id": "",
             "items": [],
             "total": 0,
+            "total_groups": 0,
+            "page_groups": 0,
             "selectable_total": 0,
             "page": safe_page,
             "page_size": safe_size,
             "total_pages": 1,
+            "group_by_work": bool(group_by_work),
             "summary": {},
             "keep_filter_counts": {},
             "probe_counts": {},
@@ -620,6 +663,8 @@ def query_screen_items_page(
     jid = str(job["job_id"])
     res = job["result"]
     where_sql, params = _screen_filter_sql(view, search)
+    total_groups = 0
+    page_groups = 0
     with store.read() as db:
         has_tbl = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_screen_items'"
@@ -644,24 +689,66 @@ def query_screen_items_page(
                     (jid, *params),
                 ).fetchone()[0]
             )
-            total_pages = max(1, (total + safe_size - 1) // safe_size)
-            cur_page = min(safe_page, total_pages)
-            offset = (cur_page - 1) * safe_size
-            rows = db.execute(
-                f"""
-                SELECT item_json FROM core_screen_items
-                WHERE job_id=? AND ({where_sql})
-                ORDER BY item_order ASC
-                LIMIT ? OFFSET ?
-                """,
-                (jid, *params, safe_size, offset),
-            ).fetchall()
-            page_items = []
-            for r in rows:
-                try:
-                    page_items.append(json.loads(r["item_json"]))
-                except Exception:
-                    continue
+            if group_by_work:
+                total_groups = int(
+                    db.execute(
+                        f"SELECT COUNT(DISTINCT {_SCREEN_WORK_GROUP_SQL}) FROM core_screen_items WHERE job_id=? AND ({where_sql})",
+                        (jid, *params),
+                    ).fetchone()[0]
+                )
+                total_pages = max(1, (total_groups + safe_size - 1) // safe_size)
+                cur_page = min(safe_page, total_pages)
+                offset = (cur_page - 1) * safe_size
+                g_rows = db.execute(
+                    f"""
+                    SELECT {_SCREEN_WORK_GROUP_SQL} AS gkey
+                    FROM core_screen_items
+                    WHERE job_id=? AND ({where_sql})
+                    GROUP BY gkey
+                    ORDER BY MIN(item_order) ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (jid, *params, safe_size, offset),
+                ).fetchall()
+                gkeys = [str(r["gkey"]) for r in g_rows]
+                page_groups = len(gkeys)
+                page_items = []
+                if gkeys:
+                    placeholders = ",".join("?" for _ in gkeys)
+                    rows = db.execute(
+                        f"""
+                        SELECT item_json FROM core_screen_items
+                        WHERE job_id=? AND ({where_sql}) AND {_SCREEN_WORK_GROUP_SQL} IN ({placeholders})
+                        ORDER BY item_order ASC
+                        """,
+                        (jid, *params, *gkeys),
+                    ).fetchall()
+                    for r in rows:
+                        try:
+                            page_items.append(json.loads(r["item_json"]))
+                        except Exception:
+                            continue
+            else:
+                total_groups = total
+                total_pages = max(1, (total + safe_size - 1) // safe_size)
+                cur_page = min(safe_page, total_pages)
+                offset = (cur_page - 1) * safe_size
+                rows = db.execute(
+                    f"""
+                    SELECT item_json FROM core_screen_items
+                    WHERE job_id=? AND ({where_sql})
+                    ORDER BY item_order ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (jid, *params, safe_size, offset),
+                ).fetchall()
+                page_items = []
+                for r in rows:
+                    try:
+                        page_items.append(json.loads(r["item_json"]))
+                    except Exception:
+                        continue
+                page_groups = len(page_items)
         else:
             # 兼容尚未迁移落表的旧库
             full_job = get_job(store, jid, include_items=True)
@@ -675,19 +762,41 @@ def query_screen_items_page(
                     or (row.get("decision") == "KEEP_IN_PACKAGE" and bool(row.get("manual_eligible")))
                 )
             )
-            total_pages = max(1, (total + safe_size - 1) // safe_size)
-            cur_page = min(safe_page, total_pages)
-            start = (cur_page - 1) * safe_size
-            page_items = filtered[start:start + safe_size]
+            if group_by_work:
+                group_order: list[str] = []
+                group_buckets: dict[str, list[dict[str, Any]]] = {}
+                for row in filtered:
+                    gk = _screen_work_group_key_py(row)
+                    if gk not in group_buckets:
+                        group_buckets[gk] = []
+                        group_order.append(gk)
+                    group_buckets[gk].append(row)
+                total_groups = len(group_order)
+                total_pages = max(1, (total_groups + safe_size - 1) // safe_size)
+                cur_page = min(safe_page, total_pages)
+                start = (cur_page - 1) * safe_size
+                slice_keys = group_order[start:start + safe_size]
+                page_groups = len(slice_keys)
+                page_items = [item for gk in slice_keys for item in group_buckets[gk]]
+            else:
+                total_groups = total
+                total_pages = max(1, (total + safe_size - 1) // safe_size)
+                cur_page = min(safe_page, total_pages)
+                start = (cur_page - 1) * safe_size
+                page_items = filtered[start:start + safe_size]
+                page_groups = len(page_items)
 
     return {
         "job_id": jid,
         "items": page_items,
         "total": total,
+        "total_groups": total_groups,
+        "page_groups": page_groups,
         "selectable_total": selectable_total,
         "page": cur_page,
         "page_size": safe_size,
         "total_pages": total_pages,
+        "group_by_work": bool(group_by_work),
         "summary": res.get("summary") or {},
         "keep_filter_counts": res.get("keep_filter_counts") or {},
         "probe_counts": res.get("probe_counts") or {},

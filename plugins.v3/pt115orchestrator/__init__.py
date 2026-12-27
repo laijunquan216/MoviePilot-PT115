@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.81"
+    plugin_version = "0.9.82"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1049,10 +1049,11 @@ class PT115Orchestrator(_PluginBase):
         page: Page = 1,
         page_size: int = 50,
         job_id: Search = "",
+        group_by_work: int = 0,
     ) -> dict[str, Any]:
         store = self._read_store()
         if not store:
-            return {"job_id": "", "items": [], "total": 0, "selectable_total": 0, "page": 1, "page_size": 50, "total_pages": 1, "real_115_writes": 0}
+            return {"job_id": "", "items": [], "total": 0, "total_groups": 0, "page_groups": 0, "selectable_total": 0, "page": 1, "page_size": 50, "total_pages": 1, "group_by_work": bool(group_by_work), "real_115_writes": 0}
         try:
             return core_jobs.query_screen_items_page(
                 store,
@@ -1061,6 +1062,7 @@ class PT115Orchestrator(_PluginBase):
                 search=search.strip(),
                 page=page,
                 page_size=page_size,
+                group_by_work=bool(group_by_work),
             )
         except sqlite3.Error:
             raise HTTPException(503, "PT115 筛选明细暂不可读") from None
