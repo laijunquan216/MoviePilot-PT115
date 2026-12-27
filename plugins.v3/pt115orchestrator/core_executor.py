@@ -474,59 +474,65 @@ class MPStorageAdapter:
         return None
 
     def prefetch_src_dir(self, src_dir: str) -> bool:
-        """按源季目录一次列举缓存全部子文件，消除同季多集重复查源与查 parent_cid（纯只读）。"""
+        """按源季目录一次列举缓存全部子文件，消除同季多集重复查源与查 parent_cid（纯只读；任意异常静默降级回逐项旧路径）。"""
         clean_dir = str(src_dir or "").strip()
         if not clean_dir or clean_dir == "/" or "*" in clean_dir or clean_dir in self._src_dir_cache:
             return clean_dir in self._src_dir_cache
-        client = self._get_client(probe_path=clean_dir)
-        list_fn = getattr(client, "list", None)
-        if not callable(list_fn):
-            return False
-        dir_item = self._dir_cache.get(clean_dir)
-        if dir_item is None:
+        try:
+            client = self._get_client(probe_path=clean_dir)
+            list_fn = getattr(client, "list", None)
+            if not callable(list_fn):
+                return False
+            dir_item = self._dir_cache.get(clean_dir)
+            if dir_item is None:
+                self._pace()
+                dir_item = client.get_item_strict(Path(clean_dir))
+                if dir_item is not None and getattr(dir_item, "type", "") == "dir":
+                    self._dir_cache[clean_dir] = dir_item
+            if dir_item is None or not getattr(dir_item, "fileid", None):
+                return False
             self._pace()
-            dir_item = client.get_item_strict(Path(clean_dir))
-            if dir_item is not None and getattr(dir_item, "type", "") == "dir":
-                self._dir_cache[clean_dir] = dir_item
-        if dir_item is None or not getattr(dir_item, "fileid", None):
+            children = list_fn(dir_item)
+            if not isinstance(children, (list, tuple)):
+                return False
+            dir_fid = str(getattr(dir_item, "fileid", "") or "")
+            cmap: dict[str, object] = {}
+            for child in children:
+                cname = str(getattr(child, "name", "") or "").lower()
+                if cname and getattr(child, "fileid", None):
+                    cmap[cname] = child
+            self._src_dir_cache[clean_dir] = (dir_fid or None, cmap)
+            return True
+        except Exception:
             return False
-        self._pace()
-        children = list_fn(dir_item)
-        if not isinstance(children, (list, tuple)):
-            return False
-        dir_fid = str(getattr(dir_item, "fileid", "") or "")
-        cmap: dict[str, object] = {}
-        for child in children:
-            cname = str(getattr(child, "name", "") or "").lower()
-            if cname and getattr(child, "fileid", None):
-                cmap[cname] = child
-        self._src_dir_cache[clean_dir] = (dir_fid or None, cmap)
-        return True
 
     def prefetch_dst_dir(self, dst_dir: str) -> bool:
-        """按目标季目录确保目录存在并一次列举缓存已有文件，消除同季多集重复目标冲突查询（纯只读）。"""
+        """按目标季目录确保目录存在并一次列举缓存已有文件，消除同季多集重复目标冲突查询（纯只读；任意异常静默降级回逐项旧路径）。"""
         clean_dir = str(dst_dir or "").strip()
         if not clean_dir or clean_dir == "/" or clean_dir in self._dst_dir_cache:
             return clean_dir in self._dst_dir_cache
-        dest_item = self.ensure_dir(clean_dir)
-        # 若 ensure_dir 刚新建该叶子目录，已直接写入空缓存，无需额外 list
-        if clean_dir in self._dst_dir_cache:
+        try:
+            dest_item = self.ensure_dir(clean_dir)
+            # 若 ensure_dir 刚新建该叶子目录，已直接写入空缓存，无需额外 list
+            if clean_dir in self._dst_dir_cache:
+                return True
+            client = self._get_client(probe_path=clean_dir)
+            list_fn = getattr(client, "list", None)
+            if not callable(list_fn) or dest_item is None:
+                return False
+            self._pace()
+            children = list_fn(dest_item)
+            if not isinstance(children, (list, tuple)):
+                return False
+            cmap: dict[str, object] = {}
+            for child in children:
+                cname = str(getattr(child, "name", "") or "").lower()
+                if cname and getattr(child, "fileid", None):
+                    cmap[cname] = child
+            self._dst_dir_cache[clean_dir] = cmap
             return True
-        client = self._get_client(probe_path=clean_dir)
-        list_fn = getattr(client, "list", None)
-        if not callable(list_fn) or dest_item is None:
+        except Exception:
             return False
-        self._pace()
-        children = list_fn(dest_item)
-        if not isinstance(children, (list, tuple)):
-            return False
-        cmap: dict[str, object] = {}
-        for child in children:
-            cname = str(getattr(child, "name", "") or "").lower()
-            if cname and getattr(child, "fileid", None):
-                cmap[cname] = child
-        self._dst_dir_cache[clean_dir] = cmap
-        return True
 
     def exists_target(self, target_path: str) -> bool:
         """目标路径存在性检查：命中已预取的目标目录缓存时 0 次 115 请求。"""
@@ -781,7 +787,7 @@ class MPStorageAdapter:
         return result
 
     def verify_moved_batch(self, dst_dir: str, pending_metas: list[dict]) -> dict[str, tuple[object | None, str]]:
-        """按目标季目录 1 次 list 批量核验全部已移动项（未命中单条自动回退单文件重试核验，失败触发原补偿）。"""
+        """按目标季目录 1 次 list 批量核验全部已移动项；list 异常（如 U115Pan.list 抛 FileNotFoundError）或未命中均自动降级为逐项 _verify_moved_target 重试核验，绝不丢失收尾。"""
         if not pending_metas:
             return {}
         client = self._get_client(probe_path=dst_dir)
@@ -789,17 +795,21 @@ class MPStorageAdapter:
         list_fn = getattr(client, "list", None)
         by_id_and_name: dict[tuple[str, str], object] = {}
         if callable(list_fn) and dest_dir_item is not None:
-            self._pace()
-            children = list_fn(dest_dir_item)
-            if isinstance(children, (list, tuple)):
-                fresh_map: dict[str, object] = {}
-                for child in children:
-                    cid = str(getattr(child, "fileid", "") or "")
-                    cname = str(getattr(child, "name", "") or "").lower()
-                    if cid and cname:
-                        by_id_and_name[(cid, cname)] = child
-                        fresh_map[cname] = child
-                self._dst_dir_cache[dst_dir] = fresh_map
+            try:
+                self._pace()
+                children = list_fn(dest_dir_item)
+                if isinstance(children, (list, tuple)):
+                    fresh_map: dict[str, object] = {}
+                    for child in children:
+                        cid = str(getattr(child, "fileid", "") or "")
+                        cname = str(getattr(child, "name", "") or "").lower()
+                        if cid and cname:
+                            by_id_and_name[(cid, cname)] = child
+                            fresh_map[cname] = child
+                    self._dst_dir_cache[dst_dir] = fresh_map
+            except Exception:
+                # U115Pan.list 目录列举失败时会抛 FileNotFoundError/限流异常，此处降级走逐项 _verify_moved_target 重试
+                by_id_and_name = {}
 
         results: dict[str, tuple[object | None, str]] = {}
         for meta in pending_metas:
@@ -810,8 +820,13 @@ class MPStorageAdapter:
             if hit is not None:
                 results[fid] = (hit, "")
                 continue
-            # 115 最终一致性偶发延迟：对未在批量 list 命中的单条回退单文件重试核验
-            fallback_hit = self._verify_moved_target(client, dest_dir_item, dst_posix, fid)
+            # 115 最终一致性偶发延迟或批量 list 异常：回退单文件重试核验（内部自带重试与 list 容错）
+            fallback_hit = None
+            verify_exc_msg = ""
+            try:
+                fallback_hit = self._verify_moved_target(client, dest_dir_item, dst_posix, fid)
+            except Exception as exc:
+                verify_exc_msg = f"（单文件核验异常: {exc}）"
             if fallback_hit is not None:
                 if dst_dir in self._dst_dir_cache:
                     self._dst_dir_cache[dst_dir][dst_posix.name.lower()] = fallback_hit
@@ -820,9 +835,12 @@ class MPStorageAdapter:
                 comp = ""
                 comp_fn = meta.get("compensate")
                 if callable(comp_fn):
-                    comp = str(comp_fn() or "")
+                    try:
+                        comp = str(comp_fn() or "")
+                    except Exception:
+                        comp = "compensate_failed"
                 err = (
-                    f"115 移动目标身份核验失败: {dst_norm} "
+                    f"115 移动目标身份核验失败: {dst_norm}{verify_exc_msg} "
                     f"(intermediate={meta.get('intermediate_path') or ''}, compensate={comp})"
                 )
                 results[fid] = (None, err)
@@ -1282,7 +1300,24 @@ def execute_core_tasks(
                 _finalize_post_move(rec)
             return
         metas = [rec["moved_meta"]["_deferred_verify"] for rec in pending_recs]
-        verified_map = storage.verify_moved_batch(dst_dir, metas)
+        try:
+            verified_map = storage.verify_moved_batch(dst_dir, metas)
+        except Exception as batch_exc:
+            # 极端兜底：即使 verify_moved_batch 外层异常，也必须逐项补偿并收尾，绝不丢弃任何已移动记录
+            for rec in pending_recs:
+                meta = rec["moved_meta"]["_deferred_verify"]
+                comp = ""
+                comp_fn = meta.get("compensate")
+                if callable(comp_fn):
+                    try:
+                        comp = str(comp_fn() or "")
+                    except Exception:
+                        comp = "compensate_failed"
+                _finalize_post_move(
+                    rec,
+                    verify_error=f"115 批量核验异常: {batch_exc} (compensate={comp})",
+                )
+            return
         for rec in pending_recs:
             fid = str(rec["moved_meta"]["_deferred_verify"].get("expected_fileid") or "")
             hit_item, v_err = verified_map.get(fid, (None, f"115 移动目标身份核验缺失: {rec['target_path']}"))
@@ -1679,10 +1714,7 @@ def execute_core_tasks(
                 })
     finally:
         for rem_dir in list(pending_verify_by_dir.keys()):
-            try:
-                _flush_pending_verify_dir(rem_dir)
-            except Exception:
-                pass
+            _flush_pending_verify_dir(rem_dir)
         handled_ok = done_count + skipped_missing_count
         run_status = "completed" if (failed_count == 0 and handled_ok == len(tasks)) else ("partial" if handled_ok > 0 else "rolled_back")
         _write_with_lock_retry(

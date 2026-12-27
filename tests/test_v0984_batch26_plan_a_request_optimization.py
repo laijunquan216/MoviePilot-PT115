@@ -302,6 +302,55 @@ class Batch26PlanARequestOptimizationTests(unittest.TestCase):
         for ok_oid in ("500001", "500002", "500004", "500005"):
             self.assertEqual(by_oid[ok_oid], "done")
 
+    def test_4_verify_batch_list_exception_falls_back_to_per_item_verify_and_finalizes_all(self) -> None:
+        """v0.9.85 复核修复：U115Pan.list 在批量核验抛 FileNotFoundError 时，整季降级逐项 _verify_moved_target 收尾，台账与 STRM 完整不丢。"""
+        client = _CountingFakeU115Client()
+        tasks = _make_season_tasks(client, shows=1, eps_per_show=5)
+        orig_list = client.list
+
+        def _list_raises_on_dst(dir_item):
+            dpath = client.dir_by_id.get(str(getattr(dir_item, "fileid", "")), "")
+            if dpath.startswith("/影视资源"):
+                raise FileNotFoundError(f"115 list failed: {dpath}")
+            return orig_list(dir_item)
+
+        client.list = _list_raises_on_dst  # type: ignore[method-assign]
+        storage = core_executor.MPStorageAdapter("u115-test", client=client, min_interval_seconds=0.0)
+        res = core_executor.execute_core_tasks(
+            self.store, tasks, self.cfg, _StubAdapter(), storage=storage, dry_run=False, now=self.now,
+        )
+        self.assertEqual(res["counts"]["done"], 5)
+        self.assertEqual(res["counts"]["failed"], 0)
+        with self.store.read() as db:
+            ledger_cnt = int(db.execute("SELECT COUNT(*) FROM core_library_ledger").fetchone()[0])
+            dangling_moved = int(
+                db.execute("SELECT COUNT(*) FROM core_execution_steps WHERE status='moved'").fetchone()[0]
+            )
+        self.assertEqual(ledger_cnt, 5)
+        self.assertEqual(dangling_moved, 0)
+        for step in res["steps"]:
+            self.assertEqual(step["status"], "done")
+            self.assertTrue(Path(step["strm_path"]).is_file())
+
+    def test_5_prefetch_list_exception_degrades_to_single_item_path_and_succeeds(self) -> None:
+        """v0.9.85 复核修复：prefetch_src_dir/prefetch_dst_dir 的 list 抛 FileNotFoundError 时静默降级走逐项旧路径，整季全部成功。"""
+        client = _CountingFakeU115Client()
+        tasks = _make_season_tasks(client, shows=1, eps_per_show=5)
+
+        def _always_fail_list(_dir_item):
+            raise FileNotFoundError("115 list unavailable")
+
+        client.list = _always_fail_list  # type: ignore[method-assign]
+        storage = core_executor.MPStorageAdapter("u115-test", client=client, min_interval_seconds=0.0)
+        res = core_executor.execute_core_tasks(
+            self.store, tasks, self.cfg, _StubAdapter(), storage=storage, dry_run=False, now=self.now,
+        )
+        self.assertEqual(res["counts"]["done"], 5)
+        self.assertEqual(res["counts"]["failed"], 0)
+        with self.store.read() as db:
+            ledger_cnt = int(db.execute("SELECT COUNT(*) FROM core_library_ledger").fetchone()[0])
+        self.assertEqual(ledger_cnt, 5)
+
 
 if __name__ == "__main__":
     unittest.main()
