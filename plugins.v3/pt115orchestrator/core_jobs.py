@@ -360,6 +360,8 @@ class CoreJobManager:
         self,
         kind: str,
         runner: Callable[[Callable[[str, dict[str, Any]], None], Event], tuple[dict[str, Any], dict[str, Any]]],
+        *,
+        on_done: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             for k in list(self._active):
@@ -406,6 +408,8 @@ class CoreJobManager:
                         except Exception:
                             pass
 
+                finished_done = False
+                done_result: dict[str, Any] | None = None
                 try:
                     result, final_progress = runner(report, job_cancel)
                     latest_progress.update(final_progress or {})
@@ -422,6 +426,8 @@ class CoreJobManager:
                                 s, job_id, status="done", phase="done",
                                 progress=latest_progress, result=result, error="",
                             )
+                        finished_done = True
+                        done_result = result
                 except Exception as exc:
                     latest_progress["message"] = f"任务失败：{exc}"
                     try:
@@ -438,6 +444,11 @@ class CoreJobManager:
                         cur = self._active.get(kind)
                         if cur and cur[0] == job_id:
                             self._active.pop(kind, None)
+                if finished_done and callable(on_done):
+                    try:
+                        on_done(job_id, done_result if isinstance(done_result, dict) else {})
+                    except Exception:
+                        pass
 
             thread = Thread(target=_worker, name=f"pt115-{kind}-{job_id[-8:]}", daemon=True)
             self._active[kind] = (job_id, thread, job_cancel)

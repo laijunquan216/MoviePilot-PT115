@@ -29,6 +29,139 @@ from .core_mp_adapter import MPNativeAdapter
 
 _FAKE_HDR_TAG_RE = re.compile(r"(?<![a-z0-9])(?:hdr10\+|hdr10plus|hdr10|hdr|hlg)(?![a-z0-9])", re.IGNORECASE)
 _FAKE_RES_TAG_RE = re.compile(r"(?<![a-z0-9])(?:4320p|8k|2160p|4k|uhd|1080p|1080i|fhd|720p)(?![a-z0-9])", re.IGNORECASE)
+_SPEC_DV_RE = re.compile(r"(?<![a-z0-9])(?:dv|dovi|dolby[ ._-]?vision)(?![a-z0-9])|杜比视界", re.IGNORECASE)
+_SPEC_HDR_RE = re.compile(r"(?<![a-z0-9])(?:hdr10\+|hdr10plus|hdr10|hdr|hlg)(?![a-z0-9])", re.IGNORECASE)
+_SPEC_CODEC_PATTERNS = (
+    ("HEVC", re.compile(r"(?<![a-z0-9])(?:hevc|h\.?265|x265)(?![a-z0-9])", re.IGNORECASE)),
+    ("H264", re.compile(r"(?<![a-z0-9])(?:avc|h\.?264|x264)(?![a-z0-9])", re.IGNORECASE)),
+    ("AV1", re.compile(r"(?<![a-z0-9])av1(?![a-z0-9])", re.IGNORECASE)),
+    ("MPEG2", re.compile(r"(?<![a-z0-9])mpeg2(?![a-z0-9])", re.IGNORECASE)),
+)
+_SPEC_SOURCE_PATTERNS = (
+    ("REMUX", re.compile(r"(?<![a-z0-9])remux(?![a-z0-9])", re.IGNORECASE)),
+    ("BLURAY", re.compile(r"(?<![a-z0-9])(?:blu[ ._-]?ray|bdrip|uhd[ ._-]?blu[ ._-]?ray)(?![a-z0-9])", re.IGNORECASE)),
+    ("WEB-DL", re.compile(r"(?<![a-z0-9])web[ ._-]?dl(?![a-z0-9])", re.IGNORECASE)),
+    ("WEBRIP", re.compile(r"(?<![a-z0-9])web[ ._-]?rip(?![a-z0-9])", re.IGNORECASE)),
+    ("HDTV", re.compile(r"(?<![a-z0-9])hdtv(?![a-z0-9])", re.IGNORECASE)),
+)
+_SPEC_ZH_SUB_RE = re.compile(r"中字|中英|简繁|简体|繁体|国语|双语|(?<![a-z0-9])(?:chs|cht|zh)(?![a-z0-9])", re.IGNORECASE)
+_SPEC_RELEASE_GROUP_RE = re.compile(r"-([A-Za-z0-9][A-Za-z0-9_@]{1,24})$")
+
+
+def build_tv_spec_signature(row: dict) -> str | None:
+    """为剧集分集构建「作品 + 季 + 规格签名」抽样分组键；电影或缺少作品/季信息返回 None（不抽样，逐部实探）。
+    规格签名包含：父目录 + 分辨率 + 编码 + DV/HDR 声明 + 字幕声明 + 来源 + 发布组，确保不同版本/不同 DV 声明绝不混组。
+    """
+    mtype = str(row.get("media_type") or "").strip().lower()
+    if mtype != "tv":
+        return None
+    tmdb_id = str(row.get("tmdb_id") or "").strip()
+    season = row.get("season")
+    if not tmdb_id or season is None:
+        return None
+    try:
+        season_num = int(season)
+    except (TypeError, ValueError):
+        return None
+
+    source_path = str(row.get("source_path") or row.get("cloud_path") or "").strip()
+    name = str(row.get("name") or PurePosixPath(source_path).name).strip()
+    stem = PurePosixPath(name).stem
+    parent_dir = PurePosixPath(source_path).parent.as_posix().lower() if source_path else ""
+
+    res_val = extract_resolution(name) or int(row.get("resolution") or 0)
+    res_tag = f"{res_val}p" if res_val > 0 else "RES_UNK"
+
+    codec_tag = "CODEC_UNK"
+    for label, pat in _SPEC_CODEC_PATTERNS:
+        if pat.search(name):
+            codec_tag = label
+            break
+
+    has_dv = bool(_SPEC_DV_RE.search(name))
+    has_hdr = bool(_SPEC_HDR_RE.search(name))
+    if has_dv and has_hdr:
+        hdr_dv_tag = "DV+HDR"
+    elif has_dv:
+        hdr_dv_tag = "DV_ONLY"
+    elif has_hdr:
+        hdr_dv_tag = "HDR_ONLY"
+    else:
+        hdr_dv_tag = "SDR"
+
+    sub_tag = "ZH_SUB" if _SPEC_ZH_SUB_RE.search(name) else "NO_SUB_TAG"
+
+    source_tag = "SRC_UNK"
+    for label, pat in _SPEC_SOURCE_PATTERNS:
+        if pat.search(name):
+            source_tag = label
+            break
+
+    grp_m = _SPEC_RELEASE_GROUP_RE.search(stem)
+    group_tag = grp_m.group(1).lower() if grp_m else "GRP_NONE"
+
+    return (
+        f"tv:{tmdb_id}:S{season_num:02d}"
+        f"|dir={parent_dir}|res={res_tag}|codec={codec_tag}"
+        f"|dyn={hdr_dv_tag}|sub={sub_tag}|src={source_tag}|grp={group_tag}"
+    )
+
+
+def _group_candidates_for_sampling(
+    items: list[dict],
+    candidate_indices: list[int],
+    store,
+) -> list[dict]:
+    """将待探测候选按剧集规格签名分组；电影各自独立成组（不抽样）。
+    每组优先挑选已命中有效 probe_cache 的分集作为代表样本（0 次 115 请求），否则取按集号排序的首集。
+    """
+    tv_groups: dict[str, list[int]] = {}
+    ordered_keys: list[tuple[str, str | None, int]] = []
+    for idx in candidate_indices:
+        row = items[idx]
+        sig = build_tv_spec_signature(row)
+        if sig is None:
+            ordered_keys.append(("single", None, idx))
+        else:
+            if sig not in tv_groups:
+                tv_groups[sig] = []
+                ordered_keys.append(("tv", sig, idx))
+            tv_groups[sig].append(idx)
+
+    groups: list[dict] = []
+    for kind, sig, first_idx in ordered_keys:
+        if kind == "single":
+            groups.append({
+                "signature": None,
+                "is_tv_group": False,
+                "indices": [first_idx],
+                "sample_idx": first_idx,
+            })
+            continue
+        assert sig is not None
+        members = sorted(
+            tv_groups[sig],
+            key=lambda i: (int(items[i].get("episode") or 0), str(items[i].get("source_path") or "")),
+        )
+        sample_idx = members[0]
+        # 优先复用已有有效缓存的分集作为代表样本，避免重复请求 115
+        for m_idx in members:
+            mrow = items[m_idx]
+            if get_cached_probe(
+                store,
+                sha1=str(mrow.get("sha1") or ""),
+                pickcode=str(mrow.get("pickcode") or ""),
+                source_path=str(mrow.get("source_path") or ""),
+            ) is not None:
+                sample_idx = m_idx
+                break
+        groups.append({
+            "signature": sig,
+            "is_tv_group": len(members) > 1,
+            "indices": members,
+            "sample_idx": sample_idx,
+        })
+    return groups
 
 PROBE_MIN_INTERVAL_SECONDS = 2.0
 BATCH_PROBE_INTERVAL_SECONDS = 3.5
@@ -969,7 +1102,11 @@ def run_safe_batch_probe(
     ]
 
     total = len(candidate_indices)
+    groups = _group_candidates_for_sampling(items_list, candidate_indices, store)
+    total_groups = len(groups)
     probed = 0
+    probed_groups = 0
+    sampled_files = 0
     cache_hits = 0
     promoted_add = 0
     promoted_upgrade = 0
@@ -998,18 +1135,34 @@ def run_safe_batch_probe(
             return enriched.get("summary")
         return None
 
+    def _record_outcome(upd: dict) -> None:
+        nonlocal promoted_add, promoted_upgrade, moved_excluded, still_unmatched
+        if upd["decision"] == "ADD":
+            promoted_add += 1
+        elif upd["decision"] == "UPGRADE":
+            promoted_upgrade += 1
+        elif upd.get("keep_reason_code") == "unrecognized_or_excluded":
+            moved_excluded += 1
+        else:
+            still_unmatched += 1
+
     pos = 0
-    while pos < total:
+    while pos < total_groups:
         if cancel_event is not None and cancel_event.is_set():
             stopped_by_user = True
             break
-        idx = candidate_indices[pos]
-        seq = pos + 1
-        row = items_list[idx]
+        grp = groups[pos]
+        g_seq = pos + 1
+        sample_idx = grp["sample_idx"]
+        row = items_list[sample_idx]
         name = str(row.get("name") or "")
+        grp_size = len(grp["indices"])
         progress_snapshot = {
-            "processed_files": seq - 1,
+            "processed_files": probed,
             "total_files": total,
+            "processed_groups": probed_groups,
+            "total_groups": total_groups,
+            "covered_files": probed,
             "recognized": promoted_add + promoted_upgrade,
             "unrecognized": failed,
             "cache_hits": cache_hits,
@@ -1018,10 +1171,11 @@ def run_safe_batch_probe(
             "current_path": str(row.get("source_path") or ""),
         }
         if on_progress is not None:
+            grp_note = f"（剧集同规格组 {grp_size} 集抽样）" if grp["is_tv_group"] else ""
             on_progress({
                 **progress_snapshot,
                 "cooldown_active": False,
-                "message": f"正在安全探测 ({seq}/{total}，串行限速 {interval_seconds:.1f}s/个)：{name}",
+                "message": f"正在安全探测第 {g_seq}/{total_groups} 组（已覆盖 {probed}/{total} 文件）{grp_note}：{name}",
             })
         try:
             probe, from_cache = _fetch_probe_for_item(
@@ -1035,7 +1189,7 @@ def run_safe_batch_probe(
                 cancel_event=cancel_event,
                 use_cache=True,
             )
-            updated = _apply_probe_to_item(
+            updated_sample = _apply_probe_to_item(
                 store,
                 row,
                 probe,
@@ -1044,22 +1198,42 @@ def run_safe_batch_probe(
                 ledger_by_work=ledger_by_work,
                 rule_exclusions=rule_exclusions,
             )
-            items_list[idx] = updated
+            updated_sample["probe_method"] = "direct"
+            updated_sample["probe_sample_source"] = ""
+            items_list[sample_idx] = updated_sample
             probed += 1
+            probed_groups += 1
             if from_cache:
                 cache_hits += 1
             else:
                 fresh_success_since_break += 1
                 if fresh_success_since_break >= 10:
                     consecutive_breaks = 0
-            if updated["decision"] == "ADD":
-                promoted_add += 1
-            elif updated["decision"] == "UPGRADE":
-                promoted_upgrade += 1
-            elif updated.get("keep_reason_code") == "unrecognized_or_excluded":
-                moved_excluded += 1
-            else:
-                still_unmatched += 1
+            _record_outcome(updated_sample)
+
+            # 同规格剧集组其余分集按样本参数推导结论（保留各自 work_key/目标路径/现库对比，并明确标注抽样推导来源）
+            sample_label = name or PurePosixPath(str(row.get("source_path") or "")).name
+            for sib_idx in grp["indices"]:
+                if sib_idx == sample_idx:
+                    continue
+                sib_row = items_list[sib_idx]
+                upd_sib = _apply_probe_to_item(
+                    store,
+                    sib_row,
+                    probe,
+                    config,
+                    adapter,
+                    ledger_by_work=ledger_by_work,
+                    rule_exclusions=rule_exclusions,
+                )
+                upd_sib["probe_method"] = "sampled"
+                upd_sib["probe_sample_source"] = sample_label
+                upd_sib["reason"] = f"{upd_sib.get('reason') or ''}（同组抽样代表集：{sample_label}）"
+                items_list[sib_idx] = upd_sib
+                probed += 1
+                sampled_files += 1
+                _record_outcome(upd_sib)
+
             _flush_screen_result()
             pos += 1
         except InterruptedError:
@@ -1080,7 +1254,7 @@ def run_safe_batch_probe(
                         max_attempts=max_rec,
                         total_recoveries=circuit_recoveries,
                         max_total_recoveries=max_total_rec,
-                        remaining_items=total - pos,
+                        remaining_items=total_groups - pos,
                         err_reason=err_msg,
                         sleep_fn=sleep_fn,
                         cancel_event=cancel_event,
@@ -1091,7 +1265,7 @@ def run_safe_batch_probe(
                     if not resumed:
                         stopped_by_user = True
                         break
-                    # 冷却结束，原地重试当前项并继续剩余池
+                    # 冷却结束，原地重试当前组并继续剩余池
                     continue
                 failed += 1
                 circuit_broken = True
@@ -1103,6 +1277,9 @@ def run_safe_batch_probe(
     final_summary = _flush_screen_result()
     return {
         "total_candidates": total,
+        "total_groups": total_groups,
+        "probed_groups": probed_groups,
+        "sampled_files": sampled_files,
         "probed": probed,
         "cache_hits": cache_hits,
         "promoted_add": promoted_add,
@@ -1390,6 +1567,9 @@ def run_actionable_verify_probe(
         return {
             "scope": "actionable",
             "total_candidates": 0,
+            "total_groups": 0,
+            "probed_groups": 0,
+            "sampled_files": 0,
             "probed": 0,
             "cache_hits": 0,
             "verified": 0,
@@ -1403,9 +1583,13 @@ def run_actionable_verify_probe(
             "real_115_writes": 0,
         }
 
+    groups = _group_candidates_for_sampling(items, candidate_indices, store)
+    total_groups = len(groups)
     ledger_by_work, _ = _load_ledger_maps(store)
     rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
     probed = 0
+    probed_groups = 0
+    sampled_files = 0
     cache_hits = 0
     verified = 0
     demoted = 0
@@ -1436,17 +1620,23 @@ def run_actionable_verify_probe(
         update_job_result(store, latest_job["job_id"], updated_res)
 
     pos = 0
-    while pos < total_candidates:
+    while pos < total_groups:
         if cancel_event is not None and cancel_event.is_set():
             break
-        idx = candidate_indices[pos]
-        seq = pos + 1
-        row = items[idx]
+        grp = groups[pos]
+        g_seq = pos + 1
+        sample_idx = grp["sample_idx"]
+        row = items[sample_idx]
         cpath = str(row.get("source_path") or "").strip()
+        sample_name = str(row.get("name") or PurePosixPath(cpath).name)
+        grp_size = len(grp["indices"])
         progress_snapshot = {
             "scope": "actionable",
             "processed_files": probed,
             "total_files": total_candidates,
+            "processed_groups": probed_groups,
+            "total_groups": total_groups,
+            "covered_files": probed,
             "cache_hits": cache_hits,
             "recognized": verified,
             "moved_excluded": demoted,
@@ -1454,10 +1644,11 @@ def run_actionable_verify_probe(
             "current_path": cpath,
         }
         if on_progress is not None:
+            grp_note = f"（同规格剧集 {grp_size} 集抽样）" if grp["is_tv_group"] else ""
             on_progress({
                 **progress_snapshot,
                 "cooldown_active": False,
-                "message": f"正在校验待入库项 ({seq}/{total_candidates})：{row.get('name') or PurePosixPath(cpath).name}",
+                "message": f"正在校验待入库第 {g_seq}/{total_groups} 组（已覆盖 {probed}/{total_candidates} 文件）{grp_note}：{sample_name}",
             })
         try:
             probe_data, hit, err_txt = _probe_single_media_payload(
@@ -1474,15 +1665,17 @@ def run_actionable_verify_probe(
             if hit:
                 cache_hits += 1
             if probe_data is None:
+                # 样本探测失败：绝不整组放行，保持待校验并计失败（不污染同组其他集，留待下次或单集展开重探）
                 failed += 1
                 pos += 1
                 continue
             probed += 1
+            probed_groups += 1
             if not hit:
                 fresh_success_since_break += 1
                 if fresh_success_since_break >= 10:
                     consecutive_breaks = 0
-            updated_row = _apply_probe_to_item(
+            updated_sample = _apply_probe_to_item(
                 store,
                 row,
                 probe_data,
@@ -1491,12 +1684,52 @@ def run_actionable_verify_probe(
                 ledger_by_work=ledger_by_work,
                 rule_exclusions=rule_exclusions,
             )
-            items[idx] = updated_row
-            if updated_row.get("decision") in ("ADD", "UPGRADE"):
+            updated_sample["probe_method"] = "direct"
+            updated_sample["probe_sample_source"] = ""
+            items[sample_idx] = updated_sample
+            sample_passed = updated_sample.get("decision") in ("ADD", "UPGRADE")
+            if sample_passed:
                 verified += 1
             else:
                 demoted += 1
-            if probed % 10 == 0:
+
+            # 同规格剧集组其余分集推导：样本通过则逐集独立评估推导；样本不符则整组强制降级，绝不放行
+            for sib_idx in grp["indices"]:
+                if sib_idx == sample_idx:
+                    continue
+                sib_row = items[sib_idx]
+                upd_sib = _apply_probe_to_item(
+                    store,
+                    sib_row,
+                    probe_data,
+                    config,
+                    adapter,
+                    ledger_by_work=ledger_by_work,
+                    rule_exclusions=rule_exclusions,
+                )
+                if not sample_passed and upd_sib.get("decision") in ("ADD", "UPGRADE"):
+                    upd_sib["decision"] = "KEEP_IN_PACKAGE"
+                    upd_sib["decision_label"] = "留在原大包"
+                    upd_sib["probe_verified"] = True
+                    upd_sib["probe_verify_status"] = "demoted"
+                    upd_sib["keep_reason_code"] = updated_sample.get("keep_reason_code") or "unrecognized_or_excluded"
+                    upd_sib["manual_eligible"] = False
+                    upd_sib["target"] = None
+                    upd_sib["staging_path"] = ""
+                    upd_sib["reason"] = f"同组抽样代表集「{sample_name}」实测不符（{updated_sample.get('reason') or ''}），整组已降回原大包"
+                else:
+                    upd_sib["reason"] = f"{upd_sib.get('reason') or ''}（同组抽样代表集：{sample_name}）"
+                upd_sib["probe_method"] = "sampled"
+                upd_sib["probe_sample_source"] = sample_name
+                items[sib_idx] = upd_sib
+                probed += 1
+                sampled_files += 1
+                if upd_sib.get("decision") in ("ADD", "UPGRADE"):
+                    verified += 1
+                else:
+                    demoted += 1
+
+            if probed_groups % 5 == 0:
                 _flush_screen_result()
             pos += 1
         except RuntimeError as exc:
@@ -1514,7 +1747,7 @@ def run_actionable_verify_probe(
                         max_attempts=max_rec,
                         total_recoveries=circuit_recoveries,
                         max_total_recoveries=max_total_rec,
-                        remaining_items=total_candidates - pos,
+                        remaining_items=total_groups - pos,
                         err_reason=err_msg,
                         sleep_fn=sleep_fn,
                         cancel_event=cancel_event,
@@ -1539,6 +1772,9 @@ def run_actionable_verify_probe(
     return {
         "scope": "actionable",
         "total_candidates": total_candidates,
+        "total_groups": total_groups,
+        "probed_groups": probed_groups,
+        "sampled_files": sampled_files,
         "probed": probed,
         "cache_hits": cache_hits,
         "verified": verified,

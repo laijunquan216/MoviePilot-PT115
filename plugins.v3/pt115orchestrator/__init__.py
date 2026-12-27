@@ -65,7 +65,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.68"
+    plugin_version = "0.9.69"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -85,6 +85,8 @@ class PT115Orchestrator(_PluginBase):
         self._public_native = None
         self._sealed_report = self._sealed_copy = self._sealed_native = None
         self._probe_lock = Lock()
+        self._auto_probe_lock = Lock()
+        self._auto_probed_screen_job_ids: set[str] = set()
         self._pt_verify_jobs: dict[str, str] = {}
         self._browse_lock = Lock()
         self._last_request = {"browse": 0.0, "probe": 0.0}
@@ -167,6 +169,10 @@ class PT115Orchestrator(_PluginBase):
                 store,
                 exclude_job_ids=self._core_jobs.active_job_ids(),
             )
+        except Exception:
+            pass
+        try:
+            self._maybe_catchup_auto_probe_on_boot(store)
         except Exception:
             pass
 
@@ -481,7 +487,7 @@ class PT115Orchestrator(_PluginBase):
                 [Depends(require_bearer), Depends(get_current_active_superuser_async)]
                 if path in (
                     "/settings/validate", "/settings/test-log", "/settings/test-downloader",
-                    "/core/config", "/pt/config",
+                    "/core/config", "/core/config/auto-probe", "/pt/config",
                     "/core/jobs/{job_id}/cancel", "/core/screen/probe-batch/stop", "/sources/replay/cancel",
                 )
                 else (
@@ -504,6 +510,7 @@ class PT115Orchestrator(_PluginBase):
             ("/packages/readonly-plan/review", self.review_readonly_plan, "保存只读索引计划本地人工复核状态"),
             ("/packages/checkpoints/dry-run", self.run_plan_dry_run, "运行内存模拟Dry-Run与逆序回滚演练"),
             ("/core/config", self.write_core_config, "保存 V0.6 通用核心配置"),
+            ("/core/config/auto-probe", self.save_core_auto_probe, "保存扫描后自动安全探测开关"),
             ("/core/jobs/{job_id}/cancel", self.cancel_core_job, "取消指定运行中的后台任务"),
             ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
             ("/core/library/repair-strm", self.repair_core_library_strm, "后台异步补齐缺失本地 STRM 并触发 MP 原生刮削"),
@@ -1152,13 +1159,113 @@ class PT115Orchestrator(_PluginBase):
                 }
                 return screened, final_progress
 
-            return self._core_jobs.submit("package_screen", _runner)
+            return self._core_jobs.submit(
+                "package_screen",
+                _runner,
+                on_done=lambda jid, res: self._maybe_trigger_auto_probe_after_screen(jid, res),
+            )
         except HTTPException:
             raise
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"PT115 大包筛选任务启动失败：{exc}") from exc
+
+    def save_core_auto_probe(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """独立保存「扫描后自动安全探测」开关至后端持久化配置，不覆写其他核心配置字段。"""
+        req_body = body if isinstance(body, dict) else {}
+        enabled = bool(req_body.get("enabled", req_body.get("auto_probe_after_screen", False)))
+        try:
+            with self._writable_store() as store:
+                cur = core_config.load_core_config(store).to_dict()
+                cur["auto_probe_after_screen"] = enabled
+                saved = core_config.save_core_config(store, cur)
+            return {"auto_probe_after_screen": saved.auto_probe_after_screen, "config": saved.to_dict(), "real_115_writes": 0}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"保存自动探测开关失败：{exc}") from exc
+
+    def _maybe_trigger_auto_probe_after_screen(
+        self,
+        screen_job_id: str,
+        screen_result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """后端扫描完成回调：幂等自动触发后台探测（不依赖前端页面打开或轮询）。"""
+        sjid = str(screen_job_id or "").strip()
+        with self._auto_probe_lock:
+            if sjid and sjid in self._auto_probed_screen_job_ids:
+                return {"triggered": False, "reason": "already_triggered", "screen_job_id": sjid}
+            if self._core_jobs.is_running("batch_probe"):
+                return {"triggered": False, "reason": "already_running", "screen_job_id": sjid}
+
+            store = self._read_store()
+            if not store:
+                return {"triggered": False, "reason": "store_unavailable", "screen_job_id": sjid}
+            cfg = core_config.load_core_config(store)
+            if not cfg.u115_storage:
+                return {"triggered": False, "reason": "no_storage", "screen_job_id": sjid}
+
+            items = list((screen_result or {}).get("items") or [])
+            if not items:
+                latest_scr = core_jobs.get_latest_done_job(store, kind="package_screen")
+                items = list(((latest_scr or {}).get("result") or {}).get("items") or [])
+            pending_actionable = sum(
+                1 for r in items
+                if not r.get("executed")
+                and r.get("decision") in ("ADD", "UPGRADE")
+                and r.get("probe_verified") is not True
+            )
+            unprobed_missing = sum(
+                1 for r in items
+                if not r.get("executed")
+                and r.get("decision") == "KEEP_IN_PACKAGE"
+                and r.get("work_key")
+                and core_ledger.normalize_keep_reason_code(r) == "missing_unmatched"
+                and not r.get("probed")
+                and not r.get("probe_info")
+            )
+            if cfg.auto_probe_after_screen and (pending_actionable > 0 or unprobed_missing > 0):
+                scope = "auto_all"
+            elif pending_actionable > 0:
+                scope = "actionable"
+            else:
+                return {"triggered": False, "reason": "nothing_to_probe", "screen_job_id": sjid}
+
+            if sjid:
+                self._auto_probed_screen_job_ids.add(sjid)
+        try:
+            job = self.start_core_batch_probe({"scope": scope})
+            return {"triggered": True, "scope": scope, "job": job, "screen_job_id": sjid}
+        except Exception as exc:
+            with self._auto_probe_lock:
+                self._auto_probed_screen_job_ids.discard(sjid)
+            return {"triggered": False, "reason": f"submit_failed:{exc}", "screen_job_id": sjid}
+
+    def _maybe_catchup_auto_probe_on_boot(self, store: Store) -> dict[str, Any]:
+        """插件启动时存量补触发：若开启了自动探测、最近扫描已完成且尚未跑完对应探测，则自动补触发。"""
+        cfg = core_config.load_core_config(store)
+        if not cfg.auto_probe_after_screen or not cfg.u115_storage:
+            return {"triggered": False, "reason": "disabled_or_unconfigured"}
+        if self._core_jobs.is_running("batch_probe"):
+            return {"triggered": False, "reason": "already_running"}
+        latest_screen = core_jobs.get_latest_done_job(store, kind="package_screen")
+        if not latest_screen or not isinstance(latest_screen.get("result"), dict):
+            return {"triggered": False, "reason": "no_done_screen"}
+        screen_done_ts = int(latest_screen.get("finished_at") or latest_screen.get("updated_at") or 0)
+        latest_probe = core_jobs.get_latest_job(store, kind="batch_probe")
+        if latest_probe is not None:
+            probe_ts = int(latest_probe.get("created_at") or 0)
+            probe_status = str(latest_probe.get("status") or "")
+            if probe_status == "running":
+                return {"triggered": False, "reason": "already_running"}
+            # 若已有对应本次扫描的已完成或人工手动取消探测，不再强行重开（手动取消由前端一键补探入口承接）
+            if probe_ts >= screen_done_ts and probe_status in ("done", "cancelled"):
+                return {"triggered": False, "reason": f"probe_{probe_status}_after_screen"}
+        return self._maybe_trigger_auto_probe_after_screen(
+            str(latest_screen.get("job_id") or ""),
+            latest_screen.get("result"),
+        )
 
     def probe_core_screen_item(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         if not isinstance(body, dict) or not isinstance(body.get("item"), dict):

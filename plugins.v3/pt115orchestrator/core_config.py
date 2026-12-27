@@ -95,6 +95,7 @@ class CoreLoopConfig:
     strm_helper_origin: str = ""
     strm_url_format: str = "pickcode"
     real_115_write_enabled: bool = False
+    auto_probe_after_screen: bool = False
 
     @classmethod
     def load(cls, raw: dict | None) -> "CoreLoopConfig":
@@ -141,6 +142,7 @@ class CoreLoopConfig:
         if fmt not in VALID_STRM_FORMATS:
             raise ValueError("STRM 链接格式必须为 pickcode 或 pickname")
         real_write = _norm_bool(data.get("real_115_write_enabled", False), "启用真实 115 执行开关")
+        auto_probe = _norm_bool(data.get("auto_probe_after_screen", False), "扫描后自动安全探测开关")
         return cls(
             u115_storage=storage,
             u115_library_roots=lib_roots,
@@ -151,6 +153,7 @@ class CoreLoopConfig:
             strm_helper_origin=origin,
             strm_url_format=fmt,
             real_115_write_enabled=real_write,
+            auto_probe_after_screen=auto_probe,
         )
 
     def to_dict(self) -> dict:

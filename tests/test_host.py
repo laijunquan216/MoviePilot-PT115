@@ -36,6 +36,7 @@ class HostContractTests(unittest.TestCase):
             ("/packages/readonly-plan", "GET"), ("/packages/readonly-plan/review", "POST"),
             ("/packages/checkpoints", "GET"), ("/packages/checkpoints/dry-run", "POST"),
             ("/core/config", "GET"), ("/core/config", "POST"),
+            ("/core/config/auto-probe", "POST"),
             ("/core/browse-local", "GET"), ("/core/import-p115-helper", "GET"),
             ("/core/library", "GET"), ("/core/library/scan", "POST"),
             ("/core/library/repair-strm", "POST"), ("/core/library/dv-audit", "POST"),

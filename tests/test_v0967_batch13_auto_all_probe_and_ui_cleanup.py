@@ -117,7 +117,7 @@ class V0967Batch13Tests(unittest.TestCase):
     def test_2_ui_single_stop_button_and_clean_subclass_label(self) -> None:
         scr_vue = (SRC / "CoreScreeningTab.vue").read_text(encoding="utf-8")
         self.assertEqual(scr_vue.count('@click="stopBatchProbe"'), 1)
-        self.assertIn("startBatchProbe('auto_all')", scr_vue)
+        self.assertIn("'auto_all'", scr_vue)
 
         core_loop_js = (SRC / "coreLoop.js").read_text(encoding="utf-8")
         self.assertIn("未识别 / 规则排除", core_loop_js)

@@ -58,15 +58,19 @@ function dismissExecFailBanner() {
 }
 const AUTO_PROBE_STORAGE_KEY = 'pt115:auto_probe_after_screen'
 const autoProbeAfterScreen = ref(false)
+let autoProbeHydrating = false
 try {
   autoProbeAfterScreen.value = window?.localStorage?.getItem(AUTO_PROBE_STORAGE_KEY) === '1'
 } catch (_) {}
-watch(autoProbeAfterScreen, val => {
+watch(autoProbeAfterScreen, async val => {
   try {
     window?.localStorage?.setItem(AUTO_PROBE_STORAGE_KEY, val ? '1' : '0')
   } catch (_) {}
+  if (autoProbeHydrating) return
+  try {
+    await request(props.api.post(`${base.value}/core/config/auto-probe`, { enabled: Boolean(val) }))
+  } catch (_) {}
 })
-let screenTriggeredAutoProbe = false
 const batchProbeJob = ref(null)
 const decisionFilter = ref('')
 const grouped = ref(true)
@@ -408,6 +412,26 @@ async function loadCoreConfigFlag() {
   try {
     const data = await request(props.api.get(`${base.value}/core/config`))
     realWriteEnabled.value = Boolean(data?.config?.real_115_write_enabled)
+    const serverAuto = data?.config?.auto_probe_after_screen
+    if (typeof serverAuto === 'boolean') {
+      // 兼容旧版仅存 localStorage=1 的老用户：若后端尚未开启但本地曾显式开启过，自动迁移同步到后端
+      let localOn = false
+      try {
+        localOn = window?.localStorage?.getItem(AUTO_PROBE_STORAGE_KEY) === '1'
+      } catch (_) {}
+      if (!serverAuto && localOn) {
+        autoProbeHydrating = true
+        autoProbeAfterScreen.value = true
+        autoProbeHydrating = false
+        try {
+          await request(props.api.post(`${base.value}/core/config/auto-probe`, { enabled: true }))
+        } catch (_) {}
+      } else {
+        autoProbeHydrating = true
+        autoProbeAfterScreen.value = serverAuto
+        autoProbeHydrating = false
+      }
+    }
   } catch (_) {}
 }
 
@@ -444,23 +468,8 @@ function applyFinishedJob(job, { silentSuccess = false } = {}) {
         type: 'success',
         text: `实时扫描完成：已扫 ${scan.scanned_dirs || 0} 个目录、发现 ${scan.video_files || 0} 个视频，待新增 ${summaryStats.value.add}、待洗版 ${summaryStats.value.upgrade}、已执行 ${summaryStats.value.executed}、留在原大包 ${summaryStats.value.keep}。`,
       }
-      if (screenTriggeredAutoProbe && autoProbeAfterScreen.value && (missingUnmatchedCount.value > 0 || pendingVerifyActionableCount.value > 0) && !batchProbing.value) {
-        screenTriggeredAutoProbe = false
-        feedback.value = {
-          type: 'info',
-          text: `扫描筛选完成，已按「扫描后自动安全探测」启动后台自动探测（校验待入库 ${pendingVerifyActionableCount.value} 项 + 探测未命中规则池 ${missingUnmatchedCount.value} 项，缓存免请求+限速+熔断自动续探）…`,
-        }
-        startBatchProbe('auto_all')
-      } else if (pendingVerifyActionableCount.value > 0 && !batchProbing.value) {
-        screenTriggeredAutoProbe = false
-        feedback.value = {
-          type: 'info',
-          text: `扫描筛选完成，正在后台自动探测校验 ${pendingVerifyActionableCount.value} 项待入库资源（缓存免请求+限速+熔断，不阻塞浏览）…`,
-        }
-        startBatchProbe('actionable')
-      } else {
-        screenTriggeredAutoProbe = false
-      }
+      // 自动探测触发已统一收归后端 package_screen on_done，此处直接同步接回后端刚启动的 batch_probe 进度，不重复提交
+      restoreLatestBatchProbeJob()
     }
   }
 }
@@ -509,7 +518,6 @@ async function restoreLatestJob() {
 async function runScreen() {
   loading.value = true
   feedback.value = null
-  screenTriggeredAutoProbe = Boolean(autoProbeAfterScreen.value)
   try {
     const job = await request(props.api.post(`${base.value}/core/screen`, {}))
     activeJob.value = job
@@ -1012,17 +1020,45 @@ onUnmounted(stopAllPolling)
       <div class="d-flex flex-wrap align-center justify-space-between ga-2 mb-1">
         <div class="d-flex flex-wrap align-center ga-2">
           <v-chip size="small" color="info" variant="flat">批量安全探测运行中</v-chip>
-          <v-chip size="small" variant="outlined">进度 {{ batchProbeJob.progress?.processed_files || 0 }} / {{ batchProbeJob.progress?.total_files || 0 }}</v-chip>
+          <v-chip v-if="batchProbeJob.progress?.total_groups" size="small" variant="outlined">
+            已探组数 {{ batchProbeJob.progress?.processed_groups || 0 }} / {{ batchProbeJob.progress?.total_groups || 0 }}
+          </v-chip>
+          <v-chip size="small" variant="outlined">
+            覆盖文件 {{ batchProbeJob.progress?.covered_files ?? batchProbeJob.progress?.processed_files ?? 0 }} / {{ batchProbeJob.progress?.total_files || 0 }}
+          </v-chip>
           <v-chip v-if="batchProbeJob.progress?.cache_hits" size="small" variant="outlined">缓存命中 {{ batchProbeJob.progress.cache_hits }}</v-chip>
-          <v-chip v-if="batchProbeJob.progress?.recognized" size="small" color="success" variant="tonal">升入入库 {{ batchProbeJob.progress.recognized }}</v-chip>
-          <v-chip v-if="batchProbeJob.progress?.moved_excluded" size="small" variant="tonal">移入排除 {{ batchProbeJob.progress.moved_excluded }}</v-chip>
+          <v-chip v-if="batchProbeJob.progress?.recognized" size="small" color="success" variant="tonal">通过/升入 {{ batchProbeJob.progress.recognized }}</v-chip>
+          <v-chip v-if="batchProbeJob.progress?.moved_excluded" size="small" variant="tonal">降回/排除 {{ batchProbeJob.progress.moved_excluded }}</v-chip>
         </div>
         <v-btn size="small" color="error" variant="tonal" prepend-icon="mdi-stop-circle-outline" @click="stopBatchProbe">
           停止探测
         </v-btn>
       </div>
-      <p class="text-body-2 mb-0 pt115-wrap">{{ batchProbeJob.progress?.message || '后台正在串行安全探测（3.5s/个限速，遇 115 限流/403 自动熔断）…' }}</p>
+      <p class="text-body-2 mb-0 pt115-wrap">{{ batchProbeJob.progress?.message || '后台正在串行安全探测（剧集同规格抽样+3.5s/组限速，遇 115 限流/403 自动冷却续探）…' }}</p>
     </v-card>
+
+    <v-alert
+      v-else-if="result && !loading && !executing && !batchProbing && (pendingVerifyActionableCount > 0 || (autoProbeAfterScreen && missingUnmatchedCount > 0))"
+      type="info"
+      variant="tonal"
+      density="compact"
+      class="mb-3"
+    >
+      <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+        <span>
+          当前结果尚有未完成探测项（待入库校验 {{ pendingVerifyActionableCount }} 项 · 未命中规则池 {{ missingUnmatchedCount }} 项），剧集已按同规格自动抽样提速。
+        </span>
+        <v-btn
+          size="small"
+          color="primary"
+          variant="flat"
+          prepend-icon="mdi-waveform"
+          @click="startBatchProbe(autoProbeAfterScreen ? 'auto_all' : 'actionable')"
+        >
+          {{ autoProbeAfterScreen ? '一键补跑自动安全探测' : '一键校验待入库项' }}
+        </v-btn>
+      </div>
+    </v-alert>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
@@ -1343,7 +1379,7 @@ onUnmounted(stopAllPolling)
                 {{ formatUpgradeDelta(entry.item) }}
               </v-chip>
               <v-chip v-if="entry.item.probed || entry.item.probe_info" size="small" color="info" variant="tonal" prepend-icon="mdi-check-decagram-outline">
-                已探测
+                {{ entry.item.probe_method === 'sampled' ? '已探测·抽样推导' : '已探测·实探' }}
               </v-chip>
               <v-chip
                 v-for="uReason in (entry.item.unmatched_reasons || [])"
