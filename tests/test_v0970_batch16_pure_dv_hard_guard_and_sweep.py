@@ -270,6 +270,110 @@ class V0970Batch16PureDvHardGuardTests(unittest.TestCase):
             self.assertIn("纯杜比视界", reason)
             self.assertEqual(updated["decision"], "KEEP_IN_PACKAGE")
 
+    def test_6_suspected_with_parent_hdr_and_pure_dv_p5_disables_manual_eligible(self) -> None:
+        """suspected + 父目录 HDR + 实测纯 DV P5 → KEEP_IN_PACKAGE 且 manual_eligible=False；
+        suspected + DV+HDR P8.1 保持 KEEP_IN_PACKAGE 且 manual_eligible=True（人工确认路径不变）。
+        """
+        with TemporaryDirectory() as tmp:
+            store = self._new_store(Path(tmp))
+            p5 = core_probe.parse_ffprobe_json(_FFPROBE_PURE_DV_P5)
+            p81 = core_probe.parse_ffprobe_json(_FFPROBE_DV_HDR_P81)
+            sus_p5 = {
+                "object_id": "sus_p5",
+                "work_key": "movie:280009",
+                "media_type": "movie",
+                "tmdb_id": "280009",
+                "title": "疑似纯杜比片",
+                "year": 2025,
+                "confidence": "suspected",
+                "decision": "KEEP_IN_PACKAGE",
+                "manual_eligible": True,
+                "name": "SuspectedPureDV.2160p.WEB-DL.H265.DV.AAC.mkv",
+                "source_path": "/大包/【4K国语内置中字】疑似纯杜比片.2160p.HDR/SuspectedPureDV.2160p.WEB-DL.H265.DV.AAC.mkv",
+                "size": 4_000_000_000,
+            }
+            updated_p5 = core_probe._apply_probe_to_item(store, sus_p5, p5, self._cfg(), self._adapter())
+            self.assertEqual(updated_p5["decision"], "KEEP_IN_PACKAGE")
+            self.assertEqual(updated_p5["keep_reason_code"], "unrecognized_or_excluded")
+            self.assertFalse(updated_p5["manual_eligible"])
+            self.assertIn("纯杜比视界", updated_p5["reason"])
+
+            sus_p81 = {
+                **sus_p5,
+                "object_id": "sus_p81",
+                "name": "SuspectedP81.2160p.WEB-DL.H265.DV.CHS.mkv",
+                "source_path": "/大包/普通目录/SuspectedP81.2160p.WEB-DL.H265.DV.CHS.mkv",
+            }
+            updated_p81 = core_probe._apply_probe_to_item(store, sus_p81, p81, self._cfg(), self._adapter())
+            self.assertEqual(updated_p81["decision"], "KEEP_IN_PACKAGE")
+            self.assertTrue(updated_p81["manual_eligible"])
+            self.assertIn("疑似识别", updated_p81["reason"])
+
+    def test_7_sweep_closes_manual_eligible_on_suspected_pure_dv_and_keeps_non_pure_dv(self) -> None:
+        """存量清扫同样覆盖 suspected 的 KEEP 纯 P5 项（关闭 manual_eligible），且不误伤 suspected 非纯 DV 项，并幂等。"""
+        with TemporaryDirectory() as tmp:
+            store = self._new_store(Path(tmp))
+            p5 = core_probe.parse_ffprobe_json(_FFPROBE_PURE_DV_P5)
+            p81 = core_probe.parse_ffprobe_json(_FFPROBE_DV_HDR_P81)
+            items = [
+                {
+                    "object_id": "sus_keep_p5",
+                    "work_key": "movie:280010",
+                    "media_type": "movie",
+                    "tmdb_id": "280010",
+                    "title": "存量疑似纯P5",
+                    "year": 2025,
+                    "confidence": "suspected",
+                    "decision": "KEEP_IN_PACKAGE",
+                    "keep_reason_code": "unrecognized_or_excluded",
+                    "manual_eligible": True,
+                    "probe_info": p5,
+                    "name": "SusKeepP5.2160p.WEB-DL.H265.DV.mkv",
+                    "source_path": "/大包/【4K内置中字】存量疑似纯P5.HDR/SusKeepP5.2160p.WEB-DL.H265.DV.mkv",
+                    "size": 4_000_000_000,
+                },
+                {
+                    "object_id": "sus_keep_p81",
+                    "work_key": "movie:280011",
+                    "media_type": "movie",
+                    "tmdb_id": "280011",
+                    "title": "存量疑似P81",
+                    "year": 2025,
+                    "confidence": "suspected",
+                    "decision": "KEEP_IN_PACKAGE",
+                    "keep_reason_code": "unrecognized_or_excluded",
+                    "manual_eligible": True,
+                    "probe_info": p81,
+                    "name": "SusKeepP81.2160p.WEB-DL.H265.DV.CHS.mkv",
+                    "source_path": "/大包/普通目录/SusKeepP81.2160p.WEB-DL.H265.DV.CHS.mkv",
+                    "size": 4_000_000_000,
+                },
+            ]
+            job = core_jobs.create_job(store, "package_screen", now=1_760_000_000_000)
+            core_jobs.finish_job(
+                store, job["job_id"], status="done", phase="done",
+                progress={"total_files": 2},
+                result={"items": items, "summary": {"total": 2, "keep_in_package": 2}},
+                now=1_760_000_001_000,
+            )
+
+            sweep1 = core_probe.sweep_pure_dv_in_latest_screening(store, self._cfg(), self._adapter())
+            self.assertTrue(sweep1["swept"])
+            self.assertEqual(sweep1["demoted_count"], 1)
+            self.assertEqual(sweep1["demoted_object_ids"], ["sus_keep_p5"])
+
+            latest = core_jobs.get_latest_done_job(store, kind="package_screen")
+            by_oid = {r["object_id"]: r for r in latest["result"]["items"]}
+            self.assertEqual(by_oid["sus_keep_p5"]["decision"], "KEEP_IN_PACKAGE")
+            self.assertFalse(by_oid["sus_keep_p5"]["manual_eligible"])
+            self.assertIn("纯杜比视界", by_oid["sus_keep_p5"]["reason"])
+            self.assertEqual(by_oid["sus_keep_p81"]["decision"], "KEEP_IN_PACKAGE")
+            self.assertTrue(by_oid["sus_keep_p81"]["manual_eligible"])
+
+            # 二次清扫幂等：manual_eligible 已为 False，不再重复计入
+            sweep2 = core_probe.sweep_pure_dv_in_latest_screening(store, self._cfg(), self._adapter())
+            self.assertEqual(sweep2["demoted_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

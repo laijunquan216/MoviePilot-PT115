@@ -832,28 +832,9 @@ def _apply_probe_to_item(
         probe_desc_parts.append("内封中字")
     probe_summary = " / ".join(p for p in probe_desc_parts if p and p != "未知分辨率") or "已探测"
 
-    # 严格守卫「宁可不认、不可认错」：疑似识别（confidence=='suspected'）无论是否通过探测或命中优先级，
-    # 绝不允许自动升级为 ADD / UPGRADE，必须保持 KEEP_IN_PACKAGE 与疑似识别原因待人工确认。
-    if str(item.get("confidence") or "").lower() == "suspected":
-        sus_title = str(item.get("title") or name)
-        sus_year = f"({item['year']})" if item.get("year") else ""
-        sus_tmdb = str(item.get("tmdb_id") or "")
-        updated["confidence"] = "suspected"
-        updated["decision"] = "KEEP_IN_PACKAGE"
-        updated["decision_label"] = "留在原大包"
-        updated["keep_reason_code"] = "unrecognized_or_excluded"
-        updated["manual_eligible"] = True
-        updated["target"] = None
-        updated["manual_target"] = target_info
-        updated["staging_path"] = ""
-        updated["reason"] = (
-            f"疑似识别：《{sus_title}》{sus_year} [TMDB {sus_tmdb}]"
-            f"（仅片名吻合缺年份双确认，不自动入库，请人工确认；媒体探测：{probe_summary}）"
-        )
-        return updated
-
     # 纯杜比视界（Profile 5 无 HDR 基础层）及全量 !DOLBY 硬守卫：
-    # 无条件优先于 prio 命中结果，父目录 HDR/中字标签绝不得掩盖实测纯 DV P5。
+    # 无条件优先于 suspected 人工确认与 prio 命中结果，父目录 HDR/中字标签绝不得掩盖实测纯 DV P5，
+    # 且强制 manual_eligible=False（彻底封堵 suspected 项通过手动强迁绕过执行前探测门）。
     is_pure_dv_blocked = is_pure_dolby_vision_probe(probe) and (
         "dolby" in rule_exclusions or "dolby_pure" in rule_exclusions
     )
@@ -881,6 +862,26 @@ def _apply_probe_to_item(
             updated["reason"] = (
                 f"媒体探测检出杜比视界（{probe_summary}），触发规则组「{config.priority_rule_group}」排除项（!DOLBY），已强制移入规则排除栏"
             )
+        return updated
+
+    # 严格守卫「宁可不认、不可认错」：疑似识别（confidence=='suspected'）无论是否通过探测或命中优先级，
+    # 绝不允许自动升级为 ADD / UPGRADE，必须保持 KEEP_IN_PACKAGE 与疑似识别原因待人工确认。
+    if str(item.get("confidence") or "").lower() == "suspected":
+        sus_title = str(item.get("title") or name)
+        sus_year = f"({item['year']})" if item.get("year") else ""
+        sus_tmdb = str(item.get("tmdb_id") or "")
+        updated["confidence"] = "suspected"
+        updated["decision"] = "KEEP_IN_PACKAGE"
+        updated["decision_label"] = "留在原大包"
+        updated["keep_reason_code"] = "unrecognized_or_excluded"
+        updated["manual_eligible"] = True
+        updated["target"] = None
+        updated["manual_target"] = target_info
+        updated["staging_path"] = ""
+        updated["reason"] = (
+            f"疑似识别：《{sus_title}》{sus_year} [TMDB {sus_tmdb}]"
+            f"（仅片名吻合缺年份双确认，不自动入库，请人工确认；媒体探测：{probe_summary}）"
+        )
         return updated
 
     if not prio:
@@ -1904,7 +1905,11 @@ def sweep_pure_dv_in_latest_screening(
     demoted_ids: list[str] = []
 
     for idx, row in enumerate(items):
-        if row.get("executed") or row.get("decision") not in ("ADD", "UPGRADE"):
+        if row.get("executed"):
+            continue
+        is_actionable = row.get("decision") in ("ADD", "UPGRADE")
+        is_manual_keep = row.get("decision") == "KEEP_IN_PACKAGE" and bool(row.get("manual_eligible"))
+        if not is_actionable and not is_manual_keep:
             continue
         pinfo = row.get("probe_info") if isinstance(row.get("probe_info"), dict) else None
         if pinfo is None:
