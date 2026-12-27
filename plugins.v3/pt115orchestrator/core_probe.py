@@ -1926,16 +1926,33 @@ def verify_task_before_live_execute(
     pickcode = str(task.get("pickcode") or "").strip()
     sha1 = str(task.get("sha1") or "").strip()
 
-    probe_data, _cache_hit, probe_err = _probe_single_media_payload(
-        store,
-        cloud_path=source_path,
-        pickcode=pickcode,
-        sha1=sha1,
-        config=config,
-        probe_fn=probe_fn,
-        interval_seconds=PROBE_MIN_INTERVAL_SECONDS,
-        cancel_event=cancel_event,
-    )
+    # 若任务已在筛选/抽样阶段完成有效媒体探测（如剧集同规格抽样推导，且非旧版无 profile 的 DV 缓存），
+    # 优先复用已有 probe_info（仍完整执行下方 _apply_probe_to_item 规则与纯 DV P5 硬守卫），避免对 47,000+ 抽样分集逐集重跑 115 直链 + ffprobe。
+    probe_data = None
+    probe_err = ""
+    if probe_fn is None:
+        cached = get_cached_probe(store, sha1=sha1, pickcode=pickcode, source_path=source_path)
+        if isinstance(cached, dict) and cached:
+            probe_data = cached
+        elif (
+            task.get("probe_verified") is True
+            and isinstance(task.get("probe_info"), dict)
+            and task["probe_info"]
+            and not is_legacy_dv_probe_cache(task["probe_info"])
+        ):
+            probe_data = dict(task["probe_info"])
+
+    if probe_data is None:
+        probe_data, _cache_hit, probe_err = _probe_single_media_payload(
+            store,
+            cloud_path=source_path,
+            pickcode=pickcode,
+            sha1=sha1,
+            config=config,
+            probe_fn=probe_fn,
+            interval_seconds=PROBE_MIN_INTERVAL_SECONDS,
+            cancel_event=cancel_event,
+        )
     if probe_data is None:
         return False, f"执行前强制探测未通过（无法确认真实流参数）：{probe_err}", None
 

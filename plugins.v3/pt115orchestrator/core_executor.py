@@ -846,6 +846,236 @@ class MPStorageAdapter:
                 results[fid] = (None, err)
         return results
 
+    def batch_move_to_dir(
+        self,
+        entries: list[dict],
+        dst_dir: str,
+        *,
+        chunk_size: int = 50,
+    ) -> dict:
+        """方案 B：按同目标季目录批量调用 POST /open/ufile/move（逗号分隔 file_ids，单批 <= 50）。
+        - 预检同名碰撞：同批 orig_name 重复或与目标目录已有文件重名的项拆出走单文件旧路径；
+        - 失败或异常降级：批移返回 False 或抛异常时，先查目标目录识别可能已部分移入的项，其余全部退回单文件旧路径，绝不丢失半成功项。
+        """
+        if not entries:
+            return {"moved": [], "fallback": [], "batch_calls": 0}
+        client = self._get_client(probe_path=dst_dir)
+        request_api = getattr(client, "_request_api", None)
+        rename_fn = getattr(client, "rename", None)
+        if not callable(request_api) or not callable(rename_fn):
+            return {"moved": [], "fallback": list(entries), "batch_calls": 0}
+
+        try:
+            dest_dir = self.ensure_dir(dst_dir)
+            dest_cid = getattr(dest_dir, "fileid", None)
+        except Exception:
+            return {"moved": [], "fallback": list(entries), "batch_calls": 0}
+        if not dest_cid or not str(dest_cid).isdigit():
+            return {"moved": [], "fallback": list(entries), "batch_calls": 0}
+
+        existing_dst_names = set((self._dst_dir_cache.get(dst_dir) or {}).keys())
+        seen_orig_names: set[str] = set()
+        eligible: list[dict] = []
+        fallback: list[dict] = []
+
+        for entry in entries:
+            src = str(entry.get("source_path") or "")
+            dst_norm = normalize_lower_ext(str(entry.get("target_path") or ""))
+            dst_posix = PurePosixPath(dst_norm)
+            try:
+                source = self._resolve_source_item(
+                    client,
+                    src,
+                    file_id=str(entry.get("source_file_id") or ""),
+                    pickcode=str(entry.get("source_pickcode") or ""),
+                )
+            except Exception:
+                fallback.append(entry)
+                continue
+            if source is None or not getattr(source, "fileid", None) or not str(source.fileid).isdigit():
+                fallback.append(entry)
+                continue
+            orig_name = str(getattr(source, "name", "") or PurePosixPath(src).name)
+            orig_lower = orig_name.lower()
+            # 同名碰撞保护：同批重名或与目标目录现有文件重名时拆出走单文件移动
+            if orig_lower in seen_orig_names or orig_lower in existing_dst_names:
+                fallback.append(entry)
+                continue
+            seen_orig_names.add(orig_lower)
+            src_parent_str = str(PurePosixPath(src).parent)
+            orig_parent_cid = getattr(source, "parent_cid", None)
+            if not orig_parent_cid and src_parent_str in self._src_dir_cache:
+                orig_parent_cid = self._src_dir_cache[src_parent_str][0]
+            if not orig_parent_cid and "*" not in src:
+                orig_parent_item = self._dir_cache.get(src_parent_str)
+                if orig_parent_item is None:
+                    try:
+                        self._pace()
+                        orig_parent_item = client.get_item_strict(Path(src_parent_str))
+                        if orig_parent_item is not None and getattr(orig_parent_item, "type", "") == "dir":
+                            self._dir_cache[src_parent_str] = orig_parent_item
+                    except Exception:
+                        orig_parent_item = None
+                orig_parent_cid = getattr(orig_parent_item, "fileid", None) if orig_parent_item is not None else None
+            eligible.append({
+                "entry": entry,
+                "source": source,
+                "orig_name": orig_name,
+                "orig_parent_cid": orig_parent_cid,
+                "src_parent_str": src_parent_str,
+                "dst_norm": dst_norm,
+                "dst_posix": dst_posix,
+                "dest_dir": dest_dir,
+            })
+
+        if len(eligible) < 2:
+            fallback.extend(x["entry"] for x in eligible)
+            return {"moved": [], "fallback": fallback, "batch_calls": 0}
+
+        moved_ok: list[dict] = []
+        batch_calls = 0
+        safe_chunk = max(2, min(100, int(chunk_size or 50)))
+
+        for i in range(0, len(eligible), safe_chunk):
+            chunk = eligible[i:i + safe_chunk]
+            if len(chunk) < 2:
+                fallback.extend(x["entry"] for x in chunk)
+                continue
+            fids_str = ",".join(str(int(x["source"].fileid)) for x in chunk)
+            batch_ok = False
+            try:
+                self._pace()
+                batch_calls += 1
+                resp = request_api(
+                    "POST",
+                    "/open/ufile/move",
+                    retry_limit=0,
+                    data={"file_ids": fids_str, "to_cid": int(dest_cid)},
+                )
+                batch_ok = bool(isinstance(resp, dict) and resp.get("state"))
+            except Exception:
+                batch_ok = False
+
+            if batch_ok:
+                for x in chunk:
+                    src = str(x["entry"].get("source_path") or "")
+                    self._resolved_item_cache.pop(src, None)
+                    if x["src_parent_str"] in self._src_dir_cache:
+                        self._src_dir_cache[x["src_parent_str"]][1].pop(PurePosixPath(src).name.lower(), None)
+                    moved_ok.append(x)
+                continue
+
+            # 批量移动返回 False 或抛异常：先查目标目录识别可能已部分移入的文件，其余降级单文件旧路径
+            present_in_dst: set[str] = set()
+            list_fn = getattr(client, "list", None)
+            if callable(list_fn):
+                try:
+                    self._pace()
+                    children = list_fn(dest_dir)
+                    if isinstance(children, (list, tuple)):
+                        fresh_map: dict[str, object] = {}
+                        for child in children:
+                            cid = str(getattr(child, "fileid", "") or "")
+                            cname = str(getattr(child, "name", "") or "").lower()
+                            if cid:
+                                present_in_dst.add(cid)
+                            if cid and cname:
+                                fresh_map[cname] = child
+                        self._dst_dir_cache[dst_dir] = fresh_map
+                except Exception:
+                    present_in_dst = set()
+            for x in chunk:
+                fid = str(x["source"].fileid)
+                src = str(x["entry"].get("source_path") or "")
+                if fid in present_in_dst:
+                    self._resolved_item_cache.pop(src, None)
+                    if x["src_parent_str"] in self._src_dir_cache:
+                        self._src_dir_cache[x["src_parent_str"]][1].pop(PurePosixPath(src).name.lower(), None)
+                    moved_ok.append(x)
+                else:
+                    self._resolved_item_cache.pop(src, None)
+                    fallback.append(x["entry"])
+
+        return {"moved": moved_ok, "fallback": fallback, "batch_calls": batch_calls}
+
+    def rename_after_batch_move(self, moved_ctx: dict) -> tuple[dict | None, str]:
+        """对批量移动后的单条执行重命名（仅 orig_name != target_name 时发请求）；失败立即补偿移回原父目录。"""
+        source = moved_ctx["source"]
+        orig_name = moved_ctx["orig_name"]
+        orig_parent_cid = moved_ctx["orig_parent_cid"]
+        dst_norm = moved_ctx["dst_norm"]
+        dst_posix = moved_ctx["dst_posix"]
+        dest_dir = moved_ctx["dest_dir"]
+        dst_parent_str = str(dst_posix.parent)
+        src = str(moved_ctx["entry"].get("source_path") or "")
+        intermediate_path = f"{dst_parent_str.rstrip('/')}/{orig_name}"
+
+        client = self._get_client(probe_path=dst_parent_str)
+        request_api = getattr(client, "_request_api", None)
+        rename_fn = getattr(client, "rename", None)
+
+        def _compensate_move(renamed: bool) -> str:
+            notes: list[str] = []
+            if renamed and orig_name and callable(rename_fn):
+                try:
+                    self._pace()
+                    if rename_fn(source, orig_name):
+                        notes.append("rename_reverted")
+                except Exception:
+                    notes.append("rename_revert_failed")
+            if orig_parent_cid and callable(request_api):
+                try:
+                    self._pace()
+                    back = request_api(
+                        "POST",
+                        "/open/ufile/move",
+                        retry_limit=0,
+                        data={"file_ids": int(source.fileid), "to_cid": int(orig_parent_cid)},
+                    )
+                    if isinstance(back, dict) and back.get("state"):
+                        notes.append("moved_back")
+                    else:
+                        notes.append("move_back_failed")
+                except Exception:
+                    notes.append("move_back_failed")
+            else:
+                notes.append("orig_parent_cid_unknown")
+            return ",".join(notes)
+
+        renamed = False
+        if orig_name != dst_posix.name:
+            if not callable(rename_fn):
+                comp = _compensate_move(False)
+                return None, f"115 重命名能力不可用: {src} -> {dst_norm} (compensate={comp})"
+            self._pace()
+            try:
+                ok_rename = bool(rename_fn(source, dst_posix.name))
+            except Exception as exc:
+                comp = _compensate_move(False)
+                return None, f"115 批量移动后重命名异常: {src} -> {dst_norm} (intermediate={intermediate_path}, compensate={comp}): {exc}"
+            if not ok_rename:
+                comp = _compensate_move(False)
+                return None, f"115 批量移动后重命名失败: {src} -> {dst_norm} (intermediate={intermediate_path}, compensate={comp})"
+            renamed = True
+
+        if dst_parent_str in self._dst_dir_cache:
+            self._dst_dir_cache[dst_parent_str][dst_posix.name.lower()] = source
+
+        return {
+            "path": dst_norm,
+            "fileid": str(getattr(source, "fileid", "")),
+            "pickcode": str(getattr(source, "pickcode", "") or moved_ctx["entry"].get("source_pickcode") or ""),
+            "size": int(getattr(source, "size", 0) or 0),
+            "_deferred_verify": {
+                "dest_dir": dest_dir,
+                "dst_posix": dst_posix,
+                "dst_norm": dst_norm,
+                "expected_fileid": str(source.fileid),
+                "compensate": lambda: _compensate_move(renamed),
+                "intermediate_path": intermediate_path,
+            },
+        }, ""
+
     def list_files_recursive(
         self,
         root_path: str,
@@ -1083,6 +1313,7 @@ def execute_core_tasks(
                     dst_dir_remaining[dd] = dst_dir_remaining.get(dd, 0) + 1
 
     pending_verify_by_dir: dict[str, list[dict]] = {}
+    pending_move_by_dir: dict[str, list[dict]] = {}
 
     def _finalize_post_move(rec: dict, *, verified_item=None, verify_error: str = "") -> None:
         nonlocal done_count, failed_count, rolled_count
@@ -1322,6 +1553,137 @@ def execute_core_tasks(
             fid = str(rec["moved_meta"]["_deferred_verify"].get("expected_fileid") or "")
             hit_item, v_err = verified_map.get(fid, (None, f"115 移动目标身份核验缺失: {rec['target_path']}"))
             _finalize_post_move(rec, verified_item=hit_item, verify_error=v_err)
+
+    def _run_single_move_fallback(entry: dict) -> None:
+        """批量移动降级/拆出项的单文件旧路径执行（含完整异常处理与收尾）。"""
+        nonlocal done_count, failed_count, rolled_count, real_writes, skipped_exists_count, skipped_missing_count
+        idx_i = entry["idx"]
+        task_i = entry["task"]
+        work_key_i = entry["work_key"]
+        decision_i = entry["decision"]
+        source_path_i = entry["source_path"]
+        target_path_i = entry["target_path"]
+        intent_step_id_i = entry["intent_step_id"]
+        old_ledger_json_i = entry["old_ledger_json"]
+        source_fid_i = entry["source_file_id"]
+        source_pc_i = entry["source_pickcode"]
+
+        try:
+            moved_meta_i = _storage_move(
+                source_path_i,
+                target_path_i,
+                file_id=source_fid_i,
+                pickcode=source_pc_i,
+                skip_target_check=False,
+                defer_verify=False,
+            )
+            if is_real:
+                real_writes += 1
+            _write_with_lock_retry(
+                store,
+                lambda db: db.execute(
+                    "UPDATE core_execution_steps SET status='moved', updated_at=? WHERE id=?",
+                    (int(time() * 1000), intent_step_id_i),
+                ),
+            )
+            _finalize_post_move({**entry, "moved_meta": moved_meta_i})
+            return
+        except FileExistsError as exc:
+            st_i = "skipped_exists"
+            err_i = f"115 目标文件已存在（视为已入库跳过）: {exc}"
+            skipped_exists_count += 1
+            done_count += 1
+        except FileNotFoundError as exc:
+            st_i = "source_missing"
+            err_i = f"115 源文件不存在（已自动剔除出待处理）: {exc}"
+            skipped_missing_count += 1
+        except Exception as exc:
+            st_i = "rolled_back"
+            err_i = str(exc)
+            failed_count += 1
+            rolled_count += 1
+            if not dry_run:
+                _write_with_lock_retry(
+                    store,
+                    lambda db: _restore_ledger_row(db, work_key_i, old_ledger_json_i),
+                )
+
+        def _upd_fb(db) -> None:
+            now_ts = int(time() * 1000)
+            db.execute(
+                "UPDATE core_execution_steps SET status=?, error=?, updated_at=? WHERE id=?",
+                (st_i, err_i, now_ts, intent_step_id_i),
+            )
+            db.execute(
+                "UPDATE core_execution_runs SET done_steps=?, failed_steps=?, rolled_back_steps=?, real_115_writes=?, updated_at=? WHERE run_id=?",
+                (done_count, failed_count, rolled_count, real_writes, now_ts, run_id),
+            )
+
+        _write_with_lock_retry(store, _upd_fb)
+        step_results.append({
+            "step_order": idx_i,
+            "object_id": str(task_i.get("object_id") or ""),
+            "work_key": work_key_i,
+            "decision": decision_i,
+            "status": st_i,
+            "source_path": source_path_i,
+            "target_path": target_path_i,
+            "staging_path": "",
+            "strm_path": "",
+            "scraped": False,
+            "error": err_i,
+        })
+        if on_progress is not None:
+            on_progress({
+                "processed_files": idx_i,
+                "total_files": len(tasks),
+                "recognized": done_count,
+                "unrecognized": failed_count,
+                "current_path": target_path_i,
+                "message": f"正在执行批次 {run_id} ({idx_i}/{len(tasks)})：完成 {done_count} / 失败 {failed_count}",
+            })
+
+    def _flush_pending_move_dir(dst_dir: str) -> None:
+        nonlocal real_writes
+        move_entries = pending_move_by_dir.pop(dst_dir, None)
+        if not move_entries:
+            return
+        if not isinstance(storage, MPStorageAdapter) or len(move_entries) < 2:
+            for ent in move_entries:
+                _run_single_move_fallback(ent)
+            return
+
+        bm = storage.batch_move_to_dir(move_entries, dst_dir, chunk_size=50)
+        if is_real:
+            real_writes += int(bm.get("batch_calls") or 0)
+
+        for moved_ctx in bm.get("moved") or []:
+            ent = moved_ctx["entry"]
+            intent_id = ent["intent_step_id"]
+            _write_with_lock_retry(
+                store,
+                lambda db, _id=intent_id: db.execute(
+                    "UPDATE core_execution_steps SET status='moved', updated_at=? WHERE id=?",
+                    (int(time() * 1000), _id),
+                ),
+            )
+            moved_meta, ren_err = storage.rename_after_batch_move(moved_ctx)
+            if ren_err or moved_meta is None:
+                _finalize_post_move(
+                    {**ent, "moved_meta": None},
+                    verify_error=ren_err or f"115 批量移动后重命名失败: {ent['target_path']}",
+                )
+            else:
+                pending_verify_by_dir.setdefault(dst_dir, []).append({**ent, "moved_meta": moved_meta})
+
+        # 季末 1 次 list 批量核验（异常自动降级逐项 _verify_moved_target）
+        _flush_pending_verify_dir(dst_dir)
+
+        # 同名拆出项或批量移动失败降级项走单文件旧路径
+        for fb_ent in bm.get("fallback") or []:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            _run_single_move_fallback(fb_ent)
     pre_probe_ledger_map = None
     pre_probe_exclusions = None
     should_pre_probe = bool(
@@ -1573,7 +1935,32 @@ def execute_core_tasks(
                         if is_real:
                             real_writes += 1
 
-                    # 2. 移动并重命名新文件到资源库目标路径（0a 已检查目标存在，skip_target_check 去重；同季多集延迟到季末 1 次 list 批量核验）
+                    # 2. 方案 B：同目标季目录的多集 ADD 任务攒批后一次 POST /open/ufile/move（逗号分隔 file_ids）+ 逐集改名 + 季末 1 次 list 核验
+                    if use_season_batch and "*" not in source_path:
+                        pending_move_by_dir.setdefault(dst_dir_str, []).append({
+                            "idx": idx,
+                            "task": task,
+                            "work_key": work_key,
+                            "decision": decision,
+                            "source_path": source_path,
+                            "target_path": target_path,
+                            "staging_path": "",
+                            "old_cloud_path": "",
+                            "old_ledger_json": old_ledger_json,
+                            "old_strm_path": "",
+                            "old_strm_content": "",
+                            "intent_step_id": intent_step_id,
+                            "staged_old": False,
+                            "source_file_id": source_file_id,
+                            "source_pickcode": source_pickcode,
+                        })
+                        if dst_dir_str in dst_dir_remaining:
+                            dst_dir_remaining[dst_dir_str] = max(0, dst_dir_remaining[dst_dir_str] - 1)
+                            if dst_dir_remaining[dst_dir_str] == 0:
+                                _flush_pending_move_dir(dst_dir_str)
+                        continue
+
+                    # 单文件 / UPGRADE / 强迁 / 打码路径：走单文件 move_and_rename
                     try:
                         moved_meta = _storage_move(
                             source_path,
@@ -1702,6 +2089,7 @@ def execute_core_tasks(
             if dst_dir_str in dst_dir_remaining and decision == "ADD" and not force_execute:
                 dst_dir_remaining[dst_dir_str] = max(0, dst_dir_remaining[dst_dir_str] - 1)
                 if dst_dir_remaining[dst_dir_str] == 0:
+                    _flush_pending_move_dir(dst_dir_str)
                     _flush_pending_verify_dir(dst_dir_str)
             if on_progress is not None:
                 on_progress({
@@ -1713,6 +2101,8 @@ def execute_core_tasks(
                     "message": f"正在执行批次 {run_id} ({idx}/{len(tasks)})：完成 {done_count} / 失败 {failed_count}",
                 })
     finally:
+        for rem_dir in list(pending_move_by_dir.keys()):
+            _flush_pending_move_dir(rem_dir)
         for rem_dir in list(pending_verify_by_dir.keys()):
             _flush_pending_verify_dir(rem_dir)
         handled_ok = done_count + skipped_missing_count

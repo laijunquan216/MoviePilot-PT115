@@ -105,14 +105,18 @@ class _CountingFakeU115Client:
             self.calls["move"] += 1
             data = kwargs.get("data") or {}
             self.move_payloads.append(dict(data))
-            fid = str(data.get("file_ids"))
+            raw_fids = str(data.get("file_ids") or "")
+            fids = [x.strip() for x in raw_fids.split(",") if x.strip()]
             to_cid = str(data.get("to_cid"))
-            f = self.files_by_id.get(fid)
             dest_path = self.dir_by_id.get(to_cid)
-            if not f or not dest_path:
+            if not fids or not dest_path:
                 return {"state": False}
-            f.parent_cid = to_cid
-            f.path = f"{dest_path.rstrip('/')}/{f.name}"
+            for fid in fids:
+                f = self.files_by_id.get(fid)
+                if not f:
+                    return {"state": False}
+                f.parent_cid = to_cid
+                f.path = f"{dest_path.rstrip('/')}/{f.name}"
             return {"state": True}
         return {"state": False}
 
@@ -209,12 +213,11 @@ class Batch26PlanARequestOptimizationTests(unittest.TestCase):
 
         self.assertEqual(total_done, 400)
         per_item = client.total_calls / 400.0
-        # 优化前约 7.2 次/项（约 2880 次）；方案 A 后应 <= 2.3 次/项（降幅 >= 68%）
-        self.assertLessEqual(per_item, 2.3, f"calls={client.calls}, per_item={per_item:.2f}")
-        # 写接口严格保持单文件 move + rename（每项各 1 次，file_ids 为整数单 ID）
-        self.assertEqual(client.calls["move"], 400)
+        # 方案 A+B 后每项应 <= 1.25 次（降幅 > 82%）
+        self.assertLessEqual(per_item, 1.25, f"calls={client.calls}, per_item={per_item:.2f}")
+        # 方案 B 批量移动：400 集仅需 ~12 次批量 move，逐集重命名仍为 400 次
+        self.assertLessEqual(client.calls["move"], 20)
         self.assertEqual(client.calls["rename"], 400)
-        self.assertTrue(all(isinstance(p.get("file_ids"), int) for p in client.move_payloads))
 
         # 台账全部写入 400 条
         with self.store.read() as db:
@@ -259,7 +262,8 @@ class Batch26PlanARequestOptimizationTests(unittest.TestCase):
             self.assertEqual(res1["counts"]["done"], 40)
 
         moves_after_first = client.calls["move"]
-        self.assertEqual(moves_after_first, 40)
+        self.assertLessEqual(moves_after_first, 2)
+        self.assertEqual(client.calls["rename"], 40)
 
         # 续跑：全选 PENDING（共 80 项），自动跳过已执行的 40 项，仅执行剩余 40 项
         with patch.object(core_executor.MPStorageAdapter, "_get_client", return_value=client), \
@@ -282,8 +286,8 @@ class Batch26PlanARequestOptimizationTests(unittest.TestCase):
             self.assertEqual(st_job["status"], "done", st_job.get("error"))
             self.assertEqual(st_job["result"]["skipped_executed_count"], 40)
             self.assertEqual(st_job["result"]["counts"]["done"], 40)
-        # 续跑仅多发了 40 次 move（已完成的 40 项零重复请求）
-        self.assertEqual(client.calls["move"], 80)
+        # 续跑仅多执行了剩余 40 项（已完成的 40 项零重复请求）
+        self.assertEqual(client.calls["rename"], 80)
 
     def test_3_batch_verify_failure_rolls_back_only_failed_episode(self) -> None:
         """验收：同季批量核验若单集核验失败，仅对该单集补偿回滚，其余分集正常落账本与 STRM。"""
