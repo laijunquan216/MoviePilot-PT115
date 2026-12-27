@@ -78,10 +78,10 @@ class V0939FalseCleanupGuardTests(unittest.TestCase):
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path, transfer_dest_path,
-                    cloud_path, cloud_size, cloud_sha1, local_sha1, strm_path, size,
+                    cloud_path, cloud_pickcode, cloud_size, cloud_sha1, local_sha1, strm_path, size,
                     upload_status, verify_status, verify_detail_json,
                     strm_ok, ffprobe_ok, meta_ok, state, updated_at
-                ) VALUES (?, ?, 'f1', ?, ?, '/115/Movies/Test.mkv', ?, ?, ?, ?, ?,
+                ) VALUES (?, ?, 'f1', ?, ?, '/115/Movies/Test.mkv', 'pc888', ?, ?, ?, ?, ?,
                           'SUCCESS', 'VERIFIED', ?, 1, 1, 1, 'VERIFIED', ?)
                 """,
                 (

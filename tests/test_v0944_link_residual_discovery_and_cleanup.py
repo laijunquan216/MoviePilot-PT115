@@ -94,11 +94,11 @@ class V0944LinkResidualDiscoveryTests(unittest.TestCase):
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path, transfer_dest_path,
-                    cloud_path, strm_path, cloud_size, cloud_sha1, local_sha1,
+                    cloud_path, cloud_pickcode, strm_path, cloud_size, cloud_sha1, local_sha1,
                     size, upload_status, verify_status, strm_ok, local_cleaned,
                     state, verify_detail_json, updated_at
                 ) VALUES (?, ?, 'nz.mkv', '/media/电影/deleted_nz.mkv', '',
-                          '/115/影视/电影/动画电影/哪吒之魔童闹海 (2025)/哪吒之魔童闹海 (2025) - 2160p.mkv', ?,
+                          '/115/影视/电影/动画电影/哪吒之魔童闹海 (2025)/哪吒之魔童闹海 (2025) - 2160p.mkv', 'pcnezha', ?,
                           8192, 'aaa', 'aaa', 8192, 'SUCCESS', 'VERIFIED', 1, 0, 'VERIFIED', ?, ?)
                 """,
                 (pid, tid, str(strm_file), detail, self.now),

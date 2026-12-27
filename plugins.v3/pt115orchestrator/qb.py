@@ -72,7 +72,52 @@ class QbReader:
         return self.client.torrents_info(torrent_hashes=hashes)
 
     def all_torrents(self, *, limit: int = 500):
-        return self.client.torrents_info(limit=limit)
+        """完整分页拉取 qBittorrent 全部种子快照，记录 last_snapshot_complete 防止截断/超时误标 MISSING。"""
+        self.last_snapshot_complete = False
+        step = max(1, int(limit or 500))
+        collected: list[Any] = []
+        seen_hashes: set[str] = set()
+        offset = 0
+        # 优先使用 limit+offset 分页；若旧版/精简客户端不支持 offset，回退单次 limit 并在满页时标不完整
+        use_offset = True
+        while True:
+            try:
+                if use_offset:
+                    try:
+                        batch = self.client.torrents_info(limit=step, offset=offset)
+                    except TypeError:
+                        use_offset = False
+                        batch = self.client.torrents_info(limit=step)
+                else:
+                    batch = self.client.torrents_info(limit=step)
+            except Exception:
+                self.last_snapshot_complete = False
+                raise
+            if batch is None:
+                self.last_snapshot_complete = False
+                return None
+            rows = list(batch)
+            new_in_page = 0
+            for raw in rows:
+                ih = normalized_hash(field(raw, "hash"))
+                if ih and ih not in seen_hashes:
+                    seen_hashes.add(ih)
+                    collected.append(raw)
+                    new_in_page += 1
+                elif not ih:
+                    collected.append(raw)
+            if not use_offset:
+                # 客户端不支持 offset 分页：仅当返回数严格小于 limit 时才能确认快照完整
+                self.last_snapshot_complete = len(rows) < step
+                break
+            if len(rows) < step or new_in_page == 0:
+                self.last_snapshot_complete = True
+                break
+            offset += len(rows)
+            if offset >= 50_000:
+                self.last_snapshot_complete = False
+                break
+        return collected
 
     def files(self, info_hash: str):
         return self.client.torrents_files(torrent_hash=info_hash)
@@ -342,15 +387,18 @@ def poll(store: Store, downloader: str, settings: Settings, now: int, stopping: 
         return
     reader = reader_factory(downloader)
     tasks: dict[str, Any] = {}
+    snapshot_complete = True
     if include_all_torrents and callable(getattr(type(reader), "all_torrents", None)):
         all_resp = reader.all_torrents()
         if all_resp is None:
             raise ValueError("qBittorrent 全量任务查询无有效响应")
+        snapshot_complete = bool(getattr(reader, "last_snapshot_complete", True))
         for raw in all_resp:
             ih = normalized_hash(field(raw, "hash"))
             if ih:
                 tasks[ih] = raw
-        target_hashes = sorted(set(hashes) | set(tasks.keys()))
+        # 采集快照不完整（如截断或客户端不支持 offset 分页）时，只更新已采到的种子，严禁对未采到的种子累计 missing_count
+        target_hashes = sorted(set(hashes) | set(tasks.keys())) if snapshot_complete else sorted(tasks.keys())
     else:
         response = reader.torrents(hashes)
         if response is None:

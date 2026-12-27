@@ -864,6 +864,14 @@ onMounted(async () => {
               </div>
             </div>
             <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
+              <v-chip
+                v-if="item.evidence_label"
+                size="small"
+                :color="item.evidence_type === 'strict_sha1' ? 'success' : (item.evidence_type === 'pickcode_size' ? 'info' : 'secondary')"
+                variant="tonal"
+              >
+                {{ item.evidence_label }}
+              </v-chip>
               <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
               <span class="pt115-meta-text">预计腾出 <strong>{{ fmtBytes(item.estimated_freed_bytes) }}</strong></span>
               <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">

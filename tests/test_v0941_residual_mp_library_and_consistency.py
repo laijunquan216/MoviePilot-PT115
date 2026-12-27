@@ -84,10 +84,10 @@ def _insert_task(
             """
             INSERT INTO pt_pipeline_files(
                 pipeline_id, task_id, file_key, local_src_path, transfer_dest_path,
-                cloud_path, strm_path, cloud_size, cloud_sha1, local_sha1,
+                cloud_path, cloud_pickcode, strm_path, cloud_size, cloud_sha1, local_sha1,
                 size, upload_status, verify_status, strm_ok, local_cleaned,
                 state, verify_detail_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'aaa', 'aaa',
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pc941', ?, ?, 'aaa', 'aaa',
                       ?, 'SUCCESS', ?, 1, ?, ?, ?, ?)
             """,
             (
@@ -124,6 +124,8 @@ class V0941ResidualAndConsistencyTests(unittest.TestCase):
         lib_dir.mkdir(parents=True)
         org_video = lib_dir / "残留影片 (2024).mkv"
         org_video.write_bytes(b"v" * 4096)
+        import hashlib as _hl
+        org_sha1 = _hl.sha1(b"v" * 4096).hexdigest()
         nfo = lib_dir / "残留影片 (2024).nfo"
         nfo.write_text("<movie/>", encoding="utf-8")
 
@@ -142,6 +144,8 @@ class V0941ResidualAndConsistencyTests(unittest.TestCase):
             state="TORRENT_CLEANED",
             updated_at=self.now - 120_000,
         )
+        with self.store.write() as db:
+            db.execute("UPDATE pt_pipeline_files SET local_sha1=?, cloud_sha1=? WHERE pipeline_id=?", (org_sha1, org_sha1, pid))
 
         # 1. preview_cleanup 对账发现 MP 整理目录残留，恢复为可清理且不自动删文件
         prev = pt_cleanup.preview_cleanup(

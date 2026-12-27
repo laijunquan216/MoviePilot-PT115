@@ -764,6 +764,7 @@ def verify_pipeline_file(
     cloud_cache: dict[str, dict[str, Any]] | None = None,
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
     enable_ffprobe: bool = True,
+    force_reverify: bool = False,
 ) -> dict[str, Any]:
     """对单个视频文件执行完整校验：先查 115 云端存在/大小/SHA1，仅当云端返回 SHA1 且本地未缓存时才算本地 SHA1，再验 STRM / ffprobe / 元数据。"""
     local_candidate = str(file_row.get("transfer_dest_path") or "").strip() or str(file_row.get("local_src_path") or "").strip()
@@ -795,34 +796,55 @@ def verify_pipeline_file(
             cloud_info = _default_cloud_lookup(store, cloud_path, storage_id=storage_id, cloud_cache=cloud_cache)
             remote_io_used = bool(cloud_info is not None and not cloud_info.get("_from_cache"))
 
-    # 严禁使用历史 core_library_ledger 覆盖远端不存在/不可用结果（T03/T25 止血：历史账本绝不能把 cloud_exists=False 翻回 True）
+    # 严禁使用历史 core_library_ledger 或旧行字段覆盖本次远端查询结果（R02/R03/R16/T03/T25 止血）
     cloud_exists = bool(cloud_info and cloud_info.get("exists"))
-    cloud_file_id = str((cloud_info or {}).get("file_id") or file_row.get("cloud_fileid") or file_row.get("cloud_file_id") or "")
-    cloud_pickcode = str((cloud_info or {}).get("pickcode") or file_row.get("cloud_pickcode") or "")
-    cloud_size = int((cloud_info or {}).get("size") or file_row.get("cloud_size") or 0)
-    cloud_sha1 = str((cloud_info or {}).get("sha1") or file_row.get("cloud_sha1") or "").strip().lower()
+    cloud_file_id = str((cloud_info or {}).get("file_id") or "").strip()
+    cloud_pickcode = str((cloud_info or {}).get("pickcode") or "").strip()
+    cloud_size = int((cloud_info or {}).get("size") or 0)
+    cloud_sha1 = str((cloud_info or {}).get("sha1") or "").strip().lower()
 
-    # 仅当云端文件存在且提供了真实云端 SHA1（需要精确比对）时，才按需计算本地 SHA1，
-    # 避免对走 size_fallback 或云端不存在的几十 GB 视频文件做无谓的全盘读 IO。
-    local_sha1 = str(file_row.get("local_sha1") or "").strip().lower()
+    # 检测云端对象身份变化（file_id / pickcode / size 任一变化即作废历史 SHA1 证据）
+    old_fid = str(file_row.get("cloud_fileid") or file_row.get("cloud_file_id") or "").strip()
+    old_pc = str(file_row.get("cloud_pickcode") or "").strip()
+    old_csize = int(file_row.get("cloud_size") or 0)
+    cloud_identity_changed = bool(
+        cloud_exists and (
+            (old_fid and cloud_file_id and old_fid != cloud_file_id)
+            or (old_pc and cloud_pickcode and old_pc != cloud_pickcode)
+            or (old_csize > 0 and cloud_size > 0 and old_csize != cloud_size)
+        )
+    )
+
+    # 检测本地文件身份变化（dev/ino/size/mtime_ns 任一变化或强制复核时作废旧 local_sha1 重新计算）
+    local_stat: dict[str, int] | None = None
+    if local_path:
+        try:
+            st = Path(local_path).stat()
+            local_stat = {
+                "dev": int(st.st_dev),
+                "ino": int(st.st_ino),
+                "size": int(st.st_size),
+                "mtime_ns": int(st.st_mtime_ns),
+            }
+        except OSError:
+            local_stat = None
+    prev_detail: dict[str, Any] = {}
+    try:
+        parsed_prev = json.loads(file_row.get("verify_detail_json") or "{}")
+        if isinstance(parsed_prev, dict):
+            prev_detail = parsed_prev
+    except Exception:
+        prev_detail = {}
+    prev_local_stat = prev_detail.get("local_stat") if isinstance(prev_detail.get("local_stat"), dict) else None
+    local_identity_changed = bool(
+        local_stat is not None and (prev_local_stat is None or prev_local_stat != local_stat)
+    )
+
+    local_sha1 = "" if (force_reverify or local_identity_changed or cloud_identity_changed) else str(file_row.get("local_sha1") or "").strip().lower()
     if not local_sha1 and local_path and cloud_exists and cloud_sha1:
         local_sha1 = compute_file_sha1(local_path) or ""
 
     size_ok = bool(cloud_exists and expected_size > 0 and cloud_size == expected_size)
-    # strict 核验必须具备真实云端 SHA1 且与本地 SHA1 一致；云端未返回 SHA1 时单列 size_only_unconfirmed（待确认），
-    # 严禁仅凭大小一致降级为 VERIFIED 并放行自动删除。
-    if cloud_exists and cloud_sha1:
-        sha1_ok = bool(local_sha1 and local_sha1 == cloud_sha1)
-        sha1_mode = "strict_sha1"
-        sha1_note = "云端与本地 SHA1 一致" if sha1_ok else ("本地 SHA1 不可用" if not local_sha1 else "SHA1 校验不匹配")
-    elif cloud_exists and size_ok:
-        sha1_ok = False
-        sha1_mode = "size_only_unconfirmed"
-        sha1_note = "云端未返回 SHA1，仅大小一致（待确认，不自动放行删除）"
-    else:
-        sha1_ok = False
-        sha1_mode = "unavailable"
-        sha1_note = "云端文件不存在或大小不一致"
 
     strm_path = str(file_row.get("strm_path") or "").strip()
     strm_healed = False
@@ -887,6 +909,41 @@ def verify_pipeline_file(
     if strm_healed and isinstance(strm_res, dict):
         strm_res = {**strm_res, "healed": True}
 
+    # 务实强证据标准（R13 + R02/R03/R16）：
+    # 1) 有云端 SHA1 时必须与本地 SHA1 严格一致（strict_sha1）；
+    # 2) MP FileItem 不返回 SHA1 时，若云端存在 + 精确大小一致 + 具备非空 pickcode 且本地 STRM 精确匹配该 pickcode
+    #    且云端对象身份未发生替换，则作为 pickcode_size 强证据放行；
+    # 3) 若云端对象身份发生变化（file_id/pickcode 变了）且无新 SHA1，作废旧证据并单列 identity_changed_unconfirmed（待确认）不放行；
+    # 4) 缺 pickcode 或 STRM 未匹配且无 SHA1 时单列 size_only_unconfirmed（待确认）。
+    strm_pickcode_verified = bool(
+        cloud_pickcode and strm_res.get("exists") and strm_res.get("readable") and strm_res.get("matches_cloud")
+    )
+    if cloud_exists and cloud_sha1:
+        sha1_ok = bool(local_sha1 and local_sha1 == cloud_sha1)
+        sha1_mode = "strict_sha1"
+        evidence_type = "strict_sha1" if sha1_ok else "unconfirmed"
+        sha1_note = "云端与本地 SHA1 一致" if sha1_ok else ("本地 SHA1 不可用" if not local_sha1 else "SHA1 校验不匹配")
+    elif cloud_exists and size_ok and cloud_identity_changed:
+        sha1_ok = False
+        sha1_mode = "identity_changed_unconfirmed"
+        evidence_type = "unconfirmed"
+        sha1_note = "云端对象身份（file_id/pickcode）已变化且无新 SHA1，已作废旧证据待人工复核"
+    elif cloud_exists and size_ok and strm_pickcode_verified:
+        sha1_ok = True
+        sha1_mode = "pickcode_size"
+        evidence_type = "pickcode_size"
+        sha1_note = "云端存在 + 精确大小一致 + STRM pickcode 精确匹配（MP 未返回 SHA1）"
+    elif cloud_exists and size_ok:
+        sha1_ok = False
+        sha1_mode = "size_only_unconfirmed"
+        evidence_type = "unconfirmed"
+        sha1_note = "云端未返回 SHA1 且缺少可验证 pickcode+STRM 绑定，仅大小一致（待确认）"
+    else:
+        sha1_ok = False
+        sha1_mode = "unavailable"
+        evidence_type = "unconfirmed"
+        sha1_note = "云端文件不存在或大小不一致"
+
     meta_res = check_companion_metadata(strm_path) if strm_path else {"nfo": False, "poster": False, "subtitles": [], "ok": False}
 
     ffprobe_res: dict[str, Any] = {"checked": False, "ok": False, "reason": "未执行"}
@@ -936,8 +993,8 @@ def verify_pipeline_file(
                 reasons.append("本地 SHA1 不可用")
             elif not sha1_ok:
                 reasons.append("SHA1 校验不匹配")
-        elif size_ok:
-            reasons.append("云端未返回 SHA1，仅大小一致（待确认，不自动放行删除）")
+        elif size_ok and not sha1_ok:
+            reasons.append(sha1_note)
     if not strm_res.get("exists"):
         reasons.append(strm_res.get("reason") or "STRM 不存在")
     elif not strm_res.get("matches_cloud") and not strm_res.get("pending_cloud"):
@@ -976,7 +1033,10 @@ def verify_pipeline_file(
             "size_ok": size_ok,
             "sha1_ok": sha1_ok,
             "sha1_mode": sha1_mode,
+            "evidence_type": evidence_type,
             "sha1_note": sha1_note,
+            "identity_changed": cloud_identity_changed,
+            "local_stat": local_stat,
             "strm": strm_res,
             "ffprobe": ffprobe_res,
             "metadata": meta_res,
@@ -1218,7 +1278,7 @@ def verify_pipeline_task(
     replacement: dict[str, Any] = {"matched": False}
     try:
         with store.read() as db:
-            replacement = pt_cleanup._replacement_evidence(db, task, file_rows)
+            replacement = pt_cleanup._replacement_evidence(db, task, file_rows, now=stamp)
     except Exception:
         replacement = {"matched": False}
     replacement_ok = bool(replacement.get("matched"))
@@ -1357,9 +1417,19 @@ def verify_pipeline_task(
             and bool((detail.get("strm") or {}).get("exists"))
             and bool((detail.get("strm") or {}).get("readable"))
             and bool((detail.get("strm") or {}).get("matches_cloud"))
-            and bool(f.get("local_sha1")) and bool(f.get("cloud_sha1"))
-            and str(f.get("local_sha1")).lower() == str(f.get("cloud_sha1")).lower()
-            and bool(detail.get("sha1_ok"))
+            and (
+                (
+                    detail.get("sha1_mode") == "pickcode_size"
+                    and bool(detail.get("sha1_ok"))
+                    and bool(f.get("cloud_pickcode"))
+                    and not bool(detail.get("identity_changed"))
+                )
+                or (
+                    bool(f.get("local_sha1")) and bool(f.get("cloud_sha1"))
+                    and str(f.get("local_sha1")).lower() == str(f.get("cloud_sha1")).lower()
+                    and bool(detail.get("sha1_ok"))
+                )
+            )
         )
         file_se = _extract_file_se(f)
         file_se_consistent = (
@@ -1445,6 +1515,7 @@ def verify_pipeline_task(
                 cloud_cache=shared_cloud_cache,
                 ffprobe_runner=ffprobe_runner,
                 enable_ffprobe=enable_ffprobe,
+                force_reverify=force_reverify,
             )
             if candidate_f is not f and candidate_f.get("cloud_path") and "cloud_path" not in vr:
                 vr = {**vr, "cloud_path": candidate_f["cloud_path"]}
@@ -1510,27 +1581,41 @@ def verify_pipeline_task(
             if healed:
                 vr["detail"]["upload_healed"] = True
             resolved_cpath = str(vr.get("cloud_path") if "cloud_path" in vr else (orig.get("cloud_path") or ""))
+            # strict 核验时如实覆写本次远端查询的 cloud_sha1 / cloud_fileid / cloud_pickcode（空值也覆写，彻底清除旧残留哈希）
+            is_strict_write = (not use_local_fast and not vr.get("skipped"))
+            if is_strict_write:
+                next_local_sha1 = vr["local_sha1"]
+                next_cloud_sha1 = vr["cloud_sha1"]
+                next_cloud_fid = vr["cloud_file_id"]
+                next_cloud_pc = vr["cloud_pickcode"]
+                next_cloud_sz = vr["cloud_size"]
+            else:
+                next_local_sha1 = vr["local_sha1"] or str(orig.get("local_sha1") or "")
+                next_cloud_sha1 = vr["cloud_sha1"] or str(orig.get("cloud_sha1") or "")
+                next_cloud_fid = vr["cloud_file_id"] or str(orig.get("cloud_fileid") or "")
+                next_cloud_pc = vr["cloud_pickcode"] or str(orig.get("cloud_pickcode") or "")
+                next_cloud_sz = vr["cloud_size"] if vr["cloud_size"] > 0 else int(orig.get("cloud_size") or 0)
             db.execute(
                 """
                 UPDATE pt_pipeline_files
-                SET local_sha1=CASE WHEN ?<>'' THEN ? ELSE local_sha1 END,
+                SET local_sha1=?,
                     cloud_path=CASE WHEN ?<>'' THEN ? ELSE cloud_path END,
-                    cloud_fileid=CASE WHEN ?<>'' THEN ? ELSE cloud_fileid END,
-                    cloud_pickcode=CASE WHEN ?<>'' THEN ? ELSE cloud_pickcode END,
-                    cloud_size=CASE WHEN ?>0 THEN ? ELSE cloud_size END,
-                    cloud_sha1=CASE WHEN ?<>'' THEN ? ELSE cloud_sha1 END,
+                    cloud_fileid=?,
+                    cloud_pickcode=?,
+                    cloud_size=?,
+                    cloud_sha1=?,
                     strm_path=CASE WHEN ?<>'' THEN ? ELSE strm_path END,
                     upload_status=?, verify_status=?, verify_detail_json=?,
                     strm_ok=?, ffprobe_ok=?, meta_ok=?, state=?, updated_at=?
                 WHERE id=?
                 """,
                 (
-                    vr["local_sha1"], vr["local_sha1"],
+                    next_local_sha1,
                     resolved_cpath, resolved_cpath,
-                    vr["cloud_file_id"], vr["cloud_file_id"],
-                    vr["cloud_pickcode"], vr["cloud_pickcode"],
-                    vr["cloud_size"], vr["cloud_size"],
-                    vr["cloud_sha1"], vr["cloud_sha1"],
+                    next_cloud_fid,
+                    next_cloud_pc,
+                    next_cloud_sz,
+                    next_cloud_sha1,
                     vr["strm_path"], vr["strm_path"],
                     next_upload_status, vr["verify_status"],
                     json.dumps(vr["detail"], ensure_ascii=False),

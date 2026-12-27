@@ -142,8 +142,8 @@ class PhaseP3CleanupTests(unittest.TestCase):
         self.assertTrue(dest_hl.exists() and dest_cp.exists())
 
         # 开启真删开关后执行 Stage A
-        pt_pipeline.save_pt_config(self.store, {"cleanup_enabled": True, "cleanup_dry_run": False})
-        live = pt_cleanup.execute_cleanup(self.store, phase="local_temp", dry_run=False, now=t_later)
+        pt_pipeline.save_pt_config(self.store, {"auto_cleanup_enabled": True, "cleanup_enabled": True, "cleanup_dry_run": False})
+        live = pt_cleanup.execute_cleanup(self.store, phase="local_temp", dry_run=False, allow_auto=True, now=t_later)
         self.assertEqual(live["mode"], "live")
         self.assertEqual(live["cleaned_count"], 2)
         self.assertEqual(live["logical_bytes"], 4096 + 8192)
@@ -160,7 +160,7 @@ class PhaseP3CleanupTests(unittest.TestCase):
             return True
 
         stage_b = pt_cleanup.execute_cleanup(
-            self.store, phase="seeding_torrent", dry_run=False,
+            self.store, phase="seeding_torrent", dry_run=False, confirmed=True,
             pipeline_ids=[pid_hl], qb_deleter=fake_qb_delete, now=t_later + 4_000_000,
         )
         self.assertEqual(stage_b["cleaned_count"], 1)
@@ -262,13 +262,13 @@ class PhaseP3CleanupTests(unittest.TestCase):
         pid = self._seed_verified_task(info_hash, src, dest, updated_at=1796860000000)
         with self.store.write() as db:
             db.execute("UPDATE pt_pipeline_files SET transfer_dest_path='' WHERE pipeline_id=?", (pid,))
-        pt_pipeline.save_pt_config(self.store, {"cleanup_enabled": True, "cleanup_dry_run": False, "cleanup_timing_policy": "after_verified"})
+        pt_pipeline.save_pt_config(self.store, {"auto_cleanup_enabled": True, "cleanup_enabled": True, "cleanup_dry_run": False, "cleanup_timing_policy": "after_verified"})
         with mock.patch.object(plugin.core_mp_adapter, "_detect_mp_library_dirs", return_value=[{"library_path": str(library)}]):
             def fake_delete(*_args):
                 src.unlink(missing_ok=True)
                 return True
             result = pt_cleanup.execute_cleanup(
-                self.store, phase="full", dry_run=False,
+                self.store, phase="full", dry_run=False, allow_auto=True,
                 qb_deleter=fake_delete, now=1796864000000,
             )
         self.assertEqual(result["cleaned_count"], 1)
@@ -295,7 +295,7 @@ class PhaseP3CleanupTests(unittest.TestCase):
             return True
 
         result = pt_cleanup.execute_cleanup(
-            self.store, phase="full", dry_run=False,
+            self.store, phase="full", dry_run=False, confirmed=True,
             pipeline_ids=[pid], qb_deleter=fake_delete, now=1796864000000,
         )
         self.assertEqual(result["cleaned_count"], 1)

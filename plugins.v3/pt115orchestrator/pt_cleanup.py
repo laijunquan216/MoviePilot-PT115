@@ -1,6 +1,7 @@
 """PT 自动化清理安全门禁评估器、硬链 inode 校验与两阶段受控清理（默认 Dry-Run）。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -279,8 +280,9 @@ def _cross_torrent_shared_paths(db, task_id: int | None, paths: list[str]) -> li
         """
         SELECT DISTINCT tf.full_path FROM task_files tf
         JOIN torrent_tasks tt ON tt.id = tf.task_id
+        LEFT JOIN pt_pipeline_tasks pt ON pt.torrent_task_id = tt.id
         WHERE tf.task_id <> COALESCE(?, -1)
-          AND tt.status NOT IN ('MISSING')
+          AND COALESCE(pt.state, '') NOT IN ('TORRENT_CLEANED')
           AND tf.full_path IS NOT NULL AND tf.full_path <> ''
         """,
         (task_id,),
@@ -362,11 +364,14 @@ def _replacement_evidence(
     db,
     task: dict[str, Any],
     file_rows: list[dict[str, Any]],
+    *,
+    now: int | None = None,
+    require_metadata: bool = False,
 ) -> dict[str, Any]:
     """Return conservative evidence that the old PT source was replaced in the library.
 
     对剧集必须按每个文件自身的 (season, episode) 逐集校验，严禁单集洗版记录放行整部剧；
-    对电影允许按同作品 work_key / (media_type, tmdb_id) / title+year 校验不同云端对象或原地换大小。
+    旧账本记录只作线索，必须满足 7 天内新鲜度、有效非空且 pickcode 匹配的 STRM，开启元数据要求时同步校验新版目录 NFO+海报。
     """
     empty = {"matched": False, "reason": "未发现同作品的新版资源库记录", "work_key": "", "cloud_path": ""}
     if not file_rows:
@@ -377,11 +382,30 @@ def _replacement_evidence(
     if exists is None:
         return empty
 
+    stamp = int(time() * 1000) if now is None else int(now)
+    max_ledger_age_ms = 7 * 86400 * 1000
     work_key = str(task.get("work_key") or "").strip()
     media_type = str(task.get("media_type") or "").strip().lower()
     tmdb_id = str(task.get("tmdb_id") or "").strip()
     title = str(task.get("title") or "").strip()
     year = str(task.get("year") or "").strip()
+
+    def _has_companion_meta(strm_p: str) -> bool:
+        sp = Path(strm_p)
+        if not sp.parent.is_dir():
+            return False
+        has_nfo = False
+        has_poster = False
+        for child in sp.parent.iterdir():
+            if not child.is_file():
+                continue
+            suf = child.suffix.lower()
+            low = child.name.lower()
+            if suf == ".nfo":
+                has_nfo = True
+            elif suf in {".jpg", ".jpeg", ".png", ".webp"} and any(k in low for k in ("poster", "fanart", "backdrop", "folder", "cover")):
+                has_poster = True
+        return has_nfo and has_poster
 
     def _row_replaces_file(row: dict[str, Any], f_row: dict[str, Any]) -> bool:
         cloud_path = str(row.get("cloud_path") or "").strip()
@@ -389,14 +413,19 @@ def _replacement_evidence(
         strm_path = str(row.get("strm_path") or "").strip()
         ledger_size = int(row.get("size") or 0)
         obj_id = str(row.get("object_id") or row.get("provider_id") or "").strip()
-        # 必须具备有效对象 ID、非零大小、非空且含有效播放链接的本地 STRM（空 0 字节 .strm 严禁放行洗版）
+        updated_at = int(row.get("updated_at") or 0)
+        # 必须具备有效对象 ID、非零大小、7 天内新鲜账本记录、非空且含有效播放链接的本地 STRM
         if not cloud_path or not strm_path or not obj_id or ledger_size <= 0 or strm_status not in {"present", "valid"}:
+            return False
+        if updated_at <= 0 or (stamp - updated_at) > max_ledger_age_ms:
             return False
         if not _is_valid_strm_file(
             strm_path,
             expected_pickcode=str(row.get("pickcode") or ""),
             expected_cloud_path=cloud_path,
         ):
+            return False
+        if require_metadata and not _has_companion_meta(strm_path):
             return False
         old_cpath = str(f_row.get("cloud_path") or "").strip()
         if cloud_path == old_cpath:
@@ -535,7 +564,13 @@ def evaluate_cleanup_gates(
         )
         # MP 整理历史有时没有携带 info_hash，且宿主路径映射可能不同，使用受限回退匹配。
         transfer_ok, file_rows = _match_mp_transfers(db, task, file_rows)
-        replacement = _replacement_evidence(db, task, file_rows)
+        replacement = _replacement_evidence(
+            db,
+            task,
+            file_rows,
+            now=stamp,
+            require_metadata=bool(getattr(cfg, "require_metadata_for_cleanup", False)),
+        )
         candidate_shared_paths: list[str] = []
         for f in file_rows:
             s_p = str(f.get("local_src_path") or "").strip()
@@ -635,14 +670,33 @@ def evaluate_cleanup_gates(
                 break
             if d.get("cloud_exists") and not d.get("size_ok"):
                 g5_detail = "云端大小不一致（核验详情 size_ok=false）"
-    # 6. 云端 SHA1 与本地 SHA1 一致。堵死 local_fast_skipped 与无 SHA1 的 size_fallback / size_only_unconfirmed 绕过口。
+    # 6. 云端强证据校验（R13 + R02/R03/R16）：
+    # 允许 strict_sha1（云端与本地 SHA1 一致）或 pickcode_size（云端存在 + 精确大小一致 + STRM pickcode 精确匹配且对象身份未变化）；
+    # 严禁 local_fast / size_only_unconfirmed / identity_changed_unconfirmed 放行自动删除。
     def _file_content_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
         l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
-        if det.get("mode") == "local_fast" or det.get("sha1_mode") in (
-            "local_fast_skipped", "local_fast_unverified", "size_fallback", "size_only_unconfirmed",
+        mode = str(det.get("sha1_mode") or "")
+        if det.get("mode") == "local_fast" or mode in (
+            "local_fast_skipped",
+            "local_fast_unverified",
+            "size_fallback",
+            "size_only_unconfirmed",
+            "identity_changed_unconfirmed",
         ):
             return False
+        if bool(det.get("identity_changed")):
+            return False
+        if mode == "pickcode_size":
+            return bool(
+                det.get("cloud_exists")
+                and det.get("size_ok")
+                and bool(str(f_row.get("cloud_pickcode") or "").strip())
+                and bool((det.get("strm") or {}).get("matches_cloud"))
+                and int(f_row.get("cloud_size") or 0) > 0
+                and int(f_row.get("cloud_size") or 0) == int(f_row.get("size") or 0)
+                and bool(det.get("sha1_ok"))
+            )
         return bool(
             c_sha1 and l_sha1 and l_sha1 == c_sha1 and bool(det.get("sha1_ok"))
         )
@@ -651,17 +705,48 @@ def evaluate_cleanup_gates(
         _file_content_ok(f, d) or replacement_ok
         for f, d in zip(file_rows, parsed_details)
     )
-    size_only_pending = has_files and any(
-        d.get("sha1_mode") in ("size_fallback", "size_only_unconfirmed")
+    all_pickcode_size = has_files and all(
+        str(d.get("sha1_mode") or "") == "pickcode_size" for d in parsed_details
+    )
+    identity_changed_any = has_files and any(
+        bool(d.get("identity_changed")) or str(d.get("sha1_mode") or "") == "identity_changed_unconfirmed"
         for d in parsed_details
     )
-    g6_label = "云端与本地 SHA1 一致"
-    g6_detail = (
-        "云端与本地 SHA1 一致"
-        if g6_ok
-        else ("云端未返回 SHA1，仅大小一致（待确认，不放行自动删除）" if size_only_pending else "缺少一致的本地和云端 SHA1")
+    size_only_pending = has_files and any(
+        str(d.get("sha1_mode") or "") in ("size_fallback", "size_only_unconfirmed")
+        for d in parsed_details
     )
-    # 7. STRM 对应正确云端文件（同时实时复核本地 .strm 文件仍存在且非空有效，防止核验后 STRM 被删或置空）
+    if replacement_ok:
+        evidence_type = "replacement"
+        evidence_label = "新版洗版确认"
+    elif g6_ok and all_pickcode_size:
+        evidence_type = "pickcode_size"
+        evidence_label = "pickcode+大小"
+    elif g6_ok:
+        evidence_type = "strict_sha1"
+        evidence_label = "SHA1一致"
+    elif has_files and any(d.get("mode") == "local_fast" for d in parsed_details):
+        evidence_type = "local_fast"
+        evidence_label = "仅本地快检"
+    else:
+        evidence_type = "unconfirmed"
+        evidence_label = "未确认"
+
+    g6_label = "云端 pickcode 与大小一致" if all_pickcode_size else "云端与本地 SHA1 一致"
+    g6_detail = (
+        "云端存在 + pickcode 与大小精确一致"
+        if (g6_ok and all_pickcode_size)
+        else (
+            "云端与本地 SHA1 一致"
+            if g6_ok
+            else (
+                "云端对象身份已变化且无新 SHA1，已作废旧证据待复核"
+                if identity_changed_any
+                else ("云端未返回 SHA1 且缺 pickcode 绑定，仅大小一致（待确认）" if size_only_pending else "缺少一致的云端强验证据")
+            )
+        )
+    )
+    # 7. STRM 对应正确云端文件（R10：始终传入 expected_cloud_path 与 expected_pickcode，缺 pickcode 时绝不放行改指无关对象的链接）
     def _strm_live_ok(f_row: dict[str, Any]) -> bool:
         sp = str(f_row.get("strm_path") or "").strip()
         if not sp:
@@ -670,7 +755,7 @@ def evaluate_cleanup_gates(
         return _is_valid_strm_file(
             sp,
             expected_pickcode=pc,
-            expected_cloud_path="" if not pc else str(f_row.get("cloud_path") or ""),
+            expected_cloud_path=str(f_row.get("cloud_path") or ""),
         )
 
     g7_ok = has_files and all(
@@ -682,14 +767,13 @@ def evaluate_cleanup_gates(
         (bool((d.get("strm") or {}).get("readable")) and _strm_live_ok(f)) or replacement_ok
         for f, d in zip(file_rows, parsed_details)
     )
-    # 9. 视频媒体探测或解码抽检通过（必须实际执行过 checked=True 且 ok=True，跳过抽检绝不放行）
+    # 9. 视频媒体探测或解码抽检通过（必须实际执行过 checked=True 且 ok=True；R05/R17：开启探测要求时洗版记录不得绕过探测）
     g9_ok = has_files and all(
         (
             int(f.get("ffprobe_ok") or 0) == 1
             and bool((d.get("ffprobe") or {}).get("checked"))
             and bool((d.get("ffprobe") or {}).get("ok"))
         )
-        or replacement_ok
         for f, d in zip(file_rows, parsed_details)
     )
     # 10. 必要 NFO、海报及字幕已保存
@@ -885,6 +969,9 @@ def evaluate_cleanup_gates(
         "state": task.get("state") or "",
         "last_error": task.get("last_error") or "",
         "phase": phase_norm,
+        "intent": intent_norm,
+        "evidence_type": evidence_type,
+        "evidence_label": evidence_label,
         "eligible": len(blocked) == 0,
         "passed_count": len(gates) - len(blocked),
         "total_gates": len(gates),
@@ -1207,10 +1294,15 @@ def preview_cleanup(
                     if dpid and dpid not in real_cleaned_at:
                         real_cleaned_at[dpid] = int(run_row["created_at"] or 0)
                         real_freed_bytes[dpid] = int(d.get("freed_bytes") or 0)
-    items = [
-        evaluate_cleanup_gates(store, str(r["pipeline_id"]), cfg, phase=phase_norm, now=now)
-        for r in rows
-    ]
+    items = []
+    for r in rows:
+        pid_s = str(r["pipeline_id"])
+        # R08：清理页预览按 manual 意图评估人工勾选资格，同时附带 auto_eligible 反映自动清理资格
+        manual_ev = evaluate_cleanup_gates(store, pid_s, cfg, phase=phase_norm, intent="manual", now=now)
+        auto_ev = evaluate_cleanup_gates(store, pid_s, cfg, phase=phase_norm, intent="auto", now=now)
+        manual_ev["auto_eligible"] = bool(auto_ev["eligible"])
+        manual_ev["auto_summary_reason"] = str(auto_ev.get("summary_reason") or "")
+        items.append(manual_ev)
     for item in items:
         last_err = str((item.get("task") or {}).get("last_error") or "")
         item["reconciled_false_clean"] = bool(
@@ -1816,8 +1908,8 @@ def _execute_cleanup_locked(
         and not cfg.cleanup_dry_run
         and cfg.cleanup_timing_policy in ("after_verified", "after_seed")
     )
-    legacy_unlocked = bool(cfg.cleanup_enabled and not cfg.cleanup_dry_run)
-    if is_live and not (explicit_manual or explicit_auto or legacy_unlocked):
+    # R12：彻底移除 legacy_unlocked（旧 cleanup_enabled 仅作迁移提示，绝不单独放行 execute_cleanup）
+    if is_live and not (explicit_manual or explicit_auto):
         raise PermissionError("自动/真实清理策略未开启，已阻断真实删除")
 
     if pipeline_ids:
@@ -1923,11 +2015,29 @@ def _execute_cleanup_locked(
                     expected_fsize = int(f.get("size") or 0)
                     d_exists, _dd, _di, _dn, d_sz = _inode_info(dest) if (dest and dest != src) else (False, 0, 0, 0, 0)
                     if d_exists:
+                        recorded_sha1 = str(f.get("local_sha1") or f.get("cloud_sha1") or "").strip().lower()
                         if expected_fsize > 0 and d_sz != expected_fsize:
                             dest_conflict_reasons.append(
                                 f"整理路径文件大小与原任务不一致，疑似已被新文件替换，已保护保留：{dest}（当前 {d_sz}B vs 原记录 {expected_fsize}B）"
                             )
                             hardlink_targets = []
+                        elif recorded_sha1:
+                            # R06：源文件已丢失且整理路径出现等长文件时，必须校验 SHA1 证明归属，防止等长不同内容新文件被误删
+                            try:
+                                h = hashlib.sha1()
+                                with open(dest, "rb") as fp:
+                                    for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                                        h.update(chunk)
+                                actual_sha1 = h.hexdigest().lower()
+                            except OSError:
+                                actual_sha1 = ""
+                            if actual_sha1 != recorded_sha1:
+                                dest_conflict_reasons.append(
+                                    f"整理路径文件内容哈希与原任务不一致（等长不同内容），疑似已被新文件替换，已保护保留：{dest}"
+                                )
+                                hardlink_targets = []
+                            else:
+                                hardlink_targets = [dest]
                         else:
                             hardlink_targets = [dest]
                     else:
@@ -2010,6 +2120,9 @@ def _execute_cleanup_locked(
                         still_in_qb = checker(dl_name, ih_val)
                         if still_in_qb is True:
                             qb_failed_reason = "复核发现 qBittorrent 种子仍然存在，未完成删种"
+                        elif still_in_qb is None:
+                            # R07：区分「确认不存在」与「无法确认」，未知状态只记录待复核，绝不继续删除硬链或标 TORRENT_CLEANED
+                            qb_failed_reason = "复核 qBittorrent 种子状态未知（无法确认已移除），已中止删除硬链并保留待复核"
 
                 # 仅当删种成功或确认种子已不存在（自愈路径）时，继续清理本地残留文件、整理目录硬链与刮削目录
                 if not qb_failed_reason:
@@ -2340,6 +2453,7 @@ def scan_orphan_library_residuals(
                             lrow is not None
                             and str(lrow.get("cloud_path") or "").strip()
                             and int(lrow.get("size") or 0) > 0
+                            and int(lrow.get("size") or 0) == fsz
                             and _is_valid_strm_file(
                                 cand_strm,
                                 expected_pickcode=str(lrow.get("pickcode") or ""),
@@ -2349,7 +2463,7 @@ def scan_orphan_library_residuals(
                             matched_cloud = str(lrow["cloud_path"])
                             matched_strm = cand_strm
                             safe = True
-                            reason = "115 账本与本地有效 STRM 均已确认存在，可安全清理"
+                            reason = "115 账本（精确大小一致）与本地有效 STRM 均已确认存在，可安全清理"
                     if not safe and fsz in ledger_by_size:
                         tokens = _extract_clean_title_tokens(Path(fname).stem) or _extract_clean_title_tokens(cur_dir.name)
                         for lrow in ledger_by_size[fsz]:

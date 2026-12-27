@@ -435,6 +435,7 @@ class Collector:
         verify_res = pt_verifier.verify_pending_tasks(
             self.store,
             local_fast=False,
+            enable_ffprobe=bool(cleanup_cfg.require_ffprobe_for_cleanup),
             cancel_event=self.stopping,
             now=now,
         )

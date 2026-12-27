@@ -178,7 +178,7 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
                 ) VALUES ('movie:999', 'movie', '999', '我和我的家乡', 2020,
                           'new-object', 'new-provider', 'new-quality', 128,
                           '/影视资源/电影/我和我的家乡 (2020)/2160p.mkv', ?, 'present', ?)
-                """, (str(replacement_strm), 1796865000000),
+                """, (str(replacement_strm), int(time() * 1000)),
             )
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
         result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full")
@@ -404,8 +404,8 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
             db.execute(
                 """
                 INSERT INTO core_library_ledger(work_key,media_type,tmdb_id,title,year,object_id,provider_id,pickcode,size,cloud_path,strm_path,strm_status,updated_at)
-                VALUES ('movie:999','movie','999','替换电影',2020,'new','new','upgrade',128,'/影视资源/电影/替换电影/2160p.mkv',?,'present',1796865000000)
-                """, (str(replacement_strm),),
+                VALUES ('movie:999','movie','999','替换电影',2020,'new','new','upgrade',128,'/影视资源/电影/替换电影/2160p.mkv',?,'present',?)
+                """, (str(replacement_strm), int(time() * 1000)),
             )
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
         item = next(x for x in pt_pipeline.list_pipeline_tasks(self.store)["items"] if x["pipeline_id"] == pid)

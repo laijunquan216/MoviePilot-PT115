@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.74"
+    plugin_version = "0.9.75"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1858,10 +1858,13 @@ class PT115Orchestrator(_PluginBase):
             store = self._read_store()
             if not store:
                 raise HTTPException(404, f"未找到执行批次: {run_id}")
-            existing_runs = [r["run_id"] for r in core_executor.list_execution_runs(store, limit=100)]
-            if run_id not in existing_runs:
+            existing_runs = {r["run_id"]: r for r in core_executor.list_execution_runs(store, limit=100)}
+            run_meta = existing_runs.get(run_id)
+            if run_meta is None:
                 raise HTTPException(404, f"未找到执行批次: {run_id}")
             cfg = core_config.load_core_config(store)
+            if run_meta.get("mode") == "live" and not bool(cfg.real_115_write_enabled):
+                raise HTTPException(403, "当前未开启真实 115 执行开关（real_115_write_enabled=False），已阻断真实云端回滚")
 
             def _runner(report, cancel):
                 report("rolling_back", {"message": f"正在按逆序回滚批次 {run_id}…"})
@@ -2803,18 +2806,23 @@ class PT115Orchestrator(_PluginBase):
         dry_run = opts.get("dry_run", True) is not False
         confirmed = opts.get("confirmed") is True
         pids = opts.get("pipeline_ids") if isinstance(opts.get("pipeline_ids"), list) else None
+        clean_pids = [str(p).strip() for p in (pids or []) if str(p).strip()]
         async_mode = opts.get("async_mode") is True
+        if not dry_run and confirmed and not clean_pids:
+            raise HTTPException(422, "手动真实清理必须明确勾选至少一项任务，禁止空列表扩大到全部任务")
         if async_mode:
-            # 先快速校验权限开关，避免无效提交
+            # 先快速校验权限开关，避免无效提交（移除旧 cleanup_enabled 单独放行路径）
             try:
                 with self._writable_store() as store:
                     cfg = pt_pipeline.load_pt_config(store)
-                explicit_manual = bool(confirmed and pids)
+                explicit_manual = bool(confirmed and clean_pids)
                 explicit_auto = bool(
-                    cfg.cleanup_timing_policy == "after_verified"
-                    or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
+                    not confirmed
+                    and cfg.auto_cleanup_enabled
+                    and not cfg.cleanup_dry_run
+                    and cfg.cleanup_timing_policy in ("after_verified", "after_seed")
                 )
-                if not dry_run and not explicit_manual and not explicit_auto and not cfg.cleanup_enabled:
+                if not dry_run and not explicit_manual and not explicit_auto:
                     raise HTTPException(403, "自动/真实清理策略未开启，已阻断真实删除")
             except HTTPException:
                 raise
@@ -2825,6 +2833,7 @@ class PT115Orchestrator(_PluginBase):
                 mode_lbl = "Dry-Run 模拟演练" if dry_run else "真实彻底清理"
                 report("cleaning", {"message": f"正在后台执行 {mode_lbl} ({phase})…"})
                 path_maps = getattr(self._settings, "path_maps", ()) or ()
+                resolved_intent = "preview" if dry_run else ("manual" if explicit_manual else "auto")
                 with self._writable_store() as store:
                     res = pt_cleanup.execute_cleanup(
                         store,
@@ -2832,7 +2841,8 @@ class PT115Orchestrator(_PluginBase):
                         dry_run=dry_run,
                         confirmed=confirmed,
                         allow_auto=explicit_auto,
-                        pipeline_ids=pids,
+                        intent=resolved_intent,
+                        pipeline_ids=clean_pids if clean_pids else None,
                         path_maps=path_maps,
                         cancel_event=cancel,
                         now=now_ms(),
@@ -2847,13 +2857,15 @@ class PT115Orchestrator(_PluginBase):
                 raise HTTPException(503, f"提交后台清理任务失败：{exc}") from exc
         try:
             path_maps = getattr(self._settings, "path_maps", ()) or ()
+            resolved_intent = "preview" if dry_run else ("manual" if (confirmed and clean_pids) else "auto")
             with self._writable_store() as store:
                 return pt_cleanup.execute_cleanup(
                     store,
                     phase=phase,
                     dry_run=dry_run,
                     confirmed=confirmed,
-                    pipeline_ids=pids,
+                    intent=resolved_intent,
+                    pipeline_ids=clean_pids if clean_pids else None,
                     path_maps=path_maps,
                     now=now_ms(),
                 )

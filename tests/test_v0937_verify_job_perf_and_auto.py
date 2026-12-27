@@ -70,10 +70,10 @@ class V0937VerifyJobPerfAndAutoTests(unittest.TestCase):
                 enable_ffprobe=False,
             )
 
-        # v0.9.74 P0：云端未返回 SHA1 时不计算无谓本地 SHA1，且单列 size_only_unconfirmed（PENDING 待确认）
+        # v0.9.75 19A（R13）：云端未返回 SHA1 时不计算无谓本地 SHA1，存在+精确大小+STRM pickcode 精确匹配走 pickcode_size 强证据
         mock_sha1.assert_not_called()
-        self.assertEqual(vr["verify_status"], "PENDING")
-        self.assertEqual(vr["detail"]["sha1_mode"], "size_only_unconfirmed")
+        self.assertEqual(vr["verify_status"], "VERIFIED")
+        self.assertEqual(vr["detail"]["sha1_mode"], "pickcode_size")
 
     def test_2_pt_verify_job_dedup_and_restart_interrupted_status(self) -> None:
         gate = Event()

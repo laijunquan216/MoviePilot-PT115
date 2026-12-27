@@ -136,13 +136,14 @@ class V0974Batch18PreventFalseDeleteTests(unittest.TestCase):
         self.assertEqual(fast["ledger_synced"], 0)
         self.assertFalse(pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=NOW)["eligible"])
 
-        # strict 无云端 SHA1 时单列 size_only_unconfirmed（PENDING），不放行自动删除；抽检跳过 checked=False 不放行
+        # strict 无云端 SHA1 但有匹配 pickcode+大小 时走 pickcode_size（适配 MP FileItem）；
+        # 但开启 require_ffprobe_for_cleanup=True 且抽检跳过（checked=False）时仍必须阻断清理
         strict = pt_verifier.verify_pipeline_task(
             self.store, pid, local_fast=False, enable_ffprobe=False,
             cloud_lookup=lambda _p: {"exists": True, "size": 12, "sha1": "", "pickcode": "pc888"},
             now=NOW,
         )
-        self.assertNotEqual(strict["state"], "VERIFIED")
+        self.assertEqual(strict["state"], "VERIFIED")
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=NOW)
         self.assertFalse(ev["eligible"])
         ffprobe_gate = next(g for g in ev["gates"] if g["key"] == "ffprobe_passed")

@@ -198,7 +198,7 @@ class PtBackendBugRegressionTests(unittest.TestCase):
             self.store, pid, local_fast=False, enable_ffprobe=False,
             cloud_lookup=lambda _path: {"exists": True, "size": 128,
                                         "file_id": "new", "pickcode": "pc", "sha1": ""},
-            sync_ledger=False, throttle_seconds=0,
+            sync_ledger=False, throttle_seconds=0, now=NOW,
         )
         self.assertEqual(result["failed_files"], 0)
         self.assertNotEqual(result["state"], "FAILED")

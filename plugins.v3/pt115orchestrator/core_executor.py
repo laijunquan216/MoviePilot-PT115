@@ -1338,13 +1338,70 @@ def rollback_execution_run(
         storage = MPStorageAdapter(config.u115_storage)
 
     is_real = bool(getattr(storage, "is_real_storage", False))
+    if run["mode"] == "live" and is_real and config is not None and not bool(getattr(config, "real_115_write_enabled", False)):
+        raise PermissionError("当前未开启真实 115 执行开关（real_115_write_enabled=False），已阻断真实云端回滚")
+
+    def _target_identity_state(cloud_path: str, expected_oid: str) -> tuple[bool, bool, str]:
+        """返回 (exists, identity_ok, actual_oid)。目标不存在返回 (False, False, '')；对象 ID 冲突返回 (True, False, actual)。"""
+        if storage is None:
+            return True, True, ""
+        meta = None
+        if hasattr(storage, "get_item") and callable(storage.get_item):
+            try:
+                meta = storage.get_item(cloud_path)
+            except Exception:
+                meta = None
+        elif isinstance(getattr(storage, "files", None), dict):
+            meta = storage.files.get(cloud_path)
+        if meta is not None:
+            if isinstance(meta, dict):
+                actual_oid = str(meta.get("object_id") or meta.get("file_id") or meta.get("fileid") or "").strip()
+            else:
+                actual_oid = str(getattr(meta, "object_id", "") or getattr(meta, "file_id", "") or getattr(meta, "fileid", "") or "").strip()
+            if expected_oid and actual_oid and actual_oid != expected_oid:
+                return True, False, actual_oid
+            return True, True, actual_oid
+        exists = bool(storage.exists(cloud_path))
+        return exists, exists, ""
+
     local_strm_root = config.local_strm_root if config is not None else ""
     real_writes = 0
     reverted: list[str] = []
+    unlocked_object_ids: list[str] = []
+    skipped_conflicts: list[dict] = []
     cleaned_local: list[str] = []
+    cancelled = False
     for step in steps:
         if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
             break
+        expected_oid = str(step.get("object_id") or "").strip()
+        target_path = str(step.get("target_path") or "").strip()
+        if storage is not None and target_path:
+            t_exists, t_id_ok, actual_oid = _target_identity_state(target_path, expected_oid)
+            if not t_exists:
+                # T13：云端目标缺失时保留本地 STRM，不把步骤标为 rolled_back
+                skipped_conflicts.append({
+                    "step_id": step["id"],
+                    "work_key": step["work_key"],
+                    "reason": f"云端目标不存在({target_path})，已保留本地 STRM 跳过回滚",
+                })
+                continue
+            if not t_id_ok:
+                # T14：目标路径已被不同对象占用时禁止移动与删除本地 STRM
+                skipped_conflicts.append({
+                    "step_id": step["id"],
+                    "work_key": step["work_key"],
+                    "reason": f"目标路径已被不同对象占用(预期 {expected_oid}，实际 {actual_oid})，已禁止移动并保留本地 STRM",
+                })
+                continue
+            storage.move_and_rename(target_path, step["source_path"])
+            if is_real:
+                real_writes += 1
+            if step["staging_path"] and step["old_cloud_path"] and storage.exists(step["staging_path"]):
+                storage.move_and_rename(step["staging_path"], step["old_cloud_path"])
+                if is_real:
+                    real_writes += 1
         if run["mode"] == "live" and step["strm_path"]:
             cleaned_local.extend(cleanup_local_strm_artifacts(step["strm_path"], local_strm_root))
         if (
@@ -1354,15 +1411,6 @@ def rollback_execution_run(
             and local_strm_root
         ):
             write_local_strm(step["old_strm_path"], local_strm_root, step["old_strm_content"])
-        if storage is not None:
-            if storage.exists(step["target_path"]):
-                storage.move_and_rename(step["target_path"], step["source_path"])
-                if is_real:
-                    real_writes += 1
-            if step["staging_path"] and step["old_cloud_path"] and storage.exists(step["staging_path"]):
-                storage.move_and_rename(step["staging_path"], step["old_cloud_path"])
-                if is_real:
-                    real_writes += 1
         with store.write() as db:
             if run["mode"] == "live":
                 _restore_ledger_row(db, step["work_key"], step["old_ledger_json"])
@@ -1371,30 +1419,45 @@ def rollback_execution_run(
                 (stamp, step["id"]),
             )
         reverted.append(step["work_key"])
+        if expected_oid:
+            unlocked_object_ids.append(expected_oid)
 
-    with store.write() as db:
-        db.execute(
-            """
-            UPDATE core_execution_runs
-            SET status='rolled_back', done_steps=0, rolled_back_steps=rolled_back_steps+?, updated_at=?
-            WHERE run_id=?
-            """,
-            (len(reverted), stamp, run_id),
-        )
+    remaining_done = len(steps) - len(reverted)
+    if not steps:
+        final_run_status = str(run["status"] or "rolled_back")
+    elif cancelled:
+        final_run_status = "cancelled" if len(reverted) == 0 else "partial_rolled_back"
+    elif skipped_conflicts and remaining_done > 0:
+        final_run_status = "failed" if len(reverted) == 0 else "partial_rolled_back"
+    else:
+        final_run_status = "rolled_back"
 
-    # 回滚联动最新大包筛选缓存：自动解除本次被回滚条目的「已执行」锁定并恢复可勾选状态
-    unlocked_object_ids = [str(s.get("object_id") or "") for s in steps if s.get("object_id")]
-    latest_screen = get_latest_done_job(store, kind="package_screen")
-    if latest_screen and isinstance(latest_screen.get("result"), dict):
-        synced = enrich_screening_with_executions(store, latest_screen["result"])
-        if synced is not None:
-            update_job_result(store, latest_screen["job_id"], synced)
+    if steps and (reverted or cancelled or skipped_conflicts):
+        with store.write() as db:
+            db.execute(
+                """
+                UPDATE core_execution_runs
+                SET status=?, done_steps=?, rolled_back_steps=rolled_back_steps+?, updated_at=?
+                WHERE run_id=?
+                """,
+                (final_run_status, remaining_done, len(reverted), stamp, run_id),
+            )
+
+    # 仅解除真正完成回滚的步骤锁定，避免取消或冲突跳过的步骤被误解锁
+    if reverted:
+        latest_screen = get_latest_done_job(store, kind="package_screen")
+        if latest_screen and isinstance(latest_screen.get("result"), dict):
+            synced = enrich_screening_with_executions(store, latest_screen["result"])
+            if synced is not None:
+                update_job_result(store, latest_screen["job_id"], synced)
 
     return {
         "run_id": run_id,
-        "status": "rolled_back",
+        "status": final_run_status,
         "reverted_work_keys": reverted,
         "unlocked_object_ids": unlocked_object_ids,
+        "skipped_conflicts": skipped_conflicts,
+        "cancelled": cancelled,
         "cleaned_local_paths": cleaned_local,
         "real_115_writes": real_writes,
     }

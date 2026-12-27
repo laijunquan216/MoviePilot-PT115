@@ -114,7 +114,7 @@ class PtV093FixesTests(unittest.TestCase):
                 (pid, tid, str(local_vid), now),
             )
 
-        # v0.9.74 P0：云端未返回 sha1 (sha1="") 时单列 size_only_unconfirmed（PENDING 待确认），不得自动放行删除
+        # v0.9.75 19A（R13）：云端未返回 sha1 但 exists+size+pickcode+STRM 精确匹配走 pickcode_size 强证据通过
         res = pt_verifier.verify_pipeline_task(
             self.store, pid,
             cloud_lookup=lambda p: {"exists": True, "file_id": "f2", "pickcode": "pc2", "size": 10, "sha1": "", "path": p},
@@ -122,8 +122,8 @@ class PtV093FixesTests(unittest.TestCase):
             throttle_seconds=0,
             now=now,
         )
-        self.assertEqual(res["state"], "UPLOADED")
-        self.assertEqual(res["verified_files"], 0)
+        self.assertEqual(res["state"], "VERIFIED")
+        self.assertEqual(res["verified_files"], 1)
 
     def test_3_hide_cloud_index_nav_and_purge_dev_artifacts(self):
         instance = plugin.PT115Orchestrator()
@@ -202,9 +202,9 @@ class PtV093FixesTests(unittest.TestCase):
                 ),
             )
 
-        # 策略设为 after_verified（全流程核验就绪即删）+ 允许真实清理，完整云端证据齐全后单阶段释放 8192B
+        # 策略设为 after_verified（全流程核验就绪即删）+ 显式开启自动清理，完整云端证据齐全后单阶段释放 8192B
         pt_pipeline.save_pt_config(self.store, {
-            "cleanup_enabled": True, "cleanup_dry_run": False, "cleanup_timing_policy": "after_verified",
+            "cleanup_enabled": True, "auto_cleanup_enabled": True, "cleanup_dry_run": False, "cleanup_timing_policy": "after_verified",
         })
         deleted_qb = []
         def _fake_del_v093(d, h, df):
@@ -214,7 +214,7 @@ class PtV093FixesTests(unittest.TestCase):
             return True
 
         res = pt_cleanup.execute_cleanup(
-            self.store, phase="full", dry_run=False,
+            self.store, phase="full", dry_run=False, allow_auto=True, intent="auto",
             qb_deleter=_fake_del_v093,
             now=now + 4_000_000,
         )
