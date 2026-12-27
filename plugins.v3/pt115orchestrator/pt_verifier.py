@@ -397,9 +397,17 @@ def verify_pipeline_file_local_fast(
         prev_det.get("identity_unconfirmed")
         or prev_det.get("sha1_mode") == "identity_changed_unconfirmed"
     )
-    if keep_unconfirmed:
+    keep_content_conflict = bool(
+        prev_det.get("content_conflict")
+        or prev_det.get("sha1_mode") == "content_conflict_unconfirmed"
+    )
+    keep_local_unconfirmed = bool(
+        prev_det.get("local_identity_unconfirmed")
+        or prev_det.get("sha1_mode") == "local_identity_changed_unconfirmed"
+    )
+    if keep_unconfirmed or keep_content_conflict or keep_local_unconfirmed:
         ready = False
-        reasons = ["云端对象身份已变化且未确认，本地快检不得解除拦截"]
+        reasons = ["存在未解决的云端/本地身份或内容哈希冲突，本地快检不得解除拦截"]
 
     fast_detail: dict[str, Any] = {
         "mode": "local_fast",
@@ -410,15 +418,23 @@ def verify_pipeline_file_local_fast(
         "cloud_exists": False,
         "size_ok": False,
         "sha1_ok": False,
-        "sha1_mode": "identity_changed_unconfirmed" if keep_unconfirmed else "local_fast_unverified",
+        "sha1_mode": (
+            "content_conflict_unconfirmed" if keep_content_conflict
+            else ("local_identity_changed_unconfirmed" if keep_local_unconfirmed
+                  else ("identity_changed_unconfirmed" if keep_unconfirmed else "local_fast_unverified"))
+        ),
         "sha1_note": (
-            "云端对象身份已变化且未确认，快检保持拦截"
-            if keep_unconfirmed
+            "存在未解决的身份或内容冲突，快检保持拦截"
+            if (keep_unconfirmed or keep_content_conflict or keep_local_unconfirmed)
             else "纯本地毫秒级快检（零 115 请求，未核验云端大小与 SHA1；清理前需云端核验）"
         ),
         "identity_unconfirmed": keep_unconfirmed,
         "identity_changed": keep_unconfirmed,
+        "content_conflict": keep_content_conflict,
+        "content_conflict_reason": str(prev_det.get("content_conflict_reason") or ""),
+        "local_identity_unconfirmed": keep_local_unconfirmed,
         "confirmed_cloud_identity": prev_det.get("confirmed_cloud_identity"),
+        "confirmed_local_stat": prev_det.get("confirmed_local_stat") or prev_det.get("local_stat"),
         "strm": {
             "exists": strm_ok,
             "readable": strm_ok,
@@ -876,12 +892,48 @@ def verify_pipeline_file(
     )
     cloud_identity_changed = (not confirm_identity) and (prev_unconfirmed or raw_identity_changed)
 
-    prev_local_stat = prev_detail.get("local_stat") if isinstance(prev_detail.get("local_stat"), dict) else None
-    local_identity_changed = bool(
-        local_stat is not None and (prev_local_stat is None or prev_local_stat != local_stat)
+    prev_confirmed_local = (
+        prev_detail.get("confirmed_local_stat")
+        if isinstance(prev_detail.get("confirmed_local_stat"), dict)
+        else (prev_detail.get("local_stat") if isinstance(prev_detail.get("local_stat"), dict) else None)
+    )
+    prev_confirmed_dest = (
+        prev_detail.get("confirmed_dest_stat")
+        if isinstance(prev_detail.get("confirmed_dest_stat"), dict)
+        else (prev_detail.get("dest_stat") if isinstance(prev_detail.get("dest_stat"), dict) else None)
+    )
+    prev_content_conflict = bool(
+        prev_detail.get("content_conflict")
+        or prev_detail.get("sha1_mode") == "content_conflict_unconfirmed"
+    )
+    prev_content_conflict_reason = str(prev_detail.get("content_conflict_reason") or "").strip()
+    prev_local_unconfirmed = bool(
+        prev_detail.get("local_identity_unconfirmed")
+        or prev_detail.get("sha1_mode") == "local_identity_changed_unconfirmed"
     )
 
-    local_sha1 = "" if (force_reverify or local_identity_changed or cloud_identity_changed) else str(file_row.get("local_sha1") or "").strip().lower()
+    # B (F05/F06/F16)：区分「上次确认的本地文件」与「本次观察到的本地文件」；
+    # 源路径消失但整理路径仍指向同一 (dev, ino) 原硬链时不误拦；新 inode 等长文件不得自动建立新基准
+    raw_local_identity_changed = False
+    if prev_confirmed_local is not None:
+        if src_stat is not None:
+            raw_local_identity_changed = (src_stat != prev_confirmed_local)
+        elif dest_stat is not None:
+            same_hardlink_inode = (
+                int(dest_stat["dev"]) == int(prev_confirmed_local.get("dev", -1))
+                and int(dest_stat["ino"]) == int(prev_confirmed_local.get("ino", -1))
+                and int(dest_stat["size"]) == int(prev_confirmed_local.get("size", -1))
+            )
+            same_dest_stat = (prev_confirmed_dest is not None and dest_stat == prev_confirmed_dest)
+            raw_local_identity_changed = not (same_hardlink_inode or same_dest_stat)
+
+    local_identity_changed = bool(
+        (local_stat is not None and prev_confirmed_local is None)
+        or raw_local_identity_changed
+    )
+    local_identity_suspicious = (not confirm_identity) and (prev_local_unconfirmed or raw_local_identity_changed)
+
+    local_sha1 = "" if (force_reverify or local_identity_changed or cloud_identity_changed or prev_content_conflict) else str(file_row.get("local_sha1") or "").strip().lower()
     if not local_sha1 and local_path and cloud_exists and cloud_sha1:
         local_sha1 = compute_file_sha1(local_path) or ""
 
@@ -968,11 +1020,16 @@ def verify_pipeline_file(
     )
     sha1_compared = bool(cloud_exists and cloud_sha1 and local_sha1)
     identity_unconfirmed = False
+    content_conflict = False
+    content_conflict_reason = prev_content_conflict_reason
+    local_identity_unconfirmed = False
     confirmed_identity: dict[str, Any] | None = prev_confirmed or (
         {"file_id": base_fid, "pickcode": base_pc, "size": base_csize}
         if (base_fid or base_pc or base_csize > 0)
         else None
     )
+    confirmed_local_stat: dict[str, int] | None = prev_confirmed_local
+    confirmed_dest_stat: dict[str, int] | None = prev_confirmed_dest
     if cloud_exists and cloud_sha1:
         sha1_ok = bool(sha1_compared and local_sha1 == cloud_sha1)
         evidence_ok = sha1_ok
@@ -982,9 +1039,28 @@ def verify_pipeline_file(
         if sha1_ok:
             identity_unconfirmed = False
             cloud_identity_changed = False
+            content_conflict = False
+            content_conflict_reason = ""
+            local_identity_unconfirmed = False
             confirmed_identity = observed_identity
-        elif cloud_identity_changed:
-            identity_unconfirmed = True
+            confirmed_local_stat = local_stat
+            confirmed_dest_stat = dest_stat
+        else:
+            if sha1_compared and local_sha1 != cloud_sha1:
+                content_conflict = True
+                content_conflict_reason = "云端与本地 SHA1 校验不匹配（已持久化内容冲突，禁止降级放行）"
+            if cloud_identity_changed:
+                identity_unconfirmed = True
+            if local_identity_suspicious:
+                local_identity_unconfirmed = True
+    elif cloud_exists and size_ok and prev_content_conflict and not confirm_identity:
+        # A (F11/F15)：已确认过哈希冲突，后续无 SHA1 响应绝不可降级为 pickcode_size 放行
+        sha1_ok = False
+        evidence_ok = False
+        content_conflict = True
+        sha1_mode = "content_conflict_unconfirmed"
+        evidence_type = "unconfirmed"
+        sha1_note = content_conflict_reason or "历史已检出 SHA1 内容冲突，后续无指纹响应禁止降级放行"
     elif cloud_exists and size_ok and cloud_identity_changed:
         sha1_ok = False
         evidence_ok = False
@@ -992,6 +1068,14 @@ def verify_pipeline_file(
         sha1_mode = "identity_changed_unconfirmed"
         evidence_type = "unconfirmed"
         sha1_note = "云端对象身份（file_id/pickcode）已变化且无新 SHA1，已持续拦截待人工确认"
+    elif cloud_exists and size_ok and local_identity_suspicious:
+        # B (F05/F06/F16)：本地文件 inode/mtime 变化且无新 SHA1，保留原 confirmed_local_stat 不得重建新基准
+        sha1_ok = False
+        evidence_ok = False
+        local_identity_unconfirmed = True
+        sha1_mode = "local_identity_changed_unconfirmed"
+        evidence_type = "unconfirmed"
+        sha1_note = "本地文件身份（inode/mtime）已变化且无新 SHA1 证明，禁止自动建立新基准"
     elif cloud_exists and size_ok and strm_pickcode_verified:
         # S13：未进行 SHA1 比较时严禁将 sha1_ok 置真，由 evidence_ok + evidence_type='pickcode_size' 独立表达
         sha1_ok = False
@@ -1000,6 +1084,9 @@ def verify_pipeline_file(
         evidence_type = "pickcode_size"
         sha1_note = "云端存在 + 精确大小一致 + STRM pickcode 精确匹配（未比较 SHA1）"
         confirmed_identity = observed_identity
+        if confirmed_local_stat is None or confirm_identity or not raw_local_identity_changed:
+            confirmed_local_stat = local_stat
+            confirmed_dest_stat = dest_stat
     elif cloud_exists and size_ok:
         sha1_ok = False
         evidence_ok = False
@@ -1011,6 +1098,10 @@ def verify_pipeline_file(
         evidence_ok = False
         if prev_unconfirmed:
             identity_unconfirmed = True
+        if prev_content_conflict:
+            content_conflict = True
+        if prev_local_unconfirmed:
+            local_identity_unconfirmed = True
         sha1_mode = "unavailable"
         evidence_type = "unconfirmed"
         sha1_note = "云端文件不存在或大小不一致"
@@ -1082,6 +1173,7 @@ def verify_pipeline_file(
         verify_status = "PENDING"
     elif (
         local_size_conflict
+        or content_conflict
         or (cloud_info is not None and not cloud_exists)
         or (cloud_exists and expected_size > 0 and cloud_size > 0 and cloud_size != expected_size)
         or (cloud_exists and actual_local_size > 0 and cloud_size > 0 and cloud_size != actual_local_size)
@@ -1117,11 +1209,17 @@ def verify_pipeline_file(
             "sha1_note": sha1_note,
             "identity_changed": cloud_identity_changed,
             "identity_unconfirmed": identity_unconfirmed,
+            "content_conflict": content_conflict,
+            "content_conflict_reason": content_conflict_reason,
+            "local_identity_unconfirmed": local_identity_unconfirmed,
             "confirmed_cloud_identity": confirmed_identity,
             "observed_cloud_identity": observed_identity,
-            "local_stat": local_stat,
-            "src_stat": src_stat,
-            "dest_stat": dest_stat,
+            "confirmed_local_stat": confirmed_local_stat,
+            "confirmed_dest_stat": confirmed_dest_stat,
+            "observed_local_stat": local_stat,
+            "local_stat": confirmed_local_stat if local_identity_unconfirmed else local_stat,
+            "src_stat": confirmed_local_stat if local_identity_unconfirmed else src_stat,
+            "dest_stat": confirmed_dest_stat if local_identity_unconfirmed else dest_stat,
             "strm": strm_res,
             "ffprobe": ffprobe_res,
             "metadata": meta_res,
@@ -1358,6 +1456,96 @@ def verify_pipeline_task(
         for f in file_rows:
             f.update(cloud_path="", strm_path="", cloud_fileid="", cloud_pickcode="", cloud_size=0, cloud_sha1="", verify_status="PENDING")
 
+    # F08：洗版新版对象独立云端核验——仅当当前任务处于非正常就绪/疑似被洗版替换状态（未通过常规核验，例如 verified_at==0 或处于 SEEDING/FAILED/UPLOADED 且旧 STRM 缺失）时，
+    # 才按同作品新版 cloud_path 实查 115 一次并校验存在/大小/pickcode 与本地新版 STRM 匹配，通过后写入 replacement_verified_at。
+    old_missing_or_unverified = (
+        int(task.get("verified_at") or 0) <= 0
+        or str(task.get("state") or "") in ("SEEDING", "FAILED")
+        or any(
+            not str(f.get("strm_path") or "").strip()
+            or not Path(str(f.get("strm_path") or "")).is_file()
+            for f in file_rows
+        )
+    )
+    if not use_local_fast and file_rows and old_missing_or_unverified:
+        try:
+            with store.read() as db:
+                has_ledger = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+                ).fetchone()
+                if has_ledger:
+                    cols = {r[1] for r in db.execute("PRAGMA table_info(core_library_ledger)").fetchall()}
+                    if "replacement_verified_at" in cols:
+                        wk = str(task.get("work_key") or "").strip()
+                        tid_s = str(task.get("tmdb_id") or "").strip()
+                        mtype_s = str(task.get("media_type") or "").strip().lower()
+                        title_s = str(task.get("title") or "").strip()
+                        cand_rows = []
+                        if wk:
+                            cand_rows = [dict(r) for r in db.execute(
+                                "SELECT * FROM core_library_ledger WHERE work_key=? ORDER BY updated_at DESC LIMIT 8",
+                                (wk,),
+                            ).fetchall()]
+                        if not cand_rows and tid_s:
+                            cand_rows = [dict(r) for r in db.execute(
+                                "SELECT * FROM core_library_ledger WHERE tmdb_id=? AND (?='' OR media_type=?) ORDER BY updated_at DESC LIMIT 8",
+                                (tid_s, mtype_s, mtype_s),
+                            ).fetchall()]
+                        if not cand_rows and title_s:
+                            cand_rows = [dict(r) for r in db.execute(
+                                "SELECT * FROM core_library_ledger WHERE LOWER(title)=LOWER(?) ORDER BY updated_at DESC LIMIT 8",
+                                (title_s,),
+                            ).fetchall()]
+                        old_paths = {str(f.get("cloud_path") or "").strip() for f in file_rows}
+                        for lrow in cand_rows:
+                            rep_cpath = str(lrow.get("cloud_path") or "").strip()
+                            rep_strm = str(lrow.get("strm_path") or "").strip()
+                            rep_pc = str(lrow.get("pickcode") or "").strip()
+                            rep_sz = int(lrow.get("size") or 0)
+                            rep_ver_at = int(lrow.get("replacement_verified_at") or 0)
+                            if not rep_cpath or not rep_strm or rep_sz <= 0:
+                                continue
+                            if rep_cpath in old_paths and all(int(f.get("size") or 0) == rep_sz for f in file_rows):
+                                continue
+                            if rep_ver_at > 0 and (stamp - rep_ver_at) <= 7 * 86400 * 1000:
+                                continue
+                            if not pt_cleanup._is_valid_strm_file(rep_strm, expected_pickcode=rep_pc, expected_cloud_path=rep_cpath):
+                                continue
+                            # 仅当旧文件在本地无有效 STRM 或旧云端路径已不存在时才触发新版对象核验，避免把同名的其他独立任务误当洗版
+                            any_old_strm_missing = any(
+                                not str(f.get("strm_path") or "").strip()
+                                or not Path(str(f.get("strm_path") or "")).is_file()
+                                for f in file_rows
+                            )
+                            if not any_old_strm_missing:
+                                continue
+                            rep_info = (
+                                cloud_lookup(rep_cpath)
+                                if cloud_lookup is not None
+                                else _default_cloud_lookup(store, rep_cpath, storage_id=storage_id, cloud_cache=cloud_cache)
+                            )
+                            if not (isinstance(rep_info, dict) and rep_info.get("exists")):
+                                continue
+                            obs_sz = int(rep_info.get("size") or 0)
+                            obs_pc = str(rep_info.get("pickcode") or "").strip()
+                            obs_fid = str(rep_info.get("file_id") or "").strip()
+                            exp_fid = str(lrow.get("object_id") or lrow.get("provider_id") or "").strip()
+                            if obs_sz != rep_sz:
+                                continue
+                            if rep_pc and obs_pc and obs_pc != rep_pc:
+                                continue
+                            if exp_fid and obs_fid and obs_fid != exp_fid:
+                                continue
+                            if not pt_cleanup._is_valid_strm_file(rep_strm, expected_pickcode=obs_pc or rep_pc, expected_cloud_path=rep_cpath):
+                                continue
+                            with store.write() as wdb:
+                                wdb.execute(
+                                    "UPDATE core_library_ledger SET replacement_verified_at=? WHERE work_key=? AND cloud_path=?",
+                                    (stamp, str(lrow.get("work_key") or ""), rep_cpath),
+                                )
+        except Exception:
+            pass
+
     # 洗版感知：同作品已有新版资源库记录时，旧种子的云端对象已被替换，
     # 严格核验对旧对象判 FAILED 只会让任务从清理列表消失；此时降为
     # PENDING 并保留原因，是否可清理交给清理门禁凭新版证据判定。
@@ -1515,6 +1703,8 @@ def verify_pipeline_task(
             and int(detail.get("evidence_version") or 0) >= EVIDENCE_SCHEMA_VERSION
             and not bool(detail.get("identity_unconfirmed"))
             and not bool(detail.get("identity_changed"))
+            and not bool(detail.get("content_conflict"))
+            and not bool(detail.get("local_identity_unconfirmed"))
             and local_stat_valid
             and detail.get("cloud_exists")
             and detail.get("size_ok")
@@ -1971,6 +2161,7 @@ def verify_pending_tasks(
             now=stamp,
             max_verify_age_seconds=max_verify_age_seconds,
             force_reverify=force_reverify,
+            confirm_identity=bool(confirm_identity and pipeline_ids is not None and len(pids) > 0),
         )
         last_task_remote_io = bool(int(out.get("remote_io_count") or 0) > 0)
         outcomes.append(out)

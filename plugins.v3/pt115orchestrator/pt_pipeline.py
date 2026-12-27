@@ -1844,43 +1844,9 @@ def list_pipeline_tasks(
                     "replacement_note": archive_note,
                     "reasons": [],
                 }
-        # 严禁对已清理/做种/归档等终态（is_settled_state）触发 task_converged 回写为 VERIFIED！
-        task_converged = (
-            bool(files)
-            and r["ready_files"] == len(files)
-            and not duplicated_projection
-            and not qb_active
-            and not is_archived_state
-            and not is_settled_state
-        )
-        if task_converged:
-            r["needs_reverify"] = False
-            r["data_quality_reason"] = ""
-            r["last_error"] = ""
-            r["state"] = "VERIFIED"
-            # 旧版本可能只回写文件行，任务行仍停留在 UPLOADED/待核验。
-            # 在当前文件集合全部通过后收敛任务状态并清除旧错误提示。
-            try:
-                with store.write() as db:
-                    db.execute(
-                        "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error='', updated_at=? WHERE pipeline_id=?",
-                        (int(time() * 1000), str(r["pipeline_id"])),
-                    )
-                    for f in files:
-                        detail = f.get("verify_detail") if isinstance(f.get("verify_detail"), dict) else {}
-                        detail = {**detail, "needs_reverify": False}
-                        reasons = [x for x in (detail.get("reasons") or []) if "重复" not in str(x) and "跨集" not in str(x)]
-                        detail["reasons"] = reasons
-                        f["verify_detail"] = detail
-                        db.execute(
-                            "UPDATE pt_pipeline_files SET verify_detail_json=?, verify_status=CASE WHEN verify_status='VERIFIED' THEN verify_status ELSE 'VERIFIED' END WHERE id=?",
-                            (json.dumps(detail, ensure_ascii=False), int(f["id"])),
-                        )
-            except StoreError:
-                # GET 查询在只读运行时仍返回基于当前行计算出的状态，稍后由可写周期补回数据库。
-                pass
-        # S12：只读查询不得自动将未核验/空 STRM 任务改写为 VERIFIED 并落库；
-        # ready_files 严格与 cloud_verified_files 对齐，本地匹配单独由 local_matched_files 表达
+        # F07：只读任务列表查询严禁自动修改数据库状态或抹去原 last_error；
+        # 仅在前端展示层判断归档/分组，收敛写库交由显式核验/对账流程完成。
+        task_converged = False
         healed_from_abnormal = False
 
         grp = _state_to_group(st)

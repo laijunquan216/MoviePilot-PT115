@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.78"
+    plugin_version = "0.9.79"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -2816,41 +2816,28 @@ class PT115Orchestrator(_PluginBase):
         pids = opts.get("pipeline_ids") if isinstance(opts.get("pipeline_ids"), list) else None
         clean_pids = [str(p).strip() for p in (pids or []) if str(p).strip()]
         async_mode = opts.get("async_mode") is True
-        if not dry_run and confirmed and not clean_pids:
-            raise HTTPException(422, "手动真实清理必须明确勾选至少一项任务，禁止空列表扩大到全部任务")
+        # D (F01/F02/F03)：API 触发真实删除必须明确 confirmed=True 且提供非空 pipeline_ids，
+        # 严禁将未确认请求隐式转为 auto 或将空数组归一化为 None 扩大为全库扫描
+        if not dry_run:
+            if not confirmed:
+                raise HTTPException(403, "真实清理操作需要明确确认（confirmed=true），已阻断")
+            if not clean_pids:
+                raise HTTPException(422, "手动真实清理必须明确勾选至少一项任务，禁止空列表扩大到全部任务")
         if async_mode:
-            # 先快速校验权限开关，避免无效提交（移除旧 cleanup_enabled 单独放行路径）
-            try:
-                with self._writable_store() as store:
-                    cfg = pt_pipeline.load_pt_config(store)
-                explicit_manual = bool(confirmed and clean_pids)
-                explicit_auto = bool(
-                    not confirmed
-                    and cfg.auto_cleanup_enabled
-                    and not cfg.cleanup_dry_run
-                    and cfg.cleanup_timing_policy in ("after_verified", "after_seed")
-                )
-                if not dry_run and not explicit_manual and not explicit_auto:
-                    raise HTTPException(403, "自动/真实清理策略未开启，已阻断真实删除")
-            except HTTPException:
-                raise
-            except (StoreError, sqlite3.Error, OSError) as exc:
-                raise HTTPException(503, f"读取清理配置失败：{exc}") from exc
-
             def _runner(report, cancel):
                 mode_lbl = "Dry-Run 模拟演练" if dry_run else "真实彻底清理"
                 report("cleaning", {"message": f"正在后台执行 {mode_lbl} ({phase})…"})
                 path_maps = getattr(self._settings, "path_maps", ()) or ()
-                resolved_intent = "preview" if dry_run else ("manual" if explicit_manual else "auto")
+                resolved_intent = "preview" if dry_run else "manual"
                 with self._writable_store() as store:
                     res = pt_cleanup.execute_cleanup(
                         store,
                         phase=phase,
                         dry_run=dry_run,
                         confirmed=confirmed,
-                        allow_auto=explicit_auto,
+                        allow_auto=False,
                         intent=resolved_intent,
-                        pipeline_ids=clean_pids if clean_pids else None,
+                        pipeline_ids=clean_pids if (not dry_run or clean_pids) else None,
                         path_maps=path_maps,
                         cancel_event=cancel,
                         now=now_ms(),

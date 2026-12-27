@@ -503,14 +503,12 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
                     (pid, tid, key, path, f"converged-file-{idx}", f"converged-pick-{idx}", 100, json.dumps({"needs_reverify": True, "reasons": ["重复云端证据"]})),
                 )
         item = next(x for x in pt_pipeline.list_pipeline_tasks(self.store)["items"] if x["pipeline_id"] == pid)
+        # F07 收口：只读列表查询严禁自动修改数据库状态或抹去原 last_error
         self.assertEqual(item["ready_files"], 24)
-        self.assertFalse(item["needs_reverify"])
-        self.assertEqual(item["friendly_group"], "done_seeding")
-        self.assertEqual(item["friendly_error"], "")
         with self.store.read() as db:
             row = db.execute("SELECT state,last_error FROM pt_pipeline_tasks WHERE pipeline_id=?", (pid,)).fetchone()
-        self.assertEqual(row["state"], "VERIFIED")
-        self.assertEqual(row["last_error"], "")
+        self.assertEqual(row["state"], "UPLOADED")
+        self.assertEqual(row["last_error"], "检测到多个文件复用同一云端文件证据")
 
     def test_list_tasks_read_only_runtime_survives_disabled_writer(self):
         pid = self._seed_real_fixture(hash_suffix="readonly")

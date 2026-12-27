@@ -720,14 +720,21 @@ def evaluate_cleanup_gates(
             "size_fallback",
             "size_only_unconfirmed",
             "identity_changed_unconfirmed",
+            "content_conflict_unconfirmed",
+            "local_identity_changed_unconfirmed",
         ):
             return False
-        if bool(det.get("identity_changed")) or bool(det.get("identity_unconfirmed")):
+        if (
+            bool(det.get("identity_changed"))
+            or bool(det.get("identity_unconfirmed"))
+            or bool(det.get("content_conflict"))
+            or bool(det.get("local_identity_unconfirmed"))
+        ):
             return False
         if bool(det.get("local_size_conflict")) or not _local_stat_matches(f_row, det):
             return False
-        # 升级迁移保护（U02/U03）：旧版无 evidence_version>=2 的核验记录缺可信基准，取消自动删除资格（保留历史，待补验）
-        if intent_norm == "auto" and int(det.get("evidence_version") or 0) < 2 and det.get("local_stat") is None:
+        # E (F13/F14) + U02/U03：所有旧版本证据（evidence_version < 2）一律取消自动删除资格，不可用 local_stat 替代证据版本
+        if intent_norm == "auto" and int(det.get("evidence_version") or 0) < 2:
             return False
         if mode == "pickcode_size":
             return bool(
@@ -2075,6 +2082,16 @@ def _execute_cleanup_locked(
                 dest = next((c for c in _expand_mapped_paths(raw_dest, path_maps) if _inode_info(c)[0]), raw_dest)
                 s_ok, s_dev, s_ino, s_nlink, s_sz = _inode_info(src)
                 if s_ok:
+                    try:
+                        s_st = os.lstat(src)
+                        planned_identities[src] = (
+                            int(s_st.st_dev),
+                            int(s_st.st_ino),
+                            int(s_st.st_size),
+                            int(s_st.st_mtime_ns),
+                        )
+                    except OSError:
+                        pass
                     hardlink_targets = _discover_hardlink_targets(src, dest)
                     src_paths.append(src)
                     deleted_paths.append(src)
@@ -2234,6 +2251,19 @@ def _execute_cleanup_locked(
                         for p in src_paths:
                             try:
                                 if os.path.exists(p):
+                                    # C (F04)：补删源路径前同样复核 (dev, ino, size, mtime_ns)，防止 qB 调用期间被无关新文件替换
+                                    expected_id = planned_identities.get(p)
+                                    if expected_id is not None:
+                                        cur_st = os.lstat(p)
+                                        cur_id = (
+                                            int(cur_st.st_dev),
+                                            int(cur_st.st_ino),
+                                            int(cur_st.st_size),
+                                            int(cur_st.st_mtime_ns),
+                                        )
+                                        if cur_id != expected_id:
+                                            verify_notes.append(f"删除前发现源路径已被新文件替换（inode/mtime 变化），已保护保留：{p}")
+                                            continue
                                     os.unlink(p)
                             except OSError as exc:
                                 verify_notes.append(f"删除残留源文件失败 {p}: {exc}")

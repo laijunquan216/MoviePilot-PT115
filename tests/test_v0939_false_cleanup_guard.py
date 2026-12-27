@@ -278,14 +278,13 @@ class V0939FalseCleanupGuardTests(unittest.TestCase):
         self.assertEqual(frow["cloud_path"], "/115/Movies/Stable.mkv")
         self.assertEqual(frow["strm_path"], str(strm))
 
-        # 2) 即使任务曾被误标为 FAILED，只要文件云端路径与本地 STRM 正常，list_pipeline_tasks 自动自愈恢复为 done_seeding
+        # 2) F07 收口：只读 list_pipeline_tasks 严禁修改数据库状态或抹去原 last_error
         with self.store.write() as db:
             db.execute("UPDATE pt_pipeline_tasks SET state='FAILED', last_error='误报异常' WHERE pipeline_id=?", (pid,))
         listed = pt_pipeline.list_pipeline_tasks(self.store, group="all", page=1, page_size=20)
         hit = next(x for x in listed["items"] if x["pipeline_id"] == pid)
-        self.assertEqual(hit["friendly_group"], "done_seeding")
-        self.assertEqual(hit["state"], "VERIFIED")
-        self.assertEqual(listed["group_counts"]["abnormal"], 0)
+        self.assertEqual(hit["state"], "FAILED")
+        self.assertEqual(hit["last_error"], "误报异常")
 
 
 if __name__ == "__main__":
