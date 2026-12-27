@@ -137,7 +137,8 @@ def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
         if source == "douban":
             media_source = MediaSource.Douban
         else:
-            media_source = MediaSource.TheMovieDb
+            # MoviePilot V3 MediaSource 枚举成员为 TMDB（非 TheMovieDb）
+            media_source = getattr(MediaSource, "TMDB", None) or getattr(MediaSource, "TheMovieDb", None)
 
         sub_id, msg = SubscribeChain().add(
             title=str(item.get("title") or ""),
@@ -1476,6 +1477,61 @@ def run_scheduler_tick(
         "reasons": [],
         "backpressure": get_backpressure_status(store, cfg, disk_free_fn=disk_free_fn, now=stamp),
         "items": results,
+        "real_115_writes": 0,
+    }
+
+
+def retry_failed_queue_items(
+    store,
+    *,
+    subscribe_checker: Callable[[str, str], bool] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """重试失败队列前先与 115 资源库账本和 MP 当前订阅去重：已入库/已订阅直接标 SKIPPED，仅未覆盖项回到 QUEUED。"""
+    stamp = int(time() * 1000) if now is None else int(now)
+    checker = subscribe_checker or _default_subscribe_checker
+    with store.read() as db:
+        failed_rows = [
+            dict(r)
+            for r in db.execute(
+                "SELECT * FROM pt_batch_queue WHERE status='FAILED' ORDER BY id ASC"
+            ).fetchall()
+        ]
+    requeued = 0
+    skipped_lib = 0
+    skipped_sub = 0
+    for item in failed_rows:
+        mtype = str(item.get("media_type") or "movie")
+        tmdb_id = str(item.get("tmdb_id") or "").strip()
+        with store.read() as db:
+            in_lib = _ledger_has_work(db, mtype, tmdb_id)
+        if in_lib:
+            with store.write() as db:
+                db.execute(
+                    "UPDATE pt_batch_queue SET status='SKIPPED', skip_reason='已在 115 资源库账本中', updated_at=? WHERE id=?",
+                    (stamp, item["id"]),
+                )
+            skipped_lib += 1
+            continue
+        if checker(mtype, tmdb_id):
+            with store.write() as db:
+                db.execute(
+                    "UPDATE pt_batch_queue SET status='SKIPPED', skip_reason='已在 MoviePilot 订阅列表中', updated_at=? WHERE id=?",
+                    (stamp, item["id"]),
+                )
+            skipped_sub += 1
+            continue
+        with store.write() as db:
+            db.execute(
+                "UPDATE pt_batch_queue SET status='QUEUED', skip_reason='', claim_token='', claim_until=0, claim_error='', updated_at=? WHERE id=?",
+                (stamp, item["id"]),
+            )
+        requeued += 1
+    return {
+        "total_failed": len(failed_rows),
+        "requeued": requeued,
+        "skipped_in_library": skipped_lib,
+        "skipped_subscribed": skipped_sub,
         "real_115_writes": 0,
     }
 

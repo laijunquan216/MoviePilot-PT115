@@ -205,9 +205,12 @@ class PtV0928P0SafetyAndUiTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
         # 3) phase=full 必须先成功删种再删硬链：qB 删种失败时硬链完好无损
+        strm_file = self.strm_root / "p0_test.strm"
+        strm_file.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc1", encoding="utf-8")
+        strict_detail = {**detail, "sha1_mode": "strict_sha1", "sha1_ok": True, "ffprobe": {"checked": True, "ok": True}}
         with self.store.write() as db:
             db.execute("UPDATE torrent_tasks SET status='MISSING' WHERE info_hash=?", (ih2,))
-            db.execute("UPDATE pt_pipeline_files SET verify_status='VERIFIED', verify_detail_json=?, strm_ok=1, ffprobe_ok=1, meta_ok=1 WHERE pipeline_id=?", (json.dumps(detail), pid1))
+            db.execute("UPDATE pt_pipeline_files SET strm_path=?, cloud_pickcode='pc1', local_sha1='abc', cloud_sha1='abc', verify_status='VERIFIED', verify_detail_json=?, strm_ok=1, ffprobe_ok=1, meta_ok=1 WHERE pipeline_id=?", (str(strm_file), json.dumps(strict_detail), pid1))
             db.execute("UPDATE pt_pipeline_tasks SET verified_at=? WHERE pipeline_id=?", (NOW - 120 * 60 * 1000, pid1))
         pt_pipeline.save_pt_config(self.store, {
             "cleanup_timing_policy": "after_verified",

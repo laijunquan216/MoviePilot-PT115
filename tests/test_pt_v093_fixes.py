@@ -114,7 +114,7 @@ class PtV093FixesTests(unittest.TestCase):
                 (pid, tid, str(local_vid), now),
             )
 
-        # 云端未返回 sha1 (sha1="")，仅靠存在 + 大小一致 + STRM + ffprobe 即可 VERIFIED
+        # v0.9.74 P0：云端未返回 sha1 (sha1="") 时单列 size_only_unconfirmed（PENDING 待确认），不得自动放行删除
         res = pt_verifier.verify_pipeline_task(
             self.store, pid,
             cloud_lookup=lambda p: {"exists": True, "file_id": "f2", "pickcode": "pc2", "size": 10, "sha1": "", "path": p},
@@ -122,8 +122,8 @@ class PtV093FixesTests(unittest.TestCase):
             throttle_seconds=0,
             now=now,
         )
-        self.assertEqual(res["state"], "VERIFIED")
-        self.assertEqual(res["verified_files"], 1)
+        self.assertEqual(res["state"], "UPLOADED")
+        self.assertEqual(res["verified_files"], 0)
 
     def test_3_hide_cloud_index_nav_and_purge_dev_artifacts(self):
         instance = plugin.PT115Orchestrator()
@@ -183,17 +183,19 @@ class PtV093FixesTests(unittest.TestCase):
                 """,
                 (pid, ih, tid, now, now, now),
             )
-            detail = {"cloud_exists": True, "size_ok": True, "sha1_ok": True, "strm": {"readable": True}, "metadata": {"ok": True}}
+            detail = {"cloud_exists": True, "size_ok": True, "sha1_ok": True, "strm": {"readable": True}, "ffprobe": {"checked": True, "ok": True}, "metadata": {"ok": True}}
+            strm_full = self.root / "seed_full.strm"
+            strm_full.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc400", encoding="utf-8")
             db.execute(
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path, transfer_dest_path,
-                    cloud_path, size, local_sha1, cloud_sha1, cloud_size, upload_status, verify_status, verify_detail_json,
+                    cloud_path, cloud_pickcode, strm_path, size, local_sha1, cloud_sha1, cloud_size, upload_status, verify_status, verify_detail_json,
                     strm_ok, ffprobe_ok, meta_ok, state, updated_at
-                ) VALUES (?, ?, 'id:0', ?, ?, '/影视资源/电影/a.mkv', 8192, ?, ?, 8192, 'SUCCESS', 'VERIFIED', ?, 1, 1, 1, 'VERIFIED', ?)
+                ) VALUES (?, ?, 'id:0', ?, ?, '/影视资源/电影/a.mkv', 'pc400', ?, 8192, ?, ?, 8192, 'SUCCESS', 'VERIFIED', ?, 1, 1, 1, 'VERIFIED', ?)
                 """,
                 (
-                    pid, tid, str(src), str(dest),
+                    pid, tid, str(src), str(dest), str(strm_full),
                     hashlib.sha1(b"Z" * 8192).hexdigest(),
                     hashlib.sha1(b"Z" * 8192).hexdigest(),
                     json.dumps(detail), now,

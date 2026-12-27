@@ -12,11 +12,57 @@ from time import monotonic, sleep, time
 from typing import Any, Callable
 import uuid
 
+from urllib.parse import parse_qs, urlsplit
+
 from . import core_config
 from . import pt_pipeline
 from .presentation import VIDEO
 
 logger = logging.getLogger(__name__)
+
+
+def _is_valid_strm_file(
+    strm_path: str,
+    *,
+    expected_pickcode: str = "",
+    expected_cloud_path: str = "",
+) -> bool:
+    """实时读取本地 .strm 文件并校验其非空、含有效播放链接/路径，且与预期 pickcode/云端路径一致。"""
+    sp_str = str(strm_path or "").strip()
+    if not sp_str:
+        return False
+    sp = Path(sp_str)
+    try:
+        if not sp.is_file() or sp.stat().st_size <= 0:
+            return False
+        content = sp.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return False
+    if not content:
+        return False
+    first_line = next((ln.strip() for ln in content.splitlines() if ln.strip()), "")
+    if not first_line or not first_line.startswith(("http://", "https://", "/")):
+        return False
+    exp_pc = str(expected_pickcode or "").strip().lower()
+    if exp_pc:
+        try:
+            parsed = urlsplit(first_line)
+            qs = parse_qs(parsed.query)
+            pc_vals = [v.strip().lower() for v in (qs.get("pickcode") or qs.get("pick_code") or []) if v.strip()]
+            if pc_vals:
+                return any(v == exp_pc for v in pc_vals)
+            segs = [seg.strip().lower() for seg in parsed.path.split("/") if seg.strip()]
+            return exp_pc in segs
+        except Exception:
+            return False
+    exp_cp = str(expected_cloud_path or "").strip()
+    if exp_cp:
+        fname = PurePosixPath(exp_cp).name
+        if exp_cp in first_line or (fname and fname in first_line):
+            return True
+        # 既无预期 pickcode、链接内容又不含预期文件名/路径时，无法确认指向正确云端对象
+        return False
+    return True
 
 
 def _effective_site_rule(config: pt_pipeline.PtAutomationConfig, site_name: str) -> tuple[float, float]:
@@ -33,21 +79,23 @@ def _effective_site_rule(config: pt_pipeline.PtAutomationConfig, site_name: str)
     return max(0.0, base_hours), max(0.0, base_ratio)
 
 
-def _current_pipeline_files(db, task: dict[str, Any], pipeline_id: str) -> list[dict[str, Any]]:
-    """只返回当前 qB task/revision 的视频文件，排除流水线历史残留行。"""
+def _current_pipeline_files_with_completeness(
+    db, task: dict[str, Any], pipeline_id: str,
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """返回 (当前 qB task/revision 对应的流水线视频行, task_files 中选中的视频数, 缺失的 file_key 列表)。"""
     all_rows = [dict(r) for r in db.execute(
         "SELECT * FROM pt_pipeline_files WHERE pipeline_id=? ORDER BY id ASC",
         (pipeline_id,),
     ).fetchall()]
     task_id = task.get("torrent_task_id")
-    if task_id is None or not all_rows:
-        return all_rows
+    if task_id is None:
+        return all_rows, 0, []
     revision_row = db.execute(
         "SELECT revision FROM task_files WHERE task_id=? ORDER BY revision DESC LIMIT 1",
         (task_id,),
     ).fetchone()
     if revision_row is None:
-        return all_rows
+        return all_rows, 0, []
     current_revision = int(revision_row["revision"])
     current_keys = {
         str(r["file_key"])
@@ -61,12 +109,21 @@ def _current_pipeline_files(db, task: dict[str, Any], pipeline_id: str) -> list[
         if PurePosixPath(str(r["name"] or "")).suffix.lower() in VIDEO
     }
     if not current_keys:
-        return all_rows
-    return [
+        return all_rows, 0, []
+    matched = [
         row for row in all_rows
         if int(row.get("task_id") or -1) == int(task_id)
         and str(row.get("file_key") or "") in current_keys
     ]
+    matched_keys = {str(r.get("file_key") or "") for r in matched}
+    missing_keys = sorted(current_keys - matched_keys)
+    return matched, len(current_keys), missing_keys
+
+
+def _current_pipeline_files(db, task: dict[str, Any], pipeline_id: str) -> list[dict[str, Any]]:
+    """只返回当前 qB task/revision 的视频文件，排除流水线历史残留行。"""
+    matched, _sel_cnt, _missing = _current_pipeline_files_with_completeness(db, task, pipeline_id)
+    return matched
 
 
 def _inode_info(path_str: str) -> tuple[bool, int, int, int, int]:
@@ -207,24 +264,45 @@ def _remove_scraped_folders(
 
 
 def _cross_torrent_shared_paths(db, task_id: int | None, paths: list[str]) -> list[str]:
-    """检查目标路径是否同时被其他未删除的种子任务引用。"""
-    clean_paths = [p for p in paths if p]
+    """检查目标路径及同 inode 硬链是否同时被其他未删除的种子任务引用（同时比对路径字符串与 dev+ino）。"""
+    clean_paths = list(dict.fromkeys(str(p).strip() for p in paths if str(p or "").strip()))
     if not clean_paths:
         return []
-    shared: list[str] = []
+    cand_set = set(clean_paths)
+    cand_inodes: dict[tuple[int, int], str] = {}
     for p in clean_paths:
-        row = db.execute(
-            """
-            SELECT tf.task_id FROM task_files tf
-            JOIN torrent_tasks tt ON tt.id = tf.task_id
-            WHERE tf.full_path = ? AND tf.task_id <> COALESCE(?, -1)
-              AND tt.status NOT IN ('MISSING')
-            LIMIT 1
-            """,
-            (p, task_id),
-        ).fetchone()
-        if row is not None:
-            shared.append(p)
+        ok, dev, ino, _nlink, _sz = _inode_info(p)
+        if ok:
+            cand_inodes[(dev, ino)] = p
+
+    other_rows = db.execute(
+        """
+        SELECT DISTINCT tf.full_path FROM task_files tf
+        JOIN torrent_tasks tt ON tt.id = tf.task_id
+        WHERE tf.task_id <> COALESCE(?, -1)
+          AND tt.status NOT IN ('MISSING')
+          AND tf.full_path IS NOT NULL AND tf.full_path <> ''
+        """,
+        (task_id,),
+    ).fetchall()
+
+    shared: list[str] = []
+    seen_shared: set[str] = set()
+    for row in other_rows:
+        other_p = str(row["full_path"] or "").strip()
+        if not other_p:
+            continue
+        if other_p in cand_set and other_p not in seen_shared:
+            seen_shared.add(other_p)
+            shared.append(other_p)
+            continue
+        if cand_inodes:
+            o_ok, o_dev, o_ino, _on, _osz = _inode_info(other_p)
+            if o_ok and (o_dev, o_ino) in cand_inodes:
+                hit_p = cand_inodes[(o_dev, o_ino)]
+                if hit_p not in seen_shared:
+                    seen_shared.add(hit_p)
+                    shared.append(f"{hit_p} (与另一做种路径 {other_p} 共享 inode)")
     return shared
 
 
@@ -309,16 +387,21 @@ def _replacement_evidence(
         cloud_path = str(row.get("cloud_path") or "").strip()
         strm_status = str(row.get("strm_status") or "").strip().lower()
         strm_path = str(row.get("strm_path") or "").strip()
-        # 必须具备有效非空 strm_path 且本地可读文件，禁止空 strm_path 放行洗版
-        if not cloud_path or not strm_path or strm_status not in {"present", "valid"}:
+        ledger_size = int(row.get("size") or 0)
+        obj_id = str(row.get("object_id") or row.get("provider_id") or "").strip()
+        # 必须具备有效对象 ID、非零大小、非空且含有效播放链接的本地 STRM（空 0 字节 .strm 严禁放行洗版）
+        if not cloud_path or not strm_path or not obj_id or ledger_size <= 0 or strm_status not in {"present", "valid"}:
             return False
-        if not Path(strm_path).is_file():
+        if not _is_valid_strm_file(
+            strm_path,
+            expected_pickcode=str(row.get("pickcode") or ""),
+            expected_cloud_path=cloud_path,
+        ):
             return False
         old_cpath = str(f_row.get("cloud_path") or "").strip()
         if cloud_path == old_cpath:
-            ledger_size = int(row.get("size") or 0)
             old_size = int(f_row.get("size") or 0)
-            if ledger_size <= 0 or ledger_size == old_size:
+            if ledger_size == old_size:
                 return False
         return True
 
@@ -427,12 +510,16 @@ def evaluate_cleanup_gates(
     config: pt_pipeline.PtAutomationConfig | None = None,
     *,
     phase: str = "local_temp",
+    intent: str = "preview",
     now: int | None = None,
 ) -> dict[str, Any]:
-    """严格评估 AGENTS.md §8 的清理安全门禁；任意一项未知或失败即阻断清理。"""
+    """严格评估 AGENTS.md §8 的清理安全门禁；任意一项未知或失败即阻断清理。
+    intent 显式区分三种调用意图：'preview'（预览）/ 'manual'（人工确认手动清理）/ 'auto'（自动清理）。
+    """
     cfg = config or pt_pipeline.load_pt_config(store)
     stamp = int(time() * 1000) if now is None else int(now)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
+    intent_norm = intent if intent in ("preview", "manual", "auto") else "preview"
 
     with store.read() as db:
         t_row = db.execute("SELECT * FROM pt_pipeline_tasks WHERE pipeline_id=?", (pipeline_id,)).fetchone()
@@ -443,14 +530,26 @@ def evaluate_cleanup_gates(
             "SELECT * FROM torrent_tasks WHERE id=?",
             (task.get("torrent_task_id"),),
         ).fetchone() if task.get("torrent_task_id") else None
-        file_rows = _current_pipeline_files(db, task, pipeline_id)
+        file_rows, selected_video_count, missing_pipeline_keys = _current_pipeline_files_with_completeness(
+            db, task, pipeline_id,
+        )
         # MP 整理历史有时没有携带 info_hash，且宿主路径映射可能不同，使用受限回退匹配。
         transfer_ok, file_rows = _match_mp_transfers(db, task, file_rows)
         replacement = _replacement_evidence(db, task, file_rows)
+        candidate_shared_paths: list[str] = []
+        for f in file_rows:
+            s_p = str(f.get("local_src_path") or "").strip()
+            d_p = str(f.get("transfer_dest_path") or "").strip()
+            if s_p:
+                candidate_shared_paths.append(s_p)
+            if d_p:
+                candidate_shared_paths.append(d_p)
+            if s_p:
+                candidate_shared_paths.extend(_discover_hardlink_targets(s_p, d_p))
         shared_paths = _cross_torrent_shared_paths(
             db,
             task.get("torrent_task_id"),
-            [str(f.get("local_src_path") or "") for f in file_rows],
+            candidate_shared_paths,
         )
 
     parsed_details: list[dict[str, Any]] = []
@@ -498,12 +597,18 @@ def evaluate_cleanup_gates(
 
     replacement_ok = bool(replacement.get("matched"))
 
-    # 3. 上传成功或已经由 STRM 直接确认云端对象。
-    g4_ok = has_files and all(
+    # 3. 上传成功或已经由 STRM 直接确认云端对象，且种子内全部已选视频均在流水线追踪中（禁止仅核验部分视频放行整种）
+    files_complete_ok = len(missing_pipeline_keys) == 0
+    g4_ok = has_files and files_complete_ok and all(
         str(f.get("upload_status") or "") == "SUCCESS"
         or _strm_cloud_evidence(f, d)
         or replacement_ok
         for f, d in zip(file_rows, parsed_details)
+    )
+    g4_detail = (
+        f"种子选中 {selected_video_count} 个视频，流水线缺失 {len(missing_pipeline_keys)} 个未核验文件"
+        if not files_complete_ok
+        else f"共 {len(file_rows)} 个视频文件"
     )
     # 4. 云端文件存在且大小一致。上传记录不能替代云端证据。
     g5_ok = has_files and all(
@@ -530,20 +635,14 @@ def evaluate_cleanup_gates(
                 break
             if d.get("cloud_exists") and not d.get("size_ok"):
                 g5_detail = "云端大小不一致（核验详情 size_ok=false）"
-    # 6. 云端 SHA1 与本地 SHA1 一致。堵死存量 local_fast_skipped 绕过口，必须具有真实云端核验证据。
+    # 6. 云端 SHA1 与本地 SHA1 一致。堵死 local_fast_skipped 与无 SHA1 的 size_fallback / size_only_unconfirmed 绕过口。
     def _file_content_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
         l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
-        if det.get("mode") == "local_fast" or det.get("sha1_mode") in ("local_fast_skipped", "local_fast_unverified"):
+        if det.get("mode") == "local_fast" or det.get("sha1_mode") in (
+            "local_fast_skipped", "local_fast_unverified", "size_fallback", "size_only_unconfirmed",
+        ):
             return False
-        if det.get("sha1_mode") == "size_fallback":
-            return bool(
-                det.get("cloud_exists")
-                and det.get("size_ok")
-                and int(f_row.get("cloud_size") or 0) > 0
-                and int(f_row.get("cloud_size") or 0) == int(f_row.get("size") or 0)
-                and bool(det.get("sha1_ok"))
-            )
         return bool(
             c_sha1 and l_sha1 and l_sha1 == c_sha1 and bool(det.get("sha1_ok"))
         )
@@ -552,22 +651,47 @@ def evaluate_cleanup_gates(
         _file_content_ok(f, d) or replacement_ok
         for f, d in zip(file_rows, parsed_details)
     )
-    fallback_content = has_files and all(
-        d.get("sha1_mode") == "size_fallback"
+    size_only_pending = has_files and any(
+        d.get("sha1_mode") in ("size_fallback", "size_only_unconfirmed")
         for d in parsed_details
     )
-    g6_label = "云端存在且大小一致" if fallback_content else "云端与本地 SHA1 一致"
-    g6_detail = "云端存在且大小一致" if g6_ok and fallback_content else (
-        "云端与本地 SHA1 一致" if g6_ok else (
-            "云端存在或大小证据不足" if fallback_content else "缺少一致的本地和云端 SHA1"
-        )
+    g6_label = "云端与本地 SHA1 一致"
+    g6_detail = (
+        "云端与本地 SHA1 一致"
+        if g6_ok
+        else ("云端未返回 SHA1，仅大小一致（待确认，不放行自动删除）" if size_only_pending else "缺少一致的本地和云端 SHA1")
     )
-    # 7. STRM 对应正确云端文件
-    g7_ok = has_files and all(int(f.get("strm_ok") or 0) == 1 or replacement_ok for f in file_rows)
+    # 7. STRM 对应正确云端文件（同时实时复核本地 .strm 文件仍存在且非空有效，防止核验后 STRM 被删或置空）
+    def _strm_live_ok(f_row: dict[str, Any]) -> bool:
+        sp = str(f_row.get("strm_path") or "").strip()
+        if not sp:
+            return False
+        pc = str(f_row.get("cloud_pickcode") or "").strip()
+        return _is_valid_strm_file(
+            sp,
+            expected_pickcode=pc,
+            expected_cloud_path="" if not pc else str(f_row.get("cloud_path") or ""),
+        )
+
+    g7_ok = has_files and all(
+        (int(f.get("strm_ok") or 0) == 1 and _strm_live_ok(f)) or replacement_ok
+        for f in file_rows
+    )
     # 8. STRM 可读取媒体数据
-    g8_ok = has_files and all(bool((d.get("strm") or {}).get("readable")) or replacement_ok for d in parsed_details)
-    # 9. 视频媒体探测或解码抽检通过
-    g9_ok = has_files and all(int(f.get("ffprobe_ok") or 0) == 1 or replacement_ok for f in file_rows)
+    g8_ok = has_files and all(
+        (bool((d.get("strm") or {}).get("readable")) and _strm_live_ok(f)) or replacement_ok
+        for f, d in zip(file_rows, parsed_details)
+    )
+    # 9. 视频媒体探测或解码抽检通过（必须实际执行过 checked=True 且 ok=True，跳过抽检绝不放行）
+    g9_ok = has_files and all(
+        (
+            int(f.get("ffprobe_ok") or 0) == 1
+            and bool((d.get("ffprobe") or {}).get("checked"))
+            and bool((d.get("ffprobe") or {}).get("ok"))
+        )
+        or replacement_ok
+        for f, d in zip(file_rows, parsed_details)
+    )
     # 10. 必要 NFO、海报及字幕已保存
     g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 or replacement_ok for f in file_rows)
 
@@ -584,8 +708,12 @@ def evaluate_cleanup_gates(
         g11_ok = True
         g11_msg = "核验完成即删（无需等待保种时长和分享率）"
     elif timing_policy == "manual_only":
-        g11_ok = False
-        g11_msg = "策略：该站点设为「仅手动删」，自动/批量清理已保护"
+        if intent_norm == "manual":
+            g11_ok = True
+            g11_msg = "手动确认清理（策略为仅手动删，已完成完整性与共享文件检查）"
+        else:
+            g11_ok = False
+            g11_msg = "策略：该站点设为「仅手动删」，已跳过自动清理"
     else:
         g11_ok = (seed_hours >= req_hours) and (cur_ratio >= req_ratio)
         g11_msg = (
@@ -638,7 +766,7 @@ def evaluate_cleanup_gates(
     gates = [
         {"key": "download_complete", "label": "下载任务已完成", "passed": g1_ok, "detail": f"qB状态: {qb_status}"},
         {"key": "plugin_managed_scope", "label": "属于插件管理范围", "passed": g2_ok, "detail": task.get("downloader") or "缺失"},
-        {"key": "all_media_uploaded", "label": "全部保留媒体已上传", "passed": g4_ok, "detail": f"共 {len(file_rows)} 个视频文件"},
+        {"key": "all_media_uploaded", "label": "全部保留媒体已上传", "passed": g4_ok, "detail": g4_detail},
         {"key": "cloud_exists_and_size_match", "label": "115云端文件已存在", "passed": g5_ok, "detail": g5_detail},
         {"key": "sha1_match", "label": g6_label, "passed": g6_ok, "detail": g6_detail},
         {"key": "strm_matches_cloud", "label": "STRM指向正确云端对象", "passed": g7_ok, "detail": "已匹配" if g7_ok else "STRM未核验通过"},
@@ -1607,6 +1735,7 @@ def execute_cleanup(
     dry_run: bool = True,
     confirmed: bool = False,
     allow_auto: bool = False,
+    intent: str | None = None,
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
     qb_checker: Callable[[str, str], bool | None] | None = None,
@@ -1626,6 +1755,7 @@ def execute_cleanup(
             dry_run=dry_run,
             confirmed=confirmed,
             allow_auto=allow_auto,
+            intent=intent,
             pipeline_ids=pipeline_ids,
             qb_deleter=qb_deleter,
             qb_checker=qb_checker,
@@ -1647,6 +1777,7 @@ def _execute_cleanup_locked(
     dry_run: bool = True,
     confirmed: bool = False,
     allow_auto: bool = False,
+    intent: str | None = None,
     pipeline_ids: list[str] | None = None,
     qb_deleter: Callable[[str, str, bool], bool] | None = None,
     qb_checker: Callable[[str, str], bool | None] | None = None,
@@ -1659,29 +1790,33 @@ def _execute_cleanup_locked(
 ) -> dict[str, Any]:
     """
     执行单阶段彻底清理（phase='full'，一次性删除 qB 种子 + 下载源文件 + MP 整理硬链/副本真正腾出硬盘空间），
-    同时兼容历史 phase='local_temp' / 'seeding_torrent' 调用。
-    - 默认 dry_run=True（纯预览，零文件删除、零删种）。
-    - 真实删除仅在以下任一条件满足时放行：
-      1) 用户在页面显式勾选具体 pipeline_ids 并在二次确认弹窗确认 (confirmed=True)；
-      2) 用户开启了达标自动清理 (allow_auto=True 且 cfg.auto_cleanup_enabled=True)；
-      3) 传统安全双开关已显式开启 (cfg.cleanup_enabled=True 且 cfg.cleanup_dry_run=False)。
+    显式区分三种调用意图 intent：'preview'（模拟预览）/ 'manual'（人工确认手动清理）/ 'auto'（自动清理）。
     """
     cfg = pt_pipeline.load_pt_config(store)
     phase_norm = phase if phase in ("full", "local_temp", "seeding_torrent") else "full"
     stamp = int(time() * 1000) if now is None else int(now)
 
     is_live = (dry_run is False)
-    explicit_manual = bool(confirmed and pipeline_ids)
-    # 自动清理完全由清理策略（after_verified 或 after_seed+auto_cleanup_enabled）决定，
-    # 不再受历史 cleanup_dry_run 全局拦截；手动模拟预览仍通过 dry_run=True 零删除执行。
+    if intent in ("preview", "manual", "auto"):
+        resolved_intent = intent
+    elif not is_live:
+        resolved_intent = "preview"
+    elif allow_auto:
+        resolved_intent = "auto"
+    elif confirmed and pipeline_ids:
+        resolved_intent = "manual"
+    else:
+        resolved_intent = "auto"
+
+    explicit_manual = bool(resolved_intent == "manual" and confirmed and pipeline_ids)
     explicit_auto = bool(
-        allow_auto
-        and (
-            cfg.cleanup_timing_policy == "after_verified"
-            or (cfg.cleanup_timing_policy == "after_seed" and cfg.auto_cleanup_enabled)
-        )
+        resolved_intent == "auto"
+        and allow_auto
+        and cfg.auto_cleanup_enabled
+        and not cfg.cleanup_dry_run
+        and cfg.cleanup_timing_policy in ("after_verified", "after_seed")
     )
-    legacy_unlocked = bool(cfg.cleanup_enabled)
+    legacy_unlocked = bool(cfg.cleanup_enabled and not cfg.cleanup_dry_run)
     if is_live and not (explicit_manual or explicit_auto or legacy_unlocked):
         raise PermissionError("自动/真实清理策略未开启，已阻断真实删除")
 
@@ -1709,7 +1844,7 @@ def _execute_cleanup_locked(
     for pid in target_pids:
         if cancel_event is not None and cancel_event.is_set():
             break
-        ev = evaluate_cleanup_gates(store, pid, cfg, phase=phase_norm, now=stamp)
+        ev = evaluate_cleanup_gates(store, pid, cfg, phase=phase_norm, intent=resolved_intent, now=stamp)
         if not ev["eligible"]:
             blocked_count += 1
             details.append({
@@ -1769,6 +1904,7 @@ def _execute_cleanup_locked(
             src_paths: list[str] = []
             dest_to_unlink: list[str] = []
             scraped_folders: set[str] = set()
+            dest_conflict_reasons: list[str] = []
             for f in files:
                 raw_src = str(f.get("local_src_path") or "").strip()
                 raw_dest = str(f.get("transfer_dest_path") or "").strip()
@@ -1782,10 +1918,18 @@ def _execute_cleanup_locked(
                     entry = inode_meta.setdefault((s_dev, s_ino), {"nlink": s_nlink, "size": s_sz, "paths": set()})
                     entry["paths"].add(src)
                 else:
-                    # 源文件已被 qB 删除或路径在容器内不可见时，除检查 transfer_dest_path 外，
-                    # 还须主动通过 strm_path 镜像与清洗片名+精确大小定位 /media/link 等 MP 整理目录残留唯一副本（nlink=1）
-                    if dest and dest != src and _inode_info(dest)[0]:
-                        hardlink_targets = [dest]
+                    # 源文件已被 qB 删除或路径在容器内不可见时，对原整理路径必须校验大小与原任务一致，
+                    # 绝不误删路径重用/大小变化的无关新文件（T07 止血）
+                    expected_fsize = int(f.get("size") or 0)
+                    d_exists, _dd, _di, _dn, d_sz = _inode_info(dest) if (dest and dest != src) else (False, 0, 0, 0, 0)
+                    if d_exists:
+                        if expected_fsize > 0 and d_sz != expected_fsize:
+                            dest_conflict_reasons.append(
+                                f"整理路径文件大小与原任务不一致，疑似已被新文件替换，已保护保留：{dest}（当前 {d_sz}B vs 原记录 {expected_fsize}B）"
+                            )
+                            hardlink_targets = []
+                        else:
+                            hardlink_targets = [dest]
                     else:
                         exec_lib_roots = (
                             [Path(str(r)) for r in library_roots if str(r or "").strip() and Path(str(r)).is_dir()]
@@ -1806,10 +1950,20 @@ def _execute_cleanup_locked(
                     entry = inode_meta.setdefault((d_dev, d_ino), {"nlink": d_nlink, "size": d_sz, "paths": set()})
                     entry["paths"].add(target)
 
+            # 执行前再次核对最终删除清单（含扩展硬链）是否与其他活动种子共享路径或 inode（T27 止血）
+            with store.read() as db:
+                exec_shared = _cross_torrent_shared_paths(
+                    db,
+                    task.get("torrent_task_id"),
+                    [*src_paths, *dest_to_unlink],
+                )
+            if exec_shared:
+                dest_conflict_reasons.append(f"最终删除清单与其他做种任务共享文件或 inode，已中止清理：{exec_shared[0]}")
+
             if is_live:
                 verify_notes: list[str] = []
                 residual_paths: list[str] = []
-                qb_failed_reason = ""
+                qb_failed_reason = "；".join(dest_conflict_reasons) if dest_conflict_reasons else ""
                 manual_unlink_src = False
                 deleter = qb_deleter or _default_qb_deleter
                 checker = qb_checker if qb_checker is not None else (_default_qb_torrent_exists if qb_deleter is None else None)
@@ -1822,8 +1976,8 @@ def _execute_cleanup_locked(
                 dl_name = str(task["downloader"])
                 ih_val = str(task["info_hash"])
 
-                del_ret = deleter(dl_name, ih_val, True)
-                if del_ret is False:
+                del_ret = True if qb_failed_reason else deleter(dl_name, ih_val, True)
+                if not qb_failed_reason and del_ret is False:
                     still_in_qb = checker(dl_name, ih_val) if checker is not None else None
                     if still_in_qb is False and (src_paths or dest_to_unlink):
                         # qB 明确确认种子已不存在，且本次已全部通过安全门禁：允许直接 unlink 本地残留源文件与硬链自愈，打破重试死锁
@@ -1833,10 +1987,13 @@ def _execute_cleanup_locked(
                         # qB 明确确认种子已不存在，且本地源文件与 MP 整理目录均无残留文件：安全归档收敛为 TORRENT_CLEANED（freed_bytes=0）
                         manual_unlink_src = True
                         verify_notes.append("qB 种子与本地文件均已不存在，已自动归档收敛")
-                    elif not src_paths and dest_to_unlink and still_in_qb is not True:
-                        verify_notes.append("qB 种子此前已移除，本次继续清理 MP 整理目录残留文件")
                     else:
-                        qb_failed_reason = "qBittorrent 删种未成功（种子不存在或返回 False）"
+                        # still_in_qb 为 True 或 None（未知）时绝不当成已移除，中止删除并保留文件
+                        qb_failed_reason = (
+                            "qBittorrent 删种返回 False 且复查状态未知，已中止删除保护文件"
+                            if still_in_qb is None
+                            else "qBittorrent 删种未成功（种子仍然存在或返回 False）"
+                        )
 
                 # qB 删种为异步操作：对大文件轮询等待种子消失且源文件从磁盘移除（受 wait_timeout 上限约束），避免立即复核误判残留
                 if not qb_failed_reason and not manual_unlink_src:
@@ -2178,28 +2335,41 @@ def scan_orphan_library_residuals(
                     rel = cur_dir.relative_to(root) / fname if cur_dir != root else Path(fname)
                     if strm_root:
                         cand_strm = str(Path(strm_root) / rel.with_suffix(".strm"))
-                        if Path(cand_strm).is_file():
-                            lrow = ledger_by_strm.get(cand_strm)
-                            if lrow is not None and str(lrow.get("cloud_path") or "").strip():
-                                matched_cloud = str(lrow["cloud_path"])
-                                matched_strm = cand_strm
-                                safe = True
-                                reason = "115 账本与本地 STRM 均已确认存在，可安全清理"
-                            elif cloud_roots:
-                                matched_cloud = f"{cloud_roots[0]}/{rel.as_posix()}"
-                                matched_strm = cand_strm
-                                safe = True
-                                reason = "本地对应 STRM 已存在，可安全清理"
+                        lrow = ledger_by_strm.get(cand_strm)
+                        if (
+                            lrow is not None
+                            and str(lrow.get("cloud_path") or "").strip()
+                            and int(lrow.get("size") or 0) > 0
+                            and _is_valid_strm_file(
+                                cand_strm,
+                                expected_pickcode=str(lrow.get("pickcode") or ""),
+                                expected_cloud_path=str(lrow.get("cloud_path") or ""),
+                            )
+                        ):
+                            matched_cloud = str(lrow["cloud_path"])
+                            matched_strm = cand_strm
+                            safe = True
+                            reason = "115 账本与本地有效 STRM 均已确认存在，可安全清理"
                     if not safe and fsz in ledger_by_size:
                         tokens = _extract_clean_title_tokens(Path(fname).stem) or _extract_clean_title_tokens(cur_dir.name)
                         for lrow in ledger_by_size[fsz]:
                             l_strm = str(lrow.get("strm_path") or "").strip()
+                            l_cloud = str(lrow.get("cloud_path") or "").strip()
                             l_title = str(lrow.get("title") or "").lower().replace("·", "")
-                            if l_strm and Path(l_strm).is_file() and (not tokens or any(t in l_title for t in tokens)):
-                                matched_cloud = str(lrow.get("cloud_path") or "")
+                            if (
+                                l_strm
+                                and l_cloud
+                                and _is_valid_strm_file(
+                                    l_strm,
+                                    expected_pickcode=str(lrow.get("pickcode") or ""),
+                                    expected_cloud_path=l_cloud,
+                                )
+                                and (not tokens or any(t in l_title for t in tokens))
+                            ):
+                                matched_cloud = l_cloud
                                 matched_strm = l_strm
                                 safe = True
-                                reason = "115 账本精确大小匹配且本地 STRM 存在，可安全清理"
+                                reason = "115 账本精确大小匹配且本地有效 STRM 存在，可安全清理"
                                 break
                     orphan_videos.append({
                         "path": full_p,

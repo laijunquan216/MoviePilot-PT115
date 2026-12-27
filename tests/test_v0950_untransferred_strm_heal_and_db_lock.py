@@ -176,6 +176,9 @@ class V0950RegressionTests(unittest.TestCase):
                     (str(local_e02), cloud_path, len(payload), now),
                 )
 
+            import hashlib
+            payload_sha1 = hashlib.sha1(payload).hexdigest()
+
             def fake_cloud_lookup(path: str) -> dict | None:
                 if path == cloud_path:
                     return {
@@ -183,7 +186,7 @@ class V0950RegressionTests(unittest.TestCase):
                         "file_id": "fid_e02",
                         "pickcode": "pcE02Valid999",
                         "size": len(payload),
-                        "sha1": "",
+                        "sha1": payload_sha1,
                         "path": cloud_path,
                     }
                 return None

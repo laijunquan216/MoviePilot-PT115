@@ -72,18 +72,20 @@ class V0943RegressionTests(unittest.TestCase):
                 "mode": "strict", "cloud_exists": True, "size_ok": True, "sha1_ok": True,
                 "strm": {"exists": True, "readable": True, "matches_cloud": True},
             })
+            strm_empty666 = self.root / "empty666.strm"
+            strm_empty666.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc666", encoding="utf-8")
             db.execute(
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path, transfer_dest_path,
-                    cloud_path, strm_path, cloud_size, cloud_sha1, local_sha1,
+                    cloud_path, cloud_pickcode, strm_path, cloud_size, cloud_sha1, local_sha1,
                     size, upload_status, verify_status, strm_ok, local_cleaned,
                     state, verify_detail_json, updated_at
                 ) VALUES (?, ?, 'f.mkv', '/nonexistent/f.mkv', '',
-                          '/115/f.mkv', '', 4096, 'aaa', 'aaa',
+                          '/115/f.mkv', 'pc666', ?, 4096, 'aaa', 'aaa',
                           4096, 'SUCCESS', 'VERIFIED', 1, 0, 'VERIFIED', ?, ?)
                 """,
-                (pid, tid, detail, self.now),
+                (pid, tid, str(strm_empty666), detail, self.now),
             )
 
         run = pt_cleanup.execute_cleanup(
@@ -208,9 +210,9 @@ class V0943RegressionTests(unittest.TestCase):
             cloud_lookup=lambda _p: None,
             enable_ffprobe=False,
         )
-        self.assertEqual(res["verify_status"], "VERIFIED")
-        self.assertEqual(res["cloud_pickcode"], "pcthunder")
-        self.assertTrue(res["detail"]["strm"]["matches_cloud"])
+        # v0.9.74 P0（T03）：远端云端查询不可用（None）时严禁回查历史账本伪造 VERIFIED，保持 PENDING 待远端恢复
+        self.assertEqual(res["verify_status"], "PENDING")
+        self.assertFalse(res["detail"]["cloud_exists"])
 
 
 if __name__ == "__main__":

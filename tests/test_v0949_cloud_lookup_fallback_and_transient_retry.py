@@ -107,6 +107,9 @@ class V0949TransientVerifyAndFallbackTests(unittest.TestCase):
         pid = "pt:qb:wws04b02"
         self._seed_westworld_task(pid, state="FAILED", verify_status="FAILED")
 
+        real_sha1 = "a" * 40
+        with self.store.write() as db:
+            db.execute("UPDATE pt_pipeline_files SET local_sha1=? WHERE pipeline_id=?", (real_sha1, pid))
         batch = pt_verifier.verify_pending_tasks(
             self.store,
             local_fast=False,
@@ -115,7 +118,7 @@ class V0949TransientVerifyAndFallbackTests(unittest.TestCase):
                 "file_id": "fid-ww-04",
                 "pickcode": "pcwws02e01",
                 "size": 4096,
-                "sha1": "",
+                "sha1": real_sha1,
                 "path": p,
             },
             enable_ffprobe=False,
@@ -141,9 +144,17 @@ class V0949TransientVerifyAndFallbackTests(unittest.TestCase):
             expected_cloud_path="/115/剧/西部世界 - S02E01.mkv",
             cloud_unavailable=False,
         )
+        # v0.9.74 P0（T09）：缺少预期 pickcode 且链接不含云端文件名时，不得盲目放行 matches_cloud=True
         self.assertTrue(out["exists"])
         self.assertTrue(out["readable"])
-        self.assertTrue(out["matches_cloud"])
+        self.assertFalse(out["matches_cloud"])
+        out_exact = pt_verifier.verify_strm_file(
+            strm,
+            expected_pickcode="abc123xyz",
+            expected_cloud_path="/115/剧/西部世界 - S02E01.mkv",
+            cloud_unavailable=False,
+        )
+        self.assertTrue(out_exact["matches_cloud"])
 
 
 if __name__ == "__main__":

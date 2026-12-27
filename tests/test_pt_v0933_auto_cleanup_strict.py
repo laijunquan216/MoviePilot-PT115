@@ -230,7 +230,8 @@ class V0933AutoCleanupStrictTests(unittest.TestCase):
             self.store,
             {
                 "cleanup_timing_policy": "after_verified",
-                "cleanup_dry_run": True,
+                "auto_cleanup_enabled": True,
+                "cleanup_dry_run": False,
                 "auto_cleanup_interval_minutes": 15,
             },
         )

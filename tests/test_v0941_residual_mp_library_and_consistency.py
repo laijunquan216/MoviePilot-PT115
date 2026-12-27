@@ -76,6 +76,10 @@ def _insert_task(
             "sha1_ok": True,
             "strm": {"exists": True, "readable": True, "matches_cloud": True},
         }, ensure_ascii=False)
+        if not strm_path:
+            auto_strm = Path(store.path).parent / f"{info_hash[:8]}.strm"
+            auto_strm.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc941", encoding="utf-8")
+            strm_path = str(auto_strm)
         db.execute(
             """
             INSERT INTO pt_pipeline_files(
@@ -166,6 +170,7 @@ class V0941ResidualAndConsistencyTests(unittest.TestCase):
             confirmed=True,
             pipeline_ids=[pid],
             qb_deleter=lambda _dl, _ih, _df: False,
+            qb_checker=lambda _dl, _ih: False,
             now=self.now + 1000,
         )
         self.assertEqual(run["cleaned_count"], 1)

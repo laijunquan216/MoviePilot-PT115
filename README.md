@@ -4,7 +4,7 @@
 
 - 插件类名：`PT115Orchestrator`
 - 插件目录：`plugins.v3/pt115orchestrator`
-- 当前版本：**v0.9.73**（与 `package.v3.json` 保持同步）
+- 当前版本：**v0.9.74**（与 `package.v3.json` 保持同步）
 - 持久化存储：独立 SQLite 数据库（WAL 模式，向后兼容增量迁移）
 
 > 仅处理用户具有合法使用权限的资源，所有下载、保种与清理均须遵守对应 PT 站点规则。
@@ -45,8 +45,12 @@
 ### 核心安全门禁
 
 - **前置 strict 云端核验**：采集器执行自动清理前，必先对候选任务（含 `UPLOADED`、超期 `VERIFIED` 及存量 `local_fast` 记录）串行限速运行 `verify_pending_tasks(local_fast=False)`；核验触发风控熔断或存在失败时，本轮直接中止不执行清理。
-- **真实云端证据与新鲜度**：日常手动快检默认零 115 请求（不触发风控），但不伪造云端核验标记；自动清理门禁拒绝存量 `local_fast_skipped`，要求具备真实云端存在、大小与 SHA1 一致证据，且 `verified_at` 未超过 7 天过期上限并满足冷静期（`delay_cleanup_minutes`）。
-- **逐文件与跨种子保护**：多集剧集与多文件电影按文件/季集逐项校验洗版替代证据；开启跨种子共享文件保护与硬链 `dev+ino` 一致性校验，防止误删其他做种任务共享的文件；任何条件未知或失败即阻断清理。
+- **调用意图显式区分（`preview` / `manual` / `auto`）**：
+  - `preview`（模拟预览）：只评估门禁与预计腾出空间，零删种、零删文件。
+  - `manual`（手动勾选确认）：需明确传入 `pipeline_ids` + `confirmed=True`；`manual_only` 策略放行手动确认清理，但完整性、SHA1、STRM 实时有效性、跨种子共享硬链与 qB 状态复核等门禁照常执行。
+  - `auto`（自动清理）：仅当 `auto_cleanup_enabled=True`、`cleanup_dry_run=False` 且策略为 `after_verified` 或 `after_seed` 时才可触发；旧配置残留 `cleanup_dry_run=True` 升级后默认暂停自动删除，需在「空间清理」重新点击保存确认后再启用。
+- **真实云端证据与 SHA1 强校验**：日常快检（`local_fast=True`）不写入 `core_library_ledger` 也不刷新 `verified_at`；strict 云端核验不采信历史账本替代远端查询、远端明确不存在立即阻断；云端未返回 SHA1 时单列 `size_only_unconfirmed`（`PENDING` 待确认），不自动放行删除；抽检跳过（`checked=False`）不置 `ok=True`；STRM `pickcode` 精确匹配且清理前实时复核磁盘文件非空可读。
+- **逐文件、清单完整性与跨种子 inode 保护**：要求 `task_files` 选中视频集合与 `pt_pipeline_files` 完全一致（缺行即阻断）；删除前按路径与 `(dev, ino)` 双向核对其他活动种子共享硬链；qB 状态未知或整理路径文件大小变化时保留文件不标 `TORRENT_CLEANED`；洗版替代与孤立残留拒绝空 STRM 或无账本记录放行。
 
 ---
 

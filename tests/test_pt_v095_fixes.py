@@ -179,17 +179,19 @@ class PtV095FixesTests(unittest.TestCase):
                 """,
                 (pid, ih, tid, now, now, now),
             )
+            strm_conf = self.root / "confirmed_seed.strm"
+            strm_conf.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc999", encoding="utf-8")
             db.execute(
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path, size,
-                    cloud_path, cloud_size, local_sha1, cloud_sha1,
+                    cloud_path, cloud_pickcode, strm_path, cloud_size, local_sha1, cloud_sha1,
                     upload_status, verify_status, verify_detail_json, strm_ok, state, updated_at
-                ) VALUES (?, ?, 'id:0', ?, 4096, '/cloud/confirmed_seed.mkv', 4096, ?, ?,
+                ) VALUES (?, ?, 'id:0', ?, 4096, '/cloud/confirmed_seed.mkv', 'pc999', ?, 4096, ?, ?,
                           'SUCCESS', 'VERIFIED', ?, 1, 'VERIFIED', ?)
                 """,
                 (
-                    pid, tid, str(src),
+                    pid, tid, str(src), str(strm_conf),
                     hashlib.sha1(b"X" * 4096).hexdigest(),
                     hashlib.sha1(b"X" * 4096).hexdigest(),
                     json.dumps({

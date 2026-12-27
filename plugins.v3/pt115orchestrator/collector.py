@@ -413,12 +413,12 @@ class Collector:
         4) 自动清理完全由清理策略决定（已移除历史 cleanup_dry_run 全局拦截），不再绕过门禁。
         """
         cleanup_cfg = load_pt_config(self.store)
-        auto_active = (
-            cleanup_cfg.cleanup_timing_policy == "after_verified"
-            or (cleanup_cfg.cleanup_timing_policy == "after_seed" and cleanup_cfg.auto_cleanup_enabled)
-        )
-        if not auto_active:
+        # 显式区分预览/手动/自动：必须显式开启 auto_cleanup_enabled 且策略非 manual_only，
+        # 且旧配置 cleanup_dry_run=True 在升级后默认暂停自动删除，待用户重新保存确认后才生效。
+        if cleanup_cfg.cleanup_timing_policy == "manual_only" or not cleanup_cfg.auto_cleanup_enabled:
             return {"status": "skipped", "reason": "disabled"}
+        if cleanup_cfg.cleanup_dry_run:
+            return {"status": "skipped", "reason": "dry_run_guard"}
 
         interval_sec = max(5, int(cleanup_cfg.auto_cleanup_interval_minutes or 60)) * 60.0
         current = monotonic()
@@ -450,6 +450,7 @@ class Collector:
             phase="full",
             dry_run=False,
             allow_auto=True,
+            intent="auto",
             cancel_event=self.stopping,
             now=now,
         )

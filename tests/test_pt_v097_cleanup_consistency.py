@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,12 +30,15 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         pid = f"pt:qb:{info_hash}"
         src = self.root / "Dear.You.2026.1080p.WEB-DL.AAC2.0.H.264.mkv"
         src.write_bytes(b"D" * 64)
+        src_sha1 = hashlib.sha1(b"D" * 64).hexdigest()
+        strm_file = self.root / f"dear_{info_hash[:8]}.strm"
+        strm_file.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc343", encoding="utf-8")
         detail = {
             "mode": "strict",
             "cloud_exists": True,
             "size_ok": True,
             "sha1_ok": True,
-            "sha1_mode": "size_fallback",
+            "sha1_mode": "strict_sha1",
             "strm": {"exists": True, "readable": True, "matches_cloud": True},
             "ffprobe": {"checked": True, "ok": True},
             "metadata": {"ok": True},
@@ -59,12 +63,13 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path,
-                    cloud_path, cloud_fileid, size, cloud_size,
+                    cloud_path, cloud_fileid, cloud_pickcode, strm_path,
+                    local_sha1, cloud_sha1, size, cloud_size,
                     upload_status, verify_status, verify_detail_json,
                     strm_ok, ffprobe_ok, meta_ok, state, updated_at
                 ) VALUES (?, ?, 'id:0', ?, '/影视资源/电影/Dear You (2026)/Dear You.mkv',
-                          'cloud-343', ?, ?, 'SUCCESS', 'VERIFIED', ?, 1, 1, 1, 'VERIFIED', ?)
-                """, (pid, tid, str(src), src.stat().st_size, src.stat().st_size,
+                          'cloud-343', 'pc343', ?, ?, ?, ?, ?, 'SUCCESS', 'VERIFIED', ?, 1, 1, 1, 'VERIFIED', ?)
+                """, (pid, tid, str(src), str(strm_file), src_sha1, src_sha1, src.stat().st_size, src.stat().st_size,
                       json.dumps(detail, ensure_ascii=False), now),
             )
             if stale_row:
@@ -237,7 +242,7 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
 
         result = plugin.pt_verifier.verify_pipeline_task(
             self.store, pid, local_fast=False, enable_ffprobe=False,
-            cloud_lookup=unexpected_lookup, sync_ledger=False,
+            cloud_lookup=None, sync_ledger=False,
         )
         self.assertEqual(result["verified_files"], 1)
         self.assertEqual(result["total_files"], 1)
@@ -398,8 +403,8 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
             db.execute("UPDATE pt_pipeline_files SET upload_status='PENDING', verify_status='FAILED', cloud_path='', verify_detail_json='{}' WHERE pipeline_id=?", (pid,))
             db.execute(
                 """
-                INSERT INTO core_library_ledger(work_key,media_type,tmdb_id,title,year,object_id,provider_id,cloud_path,strm_path,strm_status,updated_at)
-                VALUES ('movie:999','movie','999','替换电影',2020,'new','new','/影视资源/电影/替换电影/2160p.mkv',?,'present',1796865000000)
+                INSERT INTO core_library_ledger(work_key,media_type,tmdb_id,title,year,object_id,provider_id,pickcode,size,cloud_path,strm_path,strm_status,updated_at)
+                VALUES ('movie:999','movie','999','替换电影',2020,'new','new','upgrade',128,'/影视资源/电影/替换电影/2160p.mkv',?,'present',1796865000000)
                 """, (str(replacement_strm),),
             )
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})

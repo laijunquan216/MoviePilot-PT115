@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -150,10 +151,11 @@ class PtV0931TighteningTests(unittest.TestCase):
         self.assertFalse(ev["eligible"])
 
         # strict verify 不再跳过 local_fast_skipped，且 verify_pending 纳入 verified_at=0/超期 VERIFIED 任务
+        src_sha1 = hashlib.sha1(src.read_bytes()).hexdigest()
         calls = []
         def cloud_lookup(p):
             calls.append(p)
-            return {"exists": True, "file_id": "f801", "pickcode": "pc8888888888", "size": 64, "sha1": ""}
+            return {"exists": True, "file_id": "f801", "pickcode": "pc8888888888", "size": 64, "sha1": src_sha1}
 
         res_pending = pt_verifier.verify_pending_tasks(
             self.store, local_fast=False, enable_ffprobe=False,
@@ -162,10 +164,10 @@ class PtV0931TighteningTests(unittest.TestCase):
         self.assertEqual(res_pending["checked"], 1)
         self.assertEqual(len(calls), 1)
 
-        # 真实核验完成后 verified_at = NOW；随后在有效期内再次调用应跳过且绝不刷新 verified_at
+        # 真实核验完成后 verified_at = NOW；随后在有效期内且无显式 cloud_lookup 时跳过且绝不刷新 verified_at
         res_skip = pt_verifier.verify_pipeline_task(
             self.store, pid, local_fast=False, enable_ffprobe=False,
-            cloud_lookup=cloud_lookup, sync_ledger=False, now=NOW + 3600 * 1000,
+            cloud_lookup=None, sync_ledger=False, now=NOW + 3600 * 1000,
         )
         self.assertEqual(res_skip["skipped_files"], 1)
         with self.store.read() as db:

@@ -498,29 +498,31 @@ def verify_strm_file(
     pending_cloud = False
     reason = "ok"
     if expected_pickcode:
+        exp_pc = str(expected_pickcode).strip().lower()
         try:
-            qs = parse_qs(urlsplit(first_line).query)
-            pc_vals = qs.get("pickcode") or qs.get("pick_code") or []
-            if any(v.strip() == expected_pickcode for v in pc_vals) or expected_pickcode in first_line:
-                matches = True
+            parsed_u = urlsplit(first_line)
+            qs = parse_qs(parsed_u.query)
+            pc_vals = [v.strip().lower() for v in (qs.get("pickcode") or qs.get("pick_code") or []) if v.strip()]
+            if pc_vals:
+                matches = any(v == exp_pc for v in pc_vals)
             else:
+                # 非 query pickcode 格式（如路径段），仅允许整段精确匹配，严禁 pc88 子串误配 pc888
+                segs = [seg.strip().lower() for seg in parsed_u.path.split("/") if seg.strip()]
+                matches = exp_pc in segs
+            if not matches:
                 reason = f"STRM pickcode 与云端不一致 (预期 {expected_pickcode})"
         except Exception:
-            if expected_pickcode in first_line:
-                matches = True
-            else:
-                reason = "STRM URL 解析失败且未匹配 pickcode"
+            reason = "STRM URL 解析失败且未匹配 pickcode"
     elif cloud_unavailable and (has_pickcode_url or first_line.startswith(("http://", "https://", "/"))):
         # 云端查询暂时不可用导致缺少预期 pickcode：不误报「STRM 路径与预期云端文件不匹配」，标为待云端恢复重试
         pending_cloud = True
         reason = "115 云端暂不可用，待云端恢复后核对 STRM pickcode"
-    elif has_pickcode_url and expected_cloud_path:
-        # 云端文件已确认存在但 MP StorageChain 未返回 pickcode 字段，且本地 STRM 是合法 P115StrmHelper pickcode 跳转链接
-        matches = True
     elif expected_cloud_path:
         fname = PurePosixPath(expected_cloud_path).name
         if expected_cloud_path in first_line or (fname and fname in first_line):
             matches = True
+        elif has_pickcode_url:
+            reason = "缺少预期云端 pickcode，无法确认 STRM 跳转链接指向预期云端文件"
         else:
             reason = "STRM 路径与预期云端文件不匹配"
     else:
@@ -581,8 +583,11 @@ def _default_cloud_lookup(
     *,
     storage_id: str = "",
     cloud_cache: dict[str, dict[str, Any]] | None = None,
+    allow_local_index: bool = False,
 ) -> dict[str, Any] | None:
-    """优先查进程内缓存、SQLite cloud_objects / core_library_ledger 索引（0 次 115 API），再回退 MP StorageChain。"""
+    """strict 云端核验优先查同批次远端缓存，再直接调 MP StorageChain 实时只读查询（受全局 115 限流器保护）；
+    严禁把本地历史账本（core_library_ledger）或旧索引当成远端实锤确认，彻底杜绝本地快检污染 strict 核验。
+    """
     cpath = str(cloud_path or "").strip()
     if not cpath:
         return None
@@ -590,60 +595,33 @@ def _default_cloud_lookup(
         cached = dict(cloud_cache[cpath])
         cached["_from_cache"] = True
         return cached
-    # 1. 尝试从 cloud_objects 索引读取（0 次 115 请求）
-    try:
-        with store.read() as db:
-            row = db.execute(
-                """
-                SELECT object_id, provider_id, path, size, sha1, pickcode
-                FROM cloud_objects
-                WHERE path=? AND kind='file'
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                (cpath,),
-            ).fetchone()
-            if row:
-                info = {
-                    "exists": True,
-                    "file_id": str(row["provider_id"] or row["object_id"] or ""),
-                    "pickcode": str(row["pickcode"] or ""),
-                    "size": int(row["size"] or 0),
-                    "sha1": str(row["sha1"] or "").lower(),
-                    "path": str(row["path"] or cpath),
-                    "_from_cache": True,
-                }
-                if cloud_cache is not None:
-                    cloud_cache[cpath] = info
-                return info
-    except Exception:
-        pass
-    # 1b. 再查资源库账本 core_library_ledger（独立 try，避免 cloud_objects 表结构差异阻断）
-    try:
-        with store.read() as db:
-            lrow = db.execute(
-                """
-                SELECT object_id, cloud_path, size, sha1, pickcode
-                FROM core_library_ledger
-                WHERE cloud_path=?
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                (cpath,),
-            ).fetchone()
-            if lrow and int(lrow["size"] or 0) > 0:
-                info = {
-                    "exists": True,
-                    "file_id": str(lrow["object_id"] or ""),
-                    "pickcode": str(lrow["pickcode"] or ""),
-                    "size": int(lrow["size"] or 0),
-                    "sha1": str(lrow["sha1"] or "").lower(),
-                    "path": str(lrow["cloud_path"] or cpath),
-                    "_from_cache": True,
-                }
-                if cloud_cache is not None:
-                    cloud_cache[cpath] = info
-                return info
-    except Exception:
-        pass
+    if allow_local_index:
+        try:
+            with store.read() as db:
+                lrow = db.execute(
+                    """
+                    SELECT object_id, cloud_path, size, sha1, pickcode
+                    FROM core_library_ledger
+                    WHERE cloud_path=?
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (cpath,),
+                ).fetchone()
+                if lrow and int(lrow["size"] or 0) > 0:
+                    info = {
+                        "exists": True,
+                        "file_id": str(lrow["object_id"] or ""),
+                        "pickcode": str(lrow["pickcode"] or ""),
+                        "size": int(lrow["size"] or 0),
+                        "sha1": str(lrow["sha1"] or "").lower(),
+                        "path": str(lrow["cloud_path"] or cpath),
+                        "_from_cache": True,
+                    }
+                    if cloud_cache is not None:
+                        cloud_cache[cpath] = info
+                    return info
+        except Exception:
+            pass
 
     # 2. 回退 MP StorageChain 实时只读查询（受全局 115 限流器保护；严格对齐 core_ledger：get_file_item_strict 异常时回退 get_file_item，再回退父目录 list_files 缓存）
     try:
@@ -817,46 +795,8 @@ def verify_pipeline_file(
             cloud_info = _default_cloud_lookup(store, cloud_path, storage_id=storage_id, cloud_cache=cloud_cache)
             remote_io_used = bool(cloud_info is not None and not cloud_info.get("_from_cache"))
 
+    # 严禁使用历史 core_library_ledger 覆盖远端不存在/不可用结果（T03/T25 止血：历史账本绝不能把 cloud_exists=False 翻回 True）
     cloud_exists = bool(cloud_info and cloud_info.get("exists"))
-    # 若按 cloud_path 直查失败（如片名含 * 被转义为全角 ＊），且本地 .strm 可读，尝试按 strm_path 或 STRM URL 中的 pickcode 回查本地账本
-    if not cloud_exists:
-        cand_strm = str(file_row.get("strm_path") or "").strip()
-        if cand_strm and Path(cand_strm).is_file():
-            try:
-                strm_first = next(
-                    (ln.strip() for ln in Path(cand_strm).read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()),
-                    "",
-                )
-                strm_pcs = parse_qs(urlsplit(strm_first).query).get("pickcode", []) if strm_first else []
-                strm_pc = str(strm_pcs[0]).strip() if strm_pcs else ""
-                with store.read() as db:
-                    has_ledger = db.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
-                    ).fetchone()
-                    if has_ledger:
-                        lrow = db.execute(
-                            "SELECT cloud_path, provider_id, object_id, pickcode, size, sha1 FROM core_library_ledger WHERE strm_path=? ORDER BY updated_at DESC LIMIT 1",
-                            (cand_strm,),
-                        ).fetchone()
-                        if lrow is None and strm_pc:
-                            lrow = db.execute(
-                                "SELECT cloud_path, provider_id, object_id, pickcode, size, sha1 FROM core_library_ledger WHERE pickcode=? ORDER BY updated_at DESC LIMIT 1",
-                                (strm_pc,),
-                            ).fetchone()
-                        if lrow is not None and str(lrow["cloud_path"] or "").strip():
-                            cloud_path = str(lrow["cloud_path"]).strip()
-                            cloud_info = {
-                                "exists": True,
-                                "file_id": str(lrow["provider_id"] or lrow["object_id"] or ""),
-                                "pickcode": str(lrow["pickcode"] or strm_pc or ""),
-                                "size": int(lrow["size"] or 0),
-                                "sha1": str(lrow["sha1"] or "").strip().lower(),
-                                "path": cloud_path,
-                                "_from_cache": True,
-                            }
-                            cloud_exists = True
-            except Exception:
-                pass
     cloud_file_id = str((cloud_info or {}).get("file_id") or file_row.get("cloud_fileid") or file_row.get("cloud_file_id") or "")
     cloud_pickcode = str((cloud_info or {}).get("pickcode") or file_row.get("cloud_pickcode") or "")
     cloud_size = int((cloud_info or {}).get("size") or file_row.get("cloud_size") or 0)
@@ -869,15 +809,16 @@ def verify_pipeline_file(
         local_sha1 = compute_file_sha1(local_path) or ""
 
     size_ok = bool(cloud_exists and expected_size > 0 and cloud_size == expected_size)
-    # 当 MP StorageChain 未返回云端 SHA1 时不再死锁，降级为「云端存在 + 精确大小一致」；有云端 SHA1 时仍严格比对
+    # strict 核验必须具备真实云端 SHA1 且与本地 SHA1 一致；云端未返回 SHA1 时单列 size_only_unconfirmed（待确认），
+    # 严禁仅凭大小一致降级为 VERIFIED 并放行自动删除。
     if cloud_exists and cloud_sha1:
         sha1_ok = bool(local_sha1 and local_sha1 == cloud_sha1)
         sha1_mode = "strict_sha1"
         sha1_note = "云端与本地 SHA1 一致" if sha1_ok else ("本地 SHA1 不可用" if not local_sha1 else "SHA1 校验不匹配")
     elif cloud_exists and size_ok:
-        sha1_ok = True
-        sha1_mode = "size_fallback"
-        sha1_note = "云端未返回 SHA1，已降级采用云端存在 + 精确大小一致核验"
+        sha1_ok = False
+        sha1_mode = "size_only_unconfirmed"
+        sha1_note = "云端未返回 SHA1，仅大小一致（待确认，不自动放行删除）"
     else:
         sha1_ok = False
         sha1_mode = "unavailable"
@@ -950,7 +891,7 @@ def verify_pipeline_file(
 
     ffprobe_res: dict[str, Any] = {"checked": False, "ok": False, "reason": "未执行"}
     if not enable_ffprobe:
-        ffprobe_res = {"checked": False, "ok": True, "reason": "已跳过 ffprobe 抽检"}
+        ffprobe_res = {"checked": False, "ok": False, "skipped": True, "reason": "已跳过 ffprobe 抽检"}
     elif strm_res.get("readable") and strm_res.get("url"):
         fallback_302 = ""
         if cloud_pickcode and p115_helper_url:
@@ -995,6 +936,8 @@ def verify_pipeline_file(
                 reasons.append("本地 SHA1 不可用")
             elif not sha1_ok:
                 reasons.append("SHA1 校验不匹配")
+        elif size_ok:
+            reasons.append("云端未返回 SHA1，仅大小一致（待确认，不自动放行删除）")
     if not strm_res.get("exists"):
         reasons.append(strm_res.get("reason") or "STRM 不存在")
     elif not strm_res.get("matches_cloud") and not strm_res.get("pending_cloud"):
@@ -1389,27 +1332,34 @@ def verify_pipeline_task(
             detail = json.loads(f.get("verify_detail_json") or "{}")
         except Exception:
             detail = {}
+        stored_strm = str(f.get("strm_path") or "").strip()
+        strm_disk_ok = False
+        if stored_strm:
+            try:
+                sp_obj = Path(stored_strm)
+                strm_disk_ok = sp_obj.is_file() and sp_obj.stat().st_size > 0
+            except OSError:
+                strm_disk_ok = False
+        ffprobe_satisfied = (
+            not enable_ffprobe
+            or (bool((detail.get("ffprobe") or {}).get("checked")) and bool((detail.get("ffprobe") or {}).get("ok")))
+        )
         cloud_ready = bool(
             str(f.get("verify_status") or "") == "VERIFIED"
+            and cloud_lookup is None
             and detail.get("mode") != "local_fast"
             and detail.get("cloud_exists")
             and detail.get("size_ok")
             and int(f.get("cloud_size") or 0) > 0
             and int(f.get("cloud_size") or 0) == int(f.get("size") or 0)
+            and strm_disk_ok
+            and ffprobe_satisfied
             and bool((detail.get("strm") or {}).get("exists"))
             and bool((detail.get("strm") or {}).get("readable"))
             and bool((detail.get("strm") or {}).get("matches_cloud"))
-            and (
-                (
-                    detail.get("sha1_mode") == "size_fallback"
-                    and bool(detail.get("sha1_ok"))
-                )
-                or (
-                    bool(f.get("local_sha1")) and bool(f.get("cloud_sha1"))
-                    and str(f.get("local_sha1")).lower() == str(f.get("cloud_sha1")).lower()
-                    and bool(detail.get("sha1_ok"))
-                )
-            )
+            and bool(f.get("local_sha1")) and bool(f.get("cloud_sha1"))
+            and str(f.get("local_sha1")).lower() == str(f.get("cloud_sha1")).lower()
+            and bool(detail.get("sha1_ok"))
         )
         file_se = _extract_file_se(f)
         file_se_consistent = (
@@ -1535,7 +1485,8 @@ def verify_pipeline_task(
         pending_reasons = [
             r for _, _, vr in results if vr["verify_status"] == "PENDING" for r in vr["reasons"]
         ]
-        next_task_state = "UPLOADED" if str(task["state"]) == "FAILED" else str(task["state"])
+        # 文件未全部 VERIFIED（例如云端暂不可用导致文件退回 PENDING）时，任务绝不得停留在 VERIFIED
+        next_task_state = "UPLOADED" if str(task["state"]) in ("FAILED", "VERIFIED") else str(task["state"])
         task_error = "；".join(dict.fromkeys(pending_reasons))[:500] if pending_reasons else ""
         if replacement_ok and next_task_state == "FAILED":
             next_task_state = "UPLOADED"
@@ -1591,9 +1542,9 @@ def verify_pipeline_task(
             )
             merged = {**orig, **vr, "cloud_path": resolved_cpath, "upload_status": next_upload_status, "state": f_state}
             updated_files.append(merged)
-        # 仅当本次真正执行了核验（非全部跳过）且进入 VERIFIED 时才刷新 verified_at，跳过路径绝不刷新 verified_at；
+        # 仅当本次真正执行了 strict 远端核验（非 local_fast 且非全部跳过）且进入 VERIFIED 时才刷新 verified_at；
         # 临时不可用（PENDING 且带待重试原因）递增 retry_count 便于观测退避重试进展
-        actually_verified = (len(results) > 0 and skipped_files < len(results))
+        actually_verified = (not use_local_fast and len(results) > 0 and skipped_files < len(results))
         transient_retry_bump = 1 if (not all_verified and not any_failed and not circuit_broken and bool(task_error)) else 0
         db.execute(
             """
@@ -1608,7 +1559,8 @@ def verify_pipeline_task(
         )
 
     ledger_synced = 0
-    if all_verified and sync_ledger:
+    # 严禁 local_fast 本地快检回写 core_library_ledger（防止本地文件大小伪装成 115 云端账本记录）
+    if all_verified and sync_ledger and not use_local_fast:
         ledger_synced = _sync_verified_task_to_ledger(store, task, updated_files, now=stamp)
 
     unit = "集" if str(task.get("media_type") or "").lower() == "tv" else "个视频"

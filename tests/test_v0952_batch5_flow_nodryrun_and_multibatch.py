@@ -78,27 +78,37 @@ class V0952Batch5RegressionTests(unittest.TestCase):
             store.start()
             self.addCleanup(store.stop)
 
+            # 1) 旧配置 cleanup_dry_run=True 在 v0.9.74 升级后默认暂停自动删除，防止误删（T05）
             pt_pipeline.save_pt_config(
                 store,
                 {
                     "cleanup_timing_policy": "after_verified",
-                    "cleanup_dry_run": True,  # 存量配置即使为 True 也不再全局阻断自动策略
+                    "cleanup_dry_run": True,
                     "auto_cleanup_enabled": True,
                     "auto_cleanup_interval_minutes": 5,
                 },
             )
-            # 模拟预览 dry_run=True 依然安全零删除
             preview_res = pt_cleanup.execute_cleanup(store, phase="full", dry_run=True, now=1_760_000_000_000)
             self.assertEqual(preview_res["mode"], "dry_run")
             self.assertEqual(preview_res["cleaned_count"], 0)
+            col_paused = collector_mod.Collector(store, cfg_mod.Settings())
+            self.assertEqual(col_paused._maybe_run_auto_cleanup(1_760_000_000_000)["status"], "skipped")
 
-            # 自动策略 allow_auto=True + dry_run=False 不再被 cleanup_dry_run=True 抛出 PermissionError
+            # 2) 用户重新保存确认（auto_cleanup_enabled=True 且 cleanup_dry_run=False）后，after_verified 正常自动执行
+            pt_pipeline.save_pt_config(
+                store,
+                {
+                    "cleanup_timing_policy": "after_verified",
+                    "cleanup_dry_run": False,
+                    "auto_cleanup_enabled": True,
+                    "auto_cleanup_interval_minutes": 5,
+                },
+            )
             live_auto_res = pt_cleanup.execute_cleanup(
-                store, phase="full", dry_run=False, allow_auto=True, now=1_760_000_000_000,
+                store, phase="full", dry_run=False, allow_auto=True, intent="auto", now=1_760_000_000_000,
             )
             self.assertEqual(live_auto_res["mode"], "live")
 
-            # Collector 自动清理直接以 status='executed' 执行
             col = collector_mod.Collector(store, cfg_mod.Settings())
             out = col._maybe_run_auto_cleanup(1_760_000_000_000)
             self.assertEqual(out["status"], "executed")

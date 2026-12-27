@@ -76,17 +76,19 @@ class PhaseP3CleanupTests(unittest.TestCase):
                 "ffprobe": {"checked": True, "ok": True},
                 "metadata": {"nfo": bool(meta_ok), "poster": bool(meta_ok), "ok": bool(meta_ok)},
             }
+            strm_file = self.root / f"{info_hash[:8]}.strm"
+            strm_file.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc100", encoding="utf-8")
             db.execute(
                 """
                 INSERT INTO pt_pipeline_files(
                     pipeline_id, task_id, file_key, local_src_path, transfer_dest_path,
-                    cloud_path, strm_path, size, local_sha1, cloud_sha1, cloud_size,
+                    cloud_path, cloud_pickcode, strm_path, size, local_sha1, cloud_sha1, cloud_size,
                     upload_status, verify_status, verify_detail_json,
                     strm_ok, ffprobe_ok, meta_ok, state, updated_at
-                ) VALUES (?, ?, 'id:0', ?, ?, '/影视资源/电影/test.mkv', '/strm/test.strm',
+                ) VALUES (?, ?, 'id:0', ?, ?, '/影视资源/电影/test.mkv', 'pc100', ?,
                           ?, ?, ?, ?, 'SUCCESS', 'VERIFIED', ?, 1, 1, ?, 'VERIFIED', ?)
                 """,
-                (pid, tid, str(src_path), str(dest_path), size, sha1, sha1, size,
+                (pid, tid, str(src_path), str(dest_path), str(strm_file), size, sha1, sha1, size,
                  json.dumps(detail), meta_ok, updated_at),
             )
         return pid
@@ -177,6 +179,7 @@ class PhaseP3CleanupTests(unittest.TestCase):
         pid = self._seed_verified_task("4444" + "d" * 36, src, dest, seeding_time_sec=0, ratio=0.0, updated_at=t0)
         pt_pipeline.save_pt_config(self.store, {
             "cleanup_timing_policy": "after_verified",
+            "auto_cleanup_enabled": True,
             "cleanup_dry_run": False,
         })
         ev = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=t0 + 60_000)

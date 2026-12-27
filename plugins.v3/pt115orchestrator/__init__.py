@@ -7,6 +7,7 @@ from datetime import date
 from functools import partial
 from pathlib import Path, PurePosixPath
 import json
+import logging
 import sqlite3
 from threading import Event as ThreadEvent, Lock, RLock
 from time import monotonic, time
@@ -42,6 +43,7 @@ from .store import Store, StoreError
 Page = Annotated[int, Query(ge=1, le=100000)]
 PageSize = Annotated[int, Query(ge=1, le=100)]
 Search = Annotated[str, Query(max_length=256)]
+_logger = logging.getLogger(__name__)
 
 SourcePath = Annotated[str, Query(min_length=1, max_length=1024)]
 
@@ -65,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.73"
+    plugin_version = "0.9.74"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -179,7 +181,7 @@ class PT115Orchestrator(_PluginBase):
                     store, boot_cfg, core_mp_adapter.MPNativeAdapter(),
                 )
                 if sweep_res.get("swept"):
-                    logger.info(
+                    _logger.info(
                         "PT115 启动存量纯 DV P5 零请求清扫完成: 降回 %d 项",
                         int(sweep_res.get("demoted_count") or 0),
                     )

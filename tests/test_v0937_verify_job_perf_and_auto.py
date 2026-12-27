@@ -66,13 +66,14 @@ class V0937VerifyJobPerfAndAutoTests(unittest.TestCase):
                     "strm_path": str(strm_file),
                     "size": 4096,
                 },
+                cloud_lookup=lambda _p: {"exists": True, "size": 4096, "sha1": "", "pickcode": "pc123"},
                 enable_ffprobe=False,
             )
 
+        # v0.9.74 P0：云端未返回 SHA1 时不计算无谓本地 SHA1，且单列 size_only_unconfirmed（PENDING 待确认）
         mock_sha1.assert_not_called()
-        self.assertEqual(vr["verify_status"], "VERIFIED", vr.get("reasons"))
-        self.assertFalse(vr["remote_io_used"])
-        self.assertEqual(vr["detail"]["sha1_mode"], "size_fallback")
+        self.assertEqual(vr["verify_status"], "PENDING")
+        self.assertEqual(vr["detail"]["sha1_mode"], "size_only_unconfirmed")
 
     def test_2_pt_verify_job_dedup_and_restart_interrupted_status(self) -> None:
         gate = Event()

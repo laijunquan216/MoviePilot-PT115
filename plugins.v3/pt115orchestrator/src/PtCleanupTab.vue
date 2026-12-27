@@ -189,11 +189,16 @@ const automaticCleanupActive = computed(() =>
   || (cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled),
 )
 // 第二期展示层：顶部摘要只反映已保存配置，未保存选择不冒充已生效
-const savedCfg = ref({ ...cfg })
+const savedCfg = ref({ ...cfg, cleanup_dry_run: true })
 const savedTimingOption = computed(() => timingOptions.find(o => o.key === savedCfg.value.cleanup_timing_policy) || timingOptions[0])
 const savedAutomaticCleanupActive = computed(() =>
+  Boolean(savedCfg.value.auto_cleanup_enabled)
+  && !Boolean(savedCfg.value.cleanup_dry_run)
+  && (savedCfg.value.cleanup_timing_policy === 'after_verified' || savedCfg.value.cleanup_timing_policy === 'after_seed'),
+)
+const legacyAutoCleanupPaused = computed(() =>
   savedCfg.value.cleanup_timing_policy === 'after_verified'
-  || (savedCfg.value.cleanup_timing_policy === 'after_seed' && savedCfg.value.auto_cleanup_enabled),
+  && (!Boolean(savedCfg.value.auto_cleanup_enabled) || Boolean(savedCfg.value.cleanup_dry_run)),
 )
 const configDirty = computed(() =>
   Number(cfg.min_seed_hours) !== Number(savedCfg.value.min_seed_hours)
@@ -319,7 +324,11 @@ async function loadAll() {
       cfg.cleanup_timing_policy = String(pRes.config.cleanup_timing_policy || 'after_seed')
       cfg.auto_cleanup_enabled = Boolean(pRes.config.auto_cleanup_enabled)
       if (cfg.cleanup_timing_policy !== 'after_seed') cfg.auto_cleanup_enabled = false
-      savedCfg.value = { ...cfg }
+      savedCfg.value = {
+        ...cfg,
+        auto_cleanup_enabled: Boolean(pRes.config.auto_cleanup_enabled),
+        cleanup_dry_run: Boolean(pRes.config.cleanup_dry_run),
+      }
     }
     // 清理已失效的勾选项
     const validIds = new Set(eligibleItems.value.map(i => i.pipeline_id))
@@ -336,12 +345,17 @@ async function saveCleanupSettings() {
   error.value = ''
   notice.value = ''
   try {
+    const enableAuto = (
+      cfg.cleanup_timing_policy === 'after_verified'
+      || (cfg.cleanup_timing_policy === 'after_seed' && Boolean(cfg.auto_cleanup_enabled))
+    )
     await api.post(url('/pt/config'), {
       min_seed_hours: cfg.min_seed_hours,
       min_ratio: cfg.min_ratio,
       delay_cleanup_minutes: Math.max(0, Number(cfg.delay_cleanup_minutes ?? 0)),
       cleanup_timing_policy: cfg.cleanup_timing_policy,
-      auto_cleanup_enabled: cfg.cleanup_timing_policy === 'after_seed' && cfg.auto_cleanup_enabled,
+      auto_cleanup_enabled: enableAuto,
+      cleanup_dry_run: !enableAuto,
     }, { feedback: 'silent' })
     notice.value = automaticCleanupActive.value
       ? (cfg.cleanup_timing_policy === 'after_verified' ? '已保存，核验完成后将自动清理' : '已保存，达标资源将自动清理')
@@ -597,7 +611,7 @@ onMounted(async () => {
       <div class="d-flex flex-wrap align-center justify-space-between ga-2">
         <div class="d-flex flex-wrap align-center ga-2">
           <v-chip :color="savedAutomaticCleanupActive ? 'success' : 'secondary'" variant="tonal" :prepend-icon="savedAutomaticCleanupActive ? 'mdi-robot-outline' : 'mdi-hand-back-left-outline'">
-            {{ savedAutomaticCleanupActive ? (savedCfg.cleanup_timing_policy === 'after_verified' ? '清理方式：核验后自动执行' : '清理方式：达标后自动执行') : '清理方式：人工勾选后执行' }}
+            {{ savedAutomaticCleanupActive ? (savedCfg.cleanup_timing_policy === 'after_verified' ? '清理方式：核验后自动执行' : '清理方式：达标后自动执行') : (legacyAutoCleanupPaused ? '清理方式：升级已暂停自动删除（需重新保存确认）' : '清理方式：人工勾选后执行') }}
           </v-chip>
           <v-chip size="small" color="primary" variant="outlined">
             策略：{{ savedTimingOption.label }}
