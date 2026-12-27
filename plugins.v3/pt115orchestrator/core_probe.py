@@ -246,6 +246,48 @@ def get_cached_probe(
     return None
 
 
+def load_all_cached_probes(store, *, allow_legacy_dv: bool = False) -> dict[str, dict]:
+    """一次查询批量载入全部有效探测缓存（用于 48,826 量级执行门禁，避免逐条 SQLite 查询）。"""
+    out: dict[str, dict] = {}
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_probe_cache'"
+        ).fetchone()
+        if not exists:
+            return out
+        for row in db.execute("SELECT cache_key, probe_json FROM core_probe_cache").fetchall():
+            ck = str(row["cache_key"] or "")
+            raw = row["probe_json"]
+            if not ck or not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if not allow_legacy_dv and is_legacy_dv_probe_cache(data):
+                continue
+            out[ck] = data
+    return out
+
+
+def lookup_cached_probe_from_map(
+    cache_map: dict[str, dict],
+    *,
+    sha1: str = "",
+    pickcode: str = "",
+    source_path: str = "",
+) -> dict | None:
+    if not cache_map:
+        return None
+    for key in _build_probe_cache_keys(sha1=sha1, pickcode=pickcode, source_path=source_path):
+        hit = cache_map.get(key)
+        if hit is not None:
+            return hit
+    return None
+
+
 def save_cached_probe(store, *, sha1: str = "", pickcode: str = "", source_path: str = "", probe: dict) -> None:
     keys = _build_probe_cache_keys(sha1=sha1, pickcode=pickcode, source_path=source_path)
     if not keys or not isinstance(probe, dict):

@@ -612,25 +612,26 @@ onMounted(loadConfig)
 
       <!-- 底部操作栏：真实执行开关 + 保存配置 -->
       <div class="pt115-flow-footer mt-2">
-        <div class="d-flex flex-wrap align-center ga-2">
-          <div class="d-flex align-center ga-1">
+        <div class="d-flex flex-wrap align-center ga-3">
+          <div class="pt115-live-toggle">
             <v-icon
               icon="mdi-shield-alert-outline"
               :color="form.real_115_write_enabled ? 'error' : 'primary'"
-              size="18"
+              size="19"
             />
-            <strong class="text-body-2">真实执行</strong>
+            <strong class="text-body-2 pt115-live-label">真实执行</strong>
             <v-switch
               v-model="form.real_115_write_enabled"
               color="error"
               density="compact"
+              inline
               hide-details
               aria-label="启用真实 115 执行"
               class="pt115-live-switch"
             />
           </div>
           <span class="pt115-footer-divider d-none d-sm-inline" />
-          <span class="text-caption text-medium-emphasis">
+          <span class="text-body-2 text-medium-emphasis">
             关闭时仅模拟，洗版旧文件仅移入暂存区。
           </span>
         </div>
@@ -704,45 +705,45 @@ onMounted(loadConfig)
 .pt115-flow-config {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: 2px;
 }
 .pt115-flow-config :deep(.v-field) {
-  --v-input-control-height: 30px;
-  min-height: 30px;
-  font-size: 0.8rem;
+  --v-input-control-height: 34px;
+  min-height: 34px;
+  font-size: 0.84rem;
 }
 .pt115-flow-config :deep(.v-field__input) {
-  min-height: 30px;
-  padding-top: 3px;
-  padding-bottom: 3px;
+  min-height: 34px;
+  padding-top: 4px;
+  padding-bottom: 4px;
 }
 .pt115-flow-topbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 .pt115-flow-brand-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
   background: linear-gradient(135deg, #3b82f6, #60a5fa);
   color: #fff;
   box-shadow: 0 3px 8px rgba(59, 130, 246, 0.24);
 }
 .pt115-flow-title {
   margin: 0;
-  font-size: 0.94rem;
+  font-size: 0.98rem;
   font-weight: 700;
 }
 .pt115-swimlanes {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
   align-items: stretch;
 }
 .pt115-lane {
@@ -754,11 +755,11 @@ onMounted(loadConfig)
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border-radius: 8px;
+  padding: 6px 12px;
+  border-radius: 10px;
   font-weight: 700;
-  font-size: 0.8rem;
-  margin-bottom: 6px;
+  font-size: 0.85rem;
+  margin-bottom: 8px;
 }
 .pt115-lane-banner--blue {
   background: linear-gradient(90deg, rgba(59, 130, 246, 0.16), rgba(96, 165, 250, 0.24));
@@ -773,20 +774,20 @@ onMounted(loadConfig)
 .pt115-flow-node {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 10px;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
   background: rgba(var(--v-theme-surface), 0.9);
   border: 1px solid rgba(var(--v-theme-on-surface), 0.1);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.04);
 }
 .pt115-flow-node--static {
   flex: 1 1 auto;
   align-items: center;
 }
 .pt115-flow-node--compact {
-  padding: 6px 8px;
-  gap: 6px;
+  padding: 8px 10px;
+  gap: 8px;
 }
 .pt115-flow-node--library {
   border-color: rgba(59, 130, 246, 0.45);
@@ -796,9 +797,9 @@ onMounted(loadConfig)
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
   flex-shrink: 0;
 }
 .pt115-node-icon--blue {
@@ -821,26 +822,26 @@ onMounted(loadConfig)
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px;
+  gap: 8px;
 }
 .pt115-node-title {
   font-weight: 700;
-  font-size: 0.84rem;
-  line-height: 1.25;
+  font-size: 0.88rem;
+  line-height: 1.3;
   white-space: nowrap;
 }
 .pt115-node-desc {
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   opacity: 0.72;
-  line-height: 1.2;
+  line-height: 1.25;
 }
 .pt115-conn-chip {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 2px 8px;
+  gap: 4px;
+  padding: 3px 9px;
   border-radius: 999px;
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
@@ -859,34 +860,34 @@ onMounted(loadConfig)
   display: flex;
   justify-content: center;
   align-items: center;
-  height: 12px;
+  height: 16px;
 }
 .pt115-arrow--blue { color: #3b82f6; }
 .pt115-arrow--pink { color: #ec4899; }
 .pt115-fork-connector {
-  height: 14px;
+  height: 18px;
   color: #3b82f6;
 }
 .pt115-fork-svg {
   width: 100%;
-  height: 14px;
+  height: 18px;
   display: block;
 }
 .pt115-fork-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.9fr);
-  gap: 8px;
+  gap: 10px;
 }
 .pt115-merge-connector {
-  height: 16px;
+  height: 20px;
 }
 .pt115-merge-svg {
   width: 100%;
-  height: 16px;
+  height: 20px;
   display: block;
 }
 .pt115-field-label {
-  font-size: 0.76rem;
+  font-size: 0.78rem;
   font-weight: 600;
   white-space: nowrap;
   align-self: center;
@@ -894,13 +895,13 @@ onMounted(loadConfig)
 }
 .pt115-browse-btn {
   flex-shrink: 0;
-  height: 30px !important;
+  height: 34px !important;
 }
 .pt115-strm-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 .pt115-strm-field {
   display: flex;
@@ -916,16 +917,33 @@ onMounted(loadConfig)
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: 10px;
+  gap: 12px;
+  padding: 8px 14px;
+  border-radius: 12px;
   background: rgba(var(--v-theme-surface), 0.92);
   border: 1px solid rgba(var(--v-theme-on-surface), 0.1);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
+}
+.pt115-live-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.pt115-live-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.pt115-live-switch {
+  flex: 0 0 auto !important;
+  margin-left: 4px;
+}
+.pt115-live-switch :deep(.v-selection-control) {
+  min-height: 28px;
 }
 .pt115-footer-divider {
   width: 1px;
-  height: 14px;
+  height: 16px;
   background: rgba(var(--v-theme-on-surface), 0.18);
 }
 .pt115-save-gradient-btn {

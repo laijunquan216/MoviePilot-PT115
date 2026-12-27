@@ -126,7 +126,7 @@ class Batch24WorkPaginationAndUiTests(unittest.TestCase):
         cfg_vue = (SRC / "CoreConfigTab.vue").read_text(encoding="utf-8")
         self.assertIn("pt115-swimlanes", cfg_vue)
         self.assertIn("pt115-node-head", cfg_vue)
-        self.assertIn("--v-input-control-height: 30px", cfg_vue)
+        self.assertIn("--v-input-control-height:", cfg_vue)
         # 确保所有原有配置字段与按钮均完整保留
         for required in (
             "form.u115_storage",

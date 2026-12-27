@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.82"
+    plugin_version = "0.9.83"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1660,148 +1660,214 @@ class PT115Orchestrator(_PluginBase):
                     "select_all_filter" if raw_filter is not None
                     else ("object_ids" if raw_ids is not None else "tasks")
                 )
-                if raw_filter is not None:
-                    f_view = str(raw_filter.get("view") or "").strip()
-                    f_search = str(raw_filter.get("search") or "").strip()
-                    f_job_id = str(raw_filter.get("job_id") or "").strip()
-                    f_excl = {
-                        str(x).strip()
-                        for x in (raw_filter.get("excluded_object_ids") or [])
-                        if str(x or "").strip()
-                    } if isinstance(raw_filter.get("excluded_object_ids"), list) else set()
-                    tasks = core_jobs.select_screen_items_by_filter(
-                        store,
-                        f_job_id,
-                        view=f_view,
-                        search=f_search,
-                        excluded_object_ids=f_excl,
-                    )
-                    requested_count = len(tasks)
-                    if not tasks:
-                        raise HTTPException(422, "当前筛选视图下暂无可执行条目，请调整筛选条件或重新扫描")
-                elif raw_ids is not None:
-                    id_list = [str(x).strip() for x in raw_ids if str(x or "").strip()]
-                    requested_count = len(dict.fromkeys(id_list))
-                    force_set = {
-                        str(x).strip()
-                        for x in (body.get("force_object_ids") or [])
-                        if str(x or "").strip()
-                    } if isinstance(body.get("force_object_ids"), list) else set()
-                    latest_screen = core_jobs.get_latest_done_job(store, kind="package_screen")
-                    screen_items = ((latest_screen or {}).get("result") or {}).get("items") or []
-                    by_id = {str(row.get("object_id") or ""): row for row in screen_items if isinstance(row, dict) and row.get("object_id")}
-                    tasks: list[dict[str, Any]] = []
-                    for oid in dict.fromkeys(id_list):
-                        row = by_id.get(oid)
-                        if not row:
-                            continue
-                        if row.get("decision") == "KEEP_IN_PACKAGE" or oid in force_set:
-                            tasks.append({**row, "force_execute": True, "target": row.get("target") or row.get("manual_target")})
-                        else:
-                            tasks.append(dict(row))
-                    if not tasks:
-                        raise HTTPException(422, "未在最近大包筛选结果中匹配到所选 object_ids，请先重新扫描筛选")
-                else:
-                    tasks = list(raw_tasks or [])
-                    requested_count = len(tasks)
+                force_set = {
+                    str(x).strip()
+                    for x in (body.get("force_object_ids") or [])
+                    if str(x or "").strip()
+                } if isinstance(body.get("force_object_ids"), list) else set()
+                batch_size = max(1, min(200, int(body.get("batch_size") or 100)))
 
-                matched_count = len(tasks)
-                skipped_executed_count = 0
-                if not dry_run:
-                    by_obj, by_src = core_executor.list_live_executed_map(store)
-                    tasks = [
-                        t for t in tasks
-                        if str(t.get("object_id") or "") not in by_obj
-                        and str(t.get("source_path") or "") not in by_src
-                    ]
-                    skipped_executed_count = matched_count - len(tasks)
-                    if not tasks:
-                        raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
-                    # 筛选阶段 + 执行前探测门禁：
-                    # 1) 非强迁项若 probe_verified is False 且无有效新版缓存（旧版缺 dv_profile/pure_dv 的 DV 缓存视为失效），归入 unverified；
-                    # 2) 若命中有效缓存，实际应用规则评估（_apply_probe_to_item）；不通过的项自动剔除并降回大包，其余合格项继续执行（不再整批 409 阻断）；
-                    # 3) 仅当剔除后剩余可执行数为 0 时才返回 409；进入 execute_core_tasks 后继续透传 pre_exec_probe=True 做最终执行前防线。
-                    unverified_tasks: list[dict[str, Any]] = []
-                    blocked_tasks: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-                    executable_tasks: list[dict[str, Any]] = []
-                    gate_adapter = None
-                    gate_ledger_map = None
-                    gate_exclusions = None
-                    for t in tasks:
-                        if t.get("force_execute"):
-                            executable_tasks.append(t)
-                            continue
-                        cached = core_probe.get_cached_probe(
-                            store,
-                            sha1=str(t.get("sha1") or ""),
-                            pickcode=str(t.get("pickcode") or ""),
-                            source_path=str(t.get("source_path") or ""),
+                def _prepare_execute_tasks(
+                    prep_store,
+                    *,
+                    report_fn=None,
+                    cancel_evt=None,
+                ) -> tuple[list[dict[str, Any]], int, int, int, int, int]:
+                    if raw_filter is not None:
+                        f_view = str(raw_filter.get("view") or "").strip()
+                        f_search = str(raw_filter.get("search") or "").strip()
+                        f_job_id = str(raw_filter.get("job_id") or "").strip()
+                        f_excl = {
+                            str(x).strip()
+                            for x in (raw_filter.get("excluded_object_ids") or [])
+                            if str(x or "").strip()
+                        } if isinstance(raw_filter.get("excluded_object_ids"), list) else set()
+                        cand_tasks = core_jobs.select_screen_items_by_filter(
+                            prep_store,
+                            f_job_id,
+                            view=f_view,
+                            search=f_search,
+                            excluded_object_ids=f_excl,
                         )
-                        if t.get("probe_verified") is False and cached is None:
-                            unverified_tasks.append(t)
-                            continue
-                        if cached is not None:
-                            if gate_adapter is None:
-                                gate_adapter = core_mp_adapter.MPNativeAdapter()
-                                gate_ledger_map, _ = core_ledger._load_ledger_maps(store)
-                                gate_exclusions = core_ledger.detect_rule_group_exclusions(gate_adapter, cfg.priority_rule_group)
-                            evaluated = core_probe._apply_probe_to_item(
-                                store,
-                                t,
-                                cached,
-                                cfg,
-                                gate_adapter,
-                                ledger_by_work=gate_ledger_map,
-                                rule_exclusions=gate_exclusions,
-                            )
-                            if str(evaluated.get("decision") or "") not in ("ADD", "UPGRADE"):
-                                blocked_tasks.append((t, evaluated, str(evaluated.get("reason") or "实测参数不符合规则组")))
+                        req_cnt = len(cand_tasks)
+                        if not cand_tasks:
+                            raise HTTPException(422, "当前筛选视图下暂无可执行条目，请调整筛选条件或重新扫描")
+                    elif raw_ids is not None:
+                        id_list = list(dict.fromkeys(str(x).strip() for x in raw_ids if str(x or "").strip()))
+                        req_cnt = len(id_list)
+                        latest_screen = core_jobs.get_latest_done_job(prep_store, kind="package_screen")
+                        screen_items = ((latest_screen or {}).get("result") or {}).get("items") or []
+                        by_id = {str(row.get("object_id") or ""): row for row in screen_items if isinstance(row, dict) and row.get("object_id")}
+                        cand_tasks = []
+                        for oid in id_list:
+                            row = by_id.get(oid)
+                            if not row:
                                 continue
-                        executable_tasks.append(t)
+                            if row.get("decision") == "KEEP_IN_PACKAGE" or oid in force_set:
+                                cand_tasks.append({**row, "force_execute": True, "target": row.get("target") or row.get("manual_target")})
+                            else:
+                                cand_tasks.append(dict(row))
+                        if not cand_tasks:
+                            raise HTTPException(422, "未在最近大包筛选结果中匹配到所选 object_ids，请先重新扫描筛选")
+                    else:
+                        cand_tasks = list(raw_tasks or [])
+                        req_cnt = len(cand_tasks)
 
-                    # 将被探测门拦截的项持久化降回大包，标注原因
-                    if blocked_tasks:
-                        latest_scr = core_jobs.get_latest_done_job(store, kind="package_screen")
-                        if latest_scr and isinstance(latest_scr.get("result"), dict):
-                            eval_by_oid = {str(orig.get("object_id") or ""): ev for orig, ev, _ in blocked_tasks if orig.get("object_id")}
-                            eval_by_src = {str(orig.get("source_path") or ""): ev for orig, ev, _ in blocked_tasks if orig.get("source_path")}
-                            scr_res = dict(latest_scr["result"])
-                            updated_items = []
-                            for row in (scr_res.get("items") or []):
-                                ev = eval_by_oid.get(str(row.get("object_id") or "")) or eval_by_src.get(str(row.get("source_path") or ""))
-                                updated_items.append(ev if ev is not None else row)
-                            scr_res["items"] = updated_items
-                            enriched_scr = core_executor.enrich_screening_with_executions(store, scr_res)
-                            if enriched_scr is not None:
-                                core_jobs.update_job_result(store, latest_scr["job_id"], enriched_scr)
+                    match_cnt = len(cand_tasks)
+                    skip_exec_cnt = 0
+                    blocked_cnt = 0
+                    unverified_cnt = 0
+                    if not dry_run:
+                        by_obj, by_src = core_executor.list_live_executed_map(prep_store)
+                        cand_tasks = [
+                            t for t in cand_tasks
+                            if str(t.get("object_id") or "") not in by_obj
+                            and str(t.get("source_path") or "") not in by_src
+                        ]
+                        skip_exec_cnt = match_cnt - len(cand_tasks)
+                        if not cand_tasks:
+                            raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
+                        # 批量一次载入探测缓存，避免 48,826 量级逐条查询 SQLite 导致 504 超时
+                        probe_cache_map = core_probe.load_all_cached_probes(prep_store)
+                        unverified_tasks: list[dict[str, Any]] = []
+                        blocked_tasks: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+                        executable_tasks: list[dict[str, Any]] = []
+                        gate_adapter = None
+                        gate_ledger_map = None
+                        gate_exclusions = None
+                        total_check = len(cand_tasks)
+                        for idx, t in enumerate(cand_tasks, start=1):
+                            if cancel_evt is not None and cancel_evt.is_set():
+                                break
+                            if report_fn is not None and (idx == 1 or idx % 500 == 0 or idx == total_check):
+                                report_fn("preparing", {
+                                    "mode": "live",
+                                    "batch_index": 0,
+                                    "batch_total": 0,
+                                    "processed_files": idx,
+                                    "total_files": total_check,
+                                    "done": 0,
+                                    "failed": 0,
+                                    "failed_object_ids": [],
+                                    "message": f"正在后台校验探测门禁（{idx}/{total_check}，已通过 {len(executable_tasks)} / 拦截 {len(blocked_tasks)}）…",
+                                })
+                            if t.get("force_execute"):
+                                executable_tasks.append(t)
+                                continue
+                            cached = core_probe.lookup_cached_probe_from_map(
+                                probe_cache_map,
+                                sha1=str(t.get("sha1") or ""),
+                                pickcode=str(t.get("pickcode") or ""),
+                                source_path=str(t.get("source_path") or ""),
+                            )
+                            if t.get("probe_verified") is False and cached is None:
+                                unverified_tasks.append(t)
+                                continue
+                            if cached is not None:
+                                if gate_adapter is None:
+                                    gate_adapter = core_mp_adapter.MPNativeAdapter()
+                                    gate_ledger_map, _ = core_ledger._load_ledger_maps(prep_store)
+                                    gate_exclusions = core_ledger.detect_rule_group_exclusions(gate_adapter, cfg.priority_rule_group)
+                                evaluated = core_probe._apply_probe_to_item(
+                                    prep_store,
+                                    t,
+                                    cached,
+                                    cfg,
+                                    gate_adapter,
+                                    ledger_by_work=gate_ledger_map,
+                                    rule_exclusions=gate_exclusions,
+                                )
+                                if str(evaluated.get("decision") or "") not in ("ADD", "UPGRADE"):
+                                    blocked_tasks.append((t, evaluated, str(evaluated.get("reason") or "实测参数不符合规则组")))
+                                    continue
+                            executable_tasks.append(t)
 
-                    if not executable_tasks:
+                        # 将被探测门拦截的项持久化降回大包，标注原因
                         if blocked_tasks:
-                            sample_reason = blocked_tasks[0][2]
-                            raise HTTPException(
-                                409,
-                                f"所选条目中有 {len(blocked_tasks)} 项实测媒体参数不符合规则组要求，已被探测门拦截禁止真实执行并已降回原大包（示例：{sample_reason}）",
-                            )
-                        if unverified_tasks:
-                            raise HTTPException(
-                                409,
-                                f"所选条目中有 {len(unverified_tasks)} 项尚未完成媒体流探测校验，校验通过前不可真实执行，请等待后台校验完成或点击「校验待入库项」",
-                            )
-                    tasks = executable_tasks
-                    probe_blocked_count = len(blocked_tasks)
-                    probe_unverified_skipped = len(unverified_tasks)
-                else:
-                    probe_blocked_count = 0
-                    probe_unverified_skipped = 0
+                            latest_scr = core_jobs.get_latest_done_job(prep_store, kind="package_screen")
+                            if latest_scr and isinstance(latest_scr.get("result"), dict):
+                                eval_by_oid = {str(orig.get("object_id") or ""): ev for orig, ev, _ in blocked_tasks if orig.get("object_id")}
+                                eval_by_src = {str(orig.get("source_path") or ""): ev for orig, ev, _ in blocked_tasks if orig.get("source_path")}
+                                scr_res = dict(latest_scr["result"])
+                                updated_items = []
+                                for row in (scr_res.get("items") or []):
+                                    ev = eval_by_oid.get(str(row.get("object_id") or "")) or eval_by_src.get(str(row.get("source_path") or ""))
+                                    updated_items.append(ev if ev is not None else row)
+                                scr_res["items"] = updated_items
+                                enriched_scr = core_executor.enrich_screening_with_executions(prep_store, scr_res)
+                                if enriched_scr is not None:
+                                    core_jobs.update_job_result(prep_store, latest_scr["job_id"], enriched_scr)
 
-            batch_size = max(1, min(200, int(body.get("batch_size") or 100)))
-            batches = [tasks[i:i + batch_size] for i in range(0, len(tasks), batch_size)]
-            total_tasks = len(tasks)
-            batch_total = len(batches)
+                        if not executable_tasks and not (cancel_evt is not None and cancel_evt.is_set()):
+                            if blocked_tasks:
+                                sample_reason = blocked_tasks[0][2]
+                                raise HTTPException(
+                                    409,
+                                    f"所选条目中有 {len(blocked_tasks)} 项实测媒体参数不符合规则组要求，已被探测门拦截禁止真实执行并已降回原大包（示例：{sample_reason}）",
+                                )
+                            if unverified_tasks:
+                                raise HTTPException(
+                                    409,
+                                    f"所选条目中有 {len(unverified_tasks)} 项尚未完成媒体流探测校验，校验通过前不可真实执行，请等待后台校验完成或点击「校验待入库项」",
+                                )
+                        cand_tasks = executable_tasks
+                        blocked_cnt = len(blocked_tasks)
+                        unverified_cnt = len(unverified_tasks)
+                    return cand_tasks, req_cnt, match_cnt, skip_exec_cnt, blocked_cnt, unverified_cnt
+
+                # 大批量（全选 select_all_filter 或 >20 项）立即创建 job 返回，准备与门禁校验全放后台异步，彻底杜绝 HTTP 504；
+                # 小批量（<=20 项显式 object_ids/tasks）保持同步门禁预检以即时返回 409/422 合同。
+                async_prepare = (
+                    raw_filter is not None
+                    or len(raw_ids or raw_tasks or []) > 20
+                )
+                prepped_sync: tuple[list[dict[str, Any]], int, int, int, int, int] | None = None
+                if async_prepare:
+                    if raw_filter is not None:
+                        f_view = str(raw_filter.get("view") or "").strip()
+                        f_search = str(raw_filter.get("search") or "").strip()
+                        f_job_id = str(raw_filter.get("job_id") or "").strip()
+                        f_excl = {
+                            str(x).strip()
+                            for x in (raw_filter.get("excluded_object_ids") or [])
+                            if str(x or "").strip()
+                        } if isinstance(raw_filter.get("excluded_object_ids"), list) else set()
+                        est_cnt = core_jobs.count_selectable_screen_items_by_filter(
+                            store, f_job_id, view=f_view, search=f_search, excluded_object_ids=f_excl,
+                        )
+                        if est_cnt <= 0:
+                            raise HTTPException(422, "当前筛选视图下暂无可执行条目，请调整筛选条件或重新扫描")
+                else:
+                    prepped_sync = _prepare_execute_tasks(store)
 
             def _runner(report, cancel):
                 mode_label = "真实执行" if not dry_run else "沙箱模拟"
                 mode_key = "live" if not dry_run else "dry_run"
+                if prepped_sync is not None:
+                    tasks, requested_count, matched_count, skipped_executed_count, probe_blocked_count, _probe_unverified_skipped = prepped_sync
+                else:
+                    report("preparing", {
+                        "mode": mode_key,
+                        "batch_index": 0,
+                        "batch_total": 0,
+                        "processed_files": 0,
+                        "total_files": 0,
+                        "done": 0,
+                        "failed": 0,
+                        "failed_object_ids": [],
+                        "message": f"正在后台加载待{mode_label}清单并校验探测门禁…",
+                    })
+                    try:
+                        with self._writable_store() as prep_store:
+                            tasks, requested_count, matched_count, skipped_executed_count, probe_blocked_count, _probe_unverified_skipped = _prepare_execute_tasks(
+                                prep_store, report_fn=report, cancel_evt=cancel,
+                            )
+                    except HTTPException as exc:
+                        raise RuntimeError(str(exc.detail)) from exc
+
+                batches = [tasks[i:i + batch_size] for i in range(0, len(tasks), batch_size)]
+                total_tasks = len(tasks)
+                batch_total = len(batches)
                 demote_note = (
                     f"（已自动剔除 {probe_blocked_count} 项不符规则条目降回大包）"
                     if probe_blocked_count > 0

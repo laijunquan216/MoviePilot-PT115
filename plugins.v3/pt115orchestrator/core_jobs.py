@@ -807,6 +807,68 @@ def query_screen_items_page(
     }
 
 
+def count_selectable_screen_items_by_filter(
+    store,
+    job_id: str = "",
+    *,
+    view: str = "",
+    search: str = "",
+    excluded_object_ids: set[str] | None = None,
+) -> int:
+    """快速统计当前筛选视图下可选条目数（SQLite 单次 COUNT，用于大包执行秒级启动预检）。"""
+    excluded = excluded_object_ids or set()
+    job = get_job(store, job_id, include_items=False) if job_id else get_latest_done_job(store, kind="package_screen", include_items=False)
+    if not job:
+        return 0
+    jid = str(job["job_id"])
+    where_sql, params = _screen_filter_sql(view, search)
+    with store.read() as db:
+        has_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_screen_items'"
+        ).fetchone()
+        mat_count = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=?", (jid,)).fetchone()[0]) if has_tbl else 0
+        if has_tbl and mat_count > 0:
+            total = int(
+                db.execute(
+                    f"""
+                    SELECT COUNT(*) FROM core_screen_items
+                    WHERE job_id=? AND ({where_sql})
+                      AND executed=0
+                      AND (decision IN ('ADD','UPGRADE') OR (decision='KEEP_IN_PACKAGE' AND manual_eligible=1))
+                    """,
+                    (jid, *params),
+                ).fetchone()[0]
+            )
+            if not excluded:
+                return total
+            # 排除集通常极小，仅统计命中排除集的条数相减
+            excl_list = [x for x in excluded if x]
+            if not excl_list:
+                return total
+            excl_hit = 0
+            for i in range(0, len(excl_list), 500):
+                chunk = excl_list[i:i + 500]
+                ph = ",".join("?" for _ in chunk)
+                excl_hit += int(
+                    db.execute(
+                        f"""
+                        SELECT COUNT(*) FROM core_screen_items
+                        WHERE job_id=? AND ({where_sql})
+                          AND executed=0
+                          AND (decision IN ('ADD','UPGRADE') OR (decision='KEEP_IN_PACKAGE' AND manual_eligible=1))
+                          AND object_id IN ({ph})
+                        """,
+                        (jid, *params, *chunk),
+                    ).fetchone()[0]
+                )
+            return max(0, total - excl_hit)
+    return len(
+        select_screen_items_by_filter(
+            store, jid, view=view, search=search, excluded_object_ids=excluded,
+        )
+    )
+
+
 def select_screen_items_by_filter(
     store,
     job_id: str = "",
