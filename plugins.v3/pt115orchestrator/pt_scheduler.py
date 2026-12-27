@@ -193,7 +193,7 @@ def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list
                     page_items = rc.douban_tv_weekly_chinese(page=current_page, count=page_size) or []
                 elif source == "douban_tv_weekly_global" and hasattr(rc, "douban_tv_weekly_global"):
                     page_items = rc.douban_tv_weekly_global(page=current_page, count=page_size) or []
-                elif hasattr(rc, "douban_movie_hot"):
+                elif source == "douban_movie_hot" and hasattr(rc, "douban_movie_hot"):
                     page_items = rc.douban_movie_hot(page=current_page, count=page_size) or []
             except Exception:
                 page_items = []

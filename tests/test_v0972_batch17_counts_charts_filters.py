@@ -261,6 +261,38 @@ class V0972Batch17Tests(unittest.TestCase):
             self.assertEqual(status["filters"]["min_rating"], 7.5)
             self.assertEqual(status["filters"]["year"], "2026")
 
+    def test_5_missing_recommend_method_does_not_fallback_to_movie_hot(self) -> None:
+        """RecommendChain 仅有 douban_movie_hot 时，请求 douban_tv_weekly_global 绝不得误调 movie_hot，应正确落到 DoubanChain 兜底。"""
+        calls: list[str] = []
+
+        class _OnlyMovieHotRecommendChain:
+            def douban_movie_hot(self, page=1, count=25):
+                calls.append("rc.douban_movie_hot")
+                return [{"id": "9999", "title": "误拉电影", "year": "2026", "vote_average": 8.0}]
+
+        class _FallbackDoubanChain:
+            def tv_weekly_global(self, page=1, count=25):
+                calls.append("dc.tv_weekly_global")
+                return [{"id": "8888", "title": "正确全球剧", "year": "2026", "vote_average": 9.1, "type": "电视剧"}]
+
+        fake_rec_mod = types.ModuleType("app.chain.recommend")
+        fake_rec_mod.RecommendChain = _OnlyMovieHotRecommendChain
+        fake_dc_mod = types.ModuleType("app.chain.douban")
+        fake_dc_mod.DoubanChain = _FallbackDoubanChain
+
+        with patch.dict(sys.modules, {
+            "app": types.ModuleType("app"),
+            "app.chain": types.ModuleType("app.chain"),
+            "app.chain.recommend": fake_rec_mod,
+            "app.chain.douban": fake_dc_mod,
+        }):
+            items = pt_scheduler._default_douban_fetcher("douban_tv_weekly_global", page=1, count=10)
+
+        self.assertNotIn("rc.douban_movie_hot", calls)
+        self.assertEqual(calls, ["dc.tv_weekly_global"])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "正确全球剧")
+
 
 if __name__ == "__main__":
     unittest.main()
