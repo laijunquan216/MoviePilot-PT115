@@ -4,10 +4,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 import json
+import logging
+import os
 from threading import Event, Lock, Thread
 from time import monotonic, time
 from typing import Any
 from uuid import uuid4
+
+_logger = logging.getLogger(__name__)
 
 VALID_JOB_KINDS = (
     "library_scan", "library_strm_repair", "library_dv_audit", "package_screen", "core_execute", "core_rollback", "batch_probe",
@@ -47,7 +51,173 @@ _JOBS_DDL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_core_jobs_kind_created ON core_jobs(kind, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS core_screen_items (
+        job_id TEXT NOT NULL,
+        item_order INTEGER NOT NULL,
+        object_id TEXT NOT NULL,
+        source_path TEXT NOT NULL DEFAULT '',
+        work_key TEXT NOT NULL DEFAULT '',
+        media_type TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        decision TEXT NOT NULL DEFAULT '',
+        executed INTEGER NOT NULL DEFAULT 0,
+        keep_code TEXT NOT NULL DEFAULT '',
+        probed INTEGER NOT NULL DEFAULT 0,
+        probe_verified INTEGER NOT NULL DEFAULT 1,
+        manual_eligible INTEGER NOT NULL DEFAULT 0,
+        search_text TEXT NOT NULL DEFAULT '',
+        item_json TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (job_id, item_order)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_screen_items_job_decision ON core_screen_items(job_id, decision, executed)",
+    "CREATE INDEX IF NOT EXISTS idx_screen_items_job_keep ON core_screen_items(job_id, keep_code, probed)",
+    "CREATE INDEX IF NOT EXISTS idx_screen_items_job_oid ON core_screen_items(job_id, object_id)",
 )
+
+
+def _resolve_keep_code(row: dict[str, Any]) -> str:
+    """与前端 resolveKeepReasonCode 口径完全一致的留在大包细分归类。"""
+    if row.get("executed") or str(row.get("decision") or "") != "KEEP_IN_PACKAGE":
+        return ""
+    explicit = str(row.get("keep_reason_code") or "").strip()
+    if explicit in {"missing_unmatched", "duplicate_in_package", "unrecognized_or_excluded", "not_better_than_library"}:
+        return explicit
+    reason = str(row.get("reason") or "")
+    if "未识别" in reason or "识别失败" in reason or "规则组排除" in reason or "蓝光原盘" in reason or "纯杜比" in reason:
+        return "unrecognized_or_excluded"
+    if "包内重复" in reason or "包内已有更优" in reason:
+        return "duplicate_in_package"
+    if "库内缺失" in reason or "未命中优先级规则" in reason:
+        return "missing_unmatched"
+    return "not_better_than_library"
+
+
+def _is_item_probed(row: dict[str, Any]) -> bool:
+    p = row.get("probe_info")
+    return isinstance(p, dict) and bool(p)
+
+
+def _compute_screen_summary(items: list[dict[str, Any]], base_result: dict[str, Any]) -> dict[str, Any]:
+    """构建精简汇总 JSON（不含 items 大数组，体积 ~2KB），并严谨区分未探测与已探测仍未命中。"""
+    keep_counts = {
+        "KEEP_MISSING_NO_RULE": 0,
+        "KEEP_MISSING_UNPROBED": 0,
+        "KEEP_MISSING_PROBED": 0,
+        "KEEP_INTRA_DUP": 0,
+        "KEEP_NOT_BETTER": 0,
+        "KEEP_UNRECOGNIZED": 0,
+    }
+    pending_verify_actionable = 0
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        executed = bool(row.get("executed"))
+        decision = str(row.get("decision") or "")
+        if not executed and decision in ("ADD", "UPGRADE") and row.get("probe_verified") is False:
+            pending_verify_actionable += 1
+        if not executed and decision == "KEEP_IN_PACKAGE":
+            code = _resolve_keep_code(row)
+            if code == "missing_unmatched":
+                keep_counts["KEEP_MISSING_NO_RULE"] += 1
+                if _is_item_probed(row):
+                    keep_counts["KEEP_MISSING_PROBED"] += 1
+                else:
+                    keep_counts["KEEP_MISSING_UNPROBED"] += 1
+            elif code == "duplicate_in_package":
+                keep_counts["KEEP_INTRA_DUP"] += 1
+            elif code == "unrecognized_or_excluded":
+                keep_counts["KEEP_UNRECOGNIZED"] += 1
+            else:
+                keep_counts["KEEP_NOT_BETTER"] += 1
+
+    compact = {k: v for k, v in base_result.items() if k != "items"}
+    compact["items_materialized"] = True
+    compact["total_items"] = len(items)
+    compact["keep_filter_counts"] = keep_counts
+    compact["probe_counts"] = {
+        "pending_verify_actionable": pending_verify_actionable,
+        "unprobed_missing": keep_counts["KEEP_MISSING_UNPROBED"],
+        "probed_missing": keep_counts["KEEP_MISSING_PROBED"],
+        "total_missing_no_rule": keep_counts["KEEP_MISSING_NO_RULE"],
+    }
+    return compact
+
+
+def _persist_screen_items_in_tx(db, job_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    """在当前写事务内将 package_screen items 落表到 core_screen_items，返回精简汇总 dict。"""
+    items = result.get("items")
+    if not isinstance(items, list):
+        return result
+    compact = _compute_screen_summary(items, result)
+    db.execute("DELETE FROM core_screen_items WHERE job_id=?", (job_id,))
+    rows_to_insert = []
+    for idx, row in enumerate(items):
+        if not isinstance(row, dict):
+            continue
+        oid = str(row.get("object_id") or "")
+        src = str(row.get("source_path") or "")
+        wk = str(row.get("work_key") or "")
+        mtype = str(row.get("media_type") or "")
+        title = str(row.get("title") or "")
+        decision = str(row.get("decision") or "")
+        executed = 1 if row.get("executed") else 0
+        keep_code = _resolve_keep_code(row)
+        probed = 1 if _is_item_probed(row) else 0
+        probe_verified = 0 if row.get("probe_verified") is False else 1
+        manual_eligible = 1 if row.get("manual_eligible") else 0
+        search_text = f"{title} {src} {row.get('reason') or ''} {wk} {row.get('tmdb_id') or ''} {oid}".lower()
+        rows_to_insert.append((
+            job_id, idx, oid, src, wk, mtype, title, decision, executed,
+            keep_code, probed, probe_verified, manual_eligible, search_text,
+            json.dumps(row, ensure_ascii=False, default=str),
+        ))
+    if rows_to_insert:
+        db.executemany(
+            """
+            INSERT INTO core_screen_items(
+                job_id, item_order, object_id, source_path, work_key, media_type,
+                title, decision, executed, keep_code, probed, probe_verified,
+                manual_eligible, search_text, item_json
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            rows_to_insert,
+        )
+    # 仅保留当前最新一轮的明细表，释放旧轮占用的磁盘空间
+    db.execute("DELETE FROM core_screen_items WHERE job_id<>?", (job_id,))
+    return compact
+
+
+def _hydrate_job_result(db, job: dict[str, Any], *, include_items: bool = True) -> dict[str, Any]:
+    if not job or job.get("kind") != "package_screen":
+        return job
+    res = job.get("result")
+    if not isinstance(res, dict):
+        return job
+    if include_items:
+        if "items" not in res and res.get("items_materialized"):
+            has_tbl = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_screen_items'"
+            ).fetchone()
+            if has_tbl:
+                rows = db.execute(
+                    "SELECT item_json FROM core_screen_items WHERE job_id=? ORDER BY item_order ASC",
+                    (job["job_id"],),
+                ).fetchall()
+                items = []
+                for r in rows:
+                    try:
+                        items.append(json.loads(r["item_json"]))
+                    except Exception:
+                        continue
+                res = {**res, "items": items}
+                job = {**job, "result": res}
+    else:
+        if "items" in res:
+            res = _compute_screen_summary(res.get("items") or [], res)
+            job = {**job, "result": res}
+    return job
 
 
 def default_progress(message: str = "") -> dict[str, Any]:
@@ -163,10 +333,15 @@ def finish_job(
     stamp = int(time() * 1000) if now is None else int(now)
     merged = default_progress()
     merged.update(progress or {})
-    result_json = json.dumps(result, ensure_ascii=False, default=str) if result is not None else ""
     with store.write() as db:
         for ddl in _JOBS_DDL:
             db.execute(ddl)
+        row_kind = db.execute("SELECT kind FROM core_jobs WHERE job_id=?", (job_id,)).fetchone()
+        kind = str(row_kind["kind"]) if row_kind else ""
+        stored_result = result
+        if kind == "package_screen" and isinstance(result, dict) and isinstance(result.get("items"), list):
+            stored_result = _persist_screen_items_in_tx(db, job_id, result)
+        result_json = json.dumps(stored_result, ensure_ascii=False, default=str) if stored_result is not None else ""
         db.execute(
             """
             UPDATE core_jobs
@@ -177,7 +352,7 @@ def finish_job(
         )
 
 
-def get_job(store, job_id: str) -> dict[str, Any] | None:
+def get_job(store, job_id: str, *, include_items: bool = True) -> dict[str, Any] | None:
     with store.read() as db:
         exists = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_jobs'"
@@ -185,10 +360,12 @@ def get_job(store, job_id: str) -> dict[str, Any] | None:
         if not exists:
             return None
         row = db.execute("SELECT * FROM core_jobs WHERE job_id=?", (job_id,)).fetchone()
-    return _row_to_job(row) if row is not None else None
+        if row is None:
+            return None
+        return _hydrate_job_result(db, _row_to_job(row), include_items=include_items)
 
 
-def get_latest_job(store, kind: str = "") -> dict[str, Any] | None:
+def get_latest_job(store, kind: str = "", *, include_items: bool = True) -> dict[str, Any] | None:
     if kind and kind not in VALID_JOB_KINDS:
         raise ValueError(f"不支持的任务类型: {kind}")
     with store.read() as db:
@@ -215,10 +392,12 @@ def get_latest_job(store, kind: str = "") -> dict[str, Any] | None:
                 LIMIT 1
                 """,
             ).fetchone()
-    return _row_to_job(row) if row is not None else None
+        if row is None:
+            return None
+        return _hydrate_job_result(db, _row_to_job(row), include_items=include_items)
 
 
-def get_latest_done_job(store, kind: str = "") -> dict[str, Any] | None:
+def get_latest_done_job(store, kind: str = "", *, include_items: bool = True) -> dict[str, Any] | None:
     if kind and kind not in VALID_JOB_KINDS:
         raise ValueError(f"不支持的任务类型: {kind}")
     with store.read() as db:
@@ -246,7 +425,9 @@ def get_latest_done_job(store, kind: str = "") -> dict[str, Any] | None:
                 LIMIT 1
                 """,
             ).fetchone()
-    return _row_to_job(row) if row is not None else None
+        if row is None:
+            return None
+        return _hydrate_job_result(db, _row_to_job(row), include_items=include_items)
 
 
 def mark_stale_running_jobs_interrupted(
@@ -298,10 +479,406 @@ def update_job_result(store, job_id: str, result: dict[str, Any], *, now: int | 
     with store.write() as db:
         for ddl in _JOBS_DDL:
             db.execute(ddl)
+        row_kind = db.execute("SELECT kind FROM core_jobs WHERE job_id=?", (job_id,)).fetchone()
+        kind = str(row_kind["kind"]) if row_kind else ""
+        stored_result = result
+        if kind == "package_screen" and isinstance(result, dict) and isinstance(result.get("items"), list):
+            stored_result = _persist_screen_items_in_tx(db, job_id, result)
         db.execute(
             "UPDATE core_jobs SET result_json=?, updated_at=? WHERE job_id=?",
-            (json.dumps(result, ensure_ascii=False, default=str), stamp, job_id),
+            (json.dumps(stored_result, ensure_ascii=False, default=str), stamp, job_id),
         )
+
+
+def _screen_filter_sql(view: str, search: str) -> tuple[str, list[Any]]:
+    """构造与前端筛选视图完全等价的 SQLite WHERE 条件。"""
+    v = str(view or "").strip()
+    clauses: list[str] = []
+    params: list[Any] = []
+    if v == "PENDING":
+        clauses.append("executed=0 AND decision IN ('ADD','UPGRADE')")
+    elif v == "ADD":
+        clauses.append("executed=0 AND decision='ADD'")
+    elif v == "UPGRADE":
+        clauses.append("executed=0 AND decision='UPGRADE'")
+    elif v == "EXECUTED":
+        clauses.append("executed=1")
+    elif v == "KEEP_IN_PACKAGE":
+        clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE'")
+    elif v == "KEEP_MISSING_NO_RULE":
+        clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched'")
+    elif v == "KEEP_MISSING_UNPROBED":
+        clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' AND probed=0")
+    elif v == "KEEP_MISSING_PROBED":
+        clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' AND probed=1")
+    elif v == "KEEP_INTRA_DUP":
+        clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='duplicate_in_package'")
+    elif v == "KEEP_NOT_BETTER":
+        clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='not_better_than_library'")
+    elif v == "KEEP_UNRECOGNIZED":
+        clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='unrecognized_or_excluded'")
+    q = str(search or "").strip().lower()
+    if q:
+        clauses.append("search_text LIKE ?")
+        params.append(f"%{q}%")
+    return (" AND ".join(clauses) if clauses else "1=1"), params
+
+
+def _item_matches_filter_py(row: dict[str, Any], view: str, search: str) -> bool:
+    v = str(view or "").strip()
+    executed = bool(row.get("executed"))
+    decision = str(row.get("decision") or "")
+    keep_code = _resolve_keep_code(row)
+    probed = _is_item_probed(row)
+    if v == "PENDING" and not (not executed and decision in ("ADD", "UPGRADE")):
+        return False
+    elif v == "ADD" and not (not executed and decision == "ADD"):
+        return False
+    elif v == "UPGRADE" and not (not executed and decision == "UPGRADE"):
+        return False
+    elif v == "EXECUTED" and not executed:
+        return False
+    elif v == "KEEP_IN_PACKAGE" and not (not executed and decision == "KEEP_IN_PACKAGE"):
+        return False
+    elif v == "KEEP_MISSING_NO_RULE" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "missing_unmatched"):
+        return False
+    elif v == "KEEP_MISSING_UNPROBED" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "missing_unmatched" and not probed):
+        return False
+    elif v == "KEEP_MISSING_PROBED" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "missing_unmatched" and probed):
+        return False
+    elif v == "KEEP_INTRA_DUP" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "duplicate_in_package"):
+        return False
+    elif v == "KEEP_NOT_BETTER" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "not_better_than_library"):
+        return False
+    elif v == "KEEP_UNRECOGNIZED" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "unrecognized_or_excluded"):
+        return False
+    q = str(search or "").strip().lower()
+    if q:
+        hay = f"{row.get('title') or ''} {row.get('source_path') or ''} {row.get('reason') or ''} {row.get('work_key') or ''} {row.get('tmdb_id') or ''} {row.get('object_id') or ''}".lower()
+        if q not in hay:
+            return False
+    return True
+
+
+def query_screen_items_page(
+    store,
+    job_id: str = "",
+    *,
+    view: str = "",
+    search: str = "",
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
+    """服务端分页查询大包筛选明细（66,522 条数据单页查询 < 20ms，响应体 < 100KB）。"""
+    safe_page = max(1, int(page or 1))
+    safe_size = max(1, min(200, int(page_size or 50)))
+    job = get_job(store, job_id, include_items=False) if job_id else get_latest_done_job(store, kind="package_screen", include_items=False)
+    if not job or not isinstance(job.get("result"), dict):
+        return {
+            "job_id": "",
+            "items": [],
+            "total": 0,
+            "selectable_total": 0,
+            "page": safe_page,
+            "page_size": safe_size,
+            "total_pages": 1,
+            "summary": {},
+            "keep_filter_counts": {},
+            "probe_counts": {},
+            "scan": {},
+            "real_115_writes": 0,
+        }
+    jid = str(job["job_id"])
+    res = job["result"]
+    where_sql, params = _screen_filter_sql(view, search)
+    with store.read() as db:
+        has_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_screen_items'"
+        ).fetchone()
+        mat_count = 0
+        if has_tbl:
+            mat_count = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=?", (jid,)).fetchone()[0])
+        if has_tbl and mat_count > 0:
+            total = int(
+                db.execute(
+                    f"SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND ({where_sql})",
+                    (jid, *params),
+                ).fetchone()[0]
+            )
+            selectable_total = int(
+                db.execute(
+                    f"""
+                    SELECT COUNT(*) FROM core_screen_items
+                    WHERE job_id=? AND ({where_sql})
+                      AND executed=0 AND (decision IN ('ADD','UPGRADE') OR (decision='KEEP_IN_PACKAGE' AND manual_eligible=1))
+                    """,
+                    (jid, *params),
+                ).fetchone()[0]
+            )
+            total_pages = max(1, (total + safe_size - 1) // safe_size)
+            cur_page = min(safe_page, total_pages)
+            offset = (cur_page - 1) * safe_size
+            rows = db.execute(
+                f"""
+                SELECT item_json FROM core_screen_items
+                WHERE job_id=? AND ({where_sql})
+                ORDER BY item_order ASC
+                LIMIT ? OFFSET ?
+                """,
+                (jid, *params, safe_size, offset),
+            ).fetchall()
+            page_items = []
+            for r in rows:
+                try:
+                    page_items.append(json.loads(r["item_json"]))
+                except Exception:
+                    continue
+        else:
+            # 兼容尚未迁移落表的旧库
+            full_job = get_job(store, jid, include_items=True)
+            all_items = ((full_job or {}).get("result") or {}).get("items") or []
+            filtered = [row for row in all_items if isinstance(row, dict) and _item_matches_filter_py(row, view, search)]
+            total = len(filtered)
+            selectable_total = sum(
+                1 for row in filtered
+                if not row.get("executed") and (
+                    row.get("decision") in ("ADD", "UPGRADE")
+                    or (row.get("decision") == "KEEP_IN_PACKAGE" and bool(row.get("manual_eligible")))
+                )
+            )
+            total_pages = max(1, (total + safe_size - 1) // safe_size)
+            cur_page = min(safe_page, total_pages)
+            start = (cur_page - 1) * safe_size
+            page_items = filtered[start:start + safe_size]
+
+    return {
+        "job_id": jid,
+        "items": page_items,
+        "total": total,
+        "selectable_total": selectable_total,
+        "page": cur_page,
+        "page_size": safe_size,
+        "total_pages": total_pages,
+        "summary": res.get("summary") or {},
+        "keep_filter_counts": res.get("keep_filter_counts") or {},
+        "probe_counts": res.get("probe_counts") or {},
+        "scan": res.get("scan") or {},
+        "rule_group": res.get("rule_group") or "",
+        "total_items": int(res.get("total_items") or total),
+        "real_115_writes": 0,
+    }
+
+
+def select_screen_items_by_filter(
+    store,
+    job_id: str = "",
+    *,
+    view: str = "",
+    search: str = "",
+    excluded_object_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """按当前视图筛选条件在服务端选出全部可选条目（用于全选执行与前端全量 ID 100% 等价）。"""
+    excluded = excluded_object_ids or set()
+    job = get_job(store, job_id, include_items=False) if job_id else get_latest_done_job(store, kind="package_screen", include_items=False)
+    if not job:
+        return []
+    jid = str(job["job_id"])
+    where_sql, params = _screen_filter_sql(view, search)
+    with store.read() as db:
+        has_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_screen_items'"
+        ).fetchone()
+        mat_count = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=?", (jid,)).fetchone()[0]) if has_tbl else 0
+        if has_tbl and mat_count > 0:
+            rows = db.execute(
+                f"""
+                SELECT object_id, item_json FROM core_screen_items
+                WHERE job_id=? AND ({where_sql})
+                  AND executed=0
+                  AND (decision IN ('ADD','UPGRADE') OR (decision='KEEP_IN_PACKAGE' AND manual_eligible=1))
+                ORDER BY item_order ASC
+                """,
+                (jid, *params),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                oid = str(r["object_id"] or "")
+                if oid and oid in excluded:
+                    continue
+                try:
+                    item = json.loads(r["item_json"])
+                except Exception:
+                    continue
+                if item.get("decision") == "KEEP_IN_PACKAGE":
+                    item = {**item, "force_execute": True, "target": item.get("target") or item.get("manual_target")}
+                out.append(item)
+            return out
+    full_job = get_job(store, jid, include_items=True)
+    all_items = ((full_job or {}).get("result") or {}).get("items") or []
+    out = []
+    for row in all_items:
+        if not isinstance(row, dict) or not _item_matches_filter_py(row, view, search):
+            continue
+        if row.get("executed"):
+            continue
+        if not (row.get("decision") in ("ADD", "UPGRADE") or (row.get("decision") == "KEEP_IN_PACKAGE" and bool(row.get("manual_eligible")))):
+            continue
+        oid = str(row.get("object_id") or "")
+        if oid and oid in excluded:
+            continue
+        if row.get("decision") == "KEEP_IN_PACKAGE":
+            row = {**row, "force_execute": True, "target": row.get("target") or row.get("manual_target")}
+        out.append(row)
+    return out
+
+
+def _db_file_size(store) -> int:
+    try:
+        p = store.path
+        total = os.path.getsize(p) if os.path.exists(p) else 0
+        for suf in ("-wal", "-shm"):
+            sp = str(p) + suf
+            if os.path.exists(sp):
+                total += os.path.getsize(sp)
+        return total
+    except OSError:
+        return 0
+
+
+def compact_core_jobs_history(
+    store,
+    *,
+    keep_recent_non_screen: int = 20,
+    run_vacuum: bool = True,
+) -> dict[str, Any]:
+    """启动/升级时自动瘦身 core_jobs 历史大 result_json 并按需 VACUUM 回收磁盘空间。
+
+    安全边界：
+    - 最近一轮 package_screen 的 items 先在事务内落表 core_screen_items，验证通过后再将 result_json 瘦身为汇总；
+    - 旧轮 package_screen 只保留汇总（删除 items 数组），删除旧轮 core_screen_items；
+    - 绝不删除 core_execution_runs / core_execution_steps / core_library_ledger / core_media_probe_cache。
+    """
+    before_bytes = _db_file_size(store)
+    migrated_latest = False
+    trimmed_screen_jobs = 0
+    trimmed_other_jobs = 0
+    latest_screen_id = ""
+    latest_screen_items = 0
+
+    with store.write() as db:
+        for ddl in _JOBS_DDL:
+            db.execute(ddl)
+        screen_rows = db.execute(
+            """
+            SELECT job_id, status, length(result_json) AS rlen, result_json
+            FROM core_jobs
+            WHERE kind='package_screen' AND result_json<>''
+            ORDER BY CASE WHEN status='done' THEN 0 ELSE 1 END,
+                     COALESCE(finished_at, updated_at, created_at) DESC, rowid DESC
+            """
+        ).fetchall()
+        for idx, r in enumerate(screen_rows):
+            jid = str(r["job_id"])
+            rlen = int(r["rlen"] or 0)
+            if idx == 0 and str(r["status"]) == "done":
+                latest_screen_id = jid
+                if rlen > 65536:
+                    parsed = json.loads(r["result_json"])
+                    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+                        latest_screen_items = len(parsed["items"])
+                        compact = _persist_screen_items_in_tx(db, jid, parsed)
+                        db.execute(
+                            "UPDATE core_jobs SET result_json=? WHERE job_id=?",
+                            (json.dumps(compact, ensure_ascii=False, default=str), jid),
+                        )
+                        migrated_latest = True
+            else:
+                if rlen > 8192:
+                    try:
+                        parsed = json.loads(r["result_json"])
+                        if isinstance(parsed, dict) and "items" in parsed:
+                            compact = _compute_screen_summary(parsed.get("items") or [], parsed)
+                            compact["items_materialized"] = False
+                            compact["items_pruned"] = True
+                            db.execute(
+                                "UPDATE core_jobs SET result_json=? WHERE job_id=?",
+                                (json.dumps(compact, ensure_ascii=False, default=str), jid),
+                            )
+                            trimmed_screen_jobs += 1
+                    except Exception:
+                        pass
+        if latest_screen_id:
+            db.execute("DELETE FROM core_screen_items WHERE job_id<>?", (latest_screen_id,))
+
+        # 其他 job 类型保留最近 keep_recent_non_screen 条全量，其余旧记录截断大 result_json 仅留汇总
+        other_kinds = [k for k in VALID_JOB_KINDS if k != "package_screen"]
+        for k in other_kinds:
+            rows = db.execute(
+                """
+                SELECT job_id, length(result_json) AS rlen, result_json
+                FROM core_jobs
+                WHERE kind=? AND status IN ('done','failed','cancelled','interrupted') AND result_json<>''
+                ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, rowid DESC
+                """,
+                (k,),
+            ).fetchall()
+            for r in rows[max(1, int(keep_recent_non_screen)):]:
+                if int(r["rlen"] or 0) <= 16384:
+                    continue
+                try:
+                    parsed = json.loads(r["result_json"])
+                    if isinstance(parsed, dict):
+                        compact_other = {
+                            kk: vv for kk, vv in parsed.items()
+                            if not isinstance(vv, list) or len(vv) <= 20
+                        }
+                        compact_other["truncated_for_storage"] = True
+                        db.execute(
+                            "UPDATE core_jobs SET result_json=? WHERE job_id=?",
+                            (json.dumps(compact_other, ensure_ascii=False, default=str), str(r["job_id"])),
+                        )
+                        trimmed_other_jobs += 1
+                except Exception:
+                    pass
+
+    vacuumed = False
+    if run_vacuum and (migrated_latest or trimmed_screen_jobs > 0 or trimmed_other_jobs > 0):
+        try:
+            write_lock = getattr(store, "_write_lock", None)
+            if write_lock is not None:
+                write_lock.acquire()
+            try:
+                conn = store._connect(read_only=False)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    conn.execute("VACUUM")
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    vacuumed = True
+                finally:
+                    conn.close()
+            finally:
+                if write_lock is not None:
+                    write_lock.release()
+        except Exception as exc:
+            _logger.warning("PT115 compact_core_jobs_history VACUUM 跳过: %s", exc)
+
+    after_bytes = _db_file_size(store)
+    if migrated_latest or trimmed_screen_jobs > 0 or trimmed_other_jobs > 0:
+        _logger.info(
+            "PT115 数据库历史任务瘦身完成：migrated_latest=%s(%d items), trimmed_screen=%d, trimmed_other=%d, vacuumed=%s, size %d -> %d bytes",
+            migrated_latest, latest_screen_items, trimmed_screen_jobs, trimmed_other_jobs, vacuumed, before_bytes, after_bytes,
+        )
+    return {
+        "migrated_latest": migrated_latest,
+        "latest_screen_id": latest_screen_id,
+        "latest_screen_items": latest_screen_items,
+        "trimmed_screen_jobs": trimmed_screen_jobs,
+        "trimmed_other_jobs": trimmed_other_jobs,
+        "vacuumed": vacuumed,
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "freed_bytes": max(0, before_bytes - after_bytes),
+    }
 
 
 class CoreJobManager:

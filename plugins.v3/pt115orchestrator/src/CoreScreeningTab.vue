@@ -77,6 +77,15 @@ const grouped = ref(true)
 const expandedGroups = ref({})
 const expandedReasonGroups = ref({})
 const result = shallowRef(null)
+const currentScreenJobId = ref('')
+const serverPaged = ref(false)
+const serverItems = shallowRef([])
+const serverTotal = ref(0)
+const serverSelectableTotal = ref(0)
+const serverTotalPages = ref(1)
+const pageLoading = ref(false)
+const selectAllMode = ref(false)
+const excludedIds = ref([])
 const lastResultSignature = ref('')
 const selectedIds = ref([])
 const page = ref(1)
@@ -122,11 +131,15 @@ function decisionMeta(item) {
   return { label: '不优于现库', color: 'default', icon: 'mdi-package-variant' }
 }
 
-const visibleItems = computed(() => filterScreenedItems(result.value?.items || [], decisionFilter.value))
+const visibleItems = computed(() => (
+  serverPaged.value
+    ? (serverItems.value || [])
+    : filterScreenedItems(result.value?.items || [], decisionFilter.value)
+))
 const displayCards = computed(() => groupScreenedItems(visibleItems.value, { grouped: grouped.value }))
 const primaryViews = PRIMARY_VIEW_FILTERS
 const keepFilters = KEEP_SUB_FILTERS
-const showKeepSubFilters = computed(() => isKeepSubFilterVisible(decisionFilter.value))
+const showKeepSubFilters = computed(() => isKeepSubFilterVisible(decisionFilter.value) || decisionFilter.value === 'KEEP_MISSING_UNPROBED' || decisionFilter.value === 'KEEP_MISSING_PROBED')
 const isKeepViewActive = computed(() => decisionFilter.value === 'KEEP_ALL' || decisionFilter.value.startsWith('KEEP_'))
 const showExecuteActions = computed(() => !isKeepViewActive.value && decisionFilter.value !== 'EXECUTED')
 const pendingCount = computed(() => summaryStats.value.add + summaryStats.value.upgrade)
@@ -235,19 +248,86 @@ function toggleReasonGroup(key) {
   expandedReasonGroups.value = { ...expandedReasonGroups.value, [key]: !expandedReasonGroups.value[key] }
 }
 const flatDisplayRows = computed(() => flattenDisplayRows(displaySections.value, expandedReasonGroups.value))
-const pagedDisplay = computed(() => paginateRows(flatDisplayRows.value, page.value, pageSize.value))
+const pagedDisplay = computed(() => {
+  if (serverPaged.value) {
+    return {
+      items: flatDisplayRows.value,
+      total: serverTotal.value,
+      page: page.value,
+      pageSize: pageSize.value,
+      totalPages: Math.max(1, serverTotalPages.value),
+    }
+  }
+  return paginateRows(flatDisplayRows.value, page.value, pageSize.value)
+})
 const selectedIdSet = computed(() => new Set(selectedIds.value))
+
+async function loadServerPage() {
+  if (!serverPaged.value || !currentScreenJobId.value) return
+  pageLoading.value = true
+  try {
+    const viewParam = decisionFilter.value === 'KEEP_ALL' ? 'KEEP_IN_PACKAGE' : decisionFilter.value
+    const data = await request(props.api.get(`${base.value}/core/screen/items`, {
+      params: {
+        job_id: currentScreenJobId.value,
+        view: viewParam,
+        page: page.value,
+        page_size: pageSize.value,
+      },
+    }))
+    serverItems.value = Array.isArray(data?.items) ? data.items : []
+    serverTotal.value = Number(data?.total ?? serverItems.value.length)
+    serverSelectableTotal.value = Number(data?.selectable_total ?? 0)
+    serverTotalPages.value = Math.max(1, Number(data?.total_pages ?? 1))
+    if (data?.summary && result.value) {
+      result.value = {
+        ...result.value,
+        summary: data.summary,
+        keep_filter_counts: data.keep_filter_counts || result.value.keep_filter_counts,
+        probe_counts: data.probe_counts || result.value.probe_counts,
+      }
+    }
+  } catch (error) {
+    feedback.value = { type: 'error', text: failure(error, '分页加载筛选明细') }
+  } finally {
+    pageLoading.value = false
+  }
+}
 
 watch([decisionFilter, grouped, pageSize], () => {
   page.value = 1
+  if (serverPaged.value) {
+    selectAllMode.value = false
+    excludedIds.value = []
+    selectedIds.value = []
+    loadServerPage()
+  }
+})
+watch(page, () => {
+  if (serverPaged.value) {
+    loadServerPage()
+  }
 })
 watch(() => pagedDisplay.value.totalPages, nextTotal => {
   if (page.value > nextTotal) page.value = nextTotal
 })
 
 const keepFilterCounts = computed(() => {
+  const srv = result.value?.keep_filter_counts
+  if (srv && typeof srv === 'object' && Object.keys(srv).length) {
+    return {
+      KEEP_MISSING_NO_RULE: Number(srv.KEEP_MISSING_NO_RULE ?? 0),
+      KEEP_MISSING_UNPROBED: Number(srv.KEEP_MISSING_UNPROBED ?? 0),
+      KEEP_MISSING_PROBED: Number(srv.KEEP_MISSING_PROBED ?? 0),
+      KEEP_INTRA_DUP: Number(srv.KEEP_INTRA_DUP ?? 0),
+      KEEP_NOT_BETTER: Number(srv.KEEP_NOT_BETTER ?? 0),
+      KEEP_UNRECOGNIZED: Number(srv.KEEP_UNRECOGNIZED ?? 0),
+    }
+  }
   const counts = {
     KEEP_MISSING_NO_RULE: 0,
+    KEEP_MISSING_UNPROBED: 0,
+    KEEP_MISSING_PROBED: 0,
     KEEP_INTRA_DUP: 0,
     KEEP_NOT_BETTER: 0,
     KEEP_UNRECOGNIZED: 0,
@@ -257,14 +337,30 @@ const keepFilterCounts = computed(() => {
     const row = items[i]
     if (!row || row.executed || row.decision !== 'KEEP_IN_PACKAGE') continue
     const code = resolveKeepReasonCode(row)
-    if (code === 'missing_unmatched') counts.KEEP_MISSING_NO_RULE += 1
-    else if (code === 'duplicate_in_package') counts.KEEP_INTRA_DUP += 1
+    if (code === 'missing_unmatched') {
+      counts.KEEP_MISSING_NO_RULE += 1
+      if (row.probe_info && typeof row.probe_info === 'object' && Object.keys(row.probe_info).length) {
+        counts.KEEP_MISSING_PROBED += 1
+      } else {
+        counts.KEEP_MISSING_UNPROBED += 1
+      }
+    } else if (code === 'duplicate_in_package') counts.KEEP_INTRA_DUP += 1
     else if (code === 'unrecognized_or_excluded') counts.KEEP_UNRECOGNIZED += 1
     else counts.KEEP_NOT_BETTER += 1
   }
   return counts
 })
 const missingUnmatchedCount = computed(() => keepFilterCounts.value.KEEP_MISSING_NO_RULE)
+const unprobedMissingCount = computed(() => {
+  const pc = result.value?.probe_counts
+  if (pc && typeof pc.unprobed_missing === 'number') return pc.unprobed_missing
+  return keepFilterCounts.value.KEEP_MISSING_UNPROBED
+})
+const probedMissingCount = computed(() => {
+  const pc = result.value?.probe_counts
+  if (pc && typeof pc.probed_missing === 'number') return pc.probed_missing
+  return keepFilterCounts.value.KEEP_MISSING_PROBED
+})
 const visibleSelectableIds = computed(() => visibleItems.value.filter(isSelectable).map(row => row.object_id))
 
 function toggleGroupExpand(groupKey) {
@@ -306,25 +402,36 @@ function toggleGroupSelection(group) {
   selectedIds.value = Array.from(cur)
 }
 const selectedTasks = computed(() => {
+  const pool = serverPaged.value ? (serverItems.value || []) : (result.value?.items || [])
   const set = selectedIdSet.value
   if (!set.size) return []
-  return (result.value?.items || [])
+  return pool
     .filter(row => set.has(row.object_id) && isSelectable(row))
     .map(row => (row.decision === 'KEEP_IN_PACKAGE'
       ? { ...row, force_execute: true, target: row.target || row.manual_target }
       : row))
 })
+const effectiveSelectedCount = computed(() => (
+  serverPaged.value && selectAllMode.value
+    ? Math.max(0, serverSelectableTotal.value - excludedIds.value.length)
+    : selectedTasks.value.length
+))
 const selectedAddCount = computed(() => selectedTasks.value.filter(row => row.decision === 'ADD').length)
 const selectedUpgradeCount = computed(() => selectedTasks.value.filter(row => row.decision === 'UPGRADE').length)
 const selectedForceCount = computed(() => selectedTasks.value.filter(row => row.force_execute).length)
-const pendingVerifyActionableCount = computed(() => (
-  (result.value?.items || []).filter(
+const pendingVerifyActionableCount = computed(() => {
+  const pc = result.value?.probe_counts
+  if (pc && typeof pc.pending_verify_actionable === 'number') return pc.pending_verify_actionable
+  return (result.value?.items || []).filter(
     row => !row.executed && (row.decision === 'ADD' || row.decision === 'UPGRADE') && row.probe_verified === false
   ).length
-))
-const selectedUnverifiedCount = computed(() => (
-  selectedTasks.value.filter(row => !row.force_execute && row.probe_verified === false).length
-))
+})
+const selectedUnverifiedCount = computed(() => {
+  if (serverPaged.value && selectAllMode.value) {
+    return pendingVerifyActionableCount.value
+  }
+  return selectedTasks.value.filter(row => !row.force_execute && row.probe_verified === false).length
+})
 
 const summaryStats = computed(() => {
   const items = result.value?.items || []
@@ -375,16 +482,24 @@ const someVisibleSelected = computed(() => {
 })
 
 function selectAllVisible() {
+  if (serverPaged.value) {
+    selectAllMode.value = true
+    excludedIds.value = []
+  }
   const next = new Set(selectedIds.value)
   for (const id of visibleSelectableIds.value) next.add(id)
   selectedIds.value = Array.from(next)
 }
 
 function clearSelection() {
+  selectAllMode.value = false
+  excludedIds.value = []
   selectedIds.value = []
 }
 
 function invertSelection() {
+  selectAllMode.value = false
+  excludedIds.value = []
   const cur = new Set(selectedIds.value)
   for (const id of visibleSelectableIds.value) {
     if (cur.has(id)) cur.delete(id)
@@ -470,14 +585,26 @@ function applyFinishedJob(job, { silentSuccess = false } = {}) {
     return
   }
   if (job.result) {
+    currentScreenJobId.value = String(job.job_id || '')
+    const isMaterialized = Boolean(job.result.items_materialized || !Array.isArray(job.result.items))
+    serverPaged.value = isMaterialized
     const nextSig = screeningResultSignature(job.result)
     if (nextSig !== lastResultSignature.value || !result.value) {
       lastResultSignature.value = nextSig
       result.value = job.result
-      // 默认仅自动勾选 ADD 与 UPGRADE（绝不自动勾选 KEEP_IN_PACKAGE）
-      selectedIds.value = (job.result.items || [])
-        .filter(isAutoActionable)
-        .map(row => row.object_id)
+      selectAllMode.value = false
+      excludedIds.value = []
+      if (!isMaterialized) {
+        // 默认仅自动勾选 ADD 与 UPGRADE（绝不自动勾选 KEEP_IN_PACKAGE）
+        selectedIds.value = (job.result.items || [])
+          .filter(isAutoActionable)
+          .map(row => row.object_id)
+      } else {
+        selectedIds.value = []
+      }
+    }
+    if (isMaterialized && currentScreenJobId.value) {
+      loadServerPage()
     }
     const scan = job.result.scan || {}
     if (Number(job.result.summary?.total || 0) === 0) {
@@ -663,8 +790,8 @@ async function restoreLatestExecJob(retryLeft = 1) {
   }
 }
 
-async function submitExecutePayload({ objectIds, forceObjectIds = [], live = false }) {
-  if (!objectIds.length || executing.value) return
+async function submitExecutePayload({ objectIds = [], forceObjectIds = [], selectAllFilter = null, live = false }) {
+  if ((!objectIds.length && !selectAllFilter) || executing.value) return
   const isLive = live === true
   const seq = ++execPollSeq
   execPollFailures = 0
@@ -675,14 +802,11 @@ async function submitExecutePayload({ objectIds, forceObjectIds = [], live = fal
   lastExecFailedIds.value = []
   feedback.value = null
   try {
-    // 仅传轻量 object_ids，后端按每批 100 项在持久 core_jobs 中串行跑完：防 HTTP 413 且切页/关弹窗/刷新不中断
-    const job = await request(props.api.post(`${base.value}/core/execute`, {
-      object_ids: objectIds,
-      force_object_ids: forceObjectIds,
-      live: isLive,
-      dry_run: !isLive,
-      batch_size: EXECUTE_BATCH_SIZE,
-    }))
+    // 服务端分页全选时直接传 select_all_filter，与前端全量 object_ids 100% 等价且零大请求体风险
+    const payload = selectAllFilter
+      ? { select_all_filter: selectAllFilter, live: isLive, dry_run: !isLive, batch_size: EXECUTE_BATCH_SIZE }
+      : { object_ids: objectIds, force_object_ids: forceObjectIds, live: isLive, dry_run: !isLive, batch_size: EXECUTE_BATCH_SIZE }
+    const job = await request(props.api.post(`${base.value}/core/execute`, payload))
     if (seq !== execPollSeq) return
     execJob.value = job
     if (job.already_running) {
@@ -705,6 +829,18 @@ async function submitExecutePayload({ objectIds, forceObjectIds = [], live = fal
 }
 
 async function runExecute(live = false) {
+  if (serverPaged.value && selectAllMode.value && effectiveSelectedCount.value > 0) {
+    const viewParam = decisionFilter.value === 'KEEP_ALL' ? 'KEEP_IN_PACKAGE' : decisionFilter.value
+    await submitExecutePayload({
+      selectAllFilter: {
+        job_id: currentScreenJobId.value,
+        view: viewParam,
+        excluded_object_ids: excludedIds.value,
+      },
+      live,
+    })
+    return
+  }
   if (!selectedTasks.value.length) return
   const objectIds = selectedTasks.value.map(t => t.object_id).filter(Boolean)
   const forceObjectIds = selectedTasks.value.filter(t => t.force_execute).map(t => t.object_id).filter(Boolean)
@@ -1060,7 +1196,7 @@ onUnmounted(stopAllPolling)
     </v-card>
 
     <v-alert
-      v-else-if="result && !loading && !executing && !batchProbing && (pendingVerifyActionableCount > 0 || (autoProbeAfterScreen && missingUnmatchedCount > 0))"
+      v-else-if="result && !loading && !executing && !batchProbing && (pendingVerifyActionableCount > 0 || (autoProbeAfterScreen && unprobedMissingCount > 0))"
       type="info"
       variant="tonal"
       density="compact"
@@ -1068,18 +1204,27 @@ onUnmounted(stopAllPolling)
     >
       <div class="d-flex flex-wrap align-center justify-space-between ga-2">
         <span>
-          当前结果尚有未完成探测项（待入库校验 {{ pendingVerifyActionableCount }} 项 · 未命中规则池 {{ missingUnmatchedCount }} 项），剧集已按同规格自动抽样提速。
+          当前结果尚有未完成探测项（待入库校验 {{ pendingVerifyActionableCount }} 项 · 真未探测 {{ unprobedMissingCount }} 项<template v-if="probedMissingCount > 0"> · 已探测仍未命中 {{ probedMissingCount }} 项</template>），剧集已按同规格自动抽样提速。
         </span>
         <v-btn
           size="small"
           color="primary"
           variant="flat"
           prepend-icon="mdi-waveform"
-          @click="startBatchProbe(autoProbeAfterScreen ? 'auto_all' : 'actionable')"
+          @click="startBatchProbe(autoProbeAfterScreen && unprobedMissingCount > 0 ? 'auto_all' : 'actionable')"
         >
-          {{ autoProbeAfterScreen ? '一键补跑自动安全探测' : '一键校验待入库项' }}
+          {{ autoProbeAfterScreen && unprobedMissingCount > 0 ? '一键补跑自动安全探测' : '一键校验待入库项' }}
         </v-btn>
       </div>
+    </v-alert>
+    <v-alert
+      v-else-if="result && !loading && !executing && !batchProbing && pendingVerifyActionableCount === 0 && unprobedMissingCount === 0 && probedMissingCount > 0"
+      type="success"
+      variant="tonal"
+      density="compact"
+      class="mb-3"
+    >
+      安全探测已完成：库内缺失·未命中规则池已全部探测完成（仍未命中 {{ probedMissingCount }} 项，均已标注具体原因）。
     </v-alert>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
@@ -1150,16 +1295,40 @@ onUnmounted(stopAllPolling)
           校验待入库项 ({{ pendingVerifyActionableCount }})
         </v-btn>
         <v-btn
-          v-if="decisionFilter === 'KEEP_MISSING_NO_RULE' && missingUnmatchedCount > 0 && !batchProbing"
+          v-if="(decisionFilter === 'KEEP_MISSING_NO_RULE' || decisionFilter === 'KEEP_MISSING_UNPROBED' || decisionFilter === 'KEEP_MISSING_PROBED') && !batchProbing"
           class="pt115-pill-btn"
           color="info"
           variant="flat"
           prepend-icon="mdi-waveform"
-          :disabled="loading || executing"
+          :disabled="loading || executing || unprobedMissingCount <= 0"
+          :title="unprobedMissingCount > 0 ? `对 ${unprobedMissingCount} 项未探测条目执行安全探测` : '当前未命中规则池已全部探测完成，无剩余未探测项'"
           @click="startBatchProbe('missing_unmatched')"
         >
-          一键安全探测（串行限速 3.5s/个）
+          {{ unprobedMissingCount > 0 ? `一键安全探测未探测项 (${unprobedMissingCount})` : `已全部探测完成（仍未命中 ${probedMissingCount}）` }}
         </v-btn>
+        <div
+          v-if="decisionFilter === 'KEEP_MISSING_NO_RULE' || decisionFilter === 'KEEP_MISSING_UNPROBED' || decisionFilter === 'KEEP_MISSING_PROBED'"
+          class="d-flex flex-wrap align-center ga-1"
+        >
+          <v-chip
+            size="small"
+            :color="decisionFilter === 'KEEP_MISSING_UNPROBED' ? 'warning' : 'default'"
+            :variant="decisionFilter === 'KEEP_MISSING_UNPROBED' ? 'flat' : 'tonal'"
+            class="cursor-pointer"
+            @click="decisionFilter = decisionFilter === 'KEEP_MISSING_UNPROBED' ? 'KEEP_MISSING_NO_RULE' : 'KEEP_MISSING_UNPROBED'"
+          >
+            未探测 ({{ unprobedMissingCount }})
+          </v-chip>
+          <v-chip
+            size="small"
+            :color="decisionFilter === 'KEEP_MISSING_PROBED' ? 'secondary' : 'default'"
+            :variant="decisionFilter === 'KEEP_MISSING_PROBED' ? 'flat' : 'tonal'"
+            class="cursor-pointer"
+            @click="decisionFilter = decisionFilter === 'KEEP_MISSING_PROBED' ? 'KEEP_MISSING_NO_RULE' : 'KEEP_MISSING_PROBED'"
+          >
+            已探测·未命中 ({{ probedMissingCount }})
+          </v-chip>
+        </div>
       </div>
     </div>
 
@@ -1167,29 +1336,29 @@ onUnmounted(stopAllPolling)
     <div v-if="result" class="pt115-selection-bar pt115-action-toolbar d-flex flex-wrap align-center justify-space-between ga-2 mb-3">
       <div class="d-flex flex-wrap align-center ga-2">
         <template v-if="showExecuteActions">
-          <strong class="text-body-2">已选 {{ selectedTasks.length }} 项</strong>
+          <strong class="text-body-2">已选 {{ effectiveSelectedCount }} 项<template v-if="serverPaged && selectAllMode">（本视图全选）</template></strong>
           <v-btn
             class="pt115-action-btn"
             color="secondary"
             variant="tonal"
             prepend-icon="mdi-play-box-outline"
-            :disabled="!selectedTasks.length || loading || executing"
+            :disabled="!effectiveSelectedCount || loading || executing"
             :loading="executing && execJob?.status === 'running'"
             @click="runExecute(false)"
           >
-            沙箱演练已选 ({{ selectedTasks.length }})
+            沙箱演练已选 ({{ effectiveSelectedCount }})
           </v-btn>
           <v-btn
             class="pt115-action-btn"
             color="error"
             variant="flat"
             prepend-icon="mdi-rocket-launch-outline"
-            :disabled="!realWriteEnabled || !selectedTasks.length || selectedUnverifiedCount > 0 || loading || executing"
+            :disabled="!realWriteEnabled || !effectiveSelectedCount || selectedUnverifiedCount > 0 || loading || executing"
             :loading="executing && execJob?.status === 'running'"
             :title="selectedUnverifiedCount > 0 ? `有 ${selectedUnverifiedCount} 项尚未完成媒体探测校验，校验通过前不可真实执行` : (realWriteEnabled ? '对所选文件执行真实 115 移动、STRM 生成与 MP 刮削' : '请先在「通用配置」中开启「启用真实 115 执行」开关并保存')"
             @click="openLiveConfirm"
           >
-            真实执行已选 ({{ selectedTasks.length }})
+            真实执行已选 ({{ effectiveSelectedCount }})
           </v-btn>
         </template>
         <span v-if="!showExecuteActions" class="pt115-meta-text text-medium-emphasis">

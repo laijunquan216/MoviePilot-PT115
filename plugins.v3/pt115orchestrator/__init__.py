@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.79"
+    plugin_version = "0.9.80"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -173,6 +173,11 @@ class PT115Orchestrator(_PluginBase):
             )
         except Exception:
             pass
+        try:
+            # 升级/启动时自动将历史大 package_screen result_json 落表瘦身并回收空间（保留探测缓存与执行记录）
+            core_jobs.compact_core_jobs_history(store)
+        except Exception as exc:
+            _logger.warning("PT115 启动数据库瘦身跳过: %s", exc)
         try:
             # 升级启动时对最近筛选结果执行一次纯本地存量纯 DV P5 清扫（0 次 115 请求），把被父目录 HDR 掩盖误放行的项立即降回
             boot_cfg = core_config.load_core_config(store)
@@ -476,6 +481,8 @@ class PT115Orchestrator(_PluginBase):
             ("/core/library", self.read_core_library, "PT115 V0.6 115 资源库账本"),
             ("/core/jobs/latest", self.read_latest_core_job, "PT115 V0.6 查询最新后台扫描任务状态与结果"),
             ("/core/jobs/{job_id}", self.read_core_job, "PT115 V0.6 查询指定后台扫描任务进度与结果"),
+            ("/core/screen/summary", self.read_core_screen_summary, "PT115 查询最近大包筛选汇总统计与分组计数"),
+            ("/core/screen/items", self.read_core_screen_items, "PT115 分页查询大包筛选明细条目（支持视图与搜索过滤）"),
             ("/core/executions", self.read_core_executions, "PT115 V0.6 执行记录与回滚列表"),
             ("/pt/config", self.read_pt_config, "PT115 PT自动化配置"),
             ("/pt/sites/stats", self.read_pt_site_stats, "PT115 PT站点贡献与流量统计"),
@@ -968,7 +975,7 @@ class PT115Orchestrator(_PluginBase):
             if updated is not None:
                 core_jobs.update_job_result(store, latest_screen["job_id"], updated)
 
-    def read_latest_core_job(self, kind: Search = "") -> dict[str, Any]:
+    def read_latest_core_job(self, kind: Search = "", include_items: bool = False) -> dict[str, Any]:
         clean_kind = kind.strip()
         if clean_kind and clean_kind not in core_jobs.VALID_JOB_KINDS:
             raise HTTPException(422, "无效的任务类型筛选")
@@ -976,8 +983,12 @@ class PT115Orchestrator(_PluginBase):
         if not store:
             return {"job": None, "latest_done_job": None, "real_115_writes": 0}
         try:
-            job = self._enrich_screen_job(store, core_jobs.get_latest_job(store, kind=clean_kind))
-            latest_done = self._enrich_screen_job(store, core_jobs.get_latest_done_job(store, kind=clean_kind))
+            # 对 package_screen 默认不返回全量 items 大数组（仅返回状态/进度/汇总与分组计数），由 /core/screen/items 分页拉取
+            job = core_jobs.get_latest_job(store, kind=clean_kind, include_items=bool(include_items))
+            latest_done = core_jobs.get_latest_done_job(store, kind=clean_kind, include_items=bool(include_items))
+            if include_items:
+                job = self._enrich_screen_job(store, job)
+                latest_done = self._enrich_screen_job(store, latest_done)
             return {"job": job, "latest_done_job": latest_done, "real_115_writes": 0}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -987,19 +998,72 @@ class PT115Orchestrator(_PluginBase):
     def cancel_core_job(self, job_id: str) -> dict[str, Any]:
         return self._core_jobs.cancel_job(job_id)
 
-    def read_core_job(self, job_id: str) -> dict[str, Any]:
+    def read_core_job(self, job_id: str, include_items: bool = False) -> dict[str, Any]:
         store = self._read_store()
         if not store:
             raise HTTPException(404, "未找到对应的后台扫描任务")
         try:
-            job = core_jobs.get_job(store, job_id)
-            if job is not None:
+            job = core_jobs.get_job(store, job_id, include_items=bool(include_items))
+            if job is not None and include_items:
                 job = self._enrich_screen_job(store, job)
         except sqlite3.Error:
             raise HTTPException(503, "PT115 后台任务状态暂不可读") from None
         if job is None:
             raise HTTPException(404, "未找到对应的后台扫描任务")
         return job
+
+    def read_core_screen_summary(self, job_id: Search = "") -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            return {"job_id": "", "summary": {}, "keep_filter_counts": {}, "probe_counts": {}, "scan": {}, "total_items": 0, "real_115_writes": 0}
+        try:
+            jid = job_id.strip()
+            job = (
+                core_jobs.get_job(store, jid, include_items=False)
+                if jid
+                else core_jobs.get_latest_done_job(store, kind="package_screen", include_items=False)
+            )
+            if not job or not isinstance(job.get("result"), dict):
+                return {"job_id": "", "summary": {}, "keep_filter_counts": {}, "probe_counts": {}, "scan": {}, "total_items": 0, "real_115_writes": 0}
+            res = job["result"]
+            return {
+                "job_id": str(job["job_id"]),
+                "status": str(job.get("status") or ""),
+                "finished_at": job.get("finished_at"),
+                "summary": res.get("summary") or {},
+                "keep_filter_counts": res.get("keep_filter_counts") or {},
+                "probe_counts": res.get("probe_counts") or {},
+                "scan": res.get("scan") or {},
+                "rule_group": res.get("rule_group") or "",
+                "total_items": int(res.get("total_items") or 0),
+                "items_materialized": bool(res.get("items_materialized")),
+                "real_115_writes": 0,
+            }
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 筛选汇总暂不可读") from None
+
+    def read_core_screen_items(
+        self,
+        view: Search = "",
+        search: Search = "",
+        page: Page = 1,
+        page_size: int = 50,
+        job_id: Search = "",
+    ) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            return {"job_id": "", "items": [], "total": 0, "selectable_total": 0, "page": 1, "page_size": 50, "total_pages": 1, "real_115_writes": 0}
+        try:
+            return core_jobs.query_screen_items_page(
+                store,
+                job_id.strip(),
+                view=view.strip(),
+                search=search.strip(),
+                page=page,
+                page_size=page_size,
+            )
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 筛选明细暂不可读") from None
 
     def scan_core_library(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
@@ -1568,8 +1632,9 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, "执行请求格式无效")
         raw_tasks = body.get("tasks") if isinstance(body.get("tasks"), list) else None
         raw_ids = body.get("object_ids") if isinstance(body.get("object_ids"), list) else None
-        if not raw_tasks and not raw_ids:
-            raise HTTPException(422, "执行请求须包含非空 object_ids 或 tasks 列表")
+        raw_filter = body.get("select_all_filter") if isinstance(body.get("select_all_filter"), dict) else None
+        if not raw_tasks and not raw_ids and not raw_filter:
+            raise HTTPException(422, "执行请求须包含非空 object_ids、select_all_filter 或 tasks 列表")
         try:
             # 防重复提交：若已有 core_execute 后台任务正在运行，直接接回该 job
             read_store = self._read_store()
@@ -1589,8 +1654,30 @@ class PT115Orchestrator(_PluginBase):
                     raise HTTPException(403, "真实 115 执行开关未启用，请先在「通用配置」中显式启用")
                 dry_run = not (live and cfg.real_115_write_enabled)
 
-                submitted_via = "object_ids" if raw_ids is not None else "tasks"
-                if raw_ids is not None:
+                submitted_via = (
+                    "select_all_filter" if raw_filter is not None
+                    else ("object_ids" if raw_ids is not None else "tasks")
+                )
+                if raw_filter is not None:
+                    f_view = str(raw_filter.get("view") or "").strip()
+                    f_search = str(raw_filter.get("search") or "").strip()
+                    f_job_id = str(raw_filter.get("job_id") or "").strip()
+                    f_excl = {
+                        str(x).strip()
+                        for x in (raw_filter.get("excluded_object_ids") or [])
+                        if str(x or "").strip()
+                    } if isinstance(raw_filter.get("excluded_object_ids"), list) else set()
+                    tasks = core_jobs.select_screen_items_by_filter(
+                        store,
+                        f_job_id,
+                        view=f_view,
+                        search=f_search,
+                        excluded_object_ids=f_excl,
+                    )
+                    requested_count = len(tasks)
+                    if not tasks:
+                        raise HTTPException(422, "当前筛选视图下暂无可执行条目，请调整筛选条件或重新扫描")
+                elif raw_ids is not None:
                     id_list = [str(x).strip() for x in raw_ids if str(x or "").strip()]
                     requested_count = len(dict.fromkeys(id_list))
                     force_set = {
