@@ -12,7 +12,6 @@ export const DECISION_FILTERS = [
 ]
 
 export const PRIMARY_VIEW_FILTERS = [
-  { value: '', label: '全部', icon: 'mdi-view-grid-outline' },
   { value: 'PENDING', label: '待处理', icon: 'mdi-playlist-check' },
   { value: 'ADD', label: '待新增入库', icon: 'mdi-plus-circle-outline' },
   { value: 'UPGRADE', label: '待洗版替换', icon: 'mdi-arrow-up-bold-circle-outline' },

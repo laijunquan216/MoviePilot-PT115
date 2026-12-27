@@ -201,7 +201,7 @@ assert.notEqual(sig1, sig3)
 hugeItems[0].executed = false
 assert.deepEqual(
   PRIMARY_VIEW_FILTERS.map(v => v.value),
-  ['', 'PENDING', 'ADD', 'UPGRADE', 'EXECUTED', 'KEEP_ALL'],
+  ['PENDING', 'ADD', 'UPGRADE', 'EXECUTED', 'KEEP_ALL'],
 )
 assert.equal(KEEP_SUB_FILTERS.length, 4)
 

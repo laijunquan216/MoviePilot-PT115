@@ -1022,6 +1022,8 @@ def _fetch_probe_for_item(
         probe_source = "custom_stream_url"
     else:
         effective_pc = _ensure_pickcode(config.u115_storage, source_path, pickcode)
+        if not effective_pc:
+            errors.append(f"pickcode 缺失（路径 {source_path} 未能反查到 115 pickcode，跳过 302 直链）")
         for url_302, hdrs_302, label_302 in build_p115_probe_302_candidates(config, effective_pc, name):
             try:
                 candidate_res = probe_runner(url_302, hdrs_302)
@@ -1092,6 +1094,8 @@ def probe_single_package_item(
     )
     updated = _apply_probe_to_item(store, item, probe, config, adapter)
 
+    updated["probe_failed"] = False
+    updated["probe_error"] = ""
     latest_summary = None
     latest_job = get_latest_done_job(store, kind="package_screen")
     if latest_job and isinstance(latest_job.get("result"), dict):
@@ -1150,6 +1154,7 @@ def run_safe_batch_probe(
         and normalize_keep_reason_code(row) == "missing_unmatched"
         and not row.get("probed")
         and not row.get("probe_info")
+        and not row.get("probe_failed")
     ]
 
     total = len(candidate_indices)
@@ -1164,6 +1169,7 @@ def run_safe_batch_probe(
     moved_excluded = 0
     still_unmatched = 0
     failed = 0
+    failed_groups: list[dict[str, Any]] = []
     circuit_broken = False
     circuit_reason = ""
     circuit_recoveries = 0
@@ -1251,6 +1257,8 @@ def run_safe_batch_probe(
             )
             updated_sample["probe_method"] = "direct"
             updated_sample["probe_sample_source"] = ""
+            updated_sample["probe_failed"] = False
+            updated_sample["probe_error"] = ""
             items_list[sample_idx] = updated_sample
             probed += 1
             probed_groups += 1
@@ -1279,6 +1287,8 @@ def run_safe_batch_probe(
                 )
                 upd_sib["probe_method"] = "sampled"
                 upd_sib["probe_sample_source"] = sample_label
+                upd_sib["probe_failed"] = False
+                upd_sib["probe_error"] = ""
                 upd_sib["reason"] = f"{upd_sib.get('reason') or ''}（同组抽样代表集：{sample_label}）"
                 items_list[sib_idx] = upd_sib
                 probed += 1
@@ -1322,7 +1332,34 @@ def run_safe_batch_probe(
                 circuit_broken = True
                 circuit_reason = err_msg
                 break
+            # 非限流探测失败：明确记录样本文件与具体原因并持久化到同组所有条目，
+            # 与「真未探测」彻底区分，避免页面无提示且重复补跑陷入死循环
+            clean_err = (err_msg or exc.__class__.__name__)[:300]
+            sample_path = str(row.get("source_path") or "")
+            sample_label = name or PurePosixPath(sample_path).name
             failed += 1
+            if len(failed_groups) < 50:
+                failed_groups.append({
+                    "title": str(row.get("title") or sample_label),
+                    "sample_name": sample_label,
+                    "sample_path": sample_path,
+                    "count": grp_size,
+                    "reason": clean_err,
+                })
+            for g_idx in grp["indices"]:
+                f_row = dict(items_list[g_idx])
+                f_row["probe_failed"] = True
+                f_row["probe_error"] = clean_err
+                f_row["probe_sample_source"] = sample_label
+                items_list[g_idx] = f_row
+            _flush_screen_result()
+            if on_progress is not None:
+                on_progress({
+                    **progress_snapshot,
+                    "unrecognized": failed,
+                    "failed_groups": failed_groups[:10],
+                    "message": f"第 {g_seq}/{total_groups} 组探测失败（{sample_label}）：{clean_err}",
+                })
             pos += 1
 
     final_summary = _flush_screen_result()
@@ -1338,6 +1375,7 @@ def run_safe_batch_probe(
         "moved_excluded": moved_excluded,
         "still_unmatched": still_unmatched,
         "failed": failed,
+        "failed_groups": failed_groups,
         "circuit_broken": circuit_broken,
         "circuit_reason": circuit_reason,
         "circuit_recoveries": circuit_recoveries,

@@ -72,9 +72,10 @@ watch(autoProbeAfterScreen, async val => {
   } catch (_) {}
 })
 const batchProbeJob = ref(null)
-const decisionFilter = ref('')
+const decisionFilter = ref('PENDING')
 const grouped = ref(true)
 const expandedGroups = ref({})
+const expandedSingleIds = ref({})
 const expandedReasonGroups = ref({})
 const result = shallowRef(null)
 const currentScreenJobId = ref('')
@@ -139,7 +140,7 @@ const visibleItems = computed(() => (
 const displayCards = computed(() => groupScreenedItems(visibleItems.value, { grouped: grouped.value }))
 const primaryViews = PRIMARY_VIEW_FILTERS
 const keepFilters = KEEP_SUB_FILTERS
-const showKeepSubFilters = computed(() => isKeepSubFilterVisible(decisionFilter.value) || decisionFilter.value === 'KEEP_MISSING_UNPROBED' || decisionFilter.value === 'KEEP_MISSING_PROBED')
+const showKeepSubFilters = computed(() => isKeepSubFilterVisible(decisionFilter.value) || decisionFilter.value === 'KEEP_MISSING_UNPROBED' || decisionFilter.value === 'KEEP_MISSING_PROBED' || decisionFilter.value === 'KEEP_MISSING_PROBE_FAILED')
 const isKeepViewActive = computed(() => decisionFilter.value === 'KEEP_ALL' || decisionFilter.value.startsWith('KEEP_'))
 const showExecuteActions = computed(() => !isKeepViewActive.value && decisionFilter.value !== 'EXECUTED')
 const pendingCount = computed(() => summaryStats.value.add + summaryStats.value.upgrade)
@@ -250,9 +251,13 @@ function toggleReasonGroup(key) {
 const flatDisplayRows = computed(() => flattenDisplayRows(displaySections.value, expandedReasonGroups.value))
 const pagedDisplay = computed(() => {
   if (serverPaged.value) {
+    const start = serverTotal.value > 0 ? (page.value - 1) * pageSize.value + 1 : 0
+    const end = serverTotal.value > 0 ? Math.min(serverTotal.value, start + (serverItems.value?.length || 0) - 1) : 0
     return {
       items: flatDisplayRows.value,
       total: serverTotal.value,
+      start,
+      end,
       page: page.value,
       pageSize: pageSize.value,
       totalPages: Math.max(1, serverTotalPages.value),
@@ -319,6 +324,7 @@ const keepFilterCounts = computed(() => {
       KEEP_MISSING_NO_RULE: Number(srv.KEEP_MISSING_NO_RULE ?? 0),
       KEEP_MISSING_UNPROBED: Number(srv.KEEP_MISSING_UNPROBED ?? 0),
       KEEP_MISSING_PROBED: Number(srv.KEEP_MISSING_PROBED ?? 0),
+      KEEP_MISSING_PROBE_FAILED: Number(srv.KEEP_MISSING_PROBE_FAILED ?? 0),
       KEEP_INTRA_DUP: Number(srv.KEEP_INTRA_DUP ?? 0),
       KEEP_NOT_BETTER: Number(srv.KEEP_NOT_BETTER ?? 0),
       KEEP_UNRECOGNIZED: Number(srv.KEEP_UNRECOGNIZED ?? 0),
@@ -328,6 +334,7 @@ const keepFilterCounts = computed(() => {
     KEEP_MISSING_NO_RULE: 0,
     KEEP_MISSING_UNPROBED: 0,
     KEEP_MISSING_PROBED: 0,
+    KEEP_MISSING_PROBE_FAILED: 0,
     KEEP_INTRA_DUP: 0,
     KEEP_NOT_BETTER: 0,
     KEEP_UNRECOGNIZED: 0,
@@ -341,6 +348,8 @@ const keepFilterCounts = computed(() => {
       counts.KEEP_MISSING_NO_RULE += 1
       if (row.probe_info && typeof row.probe_info === 'object' && Object.keys(row.probe_info).length) {
         counts.KEEP_MISSING_PROBED += 1
+      } else if (row.probe_failed) {
+        counts.KEEP_MISSING_PROBE_FAILED += 1
       } else {
         counts.KEEP_MISSING_UNPROBED += 1
       }
@@ -361,6 +370,45 @@ const probedMissingCount = computed(() => {
   if (pc && typeof pc.probed_missing === 'number') return pc.probed_missing
   return keepFilterCounts.value.KEEP_MISSING_PROBED
 })
+const probeFailedMissingCount = computed(() => {
+  const pc = result.value?.probe_counts
+  if (pc && typeof pc.probe_failed_missing === 'number') return pc.probe_failed_missing
+  return keepFilterCounts.value.KEEP_MISSING_PROBE_FAILED
+})
+const probeFailedSamples = computed(() => {
+  const pc = result.value?.probe_counts
+  if (pc && Array.isArray(pc.failed_samples)) return pc.failed_samples
+  return []
+})
+
+function toggleSingleExpand(oid) {
+  expandedSingleIds.value = {
+    ...expandedSingleIds.value,
+    [oid]: !expandedSingleIds.value[oid],
+  }
+}
+
+function probeStatusMeta(item) {
+  if (!item) return null
+  if (!item.executed && (item.decision === 'ADD' || item.decision === 'UPGRADE')) {
+    if (item.probe_verified === false) return { label: '待校验', color: 'warning', icon: 'mdi-clock-outline' }
+    if (item.probe_verified === true) return { label: '实测通过', color: 'success', icon: 'mdi-shield-check-outline' }
+  }
+  if (item.probe_failed && !item.probe_info) {
+    return { label: '探测失败', color: 'error', icon: 'mdi-alert-circle-outline' }
+  }
+  if (item.probed || item.probe_info) {
+    return {
+      label: item.probe_method === 'sampled' ? '已探测·抽样推导' : '已探测',
+      color: 'info',
+      icon: 'mdi-check-decagram-outline',
+    }
+  }
+  if (!item.executed && item.decision === 'KEEP_IN_PACKAGE' && resolveKeepReasonCode(item) === 'missing_unmatched') {
+    return { label: '未探测', color: 'default', icon: 'mdi-help-circle-outline' }
+  }
+  return null
+}
 const visibleSelectableIds = computed(() => visibleItems.value.filter(isSelectable).map(row => row.object_id))
 
 function toggleGroupExpand(groupKey) {
@@ -1218,7 +1266,7 @@ onUnmounted(stopAllPolling)
       </div>
     </v-alert>
     <v-alert
-      v-else-if="result && !loading && !executing && !batchProbing && pendingVerifyActionableCount === 0 && unprobedMissingCount === 0 && probedMissingCount > 0"
+      v-else-if="result && !loading && !executing && !batchProbing && pendingVerifyActionableCount === 0 && unprobedMissingCount === 0 && probedMissingCount > 0 && probeFailedMissingCount === 0"
       type="success"
       variant="tonal"
       density="compact"
@@ -1226,15 +1274,39 @@ onUnmounted(stopAllPolling)
     >
       安全探测已完成：库内缺失·未命中规则池已全部探测完成（仍未命中 {{ probedMissingCount }} 项，均已标注具体原因）。
     </v-alert>
+    <v-alert
+      v-if="result && !loading && !executing && !batchProbing && probeFailedMissingCount > 0"
+      type="warning"
+      variant="tonal"
+      density="compact"
+      class="mb-3"
+    >
+      <div class="d-flex flex-column ga-1">
+        <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+          <strong>{{ probeFailedMissingCount }} 项媒体探测失败（已与真未探测区分，不再重复死循环）</strong>
+          <v-btn
+            size="x-small"
+            variant="tonal"
+            color="warning"
+            @click="decisionFilter = 'KEEP_MISSING_PROBE_FAILED'"
+          >
+            查看失败项 ({{ probeFailedMissingCount }})
+          </v-btn>
+        </div>
+        <div v-for="(fs, idx) in probeFailedSamples.slice(0, 3)" :key="idx" class="pt115-meta-text pt115-wrap">
+          · <strong>{{ fs.title || fs.sample_name }}</strong>（{{ fs.count }} 项，样本：{{ fs.sample_name }}）：{{ fs.reason }}
+        </div>
+      </div>
+    </v-alert>
 
     <Feedback v-if="feedback" :type="feedback.type" :text="feedback.text" class="mb-3" />
 
     <div v-if="result && activeJob && (loading || activeJob.status === 'running')" class="pt115-inline-note mb-2">以下为上次扫描结果，扫描完成后自动更新。</div>
-    <!-- KPI 卡片作为唯一视图切换入口（紧凑高度，带计数与当前高亮） -->
-    <div v-if="result" class="pt115-kpi-grid pt115-kpi-compact mb-3">
+    <!-- KPI 卡片作为唯一视图切换入口（已移除「全部」视图，默认直接进入「待处理」） -->
+    <div v-if="result" class="pt115-kpi-grid pt115-kpi-compact mb-2">
       <v-card
         v-for="view in primaryViews"
-        :key="view.value || 'all'"
+        :key="view.value"
         variant="tonal"
         rounded="lg"
         class="pa-2 pt115-kpi-clickable"
@@ -1248,13 +1320,14 @@ onUnmounted(stopAllPolling)
         <div class="d-flex align-baseline ga-2 flex-wrap">
           <span class="pt115-kpi-value">{{ primaryViewCount(view.value) }}</span>
           <span class="pt115-kpi-sub text-medium-emphasis">· {{ primaryViewWorks(view.value) }} 部</span>
-          <span v-if="view.value === '' && result.scan" class="pt115-kpi-sub text-medium-emphasis">· {{ result.scan.scanned_dirs || 0 }} 目录</span>
-          <span v-else-if="view.value === 'PENDING'" class="pt115-kpi-sub text-medium-emphasis">（新增 {{ summaryStats.add }} + 洗版 {{ summaryStats.upgrade }}）</span>
-        </div>
-        <div v-if="view.value === '' && summaryStats.unrecognized_files > 0" class="pt115-kpi-sub text-medium-emphasis">
-          部数按已识别作品去重（{{ summaryStats.unrecognized_files }} 项未识别不计部数）
+          <span v-if="view.value === 'PENDING'" class="pt115-kpi-sub text-medium-emphasis">（新增 {{ summaryStats.add }} + 洗版 {{ summaryStats.upgrade }}）</span>
         </div>
       </v-card>
+    </div>
+    <div v-if="result" class="pt115-meta-text text-medium-emphasis mb-3 d-flex flex-wrap align-center ga-3">
+      <span>大包总计：<strong>{{ summaryStats.total }}</strong> 个视频 · <strong>{{ summaryStats.total_works }}</strong> 部已识别作品</span>
+      <span v-if="result.scan">扫描目录：{{ result.scan.scanned_dirs || 0 }} 个</span>
+      <span v-if="summaryStats.unrecognized_files > 0">未识别 {{ summaryStats.unrecognized_files }} 项（不计入部数）</span>
     </div>
 
     <!-- 留在原大包子类筛选：仅在「留在原大包」视图下展示 -->
@@ -1295,19 +1368,19 @@ onUnmounted(stopAllPolling)
           校验待入库项 ({{ pendingVerifyActionableCount }})
         </v-btn>
         <v-btn
-          v-if="(decisionFilter === 'KEEP_MISSING_NO_RULE' || decisionFilter === 'KEEP_MISSING_UNPROBED' || decisionFilter === 'KEEP_MISSING_PROBED') && !batchProbing"
+          v-if="(decisionFilter === 'KEEP_MISSING_NO_RULE' || decisionFilter === 'KEEP_MISSING_UNPROBED' || decisionFilter === 'KEEP_MISSING_PROBED' || decisionFilter === 'KEEP_MISSING_PROBE_FAILED') && !batchProbing"
           class="pt115-pill-btn"
           color="info"
           variant="flat"
           prepend-icon="mdi-waveform"
           :disabled="loading || executing || unprobedMissingCount <= 0"
-          :title="unprobedMissingCount > 0 ? `对 ${unprobedMissingCount} 项未探测条目执行安全探测` : '当前未命中规则池已全部探测完成，无剩余未探测项'"
+          :title="unprobedMissingCount > 0 ? `对 ${unprobedMissingCount} 项未探测条目执行安全探测` : '当前未命中规则池已无剩余未探测项'"
           @click="startBatchProbe('missing_unmatched')"
         >
-          {{ unprobedMissingCount > 0 ? `一键安全探测未探测项 (${unprobedMissingCount})` : `已全部探测完成（仍未命中 ${probedMissingCount}）` }}
+          {{ unprobedMissingCount > 0 ? `一键安全探测未探测项 (${unprobedMissingCount})` : `无剩余未探测项（已探 ${probedMissingCount} / 失败 ${probeFailedMissingCount}）` }}
         </v-btn>
         <div
-          v-if="decisionFilter === 'KEEP_MISSING_NO_RULE' || decisionFilter === 'KEEP_MISSING_UNPROBED' || decisionFilter === 'KEEP_MISSING_PROBED'"
+          v-if="decisionFilter === 'KEEP_MISSING_NO_RULE' || decisionFilter === 'KEEP_MISSING_UNPROBED' || decisionFilter === 'KEEP_MISSING_PROBED' || decisionFilter === 'KEEP_MISSING_PROBE_FAILED'"
           class="d-flex flex-wrap align-center ga-1"
         >
           <v-chip
@@ -1327,6 +1400,16 @@ onUnmounted(stopAllPolling)
             @click="decisionFilter = decisionFilter === 'KEEP_MISSING_PROBED' ? 'KEEP_MISSING_NO_RULE' : 'KEEP_MISSING_PROBED'"
           >
             已探测·未命中 ({{ probedMissingCount }})
+          </v-chip>
+          <v-chip
+            v-if="probeFailedMissingCount > 0 || decisionFilter === 'KEEP_MISSING_PROBE_FAILED'"
+            size="small"
+            :color="decisionFilter === 'KEEP_MISSING_PROBE_FAILED' ? 'error' : 'warning'"
+            :variant="decisionFilter === 'KEEP_MISSING_PROBE_FAILED' ? 'flat' : 'tonal'"
+            class="cursor-pointer"
+            @click="decisionFilter = decisionFilter === 'KEEP_MISSING_PROBE_FAILED' ? 'KEEP_MISSING_NO_RULE' : 'KEEP_MISSING_PROBE_FAILED'"
+          >
+            探测失败 ({{ probeFailedMissingCount }})
           </v-chip>
         </div>
       </div>
@@ -1411,7 +1494,7 @@ onUnmounted(stopAllPolling)
         class="pa-3"
         :class="{ 'pt115-item-executed': entry.item.executed }"
       >
-        <!-- 剧集按作品折叠汇总卡片 -->
+        <!-- 剧集按作品折叠汇总卡片（左标题右对齐固定顺序标签列，参照资源库清单规整排布） -->
         <template v-if="entry.item.is_series_group">
           <div class="d-flex align-start ga-3">
             <div class="pt-1">
@@ -1428,54 +1511,70 @@ onUnmounted(stopAllPolling)
               <v-icon v-else size="18" color="medium-emphasis" icon="mdi-minus-circle-outline" />
             </div>
             <div class="flex-grow-1" style="min-width: 0">
-              <div class="d-flex flex-wrap align-center ga-2 mb-1 cursor-pointer" @click="toggleGroupExpand(entry.item.group_key)">
-                <v-btn
-                  size="small"
-                  variant="tonal"
-                  density="compact"
-                  :icon="expandedGroups[entry.item.group_key] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
-                  @click.stop="toggleGroupExpand(entry.item.group_key)"
-                />
-                <span class="text-subtitle-1 font-weight-bold pt115-wrap">
-                  {{ entry.item.title }}<span v-if="entry.item.year" class="text-body-2 font-weight-regular text-medium-emphasis ml-1">({{ entry.item.year }})</span>
-                </span>
-                <v-chip size="small" color="primary" variant="tonal">共 {{ entry.item.episode_count }} 集</v-chip>
-                <v-chip
-                  size="small"
-                  :color="decisionMeta(entry.item).color"
-                  :prepend-icon="decisionMeta(entry.item).icon"
-                  :variant="entry.item.executed ? 'flat' : 'tonal'"
-                >
-                  {{ decisionMeta(entry.item).label }}
-                </v-chip>
-                <v-chip v-if="entry.item.total_size" size="small" variant="outlined">{{ formatBytes(entry.item.total_size) }}</v-chip>
-                <v-chip v-if="entry.item.resolution_label && entry.item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
-                  {{ entry.item.resolution_label }}
-                </v-chip>
-                <v-chip v-if="entry.item.priority_label && entry.item.priority_label !== '未命中'" size="small" color="secondary" variant="tonal">
-                  {{ formatRulePriorityLabel(entry.item.priority_label) }}
-                </v-chip>
-                <v-btn
-                  size="small"
-                  variant="text"
-                  color="primary"
-                  prepend-icon="mdi-refresh"
-                  class="ml-auto"
-                  :loading="recomputingKey === entry.item.group_key"
-                  :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== entry.item.group_key))"
-                  @click.stop="recomputeItemOrGroup(entry.item)"
-                >
-                  重算本项
-                </v-btn>
+              <div class="d-flex flex-wrap align-center justify-space-between ga-2 cursor-pointer" @click="toggleGroupExpand(entry.item.group_key)">
+                <div class="d-flex align-center ga-2" style="min-width: 0; flex: 1 1 220px;">
+                  <v-btn
+                    size="small"
+                    variant="tonal"
+                    density="compact"
+                    :icon="expandedGroups[entry.item.group_key] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+                    @click.stop="toggleGroupExpand(entry.item.group_key)"
+                  />
+                  <span class="text-subtitle-1 font-weight-bold text-truncate">
+                    {{ entry.item.title }}<span v-if="entry.item.year" class="text-body-2 font-weight-regular text-medium-emphasis ml-1">({{ entry.item.year }})</span>
+                  </span>
+                </div>
+                <!-- 右对齐固定顺序标签列：集数 -> 大小 -> 分辨率 -> 规则 -> 探测状态 -> 决策状态 -> 操作 -->
+                <div class="d-flex flex-wrap align-center justify-end ga-1 ms-auto">
+                  <v-chip size="small" color="primary" variant="tonal">共 {{ entry.item.episode_count }} 集</v-chip>
+                  <v-chip v-if="entry.item.total_size" size="small" variant="outlined">{{ formatBytes(entry.item.total_size) }}</v-chip>
+                  <v-chip v-if="entry.item.resolution_label && entry.item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
+                    {{ entry.item.resolution_label }}
+                  </v-chip>
+                  <v-chip v-if="entry.item.priority_label && entry.item.priority_label !== '未命中'" size="small" color="secondary" variant="tonal">
+                    {{ formatRulePriorityLabel(entry.item.priority_label) }}
+                  </v-chip>
+                  <v-chip
+                    v-if="probeStatusMeta(entry.item.episodes?.[0])"
+                    size="small"
+                    :color="probeStatusMeta(entry.item.episodes[0]).color"
+                    :prepend-icon="probeStatusMeta(entry.item.episodes[0]).icon"
+                    variant="tonal"
+                  >
+                    {{ probeStatusMeta(entry.item.episodes[0]).label }}
+                  </v-chip>
+                  <v-chip
+                    size="small"
+                    :color="decisionMeta(entry.item).color"
+                    :prepend-icon="decisionMeta(entry.item).icon"
+                    :variant="entry.item.executed ? 'flat' : 'tonal'"
+                  >
+                    {{ decisionMeta(entry.item).label }}
+                  </v-chip>
+                  <v-btn
+                    size="small"
+                    variant="text"
+                    color="primary"
+                    prepend-icon="mdi-refresh"
+                    :loading="recomputingKey === entry.item.group_key"
+                    :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== entry.item.group_key))"
+                    @click.stop="recomputeItemOrGroup(entry.item)"
+                  >
+                    重算
+                  </v-btn>
+                </div>
               </div>
-              <div v-if="entry.item.executed || !entry.section.grouped" class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
-                {{ entry.item.executed ? `共 ${entry.item.episode_count} 集已真实迁移入库（已锁定防重复执行）` : entry.item.reason }}
-              </div>
-              <div v-if="entry.item.common_target_dir" class="pt115-path-text pt115-path-line pt115-wrap">
-                <strong>目录：</strong>{{ entry.item.common_target_dir }}
+              <div v-if="entry.item.episodes?.[0]?.probe_failed && entry.item.episodes?.[0]?.probe_error" class="pt115-meta-text text-error mt-1 pt115-wrap">
+                探测失败：{{ entry.item.episodes[0].probe_error }}
               </div>
 
               <div v-if="expandedGroups[entry.item.group_key]" class="mt-3 pt-2 border-t d-flex flex-column ga-2">
+                <div v-if="entry.item.common_target_dir" class="pt115-path-text text-medium-emphasis pt115-wrap">
+                  <strong>目标目录：</strong>{{ entry.item.common_target_dir }}
+                </div>
+                <div v-if="entry.item.reason" class="pt115-meta-text text-medium-emphasis pt115-wrap">
+                  {{ entry.item.reason }}
+                </div>
                 <div
                   v-for="ep in entry.item.episodes"
                   :key="ep.object_id"
@@ -1494,27 +1593,31 @@ onUnmounted(stopAllPolling)
                     <v-icon v-else size="16" color="medium-emphasis" icon="mdi-minus-circle-outline" />
                   </div>
                   <div class="flex-grow-1" style="min-width: 0">
-                    <div class="d-flex flex-wrap align-center ga-2 mb-1">
-                      <v-chip size="small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
-                      <span class="text-body-2 font-weight-medium pt115-wrap">{{ ep.name }}</span>
-                      <v-chip v-if="ep.size" size="small" variant="outlined">{{ formatBytes(ep.size) }}</v-chip>
-                      <v-chip v-if="formatUpgradeDelta(ep) !== '—'" size="small" color="secondary" variant="tonal">{{ formatUpgradeDelta(ep) }}</v-chip>
-                      <v-btn
-                        v-if="canManualProbe(ep)"
-                        size="small"
-                        variant="tonal"
-                        color="info"
-                        prepend-icon="mdi-waveform"
-                        class="ml-auto"
-                        :loading="probingId === ep.object_id"
-                        :disabled="Boolean((probingId && probingId !== ep.object_id) || batchProbing)"
-                        @click="probeItem(ep)"
-                      >
-                        探测媒体信息
-                      </v-btn>
+                    <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+                      <div class="d-flex align-center ga-2" style="min-width: 0; flex: 1 1 200px;">
+                        <v-chip size="x-small" variant="outlined">S{{ String(ep.season || 0).padStart(2, '0') }}E{{ String(ep.episode || 0).padStart(2, '0') }}</v-chip>
+                        <span class="text-body-2 font-weight-medium text-truncate" :title="ep.name">{{ ep.name }}</span>
+                      </div>
+                      <div class="d-flex flex-wrap align-center justify-end ga-1 ms-auto">
+                        <v-chip v-if="ep.size" size="x-small" variant="outlined">{{ formatBytes(ep.size) }}</v-chip>
+                        <v-chip v-if="formatUpgradeDelta(ep) !== '—'" size="x-small" color="secondary" variant="tonal">{{ formatUpgradeDelta(ep) }}</v-chip>
+                        <v-chip v-if="probeStatusMeta(ep)" size="x-small" :color="probeStatusMeta(ep).color" variant="tonal">{{ probeStatusMeta(ep).label }}</v-chip>
+                        <v-btn
+                          v-if="canManualProbe(ep)"
+                          size="x-small"
+                          variant="tonal"
+                          color="info"
+                          prepend-icon="mdi-waveform"
+                          :loading="probingId === ep.object_id"
+                          :disabled="Boolean((probingId && probingId !== ep.object_id) || batchProbing)"
+                          @click="probeItem(ep)"
+                        >
+                          探测
+                        </v-btn>
+                      </div>
                     </div>
-                    <div v-if="ep.executed_target_path || ep.target?.target_path || ep.manual_target?.target_path" class="pt115-path-text text-medium-emphasis pt115-wrap">
-                      {{ ep.executed_target_path || ep.target?.target_path || ep.manual_target?.target_path }}
+                    <div v-if="ep.probe_failed && ep.probe_error" class="pt115-meta-text text-error pt115-wrap mt-1">
+                      {{ ep.probe_error }}
                     </div>
                   </div>
                 </div>
@@ -1523,7 +1626,7 @@ onUnmounted(stopAllPolling)
           </div>
         </template>
 
-        <!-- 电影或单集卡片 -->
+        <!-- 电影或单集卡片（与剧集分组统一的左标题右对齐固定顺序标签列，冗长文件名/路径折叠到展开详情） -->
         <div v-else class="d-flex align-start ga-3">
           <div class="pt-1">
             <input
@@ -1538,90 +1641,93 @@ onUnmounted(stopAllPolling)
             <v-icon v-else size="18" color="medium-emphasis" icon="mdi-minus-circle-outline" />
           </div>
           <div class="flex-grow-1" style="min-width: 0">
-            <div class="d-flex flex-wrap align-center ga-2 mb-1">
-              <span class="text-subtitle-1 font-weight-bold pt115-wrap">{{ entry.item.name }}</span>
-              <v-chip
-                size="small"
-                :color="decisionMeta(entry.item).color"
-                :prepend-icon="decisionMeta(entry.item).icon"
-                :variant="entry.item.executed ? 'flat' : 'tonal'"
-              >
-                {{ decisionMeta(entry.item).label }}
-              </v-chip>
-              <v-chip
-                v-if="!entry.item.executed && (entry.item.decision === 'ADD' || entry.item.decision === 'UPGRADE') && entry.item.probe_verified === false"
-                size="small"
-                color="warning"
-                variant="tonal"
-                prepend-icon="mdi-clock-outline"
-              >
-                待校验
-              </v-chip>
-              <v-chip
-                v-else-if="!entry.item.executed && (entry.item.decision === 'ADD' || entry.item.decision === 'UPGRADE') && entry.item.probe_verified === true"
-                size="small"
-                color="success"
-                variant="tonal"
-                prepend-icon="mdi-shield-check-outline"
-              >
-                实测通过
-              </v-chip>
-              <v-chip v-if="entry.item.size" size="small" variant="outlined">{{ formatBytes(entry.item.size) }}</v-chip>
-              <v-chip v-if="entry.item.resolution_label && entry.item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
-                {{ entry.item.resolution_label }}
-              </v-chip>
-              <v-chip v-if="formatUpgradeDelta(entry.item) !== '—'" size="small" color="secondary" variant="tonal">
-                {{ formatUpgradeDelta(entry.item) }}
-              </v-chip>
-              <v-chip v-if="entry.item.probed || entry.item.probe_info" size="small" color="info" variant="tonal" prepend-icon="mdi-check-decagram-outline">
-                {{ entry.item.probe_method === 'sampled' ? '已探测·抽样推导' : '已探测·实探' }}
-              </v-chip>
-              <v-chip
-                v-for="uReason in (entry.item.unmatched_reasons || [])"
-                :key="uReason"
-                size="small"
-                color="warning"
-                variant="tonal"
-              >
-                {{ uReason }}
-              </v-chip>
-              <v-chip v-if="entry.item.probe_info?.dolby_vision" size="small" color="deep-purple" variant="tonal">杜比视界</v-chip>
-              <v-chip v-else-if="entry.item.probe_info?.hdr" size="small" color="amber-darken-2" variant="tonal">HDR</v-chip>
-              <v-chip v-if="entry.item.probe_info?.has_chinese_sub" size="small" color="teal" variant="tonal">内封中字</v-chip>
-              <v-btn
-                v-if="canManualProbe(entry.item)"
-                size="small"
-                variant="tonal"
-                color="info"
-                prepend-icon="mdi-waveform"
-                class="ml-auto"
-                :loading="probingId === entry.item.object_id"
-                :disabled="Boolean((probingId && probingId !== entry.item.object_id) || batchProbing)"
-                @click="probeItem(entry.item)"
-              >
-                探测媒体信息
-              </v-btn>
-              <v-btn
-                size="small"
-                variant="text"
-                color="primary"
-                prepend-icon="mdi-refresh"
-                :class="{ 'ml-auto': !canManualProbe(entry.item) }"
-                :loading="recomputingKey === entry.item.object_id"
-                :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== entry.item.object_id))"
-                @click="recomputeItemOrGroup(entry.item)"
-              >
-                重算本项
-              </v-btn>
+            <div class="d-flex flex-wrap align-center justify-space-between ga-2 cursor-pointer" @click="toggleSingleExpand(entry.item.object_id)">
+              <div class="d-flex align-center ga-2" style="min-width: 0; flex: 1 1 220px;">
+                <v-btn
+                  size="small"
+                  variant="tonal"
+                  density="compact"
+                  :icon="expandedSingleIds[entry.item.object_id] ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+                  @click.stop="toggleSingleExpand(entry.item.object_id)"
+                />
+                <span class="text-subtitle-1 font-weight-bold text-truncate" :title="entry.item.name">
+                  {{ entry.item.title || entry.item.name }}<span v-if="entry.item.year" class="text-body-2 font-weight-regular text-medium-emphasis ml-1">({{ entry.item.year }})</span>
+                </span>
+              </div>
+              <!-- 右对齐固定顺序标签列：大小 -> 分辨率 -> 规则 -> 探测状态 -> 决策状态 -> 操作 -->
+              <div class="d-flex flex-wrap align-center justify-end ga-1 ms-auto">
+                <v-chip v-if="entry.item.size" size="small" variant="outlined">{{ formatBytes(entry.item.size) }}</v-chip>
+                <v-chip v-if="entry.item.resolution_label && entry.item.resolution_label !== '未知分辨率'" size="small" variant="outlined">
+                  {{ entry.item.resolution_label }}
+                </v-chip>
+                <v-chip v-if="formatUpgradeDelta(entry.item) !== '—'" size="small" color="secondary" variant="tonal">
+                  {{ formatUpgradeDelta(entry.item) }}
+                </v-chip>
+                <v-chip
+                  v-if="probeStatusMeta(entry.item)"
+                  size="small"
+                  :color="probeStatusMeta(entry.item).color"
+                  :prepend-icon="probeStatusMeta(entry.item).icon"
+                  variant="tonal"
+                >
+                  {{ probeStatusMeta(entry.item).label }}
+                </v-chip>
+                <v-chip
+                  size="small"
+                  :color="decisionMeta(entry.item).color"
+                  :prepend-icon="decisionMeta(entry.item).icon"
+                  :variant="entry.item.executed ? 'flat' : 'tonal'"
+                >
+                  {{ decisionMeta(entry.item).label }}
+                </v-chip>
+                <v-btn
+                  v-if="canManualProbe(entry.item)"
+                  size="small"
+                  variant="tonal"
+                  color="info"
+                  prepend-icon="mdi-waveform"
+                  :loading="probingId === entry.item.object_id"
+                  :disabled="Boolean((probingId && probingId !== entry.item.object_id) || batchProbing)"
+                  @click.stop="probeItem(entry.item)"
+                >
+                  探测
+                </v-btn>
+                <v-btn
+                  size="small"
+                  variant="text"
+                  color="primary"
+                  prepend-icon="mdi-refresh"
+                  :loading="recomputingKey === entry.item.object_id"
+                  :disabled="Boolean(loading || executing || batchProbing || (recomputingKey && recomputingKey !== entry.item.object_id))"
+                  @click.stop="recomputeItemOrGroup(entry.item)"
+                >
+                  重算
+                </v-btn>
+              </div>
             </div>
-            <div v-if="entry.item.executed || !entry.section.grouped" class="pt115-meta-text text-medium-emphasis pt115-wrap mb-1">
-              {{ entry.item.executed ? `已于批次 ${entry.item.executed_run_id || ''} 完成真实迁移入库与 STRM 生成（已锁定防重复执行）` : entry.item.reason }}
+            <div v-if="entry.item.probe_failed && entry.item.probe_error" class="pt115-meta-text text-error mt-1 pt115-wrap">
+              探测失败：{{ entry.item.probe_error }}
             </div>
-            <div v-if="entry.item.executed_target_path || entry.item.target?.target_path || entry.item.manual_target?.target_path" class="pt115-path-text pt115-path-line pt115-wrap">
-              <strong>{{ entry.item.decision === 'KEEP_IN_PACKAGE' && !entry.item.executed ? '强迁目标：' : '目标：' }}</strong>{{ entry.item.executed_target_path || entry.item.target?.target_path || entry.item.manual_target?.target_path }}
-            </div>
-            <div v-if="entry.item.staging_path && !entry.item.executed" class="pt115-path-text text-warning pt115-wrap">
-              <strong>旧版暂存：</strong>{{ entry.item.staging_path }}
+            <!-- 展开详情：冗长原文件名、媒体探测参数、目标路径收纳于此 -->
+            <div v-if="expandedSingleIds[entry.item.object_id]" class="mt-2 pt-2 border-t d-flex flex-column ga-1">
+              <div class="pt115-meta-text text-medium-emphasis pt115-wrap">
+                <strong>原文件名：</strong>{{ entry.item.name }}
+              </div>
+              <div v-if="entry.item.reason" class="pt115-meta-text text-medium-emphasis pt115-wrap">
+                <strong>说明：</strong>{{ entry.item.executed ? `已于批次 ${entry.item.executed_run_id || ''} 完成真实迁移入库与 STRM 生成（已锁定防重复执行）` : entry.item.reason }}
+              </div>
+              <div v-if="entry.item.probe_info" class="d-flex flex-wrap ga-1 mt-1">
+                <v-chip v-if="entry.item.probe_info?.dolby_vision" size="x-small" color="deep-purple" variant="tonal">杜比视界</v-chip>
+                <v-chip v-else-if="entry.item.probe_info?.hdr" size="x-small" color="amber-darken-2" variant="tonal">HDR</v-chip>
+                <v-chip v-if="entry.item.probe_info?.has_chinese_sub" size="x-small" color="teal" variant="tonal">内封中字</v-chip>
+                <v-chip v-for="uReason in (entry.item.unmatched_reasons || [])" :key="uReason" size="x-small" color="warning" variant="tonal">{{ uReason }}</v-chip>
+              </div>
+              <div v-if="entry.item.executed_target_path || entry.item.target?.target_path || entry.item.manual_target?.target_path" class="pt115-path-text text-medium-emphasis pt115-wrap">
+                <strong>{{ entry.item.decision === 'KEEP_IN_PACKAGE' && !entry.item.executed ? '强迁目标：' : '目标路径：' }}</strong>{{ entry.item.executed_target_path || entry.item.target?.target_path || entry.item.manual_target?.target_path }}
+              </div>
+              <div v-if="entry.item.staging_path && !entry.item.executed" class="pt115-path-text text-warning pt115-wrap">
+                <strong>旧版暂存：</strong>{{ entry.item.staging_path }}
+              </div>
             </div>
           </div>
         </div>

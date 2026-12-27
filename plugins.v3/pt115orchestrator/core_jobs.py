@@ -99,17 +99,23 @@ def _is_item_probed(row: dict[str, Any]) -> bool:
     return isinstance(p, dict) and bool(p)
 
 
+def _is_item_probe_failed(row: dict[str, Any]) -> bool:
+    return (not _is_item_probed(row)) and bool(row.get("probe_failed"))
+
+
 def _compute_screen_summary(items: list[dict[str, Any]], base_result: dict[str, Any]) -> dict[str, Any]:
-    """构建精简汇总 JSON（不含 items 大数组，体积 ~2KB），并严谨区分未探测与已探测仍未命中。"""
+    """构建精简汇总 JSON（不含 items 大数组，体积 ~2KB），并严谨区分真未探测、已探测仍未命中与探测失败。"""
     keep_counts = {
         "KEEP_MISSING_NO_RULE": 0,
         "KEEP_MISSING_UNPROBED": 0,
         "KEEP_MISSING_PROBED": 0,
+        "KEEP_MISSING_PROBE_FAILED": 0,
         "KEEP_INTRA_DUP": 0,
         "KEEP_NOT_BETTER": 0,
         "KEEP_UNRECOGNIZED": 0,
     }
     pending_verify_actionable = 0
+    failed_sample_map: dict[tuple[str, str], dict[str, Any]] = {}
     for row in items:
         if not isinstance(row, dict):
             continue
@@ -123,6 +129,23 @@ def _compute_screen_summary(items: list[dict[str, Any]], base_result: dict[str, 
                 keep_counts["KEEP_MISSING_NO_RULE"] += 1
                 if _is_item_probed(row):
                     keep_counts["KEEP_MISSING_PROBED"] += 1
+                elif _is_item_probe_failed(row):
+                    keep_counts["KEEP_MISSING_PROBE_FAILED"] += 1
+                    sample_name = str(row.get("probe_sample_source") or row.get("name") or "")
+                    reason = str(row.get("probe_error") or "探测失败")
+                    fkey = (sample_name, reason)
+                    entry = failed_sample_map.get(fkey)
+                    if entry is None:
+                        if len(failed_sample_map) < 20:
+                            failed_sample_map[fkey] = {
+                                "title": str(row.get("title") or sample_name),
+                                "sample_name": sample_name,
+                                "sample_path": str(row.get("source_path") or ""),
+                                "reason": reason,
+                                "count": 1,
+                            }
+                    else:
+                        entry["count"] = int(entry["count"]) + 1
                 else:
                     keep_counts["KEEP_MISSING_UNPROBED"] += 1
             elif code == "duplicate_in_package":
@@ -140,6 +163,8 @@ def _compute_screen_summary(items: list[dict[str, Any]], base_result: dict[str, 
         "pending_verify_actionable": pending_verify_actionable,
         "unprobed_missing": keep_counts["KEEP_MISSING_UNPROBED"],
         "probed_missing": keep_counts["KEEP_MISSING_PROBED"],
+        "probe_failed_missing": keep_counts["KEEP_MISSING_PROBE_FAILED"],
+        "failed_samples": list(failed_sample_map.values()),
         "total_missing_no_rule": keep_counts["KEEP_MISSING_NO_RULE"],
     }
     return compact
@@ -164,7 +189,7 @@ def _persist_screen_items_in_tx(db, job_id: str, result: dict[str, Any]) -> dict
         decision = str(row.get("decision") or "")
         executed = 1 if row.get("executed") else 0
         keep_code = _resolve_keep_code(row)
-        probed = 1 if _is_item_probed(row) else 0
+        probed = 1 if _is_item_probed(row) else (2 if _is_item_probe_failed(row) else 0)
         probe_verified = 0 if row.get("probe_verified") is False else 1
         manual_eligible = 1 if row.get("manual_eligible") else 0
         search_text = f"{title} {src} {row.get('reason') or ''} {wk} {row.get('tmdb_id') or ''} {oid}".lower()
@@ -511,6 +536,8 @@ def _screen_filter_sql(view: str, search: str) -> tuple[str, list[Any]]:
         clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' AND probed=0")
     elif v == "KEEP_MISSING_PROBED":
         clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' AND probed=1")
+    elif v == "KEEP_MISSING_PROBE_FAILED":
+        clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' AND probed=2")
     elif v == "KEEP_INTRA_DUP":
         clauses.append("executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='duplicate_in_package'")
     elif v == "KEEP_NOT_BETTER":
@@ -542,9 +569,11 @@ def _item_matches_filter_py(row: dict[str, Any], view: str, search: str) -> bool
         return False
     elif v == "KEEP_MISSING_NO_RULE" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "missing_unmatched"):
         return False
-    elif v == "KEEP_MISSING_UNPROBED" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "missing_unmatched" and not probed):
+    elif v == "KEEP_MISSING_UNPROBED" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "missing_unmatched" and not probed and not _is_item_probe_failed(row)):
         return False
     elif v == "KEEP_MISSING_PROBED" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "missing_unmatched" and probed):
+        return False
+    elif v == "KEEP_MISSING_PROBE_FAILED" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "missing_unmatched" and _is_item_probe_failed(row)):
         return False
     elif v == "KEEP_INTRA_DUP" and not (not executed and decision == "KEEP_IN_PACKAGE" and keep_code == "duplicate_in_package"):
         return False
