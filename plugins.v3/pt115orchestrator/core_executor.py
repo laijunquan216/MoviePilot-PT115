@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sqlite3
-from threading import Lock
+from threading import Event, Lock, Thread
 from time import monotonic, sleep, time
 from typing import Final
 from urllib.parse import quote
@@ -324,7 +324,7 @@ class MPStorageAdapter:
 
     is_real_storage = True
 
-    def __init__(self, storage_id: str, client=None, *, min_interval_seconds: float = 1.5):
+    def __init__(self, storage_id: str, client=None, *, min_interval_seconds: float = 1.2):
         self.storage_id = str(storage_id or "").strip()
         if not self.storage_id:
             raise ValueError("未配置 115 存储实例 ID (u115_storage)")
@@ -1248,6 +1248,216 @@ def _restore_ledger_row(db, work_key: str, old_ledger_json: str) -> None:
         db.execute("DELETE FROM core_library_ledger WHERE work_key=?", (work_key,))
 
 
+def _build_scrape_group_key(strm_path: str, payload: dict) -> str:
+    """按作品/季生成后台刮削合并键：同部剧集同季合并为 1 次刮削，电影按作品独立刮削。"""
+    mtype = str(payload.get("media_type") or "movie").strip().lower()
+    tmdb_id = str(payload.get("tmdb_id") or "").strip()
+    season = payload.get("season")
+    if mtype == "tv" and tmdb_id and season is not None:
+        try:
+            return f"tv:{tmdb_id}:S{int(season):02d}"
+        except (TypeError, ValueError):
+            pass
+    if tmdb_id:
+        return f"{mtype}:{tmdb_id}:{strm_path}"
+    return f"path:{strm_path}"
+
+
+class AsyncScrapeQueue:
+    """后台异步增量刮削队列（按作品/季合并去重 + 失败自动重试 + 插件停止干净退出，绝不阻塞执行主循环）。"""
+
+    def __init__(
+        self,
+        *,
+        write_store_factory=None,
+        max_attempts: int = 2,
+        retry_delay: float = 0.5,
+        dedupe_ttl_seconds: float = 600.0,
+    ) -> None:
+        self._write_store_factory = write_store_factory
+        self._max_attempts = max(1, int(max_attempts))
+        self._retry_delay = max(0.0, float(retry_delay))
+        self._dedupe_ttl = max(0.0, float(dedupe_ttl_seconds))
+        self._lock = Lock()
+        self._stop_event = Event()
+        self._has_work = Event()
+        self._idle_event = Event()
+        self._idle_event.set()
+        self._pending_order: list[str] = []
+        self._pending_by_key: dict[str, dict] = {}
+        self._inflight_key: str = ""
+        self._inflight_step_ids: list[int] = []
+        self._completed_at: dict[str, float] = {}
+        self._worker: Thread | None = None
+        self._stats = {"enqueued": 0, "merged": 0, "succeeded": 0, "failed": 0, "retries": 0}
+
+    def _ensure_worker_locked(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._stop_event.clear()
+        self._worker = Thread(target=self._run_loop, name="pt115-async-scrape", daemon=True)
+        self._worker.start()
+
+    def enqueue(
+        self,
+        adapter,
+        strm_path: str,
+        payload: dict,
+        *,
+        step_id: int | None = None,
+    ) -> str:
+        """非阻塞入队；同作品/季仍在队列、处理中或近期已刮削完成时直接合并去重。"""
+        if not strm_path:
+            return "skipped"
+        gkey = _build_scrape_group_key(strm_path, payload)
+        now_mono = monotonic()
+        already_done_step_id: int | None = None
+        outcome = "queued"
+        with self._lock:
+            if self._stop_event.is_set() and (self._worker is not None and not self._worker.is_alive()):
+                self._stop_event.clear()
+            done_ts = self._completed_at.get(gkey)
+            if done_ts is not None and (now_mono - done_ts) <= self._dedupe_ttl:
+                self._stats["merged"] += 1
+                outcome = "merged_completed"
+                already_done_step_id = step_id
+            elif gkey == self._inflight_key:
+                if step_id is not None:
+                    self._inflight_step_ids.append(int(step_id))
+                self._stats["merged"] += 1
+                outcome = "merged_inflight"
+            elif gkey in self._pending_by_key:
+                if step_id is not None:
+                    self._pending_by_key[gkey]["step_ids"].append(int(step_id))
+                self._stats["merged"] += 1
+                outcome = "merged_pending"
+            else:
+                self._pending_by_key[gkey] = {
+                    "key": gkey,
+                    "adapter": adapter,
+                    "strm_path": strm_path,
+                    "payload": dict(payload),
+                    "step_ids": [int(step_id)] if step_id is not None else [],
+                }
+                self._pending_order.append(gkey)
+                self._stats["enqueued"] += 1
+                self._idle_event.clear()
+                self._ensure_worker_locked()
+                self._has_work.set()
+
+        if already_done_step_id is not None:
+            self._persist_step_scrape_result([int(already_done_step_id)], scraped=True, error_msg="")
+        return outcome
+
+    def _persist_step_scrape_result(self, step_ids: list[int], *, scraped: bool, error_msg: str) -> None:
+        if not step_ids or not callable(self._write_store_factory):
+            return
+        try:
+            with self._write_store_factory() as store:
+                now_ts = int(time() * 1000)
+                if scraped:
+                    def _mark_ok(db) -> None:
+                        ph = ",".join("?" for _ in step_ids)
+                        db.execute(
+                            f"UPDATE core_execution_steps SET scraped=1, updated_at=? WHERE id IN ({ph})",
+                            (now_ts, *step_ids),
+                        )
+                    _write_with_lock_retry(store, _mark_ok)
+                else:
+                    msg = f"后台刮削失败已降级保留STRM（可稍后在资源库补刮削）: {error_msg}"
+                    def _mark_fail(db) -> None:
+                        ph = ",".join("?" for _ in step_ids)
+                        db.execute(
+                            f"UPDATE core_execution_steps SET error=?, updated_at=? WHERE id IN ({ph}) AND status='done' AND error=''",
+                            (msg, now_ts, *step_ids),
+                        )
+                    _write_with_lock_retry(store, _mark_fail)
+        except Exception:
+            pass
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            item = None
+            with self._lock:
+                if self._pending_order:
+                    gkey = self._pending_order.pop(0)
+                    item = self._pending_by_key.pop(gkey, None)
+                    if item is not None:
+                        self._inflight_key = gkey
+                        self._inflight_step_ids = list(item["step_ids"])
+                else:
+                    self._inflight_key = ""
+                    self._inflight_step_ids = []
+                    self._has_work.clear()
+                    self._idle_event.set()
+            if item is None:
+                self._has_work.wait(timeout=0.5)
+                continue
+
+            scraped_ok = False
+            last_err = ""
+            adapter = item["adapter"]
+            for attempt in range(self._max_attempts):
+                if self._stop_event.is_set():
+                    break
+                if attempt > 0:
+                    with self._lock:
+                        self._stats["retries"] += 1
+                    if self._retry_delay > 0:
+                        self._stop_event.wait(timeout=self._retry_delay)
+                        if self._stop_event.is_set():
+                            break
+                try:
+                    res = adapter.scrape_strm(item["strm_path"], item["payload"])
+                    if (res or {}).get("scraped", False):
+                        scraped_ok = True
+                        last_err = ""
+                        break
+                    last_err = str((res or {}).get("error") or "unknown")
+                except Exception as exc:
+                    last_err = str(exc)
+
+            with self._lock:
+                all_step_ids = list(dict.fromkeys(self._inflight_step_ids))
+                self._inflight_key = ""
+                self._inflight_step_ids = []
+                if scraped_ok:
+                    self._completed_at[item["key"]] = monotonic()
+                    self._stats["succeeded"] += 1
+                elif not self._stop_event.is_set():
+                    self._stats["failed"] += 1
+
+            if scraped_ok or (not self._stop_event.is_set() and last_err):
+                self._persist_step_scrape_result(all_step_ids, scraped=scraped_ok, error_msg=last_err)
+
+            with self._lock:
+                if not self._pending_order and not self._inflight_key:
+                    self._idle_event.set()
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                **self._stats,
+                "pending": len(self._pending_order) + (1 if self._inflight_key else 0),
+            }
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        return self._idle_event.wait(timeout=timeout)
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_event.set()
+        self._has_work.set()
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=timeout)
+        with self._lock:
+            self._pending_order.clear()
+            self._pending_by_key.clear()
+            self._inflight_key = ""
+            self._inflight_step_ids = []
+            self._idle_event.set()
+
+
 def execute_core_tasks(
     store,
     tasks: list[dict],
@@ -1261,6 +1471,7 @@ def execute_core_tasks(
     cancel_event=None,
     pre_exec_probe: bool = False,
     pre_exec_probe_fn=None,
+    scrape_queue: AsyncScrapeQueue | None = None,
 ) -> dict:
     """执行已选中的 ADD/UPGRADE 任务，支持 Dry-Run 模拟与显式开启后的真实 115 执行闭环。"""
     if not dry_run and not config.real_115_write_enabled:
@@ -1379,6 +1590,7 @@ def execute_core_tasks(
         scraped_i = False
         error_msg_i = ""
         new_ledger_entry_i = None
+        async_scrape_req: tuple[str, dict] | None = None
 
         if verify_error:
             step_status_i = "rolled_back"
@@ -1428,7 +1640,9 @@ def execute_core_tasks(
                         )
                         removed_old_strm_i = True
 
-                    # 4. 触发 MP 原生二次刮削（失败重试一次；仍失败则降级保留已入库 115 文件与 STRM，不回滚整项）
+                    # 4. 触发 MP 原生二次刮削：
+                    # - 生产批量执行传入 scrape_queue 时入后台异步队列（按作品/季合并去重，不阻塞入库主循环）；
+                    # - 未传 scrape_queue 时保留原有同步刮削与降级逻辑以兼容直接调用。
                     scrape_payload = {
                         "media_type": task_i.get("media_type"),
                         "tmdb_id": task_i.get("tmdb_id"),
@@ -1437,20 +1651,24 @@ def execute_core_tasks(
                         "season": task_i.get("season"),
                         "episode": task_i.get("episode"),
                     }
-                    scrape_err = ""
-                    scraped_i = False
-                    for _attempt in range(2):
-                        try:
-                            scrape_res = adapter.scrape_strm(strm_path_i, scrape_payload)
-                            if (scrape_res or {}).get("scraped", False):
-                                scraped_i = True
-                                scrape_err = ""
-                                break
-                            scrape_err = str((scrape_res or {}).get("error") or "unknown")
-                        except Exception as s_exc:
-                            scrape_err = str(s_exc)
-                    if not scraped_i:
-                        error_msg_i = f"刮削失败已降级保留STRM（可稍后在资源库补刮削）: {scrape_err}"
+                    if scrape_queue is not None:
+                        async_scrape_req = (strm_path_i, scrape_payload)
+                        scraped_i = False
+                    else:
+                        scrape_err = ""
+                        scraped_i = False
+                        for _attempt in range(2):
+                            try:
+                                scrape_res = adapter.scrape_strm(strm_path_i, scrape_payload)
+                                if (scrape_res or {}).get("scraped", False):
+                                    scraped_i = True
+                                    scrape_err = ""
+                                    break
+                                scrape_err = str((scrape_res or {}).get("error") or "unknown")
+                            except Exception as s_exc:
+                                scrape_err = str(s_exc)
+                        if not scraped_i:
+                            error_msg_i = f"刮削失败已降级保留STRM（可稍后在资源库补刮削）: {scrape_err}"
 
                 # 5. 更新 115 资源库账本
                 if not dry_run:
@@ -1540,6 +1758,13 @@ def execute_core_tasks(
             )
 
         _write_with_lock_retry(store, _update_step_and_run_i)
+        if scrape_queue is not None and step_status_i == "done" and async_scrape_req is not None:
+            scrape_queue.enqueue(
+                adapter,
+                async_scrape_req[0],
+                async_scrape_req[1],
+                step_id=intent_step_id_i,
+            )
         step_results.append({
             "step_order": idx_i,
             "object_id": str(task_i.get("object_id") or ""),

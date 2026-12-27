@@ -499,6 +499,102 @@ def mark_stale_running_jobs_interrupted(
     return count
 
 
+def mark_screen_items_executed_incremental(
+    store,
+    executed_steps: list[dict[str, Any]],
+    *,
+    run_id: str = "",
+    job_id: str = "",
+) -> bool:
+    """增量更新 core_screen_items 的已执行标记与汇总计数（<5ms），避免每 100 项全表重写 66,522 行。
+    若尚未物化落表（旧库），返回 False 由调用方回退全量同步。
+    """
+    done_by_oid: dict[str, dict[str, Any]] = {}
+    for st in executed_steps or []:
+        if not isinstance(st, dict):
+            continue
+        if str(st.get("status") or "") not in ("done", "skipped_exists"):
+            continue
+        oid = str(st.get("object_id") or "").strip()
+        if oid:
+            done_by_oid[oid] = st
+    if not done_by_oid:
+        return True
+
+    job = get_job(store, job_id, include_items=False) if job_id else get_latest_done_job(store, kind="package_screen", include_items=False)
+    if not job or not isinstance(job.get("result"), dict):
+        return True
+    jid = str(job["job_id"])
+    res = dict(job["result"])
+    if not res.get("items_materialized"):
+        return False
+
+    stamp = int(time() * 1000)
+    with store.write() as db:
+        has_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_screen_items'"
+        ).fetchone()
+        if not has_tbl:
+            return False
+        mat_cnt = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=?", (jid,)).fetchone()[0])
+        if mat_cnt <= 0:
+            return False
+
+        oids = list(done_by_oid.keys())
+        updates: list[tuple[str, str, str]] = []
+        for i in range(0, len(oids), 400):
+            chunk = oids[i:i + 400]
+            ph = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"SELECT object_id, item_json FROM core_screen_items WHERE job_id=? AND object_id IN ({ph})",
+                (jid, *chunk),
+            ).fetchall()
+            for r in rows:
+                oid = str(r["object_id"] or "")
+                st = done_by_oid.get(oid)
+                if not st:
+                    continue
+                try:
+                    item_obj = json.loads(r["item_json"])
+                except Exception:
+                    continue
+                if not isinstance(item_obj, dict):
+                    continue
+                item_obj["executed"] = True
+                if run_id:
+                    item_obj["executed_run_id"] = run_id
+                if st.get("target_path"):
+                    item_obj["executed_target_path"] = str(st["target_path"])
+                if st.get("strm_path"):
+                    item_obj["executed_strm_path"] = str(st["strm_path"])
+                updates.append((json.dumps(item_obj, ensure_ascii=False, default=str), jid, oid))
+
+        if updates:
+            db.executemany(
+                "UPDATE core_screen_items SET executed=1, keep_code='', item_json=? WHERE job_id=? AND object_id=?",
+                updates,
+            )
+
+        # 用轻量 SQL 聚合更新 summary（不反序列化 66,522 行）
+        summary = dict(res.get("summary") or {})
+        c_total = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=?", (jid,)).fetchone()[0])
+        c_exec = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=1", (jid,)).fetchone()[0])
+        c_add = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=0 AND decision='ADD'", (jid,)).fetchone()[0])
+        c_upg = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=0 AND decision='UPGRADE'", (jid,)).fetchone()[0])
+        c_keep = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=0 AND decision='KEEP_IN_PACKAGE'", (jid,)).fetchone()[0])
+        summary["total"] = c_total
+        summary["executed"] = c_exec
+        summary["add"] = c_add
+        summary["upgrade"] = c_upg
+        summary["keep_in_package"] = c_keep
+        res["summary"] = summary
+        db.execute(
+            "UPDATE core_jobs SET result_json=?, updated_at=? WHERE job_id=?",
+            (json.dumps(res, ensure_ascii=False, default=str), stamp, jid),
+        )
+    return True
+
+
 def update_job_result(store, job_id: str, result: dict[str, Any], *, now: int | None = None) -> None:
     stamp = int(time() * 1000) if now is None else int(now)
     with store.write() as db:

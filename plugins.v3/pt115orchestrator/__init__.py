@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.87"
+    plugin_version = "0.9.88"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -98,6 +98,9 @@ class PT115Orchestrator(_PluginBase):
         self._core_jobs = core_jobs.CoreJobManager(
             write_store_factory=self._writable_store,
             read_store_factory=self._read_store,
+        )
+        self._scrape_queue = core_executor.AsyncScrapeQueue(
+            write_store_factory=self._writable_store,
         )
 
     def init_plugin(self, config: dict[str, Any] | None = None) -> None:
@@ -377,6 +380,7 @@ class PT115Orchestrator(_PluginBase):
 
     def stop_service(self) -> None:
         self._core_jobs.stop(timeout=2.0)
+        self._scrape_queue.stop(timeout=2.0)
         with self._lifecycle:
             self._status = "disabled"
             self._public_native = None
@@ -1932,9 +1936,15 @@ class PT115Orchestrator(_PluginBase):
                             on_progress=_on_batch_progress,
                             cancel_event=cancel,
                             pre_exec_probe=not dry_run,
+                            scrape_queue=(self._scrape_queue if not dry_run else None),
                         )
                         if not dry_run:
-                            self._sync_latest_screen_job(store)
+                            if not core_jobs.mark_screen_items_executed_incremental(
+                                store,
+                                list(res.get("steps") or []),
+                                run_id=str(res.get("run_id") or ""),
+                            ):
+                                self._sync_latest_screen_job(store)
 
                     run_ids.append(str(res.get("run_id") or ""))
                     total_done += int((res.get("counts") or {}).get("done") or 0)
