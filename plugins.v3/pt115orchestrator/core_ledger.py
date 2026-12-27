@@ -1437,7 +1437,7 @@ def list_library_ledger(
         ).fetchone()
         if not exists:
             return {
-                "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
+                "total": 0, "total_works": 0, "total_movies": 0, "total_tv_works": 0, "total_episodes": 0,
                 "total_missing_strm": 0,
                 "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped,
                 "top_categories": [], "categories_by_top": {},
@@ -1526,6 +1526,7 @@ def list_library_ledger(
         all_rows.append(row)
 
     total_movies = sum(1 for r in all_rows if r["media_type"] == "movie")
+    total_tv_works = len({str(r["tmdb_id"]) for r in all_rows if r["media_type"] == "tv"})
     total_episodes = sum(1 for r in all_rows if r["media_type"] == "tv")
     distinct_works = len({(r["media_type"], r["tmdb_id"]) for r in all_rows})
     sf = str(strm_filter or "").strip().lower()
@@ -1541,6 +1542,7 @@ def list_library_ledger(
             "total": total,
             "total_works": distinct_works,
             "total_movies": total_movies,
+            "total_tv_works": total_tv_works,
             "total_episodes": total_episodes,
             "total_missing_strm": total_missing_strm,
             "page": page,
@@ -1658,6 +1660,7 @@ def list_library_ledger(
         "total": total,
         "total_works": distinct_works,
         "total_movies": total_movies,
+        "total_tv_works": total_tv_works,
         "total_episodes": total_episodes,
         "total_missing_strm": total_missing_strm,
         "page": page,
@@ -2472,15 +2475,97 @@ def screen_package_files(
         "schema": "core-screening:v1",
         "rule_group": config.priority_rule_group,
         "real_115_writes": 0,
-        "summary": {
-            "total": len(results),
-            "add": counts["ADD"],
-            "upgrade": counts["UPGRADE"],
-            "keep_in_package": counts["KEEP_IN_PACKAGE"],
-            "keep_missing_no_rule": keep_sub["missing_unmatched"],
-            "keep_intra_dup": keep_sub["duplicate_in_package"],
-            "keep_unrecognized_or_iso": keep_sub["unrecognized_or_excluded"],
-            "keep_not_better": keep_sub["not_better_than_library"],
-        },
+        "summary": compute_screening_summary(results),
         "items": results,
+    }
+
+
+def _screening_work_identity(row: dict) -> str | None:
+    """与资源库清单账本保持同一口径的识别作品去重键 (media_type:tmdb_id)；未识别返回 None（不计入部数）。"""
+    tmdb = str(row.get("tmdb_id") or "").strip()
+    mtype = str(row.get("media_type") or "").strip().lower()
+    if tmdb:
+        return f"{mtype or 'movie'}:{tmdb}"
+    wk = str(row.get("work_key") or "").strip()
+    if not wk:
+        return None
+    parts = wk.split(":")
+    if len(parts) >= 2 and parts[0] and parts[1]:
+        return f"{parts[0]}:{parts[1]}"
+    return wk
+
+
+def compute_screening_summary(items: list[dict]) -> dict:
+    """单趟 O(N) 计算大包筛选各视图的文件（集）数与按识别作品去重的部数，避免前端对 6 万+ 项反复全量遍历。"""
+    total = len(items)
+    add_cnt = 0
+    upgrade_cnt = 0
+    executed_cnt = 0
+    keep_cnt = 0
+    pending_verify = 0
+    unrecognized_files = 0
+    keep_sub = {
+        "missing_unmatched": 0,
+        "duplicate_in_package": 0,
+        "unrecognized_or_excluded": 0,
+        "not_better_than_library": 0,
+    }
+    works_total: set[str] = set()
+    works_add: set[str] = set()
+    works_upgrade: set[str] = set()
+    works_executed: set[str] = set()
+    works_keep: set[str] = set()
+
+    for row in items:
+        wid = _screening_work_identity(row)
+        if wid is not None:
+            works_total.add(wid)
+        else:
+            unrecognized_files += 1
+
+        if row.get("executed"):
+            executed_cnt += 1
+            if wid is not None:
+                works_executed.add(wid)
+            continue
+
+        dec = row.get("decision")
+        if dec == "ADD":
+            add_cnt += 1
+            if wid is not None:
+                works_add.add(wid)
+            if row.get("probe_verified") is not True:
+                pending_verify += 1
+        elif dec == "UPGRADE":
+            upgrade_cnt += 1
+            if wid is not None:
+                works_upgrade.add(wid)
+            if row.get("probe_verified") is not True:
+                pending_verify += 1
+        else:
+            keep_cnt += 1
+            if wid is not None:
+                works_keep.add(wid)
+            code = normalize_keep_reason_code(row)
+            if code in keep_sub:
+                keep_sub[code] += 1
+
+    return {
+        "total": total,
+        "add": add_cnt,
+        "upgrade": upgrade_cnt,
+        "executed": executed_cnt,
+        "keep_in_package": keep_cnt,
+        "keep_missing_no_rule": keep_sub["missing_unmatched"],
+        "keep_intra_dup": keep_sub["duplicate_in_package"],
+        "keep_unrecognized_or_iso": keep_sub["unrecognized_or_excluded"],
+        "keep_not_better": keep_sub["not_better_than_library"],
+        "pending_verify": pending_verify,
+        "total_works": len(works_total),
+        "pending_works": len(works_add | works_upgrade),
+        "add_works": len(works_add),
+        "upgrade_works": len(works_upgrade),
+        "executed_works": len(works_executed),
+        "keep_works": len(works_keep),
+        "unrecognized_files": unrecognized_files,
     }

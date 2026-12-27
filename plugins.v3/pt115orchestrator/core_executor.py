@@ -26,6 +26,7 @@ from .core_ledger import (
     _load_ledger_maps,
     _pick_library_root,
     compute_local_strm_path,
+    compute_screening_summary,
     detect_rule_group_exclusions,
     ensure_ledger_schema,
     infer_directory_categories,
@@ -1550,15 +1551,7 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
                     keep_sub[code] += 1
         new_items.append(item)
     summary = dict(result.get("summary") or {})
-    summary["total"] = len(new_items)
-    summary["executed"] = executed_count
-    summary["add"] = add_pending
-    summary["upgrade"] = upgrade_pending
-    summary["keep_in_package"] = keep_count
-    summary["keep_missing_no_rule"] = keep_sub["missing_unmatched"]
-    summary["keep_intra_dup"] = keep_sub["duplicate_in_package"]
-    summary["keep_unrecognized_or_iso"] = keep_sub["unrecognized_or_excluded"]
-    summary["keep_not_better"] = keep_sub["not_better_than_library"]
+    summary.update(compute_screening_summary(new_items))
     return {**result, "summary": summary, "items": new_items}
 
 

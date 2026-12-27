@@ -146,9 +146,12 @@ class M2CoreBrainTests(unittest.TestCase):
                 screened = core_ledger.screen_package_files(store, package_files, cfg, adapter)
                 self.assertEqual(screened["real_115_writes"], 0)
                 self.assertEqual(screened["summary"], {
-                    "total": 6, "add": 1, "upgrade": 1, "keep_in_package": 4,
+                    "total": 6, "add": 1, "upgrade": 1, "executed": 0, "keep_in_package": 4,
                     "keep_missing_no_rule": 0, "keep_intra_dup": 0,
                     "keep_unrecognized_or_iso": 2, "keep_not_better": 2,
+                    "pending_verify": 2,
+                    "total_works": 4, "pending_works": 2, "add_works": 1, "upgrade_works": 1,
+                    "executed_works": 0, "keep_works": 2, "unrecognized_files": 2,
                 })
 
                 by_id = {row["object_id"]: row for row in screened["items"]}

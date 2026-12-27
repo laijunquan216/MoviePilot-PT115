@@ -27,6 +27,7 @@ const pageSize = ref(50)
 const total = ref(0)
 const totalPages = ref(0)
 const totalMovies = ref(0)
+const totalTvWorks = ref(0)
 const totalEpisodes = ref(0)
 const totalWorks = ref(0)
 const totalMissingStrm = ref(0)
@@ -168,6 +169,7 @@ async function loadLedger(resetPage = false) {
     total.value = Number(data.total || 0)
     totalPages.value = Number(data.total_pages || 0)
     totalMovies.value = Number(data.total_movies || 0)
+    totalTvWorks.value = Number(data.total_tv_works || 0)
     totalEpisodes.value = Number(data.total_episodes || 0)
     totalWorks.value = Number(data.total_works || 0)
     totalMissingStrm.value = Number(data.total_missing_strm || 0)
@@ -522,8 +524,11 @@ onUnmounted(stopAllPolling)
         <div class="pt115-kpi-value">{{ totalMovies }}</div>
       </v-card>
       <v-card variant="tonal" color="secondary" rounded="lg" class="pa-3">
-        <div class="pt115-kpi-label">剧集 / 动漫 / 综艺分集</div>
-        <div class="pt115-kpi-value">{{ totalEpisodes }}</div>
+        <div class="pt115-kpi-label">剧集 / 动漫 / 综艺</div>
+        <div class="d-flex align-baseline ga-2 flex-wrap">
+          <span class="pt115-kpi-value">{{ totalTvWorks }} 部</span>
+          <span class="pt115-kpi-sub text-medium-emphasis">· {{ totalEpisodes }} 集</span>
+        </div>
       </v-card>
       <v-card
         variant="tonal"

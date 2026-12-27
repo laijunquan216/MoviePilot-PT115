@@ -65,7 +65,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.71"
+    plugin_version = "0.9.72"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -834,7 +834,7 @@ class PT115Orchestrator(_PluginBase):
         store = self._read_store()
         if not store:
             return {
-                "total": 0, "total_works": 0, "total_movies": 0, "total_episodes": 0,
+                "total": 0, "total_works": 0, "total_movies": 0, "total_tv_works": 0, "total_episodes": 0,
                 "total_missing_strm": 0,
                 "page": page, "page_size": page_size, "total_pages": 0, "grouped": grouped,
                 "top_categories": [], "categories_by_top": {},

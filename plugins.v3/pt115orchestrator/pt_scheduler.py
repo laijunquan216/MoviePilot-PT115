@@ -20,8 +20,11 @@ TERMINAL_OR_CLEANED_STATES = ("VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_C
 
 CHART_SOURCES: tuple[dict[str, Any], ...] = (
     {"key": "douban_top250", "label": "豆瓣电影 Top250", "media_type": "movie", "default_count": 250},
-    {"key": "douban_tv_hot", "label": "豆瓣热门剧集", "media_type": "tv", "default_count": 100},
-    {"key": "douban_movie_hot", "label": "豆瓣热门/年度电影", "media_type": "movie", "default_count": 100},
+    {"key": "douban_tv_hot", "label": "豆瓣最近热门剧集（综合含外语）", "media_type": "tv", "default_count": 100},
+    {"key": "douban_tv_weekly_global", "label": "豆瓣一周全球口碑剧集榜", "media_type": "tv", "default_count": 50},
+    {"key": "douban_tv_weekly_chinese", "label": "豆瓣一周华语口碑剧集榜", "media_type": "tv", "default_count": 50},
+    {"key": "douban_show_hot", "label": "豆瓣最近热门综艺", "media_type": "tv", "default_count": 100},
+    {"key": "douban_movie_hot", "label": "豆瓣最近热门电影", "media_type": "movie", "default_count": 100},
 )
 VALID_CHART_SOURCE_KEYS = frozenset(c["key"] for c in CHART_SOURCES)
 
@@ -150,46 +153,77 @@ def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
 
 
 def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list[dict[str, Any]]:
-    """复用 MoviePilot 原生 RecommendChain / DoubanChain 拉取豆瓣 Top250 或高分片单。"""
+    """复用 MoviePilot 原生 RecommendChain / DoubanChain / DoubanApi 拉取各豆瓣榜单（含限流与异常降级）。"""
     raw_items: list[Any] = []
-    # 豆瓣接口通常单页最多返回 25 条。原先调用方也固定传 25，导致 Top250 永远只进队列一页。
-    # 这里按页拉取并合并，最多保留请求的数量，避免依赖接口是否接受 count=250。
+    # 豆瓣接口通常单页最多返回 25 条。按页拉取并合并，避免依赖接口是否接受大 count。
     page_size = 25
     requested = max(1, min(250, int(count or page_size)))
     pages = max(1, (requested + page_size - 1) // page_size)
+    is_tv_source = source in ("douban_tv_hot", "douban_tv_weekly_chinese", "douban_tv_weekly_global", "douban_show_hot")
     for current_page in range(max(1, int(page or 1)), max(1, int(page or 1)) + pages):
         page_items: list[Any] = []
-        try:
-            from app.chain.recommend import RecommendChain  # type: ignore
-
-            rc = RecommendChain()
-            if source == "douban_top250" and hasattr(rc, "douban_movie_top250"):
-                page_items = rc.douban_movie_top250(page=current_page, count=page_size) or []
-            elif source == "douban_tv_hot" and hasattr(rc, "douban_tv_weekly_chinese"):
-                page_items = rc.douban_tv_weekly_chinese(page=current_page, count=page_size) or []
-            elif hasattr(rc, "douban_movie_hot"):
-                page_items = rc.douban_movie_hot(page=current_page, count=page_size) or []
-        except Exception:
-            page_items = []
-
-        if not page_items:
+        if source == "douban_show_hot":
             try:
-                from app.chain.douban import DoubanChain  # type: ignore
-                dc = DoubanChain()
-                if source == "douban_top250" and hasattr(dc, "movie_top250"):
-                    page_items = dc.movie_top250(page=current_page, count=page_size) or []
-                elif source == "douban_tv_hot" and hasattr(dc, "tv_hot"):
-                    page_items = dc.tv_hot(page=current_page, count=page_size) or []
-                elif source == "douban_movie_hot" and hasattr(dc, "movie_hot"):
-                    page_items = dc.movie_hot(page=current_page, count=page_size) or []
+                from app.modules.douban.apiv2 import DoubanApi  # type: ignore
+
+                resp = DoubanApi().show_hot(start=(current_page - 1) * page_size, count=page_size)
+                if isinstance(resp, dict):
+                    page_items = resp.get("subject_collection_items") or []
             except Exception:
                 page_items = []
+            if not page_items:
+                try:
+                    from app.chain.recommend import RecommendChain  # type: ignore
+
+                    rc = RecommendChain()
+                    if hasattr(rc, "douban_tvs"):
+                        page_items = rc.douban_tvs(sort="U", tags="综艺", page=current_page, count=page_size) or []
+                except Exception:
+                    page_items = []
+        else:
+            try:
+                from app.chain.recommend import RecommendChain  # type: ignore
+
+                rc = RecommendChain()
+                if source == "douban_top250" and hasattr(rc, "douban_movie_top250"):
+                    page_items = rc.douban_movie_top250(page=current_page, count=page_size) or []
+                elif source == "douban_tv_hot" and hasattr(rc, "douban_tv_hot"):
+                    page_items = rc.douban_tv_hot(page=current_page, count=page_size) or []
+                elif source == "douban_tv_weekly_chinese" and hasattr(rc, "douban_tv_weekly_chinese"):
+                    page_items = rc.douban_tv_weekly_chinese(page=current_page, count=page_size) or []
+                elif source == "douban_tv_weekly_global" and hasattr(rc, "douban_tv_weekly_global"):
+                    page_items = rc.douban_tv_weekly_global(page=current_page, count=page_size) or []
+                elif hasattr(rc, "douban_movie_hot"):
+                    page_items = rc.douban_movie_hot(page=current_page, count=page_size) or []
+            except Exception:
+                page_items = []
+
+            if not page_items:
+                try:
+                    from app.chain.douban import DoubanChain  # type: ignore
+
+                    dc = DoubanChain()
+                    if source == "douban_top250" and hasattr(dc, "movie_top250"):
+                        page_items = dc.movie_top250(page=current_page, count=page_size) or []
+                    elif source == "douban_tv_hot" and hasattr(dc, "tv_hot"):
+                        page_items = dc.tv_hot(page=current_page, count=page_size) or []
+                    elif source == "douban_tv_weekly_chinese" and hasattr(dc, "tv_weekly_chinese"):
+                        page_items = dc.tv_weekly_chinese(page=current_page, count=page_size) or []
+                    elif source == "douban_tv_weekly_global" and hasattr(dc, "tv_weekly_global"):
+                        page_items = dc.tv_weekly_global(page=current_page, count=page_size) or []
+                    elif source == "douban_movie_hot" and hasattr(dc, "movie_hot"):
+                        page_items = dc.movie_hot(page=current_page, count=page_size) or []
+                except Exception:
+                    page_items = []
+        if not page_items:
+            break
         raw_items.extend(page_items)
         if len(raw_items) >= requested:
             break
 
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    default_mtype = "tv" if is_tv_source else "movie"
     for entry in raw_items[:requested]:
         if isinstance(entry, dict):
             msrc = str(entry.get("media_source") or entry.get("source") or "").lower()
@@ -198,21 +232,43 @@ def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list
             douban = str(entry.get("douban_id") or entry.get("doubanid") or (mid if "douban" in msrc else "") or entry.get("id") or "").strip()
             title = str(entry.get("title") or entry.get("name") or "").strip()
             year = entry.get("year")
-            rating = entry.get("vote_average") or entry.get("rating")
-            mtype = _normalize_media_type(str(entry.get("type") or entry.get("media_type") or ("tv" if "tv" in source else "movie")))
+            raw_rating = entry.get("vote_average") if entry.get("vote_average") is not None else entry.get("rating")
+            if isinstance(raw_rating, dict):
+                raw_rating = raw_rating.get("value")
+            mtype = _normalize_media_type(str(entry.get("type") or entry.get("media_type") or default_mtype))
+            genres = entry.get("genres") or []
+            genre_ids = entry.get("genre_ids") or []
+            category = str(entry.get("category") or "").strip()
+            card_subtitle = str(entry.get("card_subtitle") or "").strip()
+            tags = entry.get("tags") or ""
+            overview = str(entry.get("overview") or entry.get("summary") or "").strip()
+            region = str(entry.get("region") or entry.get("countries") or "").strip()
         else:
             tmdb = str(getattr(entry, "tmdb_id", "") or "").strip()
             douban = str(getattr(entry, "douban_id", "") or getattr(entry, "media_id", "") or "").strip()
             title = str(getattr(entry, "title", "") or "").strip()
             year = getattr(entry, "year", None)
-            rating = getattr(entry, "vote_average", None)
-            mtype = _normalize_media_type(str(getattr(entry, "type", "") or ("tv" if "tv" in source else "movie")))
+            raw_rating = getattr(entry, "vote_average", None)
+            mtype_val = getattr(entry, "type", None)
+            mtype_str = getattr(mtype_val, "value", mtype_val) if mtype_val is not None else default_mtype
+            mtype = _normalize_media_type(str(mtype_str or default_mtype))
+            genres = getattr(entry, "genres", None) or []
+            genre_ids = getattr(entry, "genre_ids", None) or []
+            category = str(getattr(entry, "category", "") or "").strip()
+            card_subtitle = ""
+            tags = ""
+            overview = str(getattr(entry, "overview", "") or "").strip()
+            region = ""
         ident = tmdb or (f"douban:{douban}" if douban else "")
         if not ident or not title:
             continue
         if ident in seen:
             continue
         seen.add(ident)
+        try:
+            rating_val = float(raw_rating) if raw_rating is not None and str(raw_rating).strip() != "" else None
+        except (TypeError, ValueError):
+            rating_val = None
         out.append({
             "source": source,
             "media_type": mtype,
@@ -220,7 +276,14 @@ def _default_douban_fetcher(source: str, page: int = 1, count: int = 25) -> list
             "douban_id": douban,
             "title": title,
             "year": int(year) if str(year or "").isdigit() else None,
-            "rating": float(rating) if rating is not None else None,
+            "rating": rating_val,
+            "genres": genres,
+            "genre_ids": genre_ids,
+            "category": category,
+            "card_subtitle": card_subtitle,
+            "tags": tags,
+            "region": region,
+            "overview": overview[:180],
         })
     return out
 
@@ -311,6 +374,55 @@ def _default_disk_free_gb(store) -> float:
     return gb
 
 
+_CHART_REGION_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "欧美": ("欧美", "美国", "英国", "法国", "德国", "加拿大", "澳大利亚", "意大利", "西班牙"),
+    "华语": ("华语", "中国大陆", "中国香港", "中国台湾", "香港", "台湾"),
+}
+
+
+def _matches_chart_year(item_year: int | None, year_filter: str) -> bool:
+    yf = str(year_filter or "").strip()
+    if not yf:
+        return True
+    if item_year is None:
+        return False
+    if re.fullmatch(r"\d{4}", yf):
+        return item_year == int(yf)
+    decade_ranges = {
+        "2010年代": (2010, 2019),
+        "2000年代": (2000, 2009),
+        "90年代": (1990, 1999),
+        "80年代": (1980, 1989),
+    }
+    if yf in decade_ranges:
+        lo, hi = decade_ranges[yf]
+        return lo <= item_year <= hi
+    return True
+
+
+def _matches_chart_metadata_token(item: dict[str, Any], token: str, *, is_region: bool = False) -> bool:
+    tk = str(token or "").strip()
+    if not tk:
+        return True
+    parts: list[str] = []
+    for k in ("category", "card_subtitle", "region", "countries", "tags", "overview", "title"):
+        val = item.get(k)
+        if isinstance(val, list):
+            parts.extend(str(v) for v in val if v)
+        elif val:
+            parts.append(str(val))
+    for g in (item.get("genres") or []):
+        if isinstance(g, dict) and g.get("name"):
+            parts.append(str(g["name"]))
+        elif g:
+            parts.append(str(g))
+    hay = " ".join(parts).lower()
+    if not hay:
+        return False
+    candidates = _CHART_REGION_SYNONYMS.get(tk, (tk,)) if is_region else (tk,)
+    return any(c.lower() in hay for c in candidates)
+
+
 def import_batch_items(
     store,
     *,
@@ -320,9 +432,12 @@ def import_batch_items(
     count: int = 25,
     douban_fetcher: Callable[[str, int, int], list[dict[str, Any]]] | None = None,
     subscribe_checker: Callable[[str, str], bool] | None = None,
+    chart_filters: dict[str, Any] | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """导入豆瓣片单或手动 TMDB 列表，并自动对照 core_library_ledger 与 MoviePilot 订阅去重。"""
+    """导入豆瓣片单或手动 TMDB 列表，并自动对照 core_library_ledger 与 MoviePilot 订阅去重；
+    传入 chart_filters 时按评分下限/风格/地区/年代/排除非影视类型过滤（暂无评分项默认不被评分下限误杀）。
+    """
     stamp = int(time() * 1000) if now is None else int(now)
     src = str(source or "manual").strip()
     if items is not None:
@@ -331,10 +446,26 @@ def import_batch_items(
         fetcher = douban_fetcher or _default_douban_fetcher
         raw_list = fetcher(src, page, count)
 
+    f_cfg = chart_filters if isinstance(chart_filters, dict) else {}
+    min_rating_filter = max(0.0, float(f_cfg.get("min_rating") or 0.0))
+    genre_filter = str(f_cfg.get("genre") or "").strip()
+    region_filter = str(f_cfg.get("region") or "").strip()
+    year_filter = str(f_cfg.get("year") or "").strip()
+    raw_ex = f_cfg.get("exclude_genres")
+    if isinstance(raw_ex, list):
+        exclude_tokens = [str(s).strip() for s in raw_ex if str(s).strip()]
+    elif isinstance(raw_ex, str):
+        exclude_tokens = [s.strip() for s in raw_ex.split(",") if s.strip()]
+    else:
+        exclude_tokens = []
+
     checker = subscribe_checker or _default_subscribe_checker
     imported = 0
     skipped_lib = 0
     skipped_sub = 0
+    skipped_low_rating = 0
+    skipped_excluded_genre = 0
+    skipped_filter_mismatch = 0
     duplicates = 0
 
     with store.write() as db:
@@ -351,8 +482,33 @@ def import_batch_items(
             year_raw = item.get("year")
             year = int(year_raw) if str(year_raw or "").isdigit() else None
             rating_raw = item.get("rating")
-            rating = float(rating_raw) if rating_raw is not None and str(rating_raw).strip() != "" else None
+            if isinstance(rating_raw, dict):
+                rating_raw = rating_raw.get("value")
+            try:
+                rating = float(rating_raw) if rating_raw is not None and str(rating_raw).strip() != "" else None
+            except (TypeError, ValueError):
+                rating = None
             priority = int(item.get("priority") or (100 + idx))
+
+            # 榜单筛选过滤（不满足条件直接跳过、不入队，并按原因分桶统计）
+            # 1) 评分下限：仅对已有明确评分（>0）且低于下限的作品过滤，暂无评分新片/新剧默认不误杀
+            if min_rating_filter > 0 and rating is not None and rating > 0 and rating < min_rating_filter:
+                skipped_low_rating += 1
+                continue
+            # 2) 排除非影视类型（复用探索选片同一套 _matches_excluded_genre 口径）
+            if exclude_tokens and _matches_excluded_genre(item, item, exclude_tokens):
+                skipped_excluded_genre += 1
+                continue
+            # 3) 风格 / 地区 / 年代筛选
+            if year_filter and not _matches_chart_year(year, year_filter):
+                skipped_filter_mismatch += 1
+                continue
+            if genre_filter and not _matches_chart_metadata_token(item, genre_filter, is_region=False):
+                skipped_filter_mismatch += 1
+                continue
+            if region_filter and not _matches_chart_metadata_token(item, region_filter, is_region=True):
+                skipped_filter_mismatch += 1
+                continue
 
             existing = db.execute(
                 "SELECT id FROM pt_batch_queue WHERE media_type=? AND tmdb_id=?",
@@ -396,6 +552,9 @@ def import_batch_items(
                 "imported": imported,
                 "skipped_in_library": skipped_lib,
                 "skipped_subscribed": skipped_sub,
+                "skipped_low_rating": skipped_low_rating,
+                "skipped_excluded_genre": skipped_excluded_genre,
+                "skipped_filter_mismatch": skipped_filter_mismatch,
                 "duplicates": duplicates,
                 "all_covered": bool(len(raw_list) > 0 and imported == 0),
             }
@@ -408,6 +567,9 @@ def import_batch_items(
         "imported": imported,
         "skipped_in_library": skipped_lib,
         "skipped_subscribed": skipped_sub,
+        "skipped_low_rating": skipped_low_rating,
+        "skipped_excluded_genre": skipped_excluded_genre,
+        "skipped_filter_mismatch": skipped_filter_mismatch,
         "duplicates": duplicates,
         "all_covered": all_covered,
         "real_115_writes": 0,
@@ -947,7 +1109,18 @@ def get_chart_import_status(store) -> dict[str, Any]:
                 "last_imported_at": int(last_info.get("last_imported_at") or 0),
                 "last_total_received": int(last_info.get("total_received") or 0),
                 "last_imported": int(last_info.get("imported") or 0),
-                "last_skipped": int(last_info.get("skipped_in_library") or 0) + int(last_info.get("skipped_subscribed") or 0),
+                "last_skipped_in_library": int(last_info.get("skipped_in_library") or 0),
+                "last_skipped_subscribed": int(last_info.get("skipped_subscribed") or 0),
+                "last_skipped_low_rating": int(last_info.get("skipped_low_rating") or 0),
+                "last_skipped_excluded_genre": int(last_info.get("skipped_excluded_genre") or 0),
+                "last_skipped_filter_mismatch": int(last_info.get("skipped_filter_mismatch") or 0),
+                "last_skipped": (
+                    int(last_info.get("skipped_in_library") or 0)
+                    + int(last_info.get("skipped_subscribed") or 0)
+                    + int(last_info.get("skipped_low_rating") or 0)
+                    + int(last_info.get("skipped_excluded_genre") or 0)
+                    + int(last_info.get("skipped_filter_mismatch") or 0)
+                ),
                 "last_duplicates": int(last_info.get("duplicates") or 0),
                 "all_covered": bool(last_info.get("all_covered", False)),
             }
@@ -955,6 +1128,13 @@ def get_chart_import_status(store) -> dict[str, Any]:
         "auto_enabled": bool(cfg.chart_auto_import_enabled),
         "interval_hours": int(cfg.chart_auto_import_interval_hours),
         "enabled_sources": list(cfg.chart_auto_import_sources or []),
+        "filters": {
+            "min_rating": float(cfg.chart_auto_import_min_rating or 0.0),
+            "genre": str(cfg.chart_auto_import_genre or ""),
+            "region": str(cfg.chart_auto_import_region or ""),
+            "year": str(cfg.chart_auto_import_year or ""),
+            "exclude_genres": list(cfg.chart_auto_import_exclude_genres or []),
+        },
         "charts": charts,
         "real_115_writes": 0,
     }
@@ -968,7 +1148,7 @@ def run_chart_auto_import_if_due(
     douban_fetcher: Callable[[str, int, int], list[dict[str, Any]]] | None = None,
     subscribe_checker: Callable[[str, str], bool] | None = None,
 ) -> dict[str, Any]:
-    """按配置周期对已启用榜单执行定时增量导入（自动跳过 115 已有与已订阅，新上榜自动排队）。"""
+    """按配置周期与筛选条件对已启用榜单执行定时增量导入（自动过滤低分/排除类型/条件不符并跳过 115 已有与已订阅）。"""
     stamp = int(time() * 1000) if now is None else int(now)
     cfg = pt_pipeline.load_pt_config(store)
     if not force and not cfg.chart_auto_import_enabled:
@@ -979,6 +1159,13 @@ def run_chart_auto_import_if_due(
 
     status_map = get_chart_import_status(store)["charts"]
     interval_ms = max(1, int(cfg.chart_auto_import_interval_hours or 24)) * 3600 * 1000
+    chart_filters = {
+        "min_rating": float(cfg.chart_auto_import_min_rating or 0.0),
+        "genre": str(cfg.chart_auto_import_genre or ""),
+        "region": str(cfg.chart_auto_import_region or ""),
+        "year": str(cfg.chart_auto_import_year or ""),
+        "exclude_genres": list(cfg.chart_auto_import_exclude_genres or []),
+    }
     ran: list[dict[str, Any]] = []
     total_imported = 0
 
@@ -995,6 +1182,7 @@ def run_chart_auto_import_if_due(
             count=default_cnt,
             douban_fetcher=douban_fetcher,
             subscribe_checker=subscribe_checker,
+            chart_filters=chart_filters,
             now=stamp,
         )
         total_imported += int(res.get("imported") or 0)

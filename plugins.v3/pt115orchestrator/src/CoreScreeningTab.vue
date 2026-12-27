@@ -143,6 +143,15 @@ function primaryViewCount(val) {
   if (val === 'KEEP_ALL') return summaryStats.value.keep
   return 0
 }
+function primaryViewWorks(val) {
+  if (val === '') return summaryStats.value.total_works
+  if (val === 'PENDING') return summaryStats.value.pending_works
+  if (val === 'ADD') return summaryStats.value.add_works
+  if (val === 'UPGRADE') return summaryStats.value.upgrade_works
+  if (val === 'EXECUTED') return summaryStats.value.executed_works
+  if (val === 'KEEP_ALL') return summaryStats.value.keep_works
+  return 0
+}
 function setView(val) {
   decisionFilter.value = val
 }
@@ -324,7 +333,20 @@ const summaryStats = computed(() => {
   const add = Number(s.add ?? items.filter(r => !r.executed && r.decision === 'ADD').length)
   const upgrade = Number(s.upgrade ?? items.filter(r => !r.executed && r.decision === 'UPGRADE').length)
   const keep = Number(s.keep_in_package ?? items.filter(r => !r.executed && r.decision === 'KEEP_IN_PACKAGE').length)
-  return { total: items.length, add, upgrade, executed, keep }
+  return {
+    total: Number(s.total ?? items.length),
+    add,
+    upgrade,
+    executed,
+    keep,
+    total_works: Number(s.total_works ?? 0),
+    pending_works: Number(s.pending_works ?? 0),
+    add_works: Number(s.add_works ?? 0),
+    upgrade_works: Number(s.upgrade_works ?? 0),
+    executed_works: Number(s.executed_works ?? 0),
+    keep_works: Number(s.keep_works ?? 0),
+    unrecognized_files: Number(s.unrecognized_files ?? 0),
+  }
 })
 
 function filterCount(val) {
@@ -1078,10 +1100,14 @@ onUnmounted(stopAllPolling)
         @keydown.enter="setView(view.value)"
       >
         <div class="pt115-kpi-label">{{ view.label }}</div>
-        <div class="d-flex align-baseline ga-2">
+        <div class="d-flex align-baseline ga-2 flex-wrap">
           <span class="pt115-kpi-value">{{ primaryViewCount(view.value) }}</span>
-          <span v-if="view.value === '' && result.scan" class="pt115-kpi-sub text-medium-emphasis">{{ result.scan.scanned_dirs || 0 }} 目录</span>
-          <span v-else-if="view.value === 'PENDING'" class="pt115-kpi-sub text-medium-emphasis">新增 {{ summaryStats.add }} + 洗版 {{ summaryStats.upgrade }}</span>
+          <span class="pt115-kpi-sub text-medium-emphasis">· {{ primaryViewWorks(view.value) }} 部</span>
+          <span v-if="view.value === '' && result.scan" class="pt115-kpi-sub text-medium-emphasis">· {{ result.scan.scanned_dirs || 0 }} 目录</span>
+          <span v-else-if="view.value === 'PENDING'" class="pt115-kpi-sub text-medium-emphasis">（新增 {{ summaryStats.add }} + 洗版 {{ summaryStats.upgrade }}）</span>
+        </div>
+        <div v-if="view.value === '' && summaryStats.unrecognized_files > 0" class="pt115-kpi-sub text-medium-emphasis">
+          部数按已识别作品去重（{{ summaryStats.unrecognized_files }} 项未识别不计部数）
         </div>
       </v-card>
     </div>

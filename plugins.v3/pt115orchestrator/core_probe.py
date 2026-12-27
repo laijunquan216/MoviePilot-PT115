@@ -19,6 +19,7 @@ from .core_ledger import (
     _load_ledger_maps,
     _pick_library_root,
     _resolve_u115_storage_id,
+    compute_screening_summary,
     detect_rule_group_exclusions,
     extract_resolution,
     normalize_keep_reason_code,
@@ -1655,17 +1656,7 @@ def run_actionable_verify_probe(
     fresh_success_since_break = 0
 
     def _flush_screen_result() -> None:
-        summary = {
-            "total": len(items),
-            "add": sum(1 for r in items if not r.get("executed") and r.get("decision") == "ADD"),
-            "upgrade": sum(1 for r in items if not r.get("executed") and r.get("decision") == "UPGRADE"),
-            "keep_in_package": sum(1 for r in items if not r.get("executed") and r.get("decision") == "KEEP_IN_PACKAGE"),
-            "executed": sum(1 for r in items if r.get("executed")),
-            "pending_verify": sum(
-                1 for r in items
-                if not r.get("executed") and r.get("decision") in ("ADD", "UPGRADE") and r.get("probe_verified") is not True
-            ),
-        }
+        summary = compute_screening_summary(items)
         updated_res = {**base_res, "items": items, "summary": summary}
         update_job_result(store, latest_job["job_id"], updated_res)
 

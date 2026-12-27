@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { apiFor, failure } from './feedback.js'
 import { pollPtJob } from './ptJobPoll.js'
+import { buildYearOptions } from './coreLoop.js'
 
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const api = apiFor(props)
@@ -32,6 +33,11 @@ const scheduleCfg = reactive({
   chart_auto_import_enabled: false,
   chart_auto_import_sources: ['douban_top250', 'douban_tv_hot'],
   chart_auto_import_interval_hours: 24,
+  chart_auto_import_min_rating: 0,
+  chart_auto_import_genre: '',
+  chart_auto_import_region: '',
+  chart_auto_import_year: '',
+  chart_auto_import_exclude_genres: ['演唱会', '纪录片', '真人秀', '脱口秀', '短片'],
 })
 
 // 探索选片状态（支持跨页累积勾选、豆瓣图片代理、非影视排除、30/60/90 每页可选）
@@ -134,22 +140,14 @@ const REGION_OPTIONS = [
   { title: '英国', value: '英国' },
   { title: '欧美', value: '欧美' },
 ]
-const YEAR_OPTIONS = [
-  { title: '全部年代', value: '' },
-  { title: '2025', value: '2025' },
-  { title: '2024', value: '2024' },
-  { title: '2023', value: '2023' },
-  { title: '2022', value: '2022' },
-  { title: '2021', value: '2021' },
-  { title: '2020', value: '2020' },
-  { title: '2010年代', value: '2010年代' },
-  { title: '2000年代', value: '2000年代' },
-  { title: '90年代', value: '90年代' },
-]
+const YEAR_OPTIONS = buildYearOptions()
 const CHART_BUTTONS = [
   { key: 'douban_top250', label: '豆瓣电影 Top250', icon: 'mdi-movie-star-outline', count: 250, color: 'primary' },
-  { key: 'douban_tv_hot', label: '豆瓣热门剧集', icon: 'mdi-television-classic', count: 100, color: 'secondary' },
-  { key: 'douban_movie_hot', label: '豆瓣热门/年度电影', icon: 'mdi-fire', count: 100, color: 'info' },
+  { key: 'douban_tv_hot', label: '豆瓣最近热门剧集（综合含外语）', icon: 'mdi-television-classic', count: 100, color: 'secondary' },
+  { key: 'douban_tv_weekly_global', label: '豆瓣一周全球口碑剧集榜', icon: 'mdi-earth', count: 50, color: 'info' },
+  { key: 'douban_tv_weekly_chinese', label: '豆瓣一周华语口碑剧集榜', icon: 'mdi-star-circle-outline', count: 50, color: 'primary' },
+  { key: 'douban_show_hot', label: '豆瓣最近热门综艺', icon: 'mdi-microphone-variant', count: 100, color: 'warning' },
+  { key: 'douban_movie_hot', label: '豆瓣最近热门电影', icon: 'mdi-fire', count: 100, color: 'info' },
 ]
 
 const bp = computed(() => queueData.value?.backpressure || {})
@@ -248,6 +246,9 @@ async function loadQueue() {
       Object.assign(scheduleCfg, configRes.config)
       if (!Array.isArray(scheduleCfg.chart_auto_import_sources)) {
         scheduleCfg.chart_auto_import_sources = ['douban_top250', 'douban_tv_hot']
+      }
+      if (!Array.isArray(scheduleCfg.chart_auto_import_exclude_genres)) {
+        scheduleCfg.chart_auto_import_exclude_genres = ['演唱会', '纪录片', '真人秀', '脱口秀', '短片']
       }
     }
   } catch (err) {
@@ -381,6 +382,11 @@ async function saveScheduleSettings() {
       chart_auto_import_enabled: Boolean(scheduleCfg.chart_auto_import_enabled),
       chart_auto_import_sources: Array.isArray(scheduleCfg.chart_auto_import_sources) ? scheduleCfg.chart_auto_import_sources : [],
       chart_auto_import_interval_hours: Number(scheduleCfg.chart_auto_import_interval_hours || 24),
+      chart_auto_import_min_rating: Number(scheduleCfg.chart_auto_import_min_rating || 0),
+      chart_auto_import_genre: String(scheduleCfg.chart_auto_import_genre || ''),
+      chart_auto_import_region: String(scheduleCfg.chart_auto_import_region || ''),
+      chart_auto_import_year: String(scheduleCfg.chart_auto_import_year || ''),
+      chart_auto_import_exclude_genres: Array.isArray(scheduleCfg.chart_auto_import_exclude_genres) ? scheduleCfg.chart_auto_import_exclude_genres : [],
     }, { feedback: 'silent' })
     notice.value = '自动追片水位参数与榜单定时增量导入设置已保存'
     await loadQueue()
@@ -673,6 +679,54 @@ onMounted(loadQueue)
             />
           </v-col>
         </v-row>
+        <div class="pt115-meta-text text-medium-emphasis mt-3 mb-2">
+          榜单定时导入筛选（复用探索选片口径；暂无评分的新片/新剧默认不被评分下限误杀，仅过滤已出分且低于下限的作品）：
+        </div>
+        <v-row dense class="mb-2">
+          <v-col cols="6" sm="3">
+            <v-select v-model="scheduleCfg.chart_auto_import_min_rating" :items="RATING_OPTIONS" label="评分下限" variant="outlined" density="compact" hide-details />
+          </v-col>
+          <v-col cols="6" sm="3">
+            <v-select v-model="scheduleCfg.chart_auto_import_genre" :items="GENRE_OPTIONS" label="风格" variant="outlined" density="compact" hide-details />
+          </v-col>
+          <v-col cols="6" sm="3">
+            <v-select v-model="scheduleCfg.chart_auto_import_region" :items="REGION_OPTIONS" label="地区" variant="outlined" density="compact" hide-details />
+          </v-col>
+          <v-col cols="6" sm="3">
+            <v-select v-model="scheduleCfg.chart_auto_import_year" :items="YEAR_OPTIONS" label="年代" variant="outlined" density="compact" hide-details />
+          </v-col>
+        </v-row>
+        <v-row dense class="mb-2">
+          <v-col cols="12">
+            <v-select
+              v-model="scheduleCfg.chart_auto_import_exclude_genres"
+              :items="EXCLUDE_GENRE_OPTIONS"
+              label="排除非影视类型（默认排除演唱会/纪录片/真人秀/脱口秀/短片）"
+              multiple
+              chips
+              closable-chips
+              variant="outlined"
+              density="compact"
+              hide-details
+            />
+          </v-col>
+        </v-row>
+        <div v-if="Object.values(chartsMap).some(c => c.last_imported_at > 0)" class="d-flex flex-wrap ga-2 mt-2">
+          <v-chip
+            v-for="c in Object.values(chartsMap).filter(x => x.last_imported_at > 0)"
+            :key="c.key"
+            size="small"
+            variant="tonal"
+            color="info"
+          >
+            {{ c.label }}：入队 {{ c.last_imported || 0 }}
+            <span v-if="c.last_skipped_low_rating"> · 低分 {{ c.last_skipped_low_rating }}</span>
+            <span v-if="c.last_skipped_excluded_genre"> · 排除类型 {{ c.last_skipped_excluded_genre }}</span>
+            <span v-if="c.last_skipped_filter_mismatch"> · 条件不符 {{ c.last_skipped_filter_mismatch }}</span>
+            <span v-if="c.last_skipped_in_library"> · 115已有 {{ c.last_skipped_in_library }}</span>
+            <span v-if="c.last_skipped_subscribed"> · 已订阅 {{ c.last_skipped_subscribed }}</span>
+          </v-chip>
+        </div>
         <div class="d-flex justify-end mt-3">
           <v-btn color="primary" prepend-icon="mdi-content-save" :loading="savingSettings" @click="saveScheduleSettings">保存追片设置</v-btn>
         </div>

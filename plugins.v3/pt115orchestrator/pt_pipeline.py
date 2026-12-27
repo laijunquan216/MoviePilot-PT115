@@ -198,6 +198,13 @@ class PtAutomationConfig:
     chart_auto_import_enabled: bool = False
     chart_auto_import_sources: list[str] = field(default_factory=lambda: ["douban_top250", "douban_tv_hot"])
     chart_auto_import_interval_hours: int = 24
+    chart_auto_import_min_rating: float = 0.0
+    chart_auto_import_genre: str = ""
+    chart_auto_import_region: str = ""
+    chart_auto_import_year: str = ""
+    chart_auto_import_exclude_genres: list[str] = field(
+        default_factory=lambda: ["演唱会", "纪录片", "真人秀", "脱口秀", "短片"]
+    )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "PtAutomationConfig":
@@ -239,12 +246,27 @@ class PtAutomationConfig:
                 if dk and dv:
                     aliases[dk] = dv
 
-        valid_chart_sources = {"douban_top250", "douban_tv_hot", "douban_movie_hot"}
+        valid_chart_sources = {
+            "douban_top250",
+            "douban_tv_hot",
+            "douban_tv_weekly_chinese",
+            "douban_tv_weekly_global",
+            "douban_show_hot",
+            "douban_movie_hot",
+        }
         raw_charts = raw.get("chart_auto_import_sources")
         if isinstance(raw_charts, list):
             chart_sources = [str(s).strip() for s in raw_charts if str(s).strip() in valid_chart_sources]
         else:
             chart_sources = ["douban_top250", "douban_tv_hot"]
+
+        raw_chart_excludes = raw.get("chart_auto_import_exclude_genres")
+        if isinstance(raw_chart_excludes, list):
+            chart_excludes = [str(s).strip() for s in raw_chart_excludes if str(s).strip()]
+        elif isinstance(raw_chart_excludes, str):
+            chart_excludes = [s.strip() for s in raw_chart_excludes.split(",") if s.strip()]
+        else:
+            chart_excludes = ["演唱会", "纪录片", "真人秀", "脱口秀", "短片"]
 
         return cls(
             cleanup_enabled=_parse_bool(raw.get("cleanup_enabled"), False),
@@ -275,6 +297,11 @@ class PtAutomationConfig:
             chart_auto_import_enabled=_parse_bool(raw.get("chart_auto_import_enabled"), False),
             chart_auto_import_sources=chart_sources,
             chart_auto_import_interval_hours=_parse_int(raw.get("chart_auto_import_interval_hours"), 24, min_val=1, max_val=168),
+            chart_auto_import_min_rating=_parse_float(raw.get("chart_auto_import_min_rating"), 0.0, min_val=0.0, max_val=10.0),
+            chart_auto_import_genre=str(raw.get("chart_auto_import_genre") or "").strip(),
+            chart_auto_import_region=str(raw.get("chart_auto_import_region") or "").strip(),
+            chart_auto_import_year=str(raw.get("chart_auto_import_year") or "").strip(),
+            chart_auto_import_exclude_genres=chart_excludes,
         )
 
     def to_dict(self) -> dict[str, Any]:

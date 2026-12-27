@@ -469,3 +469,21 @@ export function chunkExecuteTasks(tasks, batchSize = EXECUTE_BATCH_SIZE) {
   }
   return chunks
 }
+
+/**
+ * 动态生成探索选片与榜单筛选的年代选项（当年往前逐年至 2020 + 2010年代/2000年代/90年代/80年代），跨年自动出现新年份。
+ */
+export function buildYearOptions(currentYear = new Date().getFullYear()) {
+  const cur = Number.isFinite(Number(currentYear)) ? Math.max(2020, Math.floor(Number(currentYear))) : new Date().getFullYear()
+  const opts = [{ title: '全部年代', value: '' }]
+  for (let y = cur; y >= 2020; y -= 1) {
+    opts.push({ title: String(y), value: String(y) })
+  }
+  opts.push(
+    { title: '2010年代', value: '2010年代' },
+    { title: '2000年代', value: '2000年代' },
+    { title: '90年代', value: '90年代' },
+    { title: '80年代', value: '80年代' },
+  )
+  return opts
+}

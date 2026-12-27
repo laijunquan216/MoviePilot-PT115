@@ -8,6 +8,7 @@ import {
   PRIMARY_VIEW_FILTERS,
   appendUniquePath,
   buildCoreConfigPayload,
+  buildYearOptions,
   chunkExecuteTasks,
   clampPageSize,
   filterScreenedItems,
@@ -244,3 +245,14 @@ assert.equal(execChunks[13].length, 28)
 assert.equal(execChunks[0][0].extra_bloat, undefined)
 assert.equal(execChunks[0][0].reasons, undefined)
 assert.equal(slimExecuteTask(sample1328[0]).object_id, 'obj-0')
+
+// v0.9.72 动态年代选项（自动含 2026 及跨年自动扩展）
+const years2026 = buildYearOptions(2026)
+assert.equal(years2026[0].value, '')
+assert.equal(years2026[1].value, '2026')
+assert.ok(years2026.some(o => o.value === '2020'))
+assert.ok(years2026.some(o => o.value === '2010年代'))
+assert.ok(years2026.some(o => o.value === '90年代'))
+const years2027 = buildYearOptions(2027)
+assert.equal(years2027[1].value, '2027')
+assert.equal(years2027[2].value, '2026')
