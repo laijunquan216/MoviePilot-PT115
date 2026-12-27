@@ -208,10 +208,45 @@ class Batch28AsyncScrapeAndIncrementalSyncTests(unittest.TestCase):
         latest = core_jobs.get_job(self.store, scr_job["job_id"], include_items=False)
         self.assertEqual(latest["result"]["summary"]["executed"], 100)
         self.assertEqual(latest["result"]["summary"]["add"], 9900)
+        # 10,000 项 = 250 部 × 40 集；执行前 100 项覆盖第 0、1 两整部（80 集）+ 第 2 部前 20 集：
+        # executed_works=3，add_works=248，pending_works=248，total_works=250
+        self.assertEqual(latest["result"]["summary"]["total_works"], 250)
+        self.assertEqual(latest["result"]["summary"]["executed_works"], 3)
+        self.assertEqual(latest["result"]["summary"]["add_works"], 248)
+        self.assertEqual(latest["result"]["summary"]["pending_works"], 248)
+        self.assertEqual(latest["result"]["summary"]["pending_verify"], 0)
         page_exec = core_jobs.query_screen_items_page(self.store, scr_job["job_id"], view="EXECUTED", page=1, page_size=50)
         self.assertEqual(page_exec["total"], 100)
         self.assertTrue(page_exec["items"][0]["executed"])
         self.assertEqual(page_exec["items"][0]["executed_run_id"], "run-inc-1")
+
+    def test_5_failed_scrape_group_negative_cache_dedupes_subsequent_episodes(self) -> None:
+        """v0.9.89 复核修复：失败组完成后再入队同季新集，命中负缓存 TTL 直接降级标记、不重复刮削与不重复计 failed。"""
+        calls: list[str] = []
+
+        class _AlwaysFailAdapter:
+            def scrape_strm(self, strm_path: str, payload: dict) -> dict:
+                calls.append(strm_path)
+                return {"scraped": False, "error": "tmdb_404"}
+
+        sq = core_executor.AsyncScrapeQueue(write_store_factory=self._store_ctx, max_attempts=2, retry_delay=0.01)
+        self.addCleanup(sq.stop)
+        adapter = _AlwaysFailAdapter()
+
+        # 1) 入队第 1 集并等待其彻底失败结束
+        out1 = sq.enqueue(adapter, "/strm/S01E01.strm", {"media_type": "tv", "tmdb_id": "77777", "season": 1, "episode": 1})
+        self.assertEqual(out1, "queued")
+        self.assertTrue(sq.wait_idle(timeout=5.0))
+        self.assertEqual(len(calls), 2)  # 首次 + 重试 1 次
+        self.assertEqual(sq.stats()["failed"], 1)
+
+        # 2) 失败组已完成后再入队同季第 2 集：必须命中负缓存 merged_failed，不再触发 scrape_strm
+        out2 = sq.enqueue(adapter, "/strm/S01E02.strm", {"media_type": "tv", "tmdb_id": "77777", "season": 1, "episode": 2})
+        self.assertEqual(out2, "merged_failed")
+        self.assertTrue(sq.wait_idle(timeout=5.0))
+        self.assertEqual(len(calls), 2)  # 绝不增加
+        self.assertEqual(sq.stats()["failed"], 1)
+        self.assertEqual(sq.stats()["merged"], 1)
 
 
 if __name__ == "__main__":

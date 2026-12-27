@@ -575,19 +575,80 @@ def mark_screen_items_executed_incremental(
                 updates,
             )
 
-        # 用轻量 SQL 聚合更新 summary（不反序列化 66,522 行）
+        # 用轻量 SQL 聚合同步更新 summary（含全部部数、pending_verify 与 keep_* 子计数）及 keep_filter_counts/probe_counts
+        work_id_expr = """(
+            CASE
+              WHEN work_key = '' THEN NULL
+              WHEN media_type = 'tv' AND work_key LIKE 'tv:%' AND instr(substr(work_key, 4), ':') > 0
+                THEN substr(work_key, 1, instr(substr(work_key, 4), ':') + 2)
+              ELSE work_key
+            END
+        )"""
+        agg = db.execute(
+            f"""
+            SELECT
+                COUNT(*) AS c_total,
+                SUM(CASE WHEN executed=1 THEN 1 ELSE 0 END) AS c_exec,
+                SUM(CASE WHEN executed=0 AND decision='ADD' THEN 1 ELSE 0 END) AS c_add,
+                SUM(CASE WHEN executed=0 AND decision='UPGRADE' THEN 1 ELSE 0 END) AS c_upg,
+                SUM(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' THEN 1 ELSE 0 END) AS c_keep,
+                SUM(CASE WHEN executed=0 AND decision IN ('ADD','UPGRADE') AND probe_verified=0 THEN 1 ELSE 0 END) AS c_pver,
+                SUM(CASE WHEN work_key='' THEN 1 ELSE 0 END) AS c_unrec_files,
+                SUM(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' THEN 1 ELSE 0 END) AS k_miss,
+                SUM(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' AND probed=0 THEN 1 ELSE 0 END) AS k_miss_unp,
+                SUM(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' AND probed=1 THEN 1 ELSE 0 END) AS k_miss_p,
+                SUM(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='missing_unmatched' AND probed=2 THEN 1 ELSE 0 END) AS k_miss_pf,
+                SUM(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='duplicate_in_package' THEN 1 ELSE 0 END) AS k_dup,
+                SUM(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='unrecognized_or_excluded' THEN 1 ELSE 0 END) AS k_unrec,
+                SUM(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' AND keep_code='not_better_than_library' THEN 1 ELSE 0 END) AS k_nb,
+                COUNT(DISTINCT {work_id_expr}) AS w_total,
+                COUNT(DISTINCT CASE WHEN executed=1 THEN {work_id_expr} END) AS w_exec,
+                COUNT(DISTINCT CASE WHEN executed=0 AND decision IN ('ADD','UPGRADE') THEN {work_id_expr} END) AS w_pend,
+                COUNT(DISTINCT CASE WHEN executed=0 AND decision='ADD' THEN {work_id_expr} END) AS w_add,
+                COUNT(DISTINCT CASE WHEN executed=0 AND decision='UPGRADE' THEN {work_id_expr} END) AS w_upg,
+                COUNT(DISTINCT CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' THEN {work_id_expr} END) AS w_keep
+            FROM core_screen_items
+            WHERE job_id=?
+            """,
+            (jid,),
+        ).fetchone()
         summary = dict(res.get("summary") or {})
-        c_total = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=?", (jid,)).fetchone()[0])
-        c_exec = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=1", (jid,)).fetchone()[0])
-        c_add = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=0 AND decision='ADD'", (jid,)).fetchone()[0])
-        c_upg = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=0 AND decision='UPGRADE'", (jid,)).fetchone()[0])
-        c_keep = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=0 AND decision='KEEP_IN_PACKAGE'", (jid,)).fetchone()[0])
-        summary["total"] = c_total
-        summary["executed"] = c_exec
-        summary["add"] = c_add
-        summary["upgrade"] = c_upg
-        summary["keep_in_package"] = c_keep
+        summary["total"] = int(agg["c_total"] or 0)
+        summary["executed"] = int(agg["c_exec"] or 0)
+        summary["add"] = int(agg["c_add"] or 0)
+        summary["upgrade"] = int(agg["c_upg"] or 0)
+        summary["keep_in_package"] = int(agg["c_keep"] or 0)
+        summary["keep_missing_no_rule"] = int(agg["k_miss"] or 0)
+        summary["keep_intra_dup"] = int(agg["k_dup"] or 0)
+        summary["keep_unrecognized_or_iso"] = int(agg["k_unrec"] or 0)
+        summary["keep_not_better"] = int(agg["k_nb"] or 0)
+        summary["pending_verify"] = int(agg["c_pver"] or 0)
+        summary["total_works"] = int(agg["w_total"] or 0)
+        summary["pending_works"] = int(agg["w_pend"] or 0)
+        summary["add_works"] = int(agg["w_add"] or 0)
+        summary["upgrade_works"] = int(agg["w_upg"] or 0)
+        summary["executed_works"] = int(agg["w_exec"] or 0)
+        summary["keep_works"] = int(agg["w_keep"] or 0)
+        summary["unrecognized_files"] = int(agg["c_unrec_files"] or 0)
         res["summary"] = summary
+        res["keep_filter_counts"] = {
+            "KEEP_MISSING_NO_RULE": int(agg["k_miss"] or 0),
+            "KEEP_MISSING_UNPROBED": int(agg["k_miss_unp"] or 0),
+            "KEEP_MISSING_PROBED": int(agg["k_miss_p"] or 0),
+            "KEEP_MISSING_PROBE_FAILED": int(agg["k_miss_pf"] or 0),
+            "KEEP_INTRA_DUP": int(agg["k_dup"] or 0),
+            "KEEP_NOT_BETTER": int(agg["k_nb"] or 0),
+            "KEEP_UNRECOGNIZED": int(agg["k_unrec"] or 0),
+        }
+        prev_probe = dict(res.get("probe_counts") or {})
+        prev_probe.update({
+            "pending_verify_actionable": int(agg["c_pver"] or 0),
+            "unprobed_missing": int(agg["k_miss_unp"] or 0),
+            "probed_missing": int(agg["k_miss_p"] or 0),
+            "probe_failed_missing": int(agg["k_miss_pf"] or 0),
+            "total_missing_no_rule": int(agg["k_miss"] or 0),
+        })
+        res["probe_counts"] = prev_probe
         db.execute(
             "UPDATE core_jobs SET result_json=?, updated_at=? WHERE job_id=?",
             (json.dumps(res, ensure_ascii=False, default=str), stamp, jid),

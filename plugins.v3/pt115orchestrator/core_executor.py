@@ -1288,6 +1288,7 @@ class AsyncScrapeQueue:
         self._inflight_key: str = ""
         self._inflight_step_ids: list[int] = []
         self._completed_at: dict[str, float] = {}
+        self._failed_at: dict[str, tuple[float, str]] = {}
         self._worker: Thread | None = None
         self._stats = {"enqueued": 0, "merged": 0, "succeeded": 0, "failed": 0, "retries": 0}
 
@@ -1312,15 +1313,22 @@ class AsyncScrapeQueue:
         gkey = _build_scrape_group_key(strm_path, payload)
         now_mono = monotonic()
         already_done_step_id: int | None = None
+        already_failed_info: tuple[int, str] | None = None
         outcome = "queued"
         with self._lock:
             if self._stop_event.is_set() and (self._worker is not None and not self._worker.is_alive()):
                 self._stop_event.clear()
             done_ts = self._completed_at.get(gkey)
+            fail_entry = self._failed_at.get(gkey)
             if done_ts is not None and (now_mono - done_ts) <= self._dedupe_ttl:
                 self._stats["merged"] += 1
                 outcome = "merged_completed"
                 already_done_step_id = step_id
+            elif fail_entry is not None and (now_mono - fail_entry[0]) <= self._dedupe_ttl:
+                self._stats["merged"] += 1
+                outcome = "merged_failed"
+                if step_id is not None:
+                    already_failed_info = (int(step_id), fail_entry[1])
             elif gkey == self._inflight_key:
                 if step_id is not None:
                     self._inflight_step_ids.append(int(step_id))
@@ -1347,6 +1355,8 @@ class AsyncScrapeQueue:
 
         if already_done_step_id is not None:
             self._persist_step_scrape_result([int(already_done_step_id)], scraped=True, error_msg="")
+        elif already_failed_info is not None:
+            self._persist_step_scrape_result([already_failed_info[0]], scraped=False, error_msg=already_failed_info[1])
         return outcome
 
     def _persist_step_scrape_result(self, step_ids: list[int], *, scraped: bool, error_msg: str) -> None:
@@ -1423,8 +1433,10 @@ class AsyncScrapeQueue:
                 self._inflight_step_ids = []
                 if scraped_ok:
                     self._completed_at[item["key"]] = monotonic()
+                    self._failed_at.pop(item["key"], None)
                     self._stats["succeeded"] += 1
                 elif not self._stop_event.is_set():
+                    self._failed_at[item["key"]] = (monotonic(), last_err or "unknown")
                     self._stats["failed"] += 1
 
             if scraped_ok or (not self._stop_event.is_set() and last_err):
