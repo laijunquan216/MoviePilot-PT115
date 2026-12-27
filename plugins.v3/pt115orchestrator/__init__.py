@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.89"
+    plugin_version = "0.9.90"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1731,14 +1731,28 @@ class PT115Orchestrator(_PluginBase):
                         skip_exec_cnt = match_cnt - len(cand_tasks)
                         if not cand_tasks:
                             raise HTTPException(409, "所选条目均已真实执行完成，无需重复执行")
-                        # 批量一次载入探测缓存，避免 48,826 量级逐条查询 SQLite 导致 504 超时
+                        # 批量一次载入探测缓存与本轮已通过门禁缓存，续跑时秒级复用已通过结果、仅增量校验新增/变更/未校验项
                         probe_cache_map = core_probe.load_all_cached_probes(prep_store)
+                        active_screen_jid = (
+                            str(raw_filter.get("job_id") or "").strip()
+                            if raw_filter is not None
+                            else ""
+                        )
+                        if not active_screen_jid:
+                            _scr_meta = core_jobs.get_latest_done_job(prep_store, kind="package_screen", include_items=False)
+                            active_screen_jid = str((_scr_meta or {}).get("job_id") or "")
+                        gate_cache_map = core_probe.load_exec_gate_cache(prep_store, active_screen_jid) if active_screen_jid else {}
+                        gate_adapter = core_mp_adapter.MPNativeAdapter()
+                        gate_ledger_map, _ = core_ledger._load_ledger_maps(prep_store)
+                        gate_exclusions = core_ledger.detect_rule_group_exclusions(gate_adapter, cfg.priority_rule_group)
+                        gate_rule_sig = core_probe.compute_rule_group_fingerprint(
+                            gate_adapter, cfg.priority_rule_group, gate_exclusions,
+                        )
+                        newly_passed_fps: dict[str, str] = {}
+                        gate_reused_cnt = 0
                         unverified_tasks: list[dict[str, Any]] = []
                         blocked_tasks: list[tuple[dict[str, Any], dict[str, Any], str]] = []
                         executable_tasks: list[dict[str, Any]] = []
-                        gate_adapter = None
-                        gate_ledger_map = None
-                        gate_exclusions = None
                         total_check = len(cand_tasks)
                         for idx, t in enumerate(cand_tasks, start=1):
                             if cancel_evt is not None and cancel_evt.is_set():
@@ -1753,7 +1767,10 @@ class PT115Orchestrator(_PluginBase):
                                     "done": 0,
                                     "failed": 0,
                                     "failed_object_ids": [],
-                                    "message": f"正在后台校验探测门禁（{idx}/{total_check}，已通过 {len(executable_tasks)} / 拦截 {len(blocked_tasks)}）…",
+                                    "message": (
+                                        f"正在后台校验探测门禁（{idx}/{total_check}，已通过 {len(executable_tasks)} "
+                                        f"[复用 {gate_reused_cnt}] / 拦截 {len(blocked_tasks)}）…"
+                                    ),
                                 })
                             if t.get("force_execute"):
                                 executable_tasks.append(t)
@@ -1767,11 +1784,19 @@ class PT115Orchestrator(_PluginBase):
                             if t.get("probe_verified") is False and cached is None:
                                 unverified_tasks.append(t)
                                 continue
+                            oid = str(t.get("object_id") or "").strip()
+                            wk = str(t.get("work_key") or "").strip()
+                            fp = core_probe.compute_exec_gate_fingerprint(
+                                t,
+                                cached,
+                                rule_sig=gate_rule_sig,
+                                ledger_row=gate_ledger_map.get(wk) if wk else None,
+                            )
+                            if oid and gate_cache_map.get(oid) == fp:
+                                gate_reused_cnt += 1
+                                executable_tasks.append(t)
+                                continue
                             if cached is not None:
-                                if gate_adapter is None:
-                                    gate_adapter = core_mp_adapter.MPNativeAdapter()
-                                    gate_ledger_map, _ = core_ledger._load_ledger_maps(prep_store)
-                                    gate_exclusions = core_ledger.detect_rule_group_exclusions(gate_adapter, cfg.priority_rule_group)
                                 evaluated = core_probe._apply_probe_to_item(
                                     prep_store,
                                     t,
@@ -1784,7 +1809,13 @@ class PT115Orchestrator(_PluginBase):
                                 if str(evaluated.get("decision") or "") not in ("ADD", "UPGRADE"):
                                     blocked_tasks.append((t, evaluated, str(evaluated.get("reason") or "实测参数不符合规则组")))
                                     continue
+                            if oid:
+                                newly_passed_fps[oid] = fp
                             executable_tasks.append(t)
+
+                        # 持久化本轮新通过门禁的指纹，供同筛选轮次续跑秒级复用
+                        if active_screen_jid and newly_passed_fps:
+                            core_probe.save_exec_gate_cache(prep_store, active_screen_jid, newly_passed_fps)
 
                         # 将被探测门拦截的项持久化降回大包，标注原因
                         if blocked_tasks:
@@ -1867,7 +1898,7 @@ class PT115Orchestrator(_PluginBase):
                                 prep_store, report_fn=report, cancel_evt=cancel,
                             )
                     except HTTPException as exc:
-                        raise RuntimeError(str(exc.detail)) from exc
+                        raise RuntimeError(str(getattr(exc, "detail", None) or exc)) from exc
 
                 batches = [tasks[i:i + batch_size] for i in range(0, len(tasks), batch_size)]
                 total_tasks = len(tasks)

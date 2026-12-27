@@ -1,6 +1,7 @@
 """第三层按需手动媒体探测与批量安全探测（SQLite 永久缓存 + 串行限速 3.5s/个 + 115 限流/403 自动熔断）。"""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -8,7 +9,7 @@ import shutil
 import subprocess
 import threading
 from time import monotonic, sleep, time
-from typing import Callable
+from typing import Any, Callable
 
 from .core_config import CoreLoopConfig
 from . import core_executor as _core_executor_mod
@@ -244,6 +245,147 @@ def get_cached_probe(
                 except Exception:
                     continue
     return None
+
+
+_EXEC_GATE_CACHE_DDL = """
+CREATE TABLE IF NOT EXISTS core_exec_gate_cache (
+    screen_job_id TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    verdict TEXT NOT NULL DEFAULT 'pass',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (screen_job_id, object_id)
+)
+"""
+
+
+def compute_rule_group_fingerprint(adapter, rule_group_name: str, exclusions: set[str] | None = None) -> str:
+    """计算规则组配置指纹（含规则组名、规则定义与排除集合），规则任何变动均触发门禁缓存失效。"""
+    rg_name = str(rule_group_name or "").strip()
+    rg_payload: Any = None
+    list_fn = getattr(adapter, "list_rule_groups", None)
+    if callable(list_fn):
+        try:
+            for g in (list_fn() or []):
+                if isinstance(g, dict) and str(g.get("name") or "").strip() == rg_name:
+                    rg_payload = g
+                    break
+        except Exception:
+            rg_payload = None
+    raw = json.dumps(
+        {
+            "rule_group": rg_name,
+            "exclusions": sorted(str(x) for x in (exclusions or set())),
+            "definition": rg_payload,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_exec_gate_fingerprint(
+    task: dict,
+    cached_probe: dict | None,
+    *,
+    rule_sig: str,
+    ledger_row: dict | None = None,
+) -> str:
+    """计算单条执行门禁校验指纹（绑定条目身份、规则签名、探测缓存内容与同作品现库状态）。"""
+    probe_src = cached_probe if isinstance(cached_probe, dict) and cached_probe else (
+        task.get("probe_info") if isinstance(task.get("probe_info"), dict) and task.get("probe_info") else None
+    )
+    probe_sig = ""
+    if isinstance(probe_src, dict):
+        probe_sig = "|".join(
+            str(probe_src.get(k, ""))
+            for k in (
+                "width", "height", "codec", "dolby_vision", "hdr",
+                "dv_profile", "dv_bl_signal_compatibility_id", "pure_dv",
+                "has_chinese_sub",
+            )
+        )
+    ledger_sig = ""
+    if isinstance(ledger_row, dict) and ledger_row:
+        ledger_sig = f"{ledger_row.get('cloud_path') or ''}|{ledger_row.get('pri_order') or 0}|{ledger_row.get('size') or 0}"
+    raw = "|".join([
+        str(rule_sig or ""),
+        str(task.get("object_id") or ""),
+        str(task.get("source_path") or ""),
+        str(task.get("work_key") or ""),
+        str(task.get("decision") or ""),
+        str(task.get("confidence") or ""),
+        "1" if task.get("probe_verified") is True else ("0" if task.get("probe_verified") is False else ""),
+        str(task.get("sha1") or "").lower(),
+        str(task.get("pickcode") or ""),
+        str(task.get("size") or 0),
+        "C" if cached_probe is not None else "N",
+        probe_sig,
+        ledger_sig,
+    ])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def load_exec_gate_cache(store, screen_job_id: str) -> dict[str, str]:
+    """一次查询载入指定筛选轮次已通过门禁的 {object_id: fingerprint} 映射。"""
+    jid = str(screen_job_id or "").strip()
+    if not jid:
+        return {}
+    out: dict[str, str] = {}
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_exec_gate_cache'"
+        ).fetchone()
+        if not exists:
+            return out
+        for row in db.execute(
+            "SELECT object_id, fingerprint FROM core_exec_gate_cache WHERE screen_job_id=? AND verdict='pass'",
+            (jid,),
+        ).fetchall():
+            oid = str(row["object_id"] or "")
+            fp = str(row["fingerprint"] or "")
+            if oid and fp:
+                out[oid] = fp
+    return out
+
+
+def save_exec_gate_cache(store, screen_job_id: str, passed_fps: dict[str, str]) -> None:
+    """持久化本轮已通过门禁的指纹，并顺手清理旧筛选轮次的历史门禁缓存。"""
+    jid = str(screen_job_id or "").strip()
+    if not jid or not passed_fps:
+        return
+    stamp = int(time() * 1000)
+    rows = [(jid, str(oid), str(fp), "pass", stamp) for oid, fp in passed_fps.items() if oid and fp]
+    if not rows:
+        return
+    with store.write() as db:
+        db.execute(_EXEC_GATE_CACHE_DDL)
+        db.executemany(
+            """
+            INSERT INTO core_exec_gate_cache(screen_job_id, object_id, fingerprint, verdict, updated_at)
+            VALUES (?,?,?,?,?)
+            ON CONFLICT(screen_job_id, object_id) DO UPDATE SET
+                fingerprint=excluded.fingerprint, verdict=excluded.verdict, updated_at=excluded.updated_at
+            """,
+            rows,
+        )
+        db.execute("DELETE FROM core_exec_gate_cache WHERE screen_job_id<>?", (jid,))
+
+
+def clear_exec_gate_cache(store, screen_job_id: str = "") -> None:
+    """清空门禁校验缓存（筛选重算或强制重验时调用）。"""
+    jid = str(screen_job_id or "").strip()
+    with store.write() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_exec_gate_cache'"
+        ).fetchone()
+        if not exists:
+            return
+        if jid:
+            db.execute("DELETE FROM core_exec_gate_cache WHERE screen_job_id=?", (jid,))
+        else:
+            db.execute("DELETE FROM core_exec_gate_cache")
 
 
 def load_all_cached_probes(store, *, allow_legacy_dv: bool = False) -> dict[str, dict]:
@@ -1543,6 +1685,7 @@ def recompute_cached_screening(
             screened["scan"] = base_res["scan"]
         enriched = enrich_screening_with_executions(store, screened) or screened
         update_job_result(store, latest_job["job_id"], enriched)
+        clear_exec_gate_cache(store, latest_job["job_id"])
         return {
             "mode": "all",
             "recomputed": len(new_items),
@@ -1589,6 +1732,7 @@ def recompute_cached_screening(
     base_res["rule_group"] = config.priority_rule_group
     enriched = enrich_screening_with_executions(store, base_res) or base_res
     update_job_result(store, latest_job["job_id"], enriched)
+    clear_exec_gate_cache(store, latest_job["job_id"])
     return {
         "mode": "partial",
         "recomputed": len(subset_indices),
