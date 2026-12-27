@@ -252,7 +252,8 @@ class PtV0924FixesTests(unittest.TestCase):
         pt_pipeline.sync_pipeline_state(self.store, now=1796900005000)
         res = pt_verifier.verify_pipeline_task(self.store, pid, local_fast=True, sync_ledger=True, now=1796900006000)
         self.assertEqual(res["total_files"], 24)
-        self.assertEqual(res["verified_files"], 24)
+        self.assertEqual(res["local_matched_files"], 24)
+        self.assertEqual(res["cloud_verified_files"], 0)
         self.assertEqual(res["state"], "VERIFIED")
         self.assertEqual(res["last_error"], "")
 

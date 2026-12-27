@@ -319,7 +319,7 @@ class CoreJobManager:
         self._progress_interval = progress_interval
         self._lock = Lock()
         self._cancel = Event()
-        self._active: dict[str, tuple[str, Thread, Event]] = {}
+        self._active: dict[str, tuple[str, Thread, Event, str]] = {}
 
     def active_job_ids(self) -> set[str]:
         with self._lock:
@@ -362,7 +362,9 @@ class CoreJobManager:
         runner: Callable[[Callable[[str, dict[str, Any]], None], Event], tuple[dict[str, Any], dict[str, Any]]],
         *,
         on_done: Callable[[str, dict[str, Any]], None] | None = None,
+        dedupe_key: str = "",
     ) -> dict[str, Any]:
+        req_key = str(dedupe_key or "").strip()
         with self._lock:
             for k in list(self._active):
                 if not self._active[k][1].is_alive():
@@ -370,6 +372,13 @@ class CoreJobManager:
             existing = self._active.get(kind)
             if existing and existing[1].is_alive():
                 existing_id = existing[0]
+                existing_key = existing[3] if len(existing) > 3 else ""
+                if req_key and existing_key != req_key:
+                    raise JobConflictError(
+                        f"后台已有另一项 {kind} 任务（{existing_id}）正在运行，请等待完成后再试",
+                        active_kind=kind,
+                        active_job_id=existing_id,
+                    )
                 store = self._read_store_factory()
                 job = get_job(store, existing_id) if store else None
                 if job:
@@ -451,7 +460,7 @@ class CoreJobManager:
                         pass
 
             thread = Thread(target=_worker, name=f"pt115-{kind}-{job_id[-8:]}", daemon=True)
-            self._active[kind] = (job_id, thread, job_cancel)
+            self._active[kind] = (job_id, thread, job_cancel, req_key)
             thread.start()
             return {**job, "already_running": False}
 
@@ -459,12 +468,12 @@ class CoreJobManager:
         self._cancel.set()
         with self._lock:
             entries = list(self._active.values())
-        for _, _, job_cancel in entries:
-            job_cancel.set()
+        for entry in entries:
+            entry[2].set()
         deadline = monotonic() + timeout
-        for _, thread, _ in entries:
+        for entry in entries:
             remaining = max(0.0, deadline - monotonic())
-            thread.join(timeout=remaining)
+            entry[1].join(timeout=remaining)
         with self._lock:
             for k in list(self._active):
                 if not self._active[k][1].is_alive():

@@ -378,6 +378,10 @@ async function quickVerify(item) {
       { cloud_verify: true, enable_ffprobe: false, sync_ledger: true, async_mode: false },
       { feedback: 'silent' },
     )
+    if (start?.already_running && start?.progress?.pipeline_id && start.progress.pipeline_id !== item.pipeline_id) {
+      error.value = `后台正在核验其他任务（${start.progress.pipeline_id}），请稍候完成后再核验「${item.title}」`
+      return
+    }
     const job = start?.job_id
       ? await pollPtJob(api, props.pluginId, start.job_id, p => { notice.value = p?.message || '后台核验进行中…' })
       : { result: start }

@@ -715,13 +715,18 @@ def scan_115_roots_live(
         "storage": str(storage or "").strip(),
         "scanned_roots": clean_roots,
         "scanned_dirs": 0,
+        "run_scanned_dirs": 0,
         "scanned_files": 0,
         "video_files": 0,
+        "run_video_files": 0,
         "missing_roots": [],
         "failed_dirs": [],
         "retried_calls": 0,
         "errors": [],
         "truncated": False,
+        "complete": False,
+        "stop_reason": "",
+        "root_status": {r: "pending" for r in clean_roots},
         "reason": "",
         "real_115_writes": 0,
     }
@@ -782,15 +787,21 @@ def scan_115_roots_live(
                     stats["scanned_dirs"] = int(prev_stats.get("scanned_dirs") or 0)
                     stats["scanned_files"] = int(prev_stats.get("scanned_files") or 0)
                     stats["video_files"] = len(videos)
+                    if isinstance(prev_stats.get("root_status"), dict):
+                        stats["root_status"] = {
+                            r: str(prev_stats["root_status"].get(r) or "pending")
+                            for r in clean_roots
+                        }
                     stats["resumed"] = True
 
     def _flush_checkpoint(remaining_queue: deque, remaining_seeds: list[str]) -> None:
         if checkpoint_store is None or not checkpoint_key:
             return
-        pending_paths = [
-            str(getattr(item, "path", "") or "").rstrip("/") or "/"
-            for item in remaining_queue
-        ] + list(remaining_seeds) + list(stats["failed_dirs"])
+        pending_paths = list(dict.fromkeys([
+            *[str(getattr(item, "path", "") or "").rstrip("/") or "/" for item in remaining_queue],
+            *[str(p).rstrip("/") or "/" for p in remaining_seeds if str(p).strip()],
+            *[str(p).rstrip("/") or "/" for p in stats["failed_dirs"] if str(p).strip()],
+        ]))
         save_scan_checkpoint(
             checkpoint_store,
             checkpoint_key,
@@ -803,6 +814,7 @@ def scan_115_roots_live(
                 "scanned_dirs": stats["scanned_dirs"],
                 "scanned_files": stats["scanned_files"],
                 "video_files": len(videos),
+                "root_status": stats["root_status"],
             },
         )
 
@@ -836,33 +848,60 @@ def scan_115_roots_live(
             return val, None
         return None, last_exc
 
+    run_scanned_dirs = 0
+    run_video_files = 0
+    stop_early = False
+
     for seed_idx, root_path in enumerate(pending_seed_paths):
         remaining_seeds = pending_seed_paths[seed_idx + 1:]
         if cancel_event is not None and cancel_event.is_set():
             _flush_checkpoint(deque(), pending_seed_paths[seed_idx:])
+            stats["stop_reason"] = "cancelled"
+            stop_early = True
+            break
+        if run_scanned_dirs >= max_dirs or run_video_files >= max_files:
+            stats["truncated"] = True
+            stats["stop_reason"] = "quota_reached"
+            _flush_checkpoint(deque(), pending_seed_paths[seed_idx:])
+            stop_early = True
             break
         root_item, root_err = _call_with_retry(get_item_fn, resolved_storage, Path(root_path), require_list=False)
+        if cancel_event is not None and cancel_event.is_set():
+            _flush_checkpoint(deque(), pending_seed_paths[seed_idx:])
+            stats["stop_reason"] = "cancelled"
+            stop_early = True
+            break
         if root_err is not None:
             stats["failed_dirs"].append(root_path)
             stats["errors"].append(f"读取目录 {root_path} 失败（已重试 {max_retries} 次）：{root_err}")
+            if root_path in stats["root_status"]:
+                stats["root_status"][root_path] = "failed"
             _flush_checkpoint(deque(), remaining_seeds)
             continue
         if root_item is None or getattr(root_item, "type", "") != "dir":
             stats["missing_roots"].append(root_path)
+            if root_path in stats["root_status"]:
+                stats["root_status"][root_path] = "missing"
             continue
 
+        if root_path in stats["root_status"]:
+            stats["root_status"][root_path] = "scanning"
         queue: deque = deque([root_item])
+        root_completed = True
         while queue:
             if cancel_event is not None and cancel_event.is_set():
+                # 单点保存完整队列（当前未扫子目录 + 剩余根），外层立即终止不二次覆盖
                 _flush_checkpoint(queue, remaining_seeds)
+                stats["stop_reason"] = "cancelled"
+                root_completed = False
+                stop_early = True
                 break
-            if stats["scanned_dirs"] >= max_dirs or len(videos) >= max_files:
+            if run_scanned_dirs >= max_dirs or run_video_files >= max_files:
                 stats["truncated"] = True
-                for remaining in queue:
-                    rem_path = str(getattr(remaining, "path", "") or "").rstrip("/") or "/"
-                    if rem_path not in stats["failed_dirs"]:
-                        stats["failed_dirs"].append(rem_path)
+                stats["stop_reason"] = "quota_reached"
                 _flush_checkpoint(queue, remaining_seeds)
+                root_completed = False
+                stop_early = True
                 break
             current = queue.popleft()
             cur_path = str(getattr(current, "path", "") or "").rstrip("/") or "/"
@@ -872,14 +911,24 @@ def scan_115_roots_live(
                 continue
 
             rows, list_err = _call_with_retry(list_files_fn, current, require_list=True)
+            if cancel_event is not None and cancel_event.is_set():
+                queue.appendleft(current)
+                _flush_checkpoint(queue, remaining_seeds)
+                stats["stop_reason"] = "cancelled"
+                root_completed = False
+                stop_early = True
+                break
             if list_err is not None or not isinstance(rows, list):
                 stats["failed_dirs"].append(cur_path)
                 stats["errors"].append(f"列举目录 {cur_path} 失败（已重试 {max_retries} 次）：{list_err}")
+                root_completed = False
                 _flush_checkpoint(queue, remaining_seeds)
                 continue
             # 仅在列举成功后才加入 seen_dirs，彻底避免失败目录毒化 seen
             seen_dirs.add(cur_key)
             resumed_seed_paths.discard(cur_path)
+            run_scanned_dirs += 1
+            stats["run_scanned_dirs"] = run_scanned_dirs
             stats["scanned_dirs"] = int(stats["scanned_dirs"]) + 1
 
             for row in rows:
@@ -909,25 +958,38 @@ def scan_115_roots_live(
                             "pickcode": str(getattr(row, "pickcode", "") or ""),
                             "vdi": vdi_val,
                         })
+                        run_video_files += 1
+                        stats["run_video_files"] = run_video_files
                         stats["video_files"] = len(videos)
             if checkpoint_store is not None and checkpoint_key and checkpoint_every > 0 and (int(stats["scanned_dirs"]) % int(checkpoint_every) == 0):
                 _flush_checkpoint(queue, remaining_seeds)
             if on_progress is not None:
                 on_progress({
                     "scanned_dirs": stats["scanned_dirs"],
+                    "run_scanned_dirs": run_scanned_dirs,
                     "scanned_files": stats["scanned_files"],
                     "video_files": stats["video_files"],
                     "current_path": cur_path,
                     "message": f"正在递归扫描 115 目录：{cur_path}（已扫 {stats['scanned_dirs']} 目录，发现 {stats['video_files']} 个视频）",
                 })
-    if (
-        checkpoint_store is not None
-        and checkpoint_key
+        if stop_early:
+            break
+        if root_completed and root_path in stats["root_status"]:
+            stats["root_status"][root_path] = "done"
+
+    is_complete = (
+        not stop_early
         and not stats["failed_dirs"]
         and not stats["missing_roots"]
         and not stats["truncated"]
         and not (cancel_event is not None and cancel_event.is_set())
-    ):
+    )
+    stats["complete"] = is_complete
+    if is_complete:
+        for r in clean_roots:
+            if stats["root_status"].get(r) in {"pending", "scanning"}:
+                stats["root_status"][r] = "done"
+    if checkpoint_store is not None and checkpoint_key and is_complete:
         clear_scan_checkpoint(checkpoint_store, checkpoint_key)
 
     if len(videos) == 0:
@@ -1780,12 +1842,24 @@ def _resolve_missing_pickcode(store, cloud_path: str, storage: str = "") -> str:
         return ""
     try:
         with store.read() as db:
-            has_obj = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_objects'"
+            has_paths = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_paths'"
             ).fetchone()
-            if has_obj:
+            has_revs = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_revisions'"
+            ).fetchone()
+            if has_paths and has_revs:
                 row = db.execute(
-                    "SELECT pickcode FROM cloud_objects WHERE path=? AND pickcode<>'' ORDER BY updated_at DESC LIMIT 1",
+                    """
+                    SELECT r.pickcode
+                    FROM cloud_paths p
+                    JOIN cloud_revisions r ON r.id = p.revision_id
+                    JOIN cloud_objects o ON o.id = p.object_id
+                    WHERE p.path=? AND p.until IS NULL
+                      AND r.pickcode IS NOT NULL AND r.pickcode<>''
+                    ORDER BY r.observed_at DESC, r.id DESC
+                    LIMIT 1
+                    """,
                     (cpath,),
                 ).fetchone()
                 if row and row["pickcode"]:

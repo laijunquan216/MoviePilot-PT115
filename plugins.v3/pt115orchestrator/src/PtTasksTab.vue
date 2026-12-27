@@ -171,6 +171,10 @@ async function verifyOne(item) {
       { enable_ffprobe: enableFfprobe.value, sync_ledger: true, async_mode: enableFfprobe.value },
       { feedback: 'silent' },
     )
+    if (start?.already_running && start?.progress?.pipeline_id && start.progress.pipeline_id !== item.pipeline_id) {
+      error.value = `后台正在核验其他任务（${start.progress.pipeline_id}），请稍候完成后再试`
+      return
+    }
     const job = start?.job_id
       ? await pollPtJob(api, props.pluginId, start.job_id, p => { jobMessage.value = p?.message || '核验进行中…' })
       : { result: start, progress: {} }

@@ -1706,6 +1706,16 @@ def list_pipeline_tasks(
         r["files"] = files
         r["total_files"] = len(files)
         r["ready_files"] = sum(1 for f in files if str(f.get("verify_status") or "") == "VERIFIED")
+        r["cloud_verified_files"] = sum(
+            1 for f in files
+            if str(f.get("verify_status") or "") == "VERIFIED"
+            and str((f.get("verify_detail") or {}).get("mode") or "") != "local_fast"
+        )
+        r["local_matched_files"] = sum(
+            1 for f in files
+            if str(f.get("verify_status") or "") == "LOCAL_MATCHED"
+            or bool((f.get("verify_detail") or {}).get("local_fast_ready"))
+        )
         r["seeding_hours"] = round(int(r.get("seeding_time_sec") or 0) / 3600.0, 1)
         # 任务进度页复用空间清理的最终门禁，避免两套状态逻辑产生冲突。
         try:

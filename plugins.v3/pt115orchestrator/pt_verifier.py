@@ -1649,15 +1649,29 @@ def verify_pipeline_task(
         ledger_synced = _sync_verified_task_to_ledger(store, task, updated_files, now=stamp)
 
     unit = "集" if str(task.get("media_type") or "").lower() == "tv" else "个视频"
+    local_matched_count = sum(
+        1 for _fid, _orig, vr in results
+        if vr.get("verify_status") == "LOCAL_MATCHED" or bool((vr.get("detail") or {}).get("local_fast_ready"))
+    )
+    cloud_verified_count = sum(
+        1 for _fid, _orig, vr in results
+        if vr.get("verify_status") == "VERIFIED" and str((vr.get("detail") or {}).get("mode") or "") != "local_fast"
+    )
+    if use_local_fast:
+        ready_summary = f"本地匹配 {local_matched_count}/{total_count} {unit}（待云端核实）"
+    else:
+        ready_summary = f"云端已核实 {cloud_verified_count}/{total_count} {unit}"
     return {
         "pipeline_id": pid,
         "state": next_task_state,
-        "verified_files": ready_count,
+        "verified_files": cloud_verified_count,
+        "cloud_verified_files": cloud_verified_count,
+        "local_matched_files": local_matched_count,
         "failed_files": sum(1 for st in statuses if st == "FAILED"),
         "total_files": total_count,
         "processed_files": len(results),
         "skipped_files": skipped_files,
-        "ready_summary": f"已就绪 {ready_count}/{total_count} {unit}",
+        "ready_summary": ready_summary,
         "mode": "local_fast" if use_local_fast else "strict",
         "ledger_synced": ledger_synced,
         "circuit_broken": circuit_broken,

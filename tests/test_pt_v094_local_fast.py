@@ -78,7 +78,8 @@ class PtV094LocalFastTests(unittest.TestCase):
         self.assertLess(elapsed, 1.0)
         self.assertEqual(res["mode"], "local_fast")
         self.assertEqual(res["state"], "VERIFIED")
-        self.assertEqual(res["verified_files"], 1)
+        self.assertEqual(res["local_matched_files"], 1)
+        self.assertEqual(res["cloud_verified_files"], 0)
         self.assertEqual(res["total_files"], 1)
 
         # 真正缺少云端存在、大小和 STRM 匹配证据时不得进入完整清理。
@@ -142,10 +143,10 @@ class PtV094LocalFastTests(unittest.TestCase):
                     (pid, tid, f"id:{idx - 1}", f"/dl/QingYuNian.S01E0{idx}.mkv", now),
                 )
 
-        # 2/3 集就绪：绝不可判 VERIFIED，清晰报告「已就绪 2/3 集」且严格禁止清理
+        # 2/3 集就绪：绝不可判 VERIFIED，清晰报告「本地匹配 2/3 集（待云端核实）」且严格禁止清理
         res_partial = pt_verifier.verify_pipeline_task(self.store, pid, sync_ledger=False, now=now)
         self.assertNotEqual(res_partial["state"], "VERIFIED")
-        self.assertEqual(res_partial["ready_summary"], "已就绪 2/3 集")
+        self.assertEqual(res_partial["ready_summary"], "本地匹配 2/3 集（待云端核实）")
         ev_partial = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full", now=now + 4_000_000)
         self.assertFalse(ev_partial["eligible"])
         self.assertIn("2/3", ev_partial["summary_reason"])
@@ -154,7 +155,7 @@ class PtV094LocalFastTests(unittest.TestCase):
         (show_dir / "庆余年 - S01E03.strm").write_text("http://mp/pc3\n", encoding="utf-8")
         res_full = pt_verifier.verify_pipeline_task(self.store, pid, sync_ledger=False, now=now + 1000)
         self.assertEqual(res_full["state"], "VERIFIED")
-        self.assertEqual(res_full["ready_summary"], "已就绪 3/3 集")
+        self.assertEqual(res_full["ready_summary"], "本地匹配 3/3 集（待云端核实）")
 
     def test_3_dismiss_never_blocks_on_background_writable_store(self):
         ep_dir = self.root / "dismiss_ep"

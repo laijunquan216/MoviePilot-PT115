@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.75"
+    plugin_version = "0.9.76"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1057,6 +1057,7 @@ class PT115Orchestrator(_PluginBase):
                 can_prune = (
                     not cancel.is_set()
                     and unrecognized == 0
+                    and bool(scan_stats.get("complete", True))
                     and not scan_stats.get("failed_dirs")
                     and not scan_stats.get("missing_roots")
                     and not scan_stats.get("truncated")
@@ -2684,11 +2685,14 @@ class PT115Orchestrator(_PluginBase):
                     else f"校验完成：状态 {res.get('state')}（通过 {res.get('verified_files')}/{res.get('total_files')}，回写账本 {res.get('ledger_synced', 0)} 项）"
                 )
                 return res, {"processed_files": res.get("processed_files", 0), "total_files": res.get("total_files", 0), "message": msg}
+            dedupe_key = f"single:{pipeline_id}:{'strict' if cloud_verify else 'fast'}:{'ff' if enable_ffprobe else 'no'}"
             try:
-                job = self._core_jobs.submit("pt_verify", _runner)
+                job = self._core_jobs.submit("pt_verify", _runner, dedupe_key=dedupe_key)
                 if job.get("job_id"):
                     self._pt_verify_jobs[pipeline_id] = str(job["job_id"])
                 return {**job, "pipeline_id": pipeline_id}
+            except core_jobs.JobConflictError as exc:
+                raise HTTPException(409, str(exc)) from exc
             except (StoreError, sqlite3.Error, OSError) as exc:
                 raise HTTPException(503, f"提交后台校验任务失败：{exc}") from exc
         try:
@@ -2758,8 +2762,12 @@ class PT115Orchestrator(_PluginBase):
                     "failed": res.get("failed", 0),
                     "message": msg,
                 }
+            target_sig = ",".join(sorted(pipeline_ids)) if pipeline_ids is not None else f"pending:{limit}"
+            dedupe_key = f"batch:{target_sig}:{'strict' if cloud_verify else 'fast'}:{'ff' if enable_ffprobe else 'no'}:{'f' if force_reverify else 'n'}"
             try:
-                return self._core_jobs.submit("pt_verify", _runner)
+                return self._core_jobs.submit("pt_verify", _runner, dedupe_key=dedupe_key)
+            except core_jobs.JobConflictError as exc:
+                raise HTTPException(409, str(exc)) from exc
             except (StoreError, sqlite3.Error, OSError) as exc:
                 raise HTTPException(503, f"提交后台批量校验失败：{exc}") from exc
         try:

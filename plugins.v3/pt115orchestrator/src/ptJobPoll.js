@@ -12,6 +12,9 @@ export async function pollPtJob(api, pluginId, jobId, onProgress) {
     if (job?.status === 'done') {
       return job
     }
+    if (job?.status === 'interrupted') {
+      throw new Error(job.error || '后台任务因插件重启已中断，请点击重试')
+    }
     if (job?.status === 'failed' || job?.status === 'cancelled') {
       throw new Error(job.error || `后台任务异常结束 (${job.status})`)
     }
