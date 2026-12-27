@@ -779,11 +779,18 @@ def evaluate_cleanup_gates(
     # 10. 必要 NFO、海报及字幕已保存
     g10_ok = has_files and all(int(f.get("meta_ok") or 0) == 1 or replacement_ok for f in file_rows)
 
-    # 11. 满足 PT 站点保种及分享率要求（支持全局及按站点删除时机策略）
+    # 11. 满足 PT 站点保种及分享率要求（T22：严格按秒比较，避免不足 168h 因四舍五入进位被提前放行）
     site_name = str(task.get("site_name") or "")
     timing_policy = cfg.effective_timing_policy(site_name)
     req_hours, req_ratio = _effective_site_rule(cfg, site_name)
-    seed_hours = round(int(task.get("seeding_time_sec") or 0) / 3600.0, 2)
+    seed_sec = max(0, int(task.get("seeding_time_sec") or 0))
+    req_sec = max(0, int(round(req_hours * 3600.0)))
+    raw_seed_hours = round(seed_sec / 3600.0, 2)
+    seed_hours = (
+        int(seed_sec // 36) / 100.0
+        if (seed_sec < req_sec and raw_seed_hours >= req_hours)
+        else raw_seed_hours
+    )
     cur_ratio = float(task.get("ratio") or 0.0)
     if phase_norm == "local_temp":
         g11_ok = True
@@ -799,9 +806,11 @@ def evaluate_cleanup_gates(
             g11_ok = False
             g11_msg = "策略：该站点设为「仅手动删」，已跳过自动清理"
     else:
-        g11_ok = (seed_hours >= req_hours) and (cur_ratio >= req_ratio)
+        g11_ok = (seed_sec >= req_sec) and (cur_ratio >= req_ratio)
+        short_sec = max(0, req_sec - seed_sec)
+        extra_short = f"（尚差 {short_sec} 秒）" if short_sec > 0 else ""
         g11_msg = (
-            f"保种 {seed_hours:.1f}h / 要求 {req_hours:.1f}h，分享率 {cur_ratio:.2f} / 要求 {req_ratio:.2f}"
+            f"保种 {seed_hours:.2f}h / 要求 {req_hours:.1f}h{extra_short}，分享率 {cur_ratio:.2f} / 要求 {req_ratio:.2f}"
         )
 
     # 12. 不影响其他种子共享的文件（跨种子共享保护）
@@ -978,7 +987,11 @@ def evaluate_cleanup_gates(
         "summary_reason": summary_reason,
         "quick_action": quick_action,
         "seeding_hours": seed_hours,
+        "seeding_time_sec": seed_sec,
         "required_seed_hours": req_hours,
+        "required_seed_sec": req_sec,
+        "ffprobe_required": bool(cfg.require_ffprobe_for_cleanup),
+        "ffprobe_checked": bool(g9_ok),
         "timing_policy": timing_policy,
         "delay_remaining_seconds": delay_remaining_seconds,
         "delay_ready_at": delay_ready_at,

@@ -80,12 +80,12 @@ const cfg = reactive({
   auto_cleanup_enabled: false,
 })
 
-const eligibleItems = computed(() => (preview.value.items || []).filter(i => i.eligible))
+const eligibleItems = computed(() => (preview.value.items || []).filter(i => (i.manual_eligible ?? i.eligible)))
 const sortBySize = ref(false)
 const displayEligibleItems = computed(() => sortBySize.value
   ? [...eligibleItems.value].sort((a, b) => Number(b.estimated_freed_bytes || 0) - Number(a.estimated_freed_bytes || 0))
   : eligibleItems.value)
-const blockedItems = computed(() => (preview.value.items || []).filter(i => !i.eligible))
+const blockedItems = computed(() => (preview.value.items || []).filter(i => !(i.manual_eligible ?? i.eligible)))
 const reconciledItems = computed(() => (preview.value.items || []).filter(i => i.reconciled_false_clean))
 const reconcileDiagnostics = computed(() => preview.value.reconcile_diagnostics || null)
 const samplePathAlreadyMounted = computed(() => {
@@ -876,6 +876,22 @@ onMounted(async () => {
               >
                 {{ item.evidence_label }}
               </v-chip>
+              <v-chip
+                v-if="item.manual_eligible && item.auto_eligible === false"
+                size="small"
+                color="warning"
+                variant="tonal"
+              >
+                仅手动可删
+              </v-chip>
+              <v-chip
+                v-if="item.ffprobe_required && !item.ffprobe_checked"
+                size="small"
+                color="error"
+                variant="tonal"
+              >
+                未探测
+              </v-chip>
               <v-chip v-if="item.site_name" size="small" variant="outlined">{{ item.site_name }}</v-chip>
               <span class="pt115-meta-text">预计腾出 <strong>{{ fmtBytes(item.estimated_freed_bytes) }}</strong></span>
               <v-btn size="small" variant="text" :prepend-icon="expandedIds.has(item.pipeline_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'" @click="toggleExpand(item.pipeline_id)">
@@ -970,6 +986,9 @@ onMounted(async () => {
               </div>
             </div>
             <div class="d-flex flex-wrap align-center justify-end ga-2 ms-auto">
+              <v-chip v-if="item.ffprobe_required && !item.ffprobe_checked" size="small" color="error" variant="tonal">
+                未探测
+              </v-chip>
               <v-chip v-if="delayRemainingSec(item) > 0" size="small" color="info" variant="tonal" prepend-icon="mdi-timer-sand">
                 冷静期剩余 {{ fmtCountdown(delayRemainingSec(item)) }}
               </v-chip>

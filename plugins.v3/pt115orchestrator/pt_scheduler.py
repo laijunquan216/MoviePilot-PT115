@@ -121,8 +121,34 @@ def _default_subscribe_checker(media_type: str, tmdb_id: str) -> bool:
         raise SubscriptionCheckUnavailable(str(exc) or exc.__class__.__name__) from exc
 
 
+def _resolve_whitelist_site_ids(site_whitelist: list[str] | tuple[str, ...]) -> list[int]:
+    """将配置中的站点白名单（名称或整数 ID）解析为 MoviePilot 站点 ID 列表。"""
+    raw_list = [str(s or "").strip() for s in (site_whitelist or ()) if str(s or "").strip()]
+    if not raw_list:
+        return []
+    wanted_lower = {s.lower() for s in raw_list}
+    wanted_ids = {int(s) for s in raw_list if s.isdigit()}
+    resolved: list[int] = []
+    try:
+        from app.db.site_oper import SiteOper  # type: ignore
+        for site in SiteOper().list() or []:
+            sid = getattr(site, "id", None)
+            if sid is None:
+                continue
+            sid_int = int(sid)
+            name = str(getattr(site, "name", "") or "").strip().lower()
+            domain = str(getattr(site, "domain", "") or "").strip().lower()
+            if sid_int in wanted_ids or (name and name in wanted_lower) or (domain and domain in wanted_lower):
+                if sid_int not in resolved:
+                    resolved.append(sid_int)
+    except Exception:
+        # 无法访问 MP SiteOper 时，保留显式整数 ID
+        resolved = sorted(wanted_ids)
+    return resolved
+
+
 def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
-    """兼容 MP 3.3.0/3.3.2 V3 SubscribeChain.add(media_source, media_id) 真实签名。"""
+    """兼容 MP 3.3.0/3.3.2 V3 SubscribeChain.add(media_source, media_id) 真实签名，提交前强制执行站点白名单。"""
     try:
         from app.chain.subscribe import SubscribeChain  # type: ignore
         from app.schemas.types import MediaSource, MediaType  # type: ignore
@@ -140,6 +166,14 @@ def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
             # MoviePilot V3 MediaSource 枚举成员为 TMDB（非 TheMovieDb）
             media_source = getattr(MediaSource, "TMDB", None) or getattr(MediaSource, "TheMovieDb", None)
 
+        extra_kwargs: dict[str, Any] = {}
+        whitelist = item.get("site_whitelist") or []
+        if isinstance(whitelist, (list, tuple)) and whitelist:
+            site_ids = _resolve_whitelist_site_ids(list(whitelist))
+            if not site_ids:
+                return None, f"站点白名单 {list(whitelist)} 在 MoviePilot 中未匹配到任何有效站点，已阻止全站订阅"
+            extra_kwargs["sites"] = site_ids
+
         sub_id, msg = SubscribeChain().add(
             title=str(item.get("title") or ""),
             year=str(item.get("year") or ""),
@@ -147,6 +181,7 @@ def _default_subscribe_adder(item: dict[str, Any]) -> tuple[int | None, str]:
             media_source=media_source,
             media_id=media_id,
             exist_ok=True,
+            **extra_kwargs,
         )
         return (int(sub_id) if sub_id else None), str(msg or "")
     except Exception as exc:
@@ -321,9 +356,12 @@ def _resolve_disk_probe_path(store) -> str:
     except Exception:
         pass
 
-    # 2. MP DirectoryHelper 配置的下载目录与媒体库目录
+    # 2. MP DirectoryHelper 配置的下载目录与媒体库目录（MP V3 位于 app.application.directory，兼容旧版 app.helper.directory）
     try:
-        from app.helper.directory import DirectoryHelper  # type: ignore
+        try:
+            from app.application.directory import DirectoryHelper  # type: ignore
+        except ImportError:
+            from app.helper.directory import DirectoryHelper  # type: ignore
         dirs = DirectoryHelper().get_dirs() or []
         for d in dirs:
             for attr in ("download_path", "library_path"):
@@ -1208,6 +1246,7 @@ def get_backpressure_status(
     cfg = config or pt_pipeline.load_pt_config(store)
     stamp = int(time() * 1000) if now is None else int(now)
     month_cutoff = stamp - 30 * 86400 * 1000
+    reserve_cutoff = stamp - 24 * 3600 * 1000
 
     if disk_free_fn is not None:
         free_gb = float(disk_free_fn())
@@ -1221,7 +1260,7 @@ def get_backpressure_status(
             ).fetchone()[0]
         )
         # 在途任务与统一状态机对齐：计入活跃在途状态，排除已核验/已清理/保种终态
-        inflight = int(
+        pipeline_inflight = int(
             db.execute(
                 """
                 SELECT COUNT(*) FROM pt_pipeline_tasks
@@ -1230,25 +1269,102 @@ def get_backpressure_status(
                 """
             ).fetchone()[0]
         )
-        # 按任务首次下载/创建时间统计近 30 天 PT 消耗，避免保种刷新 updated_at 导致月度预算永不衰减
-        monthly_bytes = int(
+        # T11：已提交但尚未关联到下载流水线、未入库、未超过 24 小时租期的在途订阅预留额度
+        has_ledger_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+        ).fetchone() is not None
+        if has_ledger_tbl:
+            reserved_subscribes = int(
+                db.execute(
+                    """
+                    SELECT COUNT(*) FROM pt_batch_queue q
+                    WHERE q.status='SUBMITTED'
+                      AND q.submitted_at > 0
+                      AND q.submitted_at >= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM pt_pipeline_tasks pt
+                          WHERE pt.tmdb_id <> '' AND pt.tmdb_id = q.tmdb_id AND pt.media_type = q.media_type
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM core_library_ledger l
+                          WHERE l.tmdb_id <> '' AND l.tmdb_id = q.tmdb_id AND l.media_type = q.media_type
+                      )
+                    """,
+                    (reserve_cutoff,),
+                ).fetchone()[0]
+            )
+        else:
+            reserved_subscribes = int(
+                db.execute(
+                    """
+                    SELECT COUNT(*) FROM pt_batch_queue q
+                    WHERE q.status='SUBMITTED'
+                      AND q.submitted_at > 0
+                      AND q.submitted_at >= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM pt_pipeline_tasks pt
+                          WHERE pt.tmdb_id <> '' AND pt.tmdb_id = q.tmdb_id AND pt.media_type = q.media_type
+                      )
+                    """,
+                    (reserve_cutoff,),
+                ).fetchone()[0]
+            )
+        inflight = pipeline_inflight + reserved_subscribes
+        effective_active_dl = active_dl + reserved_subscribes
+
+        # T24：预算优先按近 30 天下载采样增量（download_samples JOIN pt_usage）统计，未知倍率单列；
+        # 对无采样记录的新增任务按首次下载/创建时间兜底补充，避免保种刷新 updated_at 或重复计费。
+        sample_known_row = db.execute(
+            """
+            SELECT COALESCE(SUM(u.estimated_bytes), 0) AS est,
+                   COALESCE(SUM(u.estimated_remainder), 0) AS rem,
+                   COUNT(*) AS cnt
+            FROM download_samples s
+            JOIN pt_usage u ON u.sample_id = s.id
+            WHERE s.observed_at >= ? AND u.attribution = 'known'
+            """,
+            (month_cutoff,),
+        ).fetchone()
+        sample_known_bytes = (
+            int(sample_known_row["est"] or 0) + int(sample_known_row["rem"] or 0) // 1_000_000
+            if sample_known_row else 0
+        )
+        budget_sample_count = int(sample_known_row["cnt"] or 0) if sample_known_row else 0
+
+        sample_unknown_bytes = int(
+            db.execute(
+                """
+                SELECT COALESCE(SUM(u.counted_bytes), 0)
+                FROM download_samples s
+                JOIN pt_usage u ON u.sample_id = s.id
+                WHERE s.observed_at >= ? AND (u.attribution <> 'known' OR u.multiplier_ppm IS NULL)
+                """,
+                (month_cutoff,),
+            ).fetchone()[0]
+        )
+        fallback_task_bytes = int(
             db.execute(
                 """
                 SELECT COALESCE(SUM(pt.estimated_pt_bytes), 0)
                 FROM pt_pipeline_tasks pt
                 LEFT JOIN torrent_tasks tt ON tt.id = pt.torrent_task_id
                 WHERE COALESCE(tt.added_at, pt.created_at) >= ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM download_samples s WHERE s.task_id = pt.torrent_task_id
+                  )
                 """,
                 (month_cutoff,),
             ).fetchone()[0]
         )
+        monthly_bytes = sample_known_bytes + fallback_task_bytes
         queued_cnt = int(
             db.execute("SELECT COUNT(*) FROM pt_batch_queue WHERE status='QUEUED'").fetchone()[0]
         )
 
     monthly_gb = round(monthly_bytes / (1024 ** 3), 2)
+    unknown_monthly_gb = round(sample_unknown_bytes / (1024 ** 3), 2)
     disk_ok = free_gb >= float(cfg.min_free_disk_gb)
-    concurrency_ok = active_dl < int(cfg.max_concurrent_downloads)
+    concurrency_ok = effective_active_dl < int(cfg.max_concurrent_downloads)
     inflight_ok = inflight < int(cfg.max_inflight_tasks)
     budget_limit = float(cfg.pt_monthly_budget_gb)
     budget_ok = (budget_limit <= 0) or (monthly_gb < budget_limit)
@@ -1257,9 +1373,9 @@ def get_backpressure_status(
     if not disk_ok:
         block_reasons.append(f"磁盘剩余 {free_gb:.1f}GB 低于保护阈值 {cfg.min_free_disk_gb:.1f}GB")
     if not concurrency_ok:
-        block_reasons.append(f"并发下载 {active_dl} 已达上限 {cfg.max_concurrent_downloads}")
+        block_reasons.append(f"并发下载/在途预留 {effective_active_dl} 已达上限 {cfg.max_concurrent_downloads}")
     if not inflight_ok:
-        block_reasons.append(f"在途任务 {inflight} 已达上限 {cfg.max_inflight_tasks}")
+        block_reasons.append(f"在途任务 {inflight}（含预留订阅 {reserved_subscribes}）已达上限 {cfg.max_inflight_tasks}")
     if not budget_ok:
         block_reasons.append(f"近30天 PT 消耗 {monthly_gb:.1f}GB 已达月度预算 {budget_limit:.1f}GB")
 
@@ -1270,13 +1386,17 @@ def get_backpressure_status(
         "disk_monitor_path": disk_monitor_path,
         "min_free_disk_gb": float(cfg.min_free_disk_gb),
         "disk_ok": disk_ok,
-        "active_downloads": active_dl,
+        "active_downloads": effective_active_dl,
+        "active_downloading_only": active_dl,
+        "reserved_subscribes": reserved_subscribes,
         "max_concurrent_downloads": int(cfg.max_concurrent_downloads),
         "concurrency_ok": concurrency_ok,
         "inflight_tasks": inflight,
         "max_inflight_tasks": int(cfg.max_inflight_tasks),
         "inflight_ok": inflight_ok,
         "monthly_pt_usage_gb": monthly_gb,
+        "unknown_monthly_pt_gb": unknown_monthly_gb,
+        "budget_sample_count": budget_sample_count,
         "pt_monthly_budget_gb": budget_limit,
         "budget_ok": budget_ok,
         "queued_count": queued_cnt,
@@ -1439,7 +1559,10 @@ def run_scheduler_tick(
             results.append({"id": item["id"], "title": item["title"], "status": "SKIPPED", "reason": reason})
             continue
 
-        sub_id, msg = adder(item)
+        item_payload = dict(item)
+        if cfg.site_whitelist:
+            item_payload["site_whitelist"] = list(cfg.site_whitelist)
+        sub_id, msg = adder(item_payload)
         if sub_id is not None:
             with store.write() as db:
                 db.execute(
