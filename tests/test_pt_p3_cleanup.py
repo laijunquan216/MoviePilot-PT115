@@ -71,7 +71,8 @@ class PhaseP3CleanupTests(unittest.TestCase):
                  updated_at - 3_600_000, updated_at, updated_at),
             )
             detail = {
-                "cloud_exists": True, "size_ok": True, "sha1_ok": True,
+                "evidence_version": 2,
+                "cloud_exists": True, "size_ok": True, "sha1_ok": True, "evidence_ok": True,
                 "strm": {"exists": True, "readable": True, "matches_cloud": True},
                 "ffprobe": {"checked": True, "ok": True},
                 "metadata": {"nfo": bool(meta_ok), "poster": bool(meta_ok), "ok": bool(meta_ok)},

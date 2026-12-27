@@ -399,10 +399,18 @@ onMounted(loadTasks)
           <v-chip
             v-else-if="item.total_files > 0"
             size="small"
-            :color="item.ready_files === item.total_files ? 'success' : 'warning'"
+            :color="(item.cloud_verified_files ?? item.ready_files) === item.total_files ? 'success' : 'warning'"
             variant="tonal"
           >
-            已就绪 {{ item.ready_files || 0 }}/{{ item.total_files }} {{ item.media_type === 'tv' ? '集' : '个' }}
+            云端核实 {{ item.cloud_verified_files ?? item.ready_files ?? 0 }}/{{ item.total_files }} {{ item.media_type === 'tv' ? '集' : '个' }}
+          </v-chip>
+          <v-chip
+            v-if="item.local_matched_files > 0 && (item.cloud_verified_files ?? 0) < item.total_files"
+            size="small"
+            color="info"
+            variant="tonal"
+          >
+            本地匹配 {{ item.local_matched_files }}/{{ item.total_files }}
           </v-chip>
           <v-chip
             v-if="item.untransferred_count > 0"
@@ -511,8 +519,12 @@ onMounted(loadTasks)
                     <v-chip v-if="f.untransferred" size="x-small" color="warning" variant="flat">
                       未整理
                     </v-chip>
-                    <v-chip size="x-small" :color="f.verify_detail?.sha1_ok ? 'success' : 'default'" variant="tonal">
-                      指纹 {{ f.verify_detail?.sha1_ok ? '一致' : '待核' }}
+                    <v-chip
+                      size="x-small"
+                      :color="f.verify_detail?.sha1_ok ? 'success' : (f.verify_detail?.sha1_mode === 'pickcode_size' && f.verify_detail?.evidence_ok !== false ? 'info' : 'default')"
+                      variant="tonal"
+                    >
+                      {{ f.verify_detail?.sha1_ok ? '指纹一致' : (f.verify_detail?.sha1_mode === 'pickcode_size' && f.verify_detail?.evidence_ok !== false ? 'pickcode+大小' : '指纹待核') }}
                     </v-chip>
                     <v-chip size="x-small" :color="f.verify_detail?.strm?.matches_cloud ? 'success' : 'default'" variant="tonal">
                       STRM {{ f.verify_detail?.strm?.matches_cloud ? '正常' : '待核' }}

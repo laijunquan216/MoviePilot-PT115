@@ -1367,7 +1367,9 @@ def get_backpressure_status(
     concurrency_ok = effective_active_dl < int(cfg.max_concurrent_downloads)
     inflight_ok = inflight < int(cfg.max_inflight_tasks)
     budget_limit = float(cfg.pt_monthly_budget_gb)
-    budget_ok = (budget_limit <= 0) or (monthly_gb < budget_limit)
+    budget_limit_bytes = int(round(budget_limit * (1024 ** 3))) if budget_limit > 0 else 0
+    # S08：预算比较严格按原始字节，展示时再取整（剩余 1 MiB 不得因 round 误拦）
+    budget_ok = (budget_limit <= 0) or (monthly_bytes < budget_limit_bytes)
 
     block_reasons: list[str] = []
     if not disk_ok:

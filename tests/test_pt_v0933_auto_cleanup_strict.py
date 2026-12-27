@@ -76,8 +76,14 @@ class V0933AutoCleanupStrictTests(unittest.TestCase):
             call_order.append(f"cleanup:dry_run={kwargs.get('dry_run')}:allow_auto={kwargs.get('allow_auto')}")
             return {"cleaned_count": 1, "eligible_count": 1, "blocked_count": 0}
 
+        self._seed_verified_task(
+            "qb-main:" + "9" * 40,
+            verify_detail_json='{"evidence_version": 2, "cloud_exists": true, "size_ok": true, "sha1_ok": true}',
+            verified_at=1_800_000_000_000 - 60_000,
+        )
         with (
             patch.object(collector_mod.pt_verifier, "verify_pending_tasks", side_effect=fake_verify),
+            patch.object(collector_mod.pt_cleanup, "evaluate_cleanup_gates", return_value={"eligible": True}),
             patch.object(collector_mod.pt_cleanup, "execute_cleanup", side_effect=fake_cleanup),
             patch.object(collector_mod, "monotonic", return_value=1000.0),
         ):
@@ -136,7 +142,7 @@ class V0933AutoCleanupStrictTests(unittest.TestCase):
         # 近期已通过真实 strict 核验的任务，不应被重复拉入
         self._seed_verified_task(
             "qb-main:" + "c" * 40,
-            verify_detail_json='{"cloud_exists": true, "size_ok": true, "sha1_ok": true}',
+            verify_detail_json='{"evidence_version": 2, "cloud_exists": true, "size_ok": true, "sha1_ok": true}',
             verified_at=now - 60_000,
         )
 
@@ -171,12 +177,18 @@ class V0933AutoCleanupStrictTests(unittest.TestCase):
         )
         col = collector_mod.Collector(self.store, self.settings)
 
+        self._seed_verified_task(
+            "qb-main:" + "8" * 40,
+            verify_detail_json='{"evidence_version": 2, "cloud_exists": true, "size_ok": true, "sha1_ok": true}',
+            verified_at=1_800_000_000_000 - 60_000,
+        )
         with (
             patch.object(
                 collector_mod.pt_verifier,
                 "verify_pending_tasks",
                 return_value={"checked": 0, "verified": 0, "failed": 0, "circuit_broken": False},
             ) as mock_verify,
+            patch.object(collector_mod.pt_cleanup, "evaluate_cleanup_gates", return_value={"eligible": True}),
             patch.object(
                 collector_mod.pt_cleanup,
                 "execute_cleanup",
@@ -242,12 +254,18 @@ class V0933AutoCleanupStrictTests(unittest.TestCase):
             captured.update(kwargs)
             return {"cleaned_count": 0, "mode": "live"}
 
+        self._seed_verified_task(
+            "qb-main:" + "7" * 40,
+            verify_detail_json='{"evidence_version": 2, "cloud_exists": true, "size_ok": true, "sha1_ok": true}',
+            verified_at=1_800_000_000_000 - 60_000,
+        )
         with (
             patch.object(
                 collector_mod.pt_verifier,
                 "verify_pending_tasks",
                 return_value={"checked": 0, "verified": 0, "failed": 0, "circuit_broken": False},
             ),
+            patch.object(collector_mod.pt_cleanup, "evaluate_cleanup_gates", return_value={"eligible": True}),
             patch.object(collector_mod.pt_cleanup, "execute_cleanup", side_effect=fake_cleanup),
             patch.object(collector_mod, "monotonic", return_value=5000.0),
         ):

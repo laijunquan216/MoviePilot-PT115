@@ -446,12 +446,51 @@ class Collector:
                 "last_run_ms": self._last_auto_cleanup_ms,
             }
 
+        # P0-E：显式收集本轮授权进入自动清理的任务 ID（仅本轮核验通过或可信缓存复用且通过 auto 门禁的项），
+        # 空清单绝不扩大为全库扫描
+        with self.store.read() as db:
+            cand_rows = db.execute(
+                """
+                SELECT pipeline_id FROM pt_pipeline_tasks
+                WHERE state IN ('VERIFIED', 'LOCAL_CLEANED', 'SEEDING')
+                ORDER BY updated_at ASC
+                """
+            ).fetchall()
+        authorized_ids: list[str] = []
+        for row in cand_rows:
+            pid = str(row["pipeline_id"])
+            ev = pt_cleanup.evaluate_cleanup_gates(
+                self.store, pid, cleanup_cfg, phase="full", intent="auto", now=now,
+            )
+            if ev.get("eligible"):
+                authorized_ids.append(pid)
+
+        if not authorized_ids:
+            return {
+                "status": "executed",
+                "verify": verify_res,
+                "cleanup": {
+                    "mode": "live",
+                    "phase": "full",
+                    "intent": "auto",
+                    "eligible_count": 0,
+                    "cleaned_count": 0,
+                    "blocked_count": len(cand_rows),
+                    "logical_bytes": 0,
+                    "freed_bytes": 0,
+                    "items": [],
+                    "real_115_writes": 0,
+                },
+                "last_run_ms": self._last_auto_cleanup_ms,
+            }
+
         cleanup_res = pt_cleanup.execute_cleanup(
             self.store,
             phase="full",
             dry_run=False,
             allow_auto=True,
             intent="auto",
+            pipeline_ids=authorized_ids,
             cancel_event=self.stopping,
             now=now,
         )

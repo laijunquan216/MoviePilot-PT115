@@ -1879,37 +1879,9 @@ def list_pipeline_tasks(
             except StoreError:
                 # GET 查询在只读运行时仍返回基于当前行计算出的状态，稍后由可写周期补回数据库。
                 pass
-        # 存量误标异常或停滞中间态自愈：若当前处于 FAILED/BLOCKED/DOWNLOADED/TRANSFERRED/UPLOADING，
-        # 但全部文件已有云端目标路径且本地 STRM 存在（或全部文件已 VERIFIED）且无 FAILED 文件，
-        # 自动恢复为 VERIFIED（done_seeding）并清空误报错误（UPLOADED 保持在待核验队列）
+        # S12：只读查询不得自动将未核验/空 STRM 任务改写为 VERIFIED 并落库；
+        # ready_files 严格与 cloud_verified_files 对齐，本地匹配单独由 local_matched_files 表达
         healed_from_abnormal = False
-        if st in ("FAILED", "BLOCKED", "DOWNLOADED", "TRANSFERRED", "UPLOADING") and files and not qb_active and not duplicated_projection:
-            all_files_cloud_and_strm_ok = all(
-                (
-                    str(f.get("verify_status") or "") == "VERIFIED"
-                    or (
-                        bool(str(f.get("cloud_path") or "").strip())
-                        and bool(str(f.get("strm_path") or "").strip())
-                        and Path(str(f.get("strm_path") or "")).is_file()
-                    )
-                )
-                and str(f.get("verify_status") or "") != "FAILED"
-                for f in files
-            )
-            if all_files_cloud_and_strm_ok:
-                healed_from_abnormal = True
-                r["state"] = "VERIFIED"
-                st = "VERIFIED"
-                r["last_error"] = ""
-                r["ready_files"] = len(files)
-                try:
-                    with store.write() as db:
-                        db.execute(
-                            "UPDATE pt_pipeline_tasks SET state='VERIFIED', last_error='', updated_at=? WHERE pipeline_id=?",
-                            (int(time() * 1000), str(r["pipeline_id"])),
-                        )
-                except StoreError:
-                    pass
 
         grp = _state_to_group(st)
         if qb_active:

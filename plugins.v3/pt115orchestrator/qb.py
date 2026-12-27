@@ -110,8 +110,12 @@ class QbReader:
                 # 客户端不支持 offset 分页：仅当返回数严格小于 limit 时才能确认快照完整
                 self.last_snapshot_complete = len(rows) < step
                 break
-            if len(rows) < step or new_in_page == 0:
+            if len(rows) < step:
                 self.last_snapshot_complete = True
+                break
+            if new_in_page == 0:
+                # S09/S14：客户端接受 offset 却重复返回同一满页（无新增 hash），快照视为不完整，禁止累计失踪
+                self.last_snapshot_complete = False
                 break
             offset += len(rows)
             if offset >= 50_000:

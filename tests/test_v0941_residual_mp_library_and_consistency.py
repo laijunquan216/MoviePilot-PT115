@@ -234,9 +234,8 @@ class V0941ResidualAndConsistencyTests(unittest.TestCase):
         )
         tasks = pt_pipeline.list_pipeline_tasks(self.store, page=1, page_size=50)
         item = next(x for x in tasks["items"] if x["pipeline_id"] == pid)
-        self.assertEqual(item["state"], "VERIFIED")
-        self.assertEqual(item["friendly_group"], "done_seeding")
-        self.assertEqual(tasks["group_counts"]["in_progress"], 0)
+        # S12 收口：只读查询不得自动改库为 VERIFIED，下载已完成暂停做种不再被 qb_active 误判为下载中
+        self.assertEqual(item["state"], "DOWNLOADED")
         self.assertIsInstance(tasks["in_progress_breakdown"], dict)
 
     def test_e_sync_does_not_overwrite_updated_at_of_terminal_cleaned_tasks(self) -> None:

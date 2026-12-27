@@ -34,10 +34,12 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
         strm_file = self.root / f"dear_{info_hash[:8]}.strm"
         strm_file.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc343", encoding="utf-8")
         detail = {
+            "evidence_version": 2,
             "mode": "strict",
             "cloud_exists": True,
             "size_ok": True,
             "sha1_ok": True,
+            "evidence_ok": True,
             "sha1_mode": "strict_sha1",
             "strm": {"exists": True, "readable": True, "matches_cloud": True},
             "ffprobe": {"checked": True, "ok": True},
@@ -174,11 +176,11 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
                 """
                 INSERT INTO core_library_ledger(
                     work_key, media_type, tmdb_id, title, year, object_id, provider_id,
-                    pickcode, size, cloud_path, strm_path, strm_status, updated_at
+                    pickcode, size, cloud_path, strm_path, strm_status, replacement_verified_at, updated_at
                 ) VALUES ('movie:999', 'movie', '999', '我和我的家乡', 2020,
                           'new-object', 'new-provider', 'new-quality', 128,
-                          '/影视资源/电影/我和我的家乡 (2020)/2160p.mkv', ?, 'present', ?)
-                """, (str(replacement_strm), int(time() * 1000)),
+                          '/影视资源/电影/我和我的家乡 (2020)/2160p.mkv', ?, 'present', ?, ?)
+                """, (str(replacement_strm), int(time() * 1000), int(time() * 1000)),
             )
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
         result = pt_cleanup.evaluate_cleanup_gates(self.store, pid, phase="full")
@@ -403,9 +405,9 @@ class PtV097CleanupConsistencyTests(unittest.TestCase):
             db.execute("UPDATE pt_pipeline_files SET upload_status='PENDING', verify_status='FAILED', cloud_path='', verify_detail_json='{}' WHERE pipeline_id=?", (pid,))
             db.execute(
                 """
-                INSERT INTO core_library_ledger(work_key,media_type,tmdb_id,title,year,object_id,provider_id,pickcode,size,cloud_path,strm_path,strm_status,updated_at)
-                VALUES ('movie:999','movie','999','替换电影',2020,'new','new','upgrade',128,'/影视资源/电影/替换电影/2160p.mkv',?,'present',?)
-                """, (str(replacement_strm), int(time() * 1000)),
+                INSERT INTO core_library_ledger(work_key,media_type,tmdb_id,title,year,object_id,provider_id,pickcode,size,cloud_path,strm_path,strm_status,replacement_verified_at,updated_at)
+                VALUES ('movie:999','movie','999','替换电影',2020,'new','new','upgrade',128,'/影视资源/电影/替换电影/2160p.mkv',?,'present',?,?)
+                """, (str(replacement_strm), int(time() * 1000), int(time() * 1000)),
             )
         pt_pipeline.save_pt_config(self.store, {"cleanup_timing_policy": "after_verified"})
         item = next(x for x in pt_pipeline.list_pipeline_tasks(self.store)["items"] if x["pipeline_id"] == pid)

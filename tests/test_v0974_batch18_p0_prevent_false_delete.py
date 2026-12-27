@@ -317,6 +317,11 @@ class V0974Batch18PreventFalseDeleteTests(unittest.TestCase):
         src.write_bytes(payload)
         sha1 = hashlib.sha1(payload).hexdigest()
         pid, _strm = self._seed_task("c" * 40, src, dest, verified=True, ffprobe_checked=True, ffprobe_ok=True)
+        with self.store.write() as db:
+            row = db.execute("SELECT verify_detail_json FROM pt_pipeline_files WHERE pipeline_id=?", (pid,)).fetchone()
+            det = json.loads(row[0])
+            det["evidence_version"] = 2
+            db.execute("UPDATE pt_pipeline_files SET verify_detail_json=? WHERE pipeline_id=?", (json.dumps(det), pid))
         pt_pipeline.save_pt_config(self.store, {
             "auto_cleanup_enabled": True,
             "cleanup_dry_run": False,

@@ -256,6 +256,7 @@ CREATE TABLE IF NOT EXISTS core_library_ledger (
     category TEXT NOT NULL DEFAULT '',
     poster_url TEXT NOT NULL DEFAULT '',
     original_name TEXT NOT NULL DEFAULT '',
+    replacement_verified_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 )
 """
@@ -265,6 +266,7 @@ _LEDGER_EXTRA_COLUMNS = (
     ("category", "TEXT NOT NULL DEFAULT ''"),
     ("poster_url", "TEXT NOT NULL DEFAULT ''"),
     ("original_name", "TEXT NOT NULL DEFAULT ''"),
+    ("replacement_verified_at", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 

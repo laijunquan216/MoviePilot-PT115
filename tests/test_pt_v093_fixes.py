@@ -183,7 +183,7 @@ class PtV093FixesTests(unittest.TestCase):
                 """,
                 (pid, ih, tid, now, now, now),
             )
-            detail = {"cloud_exists": True, "size_ok": True, "sha1_ok": True, "strm": {"readable": True}, "ffprobe": {"checked": True, "ok": True}, "metadata": {"ok": True}}
+            detail = {"evidence_version": 2, "cloud_exists": True, "size_ok": True, "sha1_ok": True, "evidence_ok": True, "strm": {"readable": True}, "ffprobe": {"checked": True, "ok": True}, "metadata": {"ok": True}}
             strm_full = self.root / "seed_full.strm"
             strm_full.write_text("http://127.0.0.1:3000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc400", encoding="utf-8")
             db.execute(

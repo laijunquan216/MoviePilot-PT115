@@ -413,11 +413,11 @@ def _replacement_evidence(
         strm_path = str(row.get("strm_path") or "").strip()
         ledger_size = int(row.get("size") or 0)
         obj_id = str(row.get("object_id") or row.get("provider_id") or "").strip()
-        updated_at = int(row.get("updated_at") or 0)
-        # 必须具备有效对象 ID、非零大小、7 天内新鲜账本记录、非空且含有效播放链接的本地 STRM
+        rep_verified_at = int(row.get("replacement_verified_at") or 0)
+        # P0-D：账本扫描 updated_at 不能替代新版对象独立云端核验时间，必须具备 7 天内的 replacement_verified_at
         if not cloud_path or not strm_path or not obj_id or ledger_size <= 0 or strm_status not in {"present", "valid"}:
             return False
-        if updated_at <= 0 or (stamp - updated_at) > max_ledger_age_ms:
+        if rep_verified_at <= 0 or (stamp - rep_verified_at) > max_ledger_age_ms:
             return False
         if not _is_valid_strm_file(
             strm_path,
@@ -670,9 +670,46 @@ def evaluate_cleanup_gates(
                 break
             if d.get("cloud_exists") and not d.get("size_ok"):
                 g5_detail = "云端大小不一致（核验详情 size_ok=false）"
-    # 6. 云端强证据校验（R13 + R02/R03/R16）：
+    # 6. 云端强证据校验（R13 + R02/R03/R16 + P0-A/P0-B/S13 + 升级旧记录迁移）：
     # 允许 strict_sha1（云端与本地 SHA1 一致）或 pickcode_size（云端存在 + 精确大小一致 + STRM pickcode 精确匹配且对象身份未变化）；
-    # 严禁 local_fast / size_only_unconfirmed / identity_changed_unconfirmed 放行自动删除。
+    # 严禁 local_fast / size_only_unconfirmed / identity_changed_unconfirmed / 本地文件已变更 / 旧版无基准记录 放行自动删除。
+    def _local_stat_matches(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
+        stored_sz = int(f_row.get("size") or 0)
+        rec_local = det.get("local_stat") if isinstance(det.get("local_stat"), dict) else None
+        rec_src = det.get("src_stat") if isinstance(det.get("src_stat"), dict) else rec_local
+        rec_dest = det.get("dest_stat") if isinstance(det.get("dest_stat"), dict) else rec_local
+        src_p = str(f_row.get("local_src_path") or "").strip()
+        dest_p = str(f_row.get("transfer_dest_path") or "").strip()
+        if src_p:
+            try:
+                st = Path(src_p).stat()
+                if stored_sz > 0 and int(st.st_size) != stored_sz:
+                    return False
+                if rec_src is not None and (
+                    int(st.st_dev) != int(rec_src.get("dev", -1))
+                    or int(st.st_ino) != int(rec_src.get("ino", -1))
+                    or int(st.st_size) != int(rec_src.get("size", -1))
+                    or int(st.st_mtime_ns) != int(rec_src.get("mtime_ns", -1))
+                ):
+                    return False
+            except OSError:
+                pass
+        if dest_p and dest_p != src_p:
+            try:
+                st = Path(dest_p).stat()
+                if stored_sz > 0 and int(st.st_size) != stored_sz:
+                    return False
+                if rec_dest is not None and (
+                    int(st.st_dev) != int(rec_dest.get("dev", -1))
+                    or int(st.st_ino) != int(rec_dest.get("ino", -1))
+                    or int(st.st_size) != int(rec_dest.get("size", -1))
+                    or int(st.st_mtime_ns) != int(rec_dest.get("mtime_ns", -1))
+                ):
+                    return False
+            except OSError:
+                pass
+        return True
+
     def _file_content_ok(f_row: dict[str, Any], det: dict[str, Any]) -> bool:
         c_sha1 = str(f_row.get("cloud_sha1") or "").strip().lower()
         l_sha1 = str(f_row.get("local_sha1") or "").strip().lower()
@@ -685,7 +722,12 @@ def evaluate_cleanup_gates(
             "identity_changed_unconfirmed",
         ):
             return False
-        if bool(det.get("identity_changed")):
+        if bool(det.get("identity_changed")) or bool(det.get("identity_unconfirmed")):
+            return False
+        if bool(det.get("local_size_conflict")) or not _local_stat_matches(f_row, det):
+            return False
+        # 升级迁移保护（U02/U03）：旧版无 evidence_version>=2 的核验记录缺可信基准，取消自动删除资格（保留历史，待补验）
+        if intent_norm == "auto" and int(det.get("evidence_version") or 0) < 2 and det.get("local_stat") is None:
             return False
         if mode == "pickcode_size":
             return bool(
@@ -695,7 +737,7 @@ def evaluate_cleanup_gates(
                 and bool((det.get("strm") or {}).get("matches_cloud"))
                 and int(f_row.get("cloud_size") or 0) > 0
                 and int(f_row.get("cloud_size") or 0) == int(f_row.get("size") or 0)
-                and bool(det.get("sha1_ok"))
+                and bool(det.get("evidence_ok", det.get("sha1_ok")))
             )
         return bool(
             c_sha1 and l_sha1 and l_sha1 == c_sha1 and bool(det.get("sha1_ok"))
@@ -1925,8 +1967,23 @@ def _execute_cleanup_locked(
     if is_live and not (explicit_manual or explicit_auto):
         raise PermissionError("自动/真实清理策略未开启，已阻断真实删除")
 
-    if pipeline_ids:
-        target_pids = [str(p).strip() for p in pipeline_ids if str(p).strip()]
+    # P0-E（S03）：显式传入 pipeline_ids（含空列表 [] 或全空白）时，空值一律不执行，绝不扩大为全库扫描
+    if pipeline_ids is not None:
+        target_pids = [str(p).strip() for p in pipeline_ids if str(p or "").strip()]
+        if not target_pids:
+            return {
+                "run_id": "",
+                "mode": "live" if is_live else "dry_run",
+                "phase": phase_norm,
+                "intent": resolved_intent,
+                "eligible_count": 0,
+                "cleaned_count": 0,
+                "blocked_count": 0,
+                "logical_bytes": 0,
+                "freed_bytes": 0,
+                "items": [],
+                "real_115_writes": 0,
+            }
     else:
         with store.read() as db:
             rows = db.execute(
@@ -2006,6 +2063,7 @@ def _execute_cleanup_locked(
             # 单阶段彻底清理：一次性删除 qB 种子 + 下载源文件 + MP 整理硬链/副本，
             # 删除后逐项复核所有源文件/硬链路径与 qB 种子状态，严禁假清理！
             inode_meta: dict[tuple[int, int], dict[str, Any]] = {}
+            planned_identities: dict[str, tuple[int, int, int, int]] = {}
             src_paths: list[str] = []
             dest_to_unlink: list[str] = []
             scraped_folders: set[str] = set()
@@ -2023,12 +2081,29 @@ def _execute_cleanup_locked(
                     entry = inode_meta.setdefault((s_dev, s_ino), {"nlink": s_nlink, "size": s_sz, "paths": set()})
                     entry["paths"].add(src)
                 else:
-                    # 源文件已被 qB 删除或路径在容器内不可见时，对原整理路径必须校验大小与原任务一致，
-                    # 绝不误删路径重用/大小变化的无关新文件（T07 止血）
+                    # 源文件已被 qB 删除或路径在容器内不可见时，对原整理路径必须校验归属，
+                    # 绝不误删路径重用/大小变化或无哈希无身份基准的等长新文件（T07 + S04 止血）
                     expected_fsize = int(f.get("size") or 0)
-                    d_exists, _dd, _di, _dn, d_sz = _inode_info(dest) if (dest and dest != src) else (False, 0, 0, 0, 0)
+                    d_exists, d_dev0, d_ino0, _dn, d_sz = _inode_info(dest) if (dest and dest != src) else (False, 0, 0, 0, 0)
                     if d_exists:
                         recorded_sha1 = str(f.get("local_sha1") or f.get("cloud_sha1") or "").strip().lower()
+                        try:
+                            f_det = json.loads(f.get("verify_detail_json") or "{}")
+                        except Exception:
+                            f_det = {}
+                        rec_dest_stat = f_det.get("dest_stat") if isinstance(f_det.get("dest_stat"), dict) else None
+                        dest_stat_ok = False
+                        if rec_dest_stat is not None:
+                            try:
+                                dst_st = os.lstat(dest)
+                                dest_stat_ok = (
+                                    int(dst_st.st_dev) == int(rec_dest_stat.get("dev", -1))
+                                    and int(dst_st.st_ino) == int(rec_dest_stat.get("ino", -1))
+                                    and int(dst_st.st_size) == int(rec_dest_stat.get("size", -1))
+                                    and int(dst_st.st_mtime_ns) == int(rec_dest_stat.get("mtime_ns", -1))
+                                )
+                            except OSError:
+                                dest_stat_ok = False
                         if expected_fsize > 0 and d_sz != expected_fsize:
                             dest_conflict_reasons.append(
                                 f"整理路径文件大小与原任务不一致，疑似已被新文件替换，已保护保留：{dest}（当前 {d_sz}B vs 原记录 {expected_fsize}B）"
@@ -2051,8 +2126,14 @@ def _execute_cleanup_locked(
                                 hardlink_targets = []
                             else:
                                 hardlink_targets = [dest]
-                        else:
+                        elif dest_stat_ok:
                             hardlink_targets = [dest]
+                        else:
+                            # S04：无源文件、无 SHA1 且无匹配的核验期 dest_stat 身份基准时，禁止仅凭等长删除
+                            dest_conflict_reasons.append(
+                                f"整理路径缺少源文件与 SHA1/inode 归属证明，禁止仅凭大小相同删除，已保护保留：{dest}"
+                            )
+                            hardlink_targets = []
                     else:
                         exec_lib_roots = (
                             [Path(str(r)) for r in library_roots if str(r or "").strip() and Path(str(r)).is_dir()]
@@ -2066,6 +2147,16 @@ def _execute_cleanup_locked(
                 for target in hardlink_targets:
                     d_ok, d_dev, d_ino, d_nlink, d_sz = _inode_info(target)
                     if not d_ok or target == src:
+                        continue
+                    try:
+                        t_st = os.lstat(target)
+                        planned_identities[target] = (
+                            int(t_st.st_dev),
+                            int(t_st.st_ino),
+                            int(t_st.st_size),
+                            int(t_st.st_mtime_ns),
+                        )
+                    except OSError:
                         continue
                     deleted_paths.append(target)
                     dest_to_unlink.append(target)
@@ -2149,6 +2240,20 @@ def _execute_cleanup_locked(
                     for p in dest_to_unlink:
                         try:
                             if os.path.exists(p):
+                                # S05（P0-C TOCTOU 保护）：unlink 前再次核对 (dev, ino, size, mtime_ns)，
+                                # 若 qB 删种等待期间路径被新文件替换，严禁 unlink 并记入冲突残留
+                                expected_id = planned_identities.get(p)
+                                if expected_id is not None:
+                                    cur_st = os.lstat(p)
+                                    cur_id = (
+                                        int(cur_st.st_dev),
+                                        int(cur_st.st_ino),
+                                        int(cur_st.st_size),
+                                        int(cur_st.st_mtime_ns),
+                                    )
+                                    if cur_id != expected_id:
+                                        verify_notes.append(f"删除前发现整理路径已被新文件替换（inode/mtime 变化），已保护保留：{p}")
+                                        continue
                                 os.unlink(p)
                         except OSError as exc:
                             verify_notes.append(f"删除硬链失败 {p}: {exc}")

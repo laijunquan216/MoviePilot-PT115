@@ -18,6 +18,23 @@ logger = logging.getLogger(__name__)
 
 SHA1_CHUNK_BYTES = 4 * 1024 * 1024
 DEFAULT_VERIFY_THROTTLE_SECONDS = 0.8
+EVIDENCE_SCHEMA_VERSION = 2
+
+
+def _stat_path_info(path_str: str) -> dict[str, int] | None:
+    p = str(path_str or "").strip()
+    if not p:
+        return None
+    try:
+        st = Path(p).stat()
+        return {
+            "dev": int(st.st_dev),
+            "ino": int(st.st_ino),
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+        }
+    except OSError:
+        return None
 _SUB_EXTS = frozenset({".srt", ".ass", ".ssa", ".sup", ".vtt", ".sub", ".idx"})
 _IMG_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 _ARTWORK_KEYS = ("poster", "fanart", "backdrop", "folder")
@@ -368,6 +385,52 @@ def verify_pipeline_file_local_fast(
         )
     resolved_strm = matched_strm or ("" if strm_mismatched else existing_strm)
 
+    # P0-A：快检绝不可解除已有 identity_unconfirmed 拦截，也不可覆盖已保存的 confirmed_cloud_identity
+    prev_det: dict[str, Any] = {}
+    try:
+        parsed_prev = json.loads(file_row.get("verify_detail_json") or "{}")
+        if isinstance(parsed_prev, dict):
+            prev_det = parsed_prev
+    except Exception:
+        prev_det = {}
+    keep_unconfirmed = bool(
+        prev_det.get("identity_unconfirmed")
+        or prev_det.get("sha1_mode") == "identity_changed_unconfirmed"
+    )
+    if keep_unconfirmed:
+        ready = False
+        reasons = ["云端对象身份已变化且未确认，本地快检不得解除拦截"]
+
+    fast_detail: dict[str, Any] = {
+        "mode": "local_fast",
+        "upload_ok": upload_ok,
+        "local_fast_ready": ready,
+        # 纯本地快检未访问 115 API，严禁伪造云端存在/大小/SHA1 为 True；
+        # 自动清理门禁必须要求真实云端核验证据或同季集洗版证据。
+        "cloud_exists": False,
+        "size_ok": False,
+        "sha1_ok": False,
+        "sha1_mode": "identity_changed_unconfirmed" if keep_unconfirmed else "local_fast_unverified",
+        "sha1_note": (
+            "云端对象身份已变化且未确认，快检保持拦截"
+            if keep_unconfirmed
+            else "纯本地毫秒级快检（零 115 请求，未核验云端大小与 SHA1；清理前需云端核验）"
+        ),
+        "identity_unconfirmed": keep_unconfirmed,
+        "identity_changed": keep_unconfirmed,
+        "confirmed_cloud_identity": prev_det.get("confirmed_cloud_identity"),
+        "strm": {
+            "exists": strm_ok,
+            "readable": strm_ok,
+            "matches_cloud": strm_ok or upload_ok,
+            "url": "",
+            "reason": "ok" if strm_ok else ("已由上传日志确认就绪" if upload_ok else "未找到本地 .strm"),
+        },
+        "ffprobe": {"checked": False, "ok": True, "reason": "默认关闭画质抽检"},
+        "metadata": check_companion_metadata(matched_strm) if matched_strm else {"nfo": False, "poster": False, "subtitles": [], "ok": True},
+        "reasons": reasons,
+    }
+
     return {
         "verify_status": "VERIFIED" if ready else "PENDING",
         "local_sha1": str(file_row.get("local_sha1") or ""),
@@ -378,28 +441,7 @@ def verify_pipeline_file_local_fast(
         "cloud_sha1": "" if cloud_mismatched else str(file_row.get("cloud_sha1") or ""),
         "strm_path": resolved_strm,
         "reasons": reasons,
-        "detail": {
-            "mode": "local_fast",
-            "upload_ok": upload_ok,
-            "local_fast_ready": ready,
-            # 纯本地快检未访问 115 API，严禁伪造云端存在/大小/SHA1 为 True；
-            # 自动清理门禁必须要求真实云端核验证据或同季集洗版证据。
-            "cloud_exists": False,
-            "size_ok": False,
-            "sha1_ok": False,
-            "sha1_mode": "local_fast_unverified",
-            "sha1_note": "纯本地毫秒级快检（零 115 请求，未核验云端大小与 SHA1；清理前需云端核验）",
-            "strm": {
-                "exists": strm_ok,
-                "readable": strm_ok,
-                "matches_cloud": strm_ok or upload_ok,
-                "url": "",
-                "reason": "ok" if strm_ok else ("已由上传日志确认就绪" if upload_ok else "未找到本地 .strm"),
-            },
-            "ffprobe": {"checked": False, "ok": True, "reason": "默认关闭画质抽检"},
-            "metadata": check_companion_metadata(matched_strm) if matched_strm else {"nfo": False, "poster": False, "subtitles": [], "ok": True},
-            "reasons": reasons,
-        },
+        "detail": fast_detail,
     }
 
 
@@ -765,20 +807,20 @@ def verify_pipeline_file(
     ffprobe_runner: Callable[[str], dict[str, Any]] | None = None,
     enable_ffprobe: bool = True,
     force_reverify: bool = False,
+    confirm_identity: bool = False,
 ) -> dict[str, Any]:
     """对单个视频文件执行完整校验：先查 115 云端存在/大小/SHA1，仅当云端返回 SHA1 且本地未缓存时才算本地 SHA1，再验 STRM / ffprobe / 元数据。"""
-    local_candidate = str(file_row.get("transfer_dest_path") or "").strip() or str(file_row.get("local_src_path") or "").strip()
+    local_dest = str(file_row.get("transfer_dest_path") or "").strip()
     local_src = str(file_row.get("local_src_path") or "").strip()
-    local_path = local_candidate if (local_candidate and Path(local_candidate).is_file()) else (
-        local_src if (local_src and Path(local_src).is_file()) else local_candidate
-    )
+    src_stat = _stat_path_info(local_src)
+    dest_stat = _stat_path_info(local_dest) if (local_dest and local_dest != local_src) else None
+    local_stat = src_stat or dest_stat
+    local_path = local_src if src_stat is not None else (local_dest if dest_stat is not None else (local_dest or local_src))
 
-    expected_size = int(file_row.get("size") or 0)
-    if expected_size <= 0 and local_path and Path(local_path).is_file():
-        try:
-            expected_size = Path(local_path).stat().st_size
-        except OSError:
-            pass
+    stored_size = int(file_row.get("size") or 0)
+    actual_local_size = int(local_stat["size"]) if local_stat is not None else 0
+    expected_size = stored_size if stored_size > 0 else actual_local_size
+    local_size_conflict = bool(actual_local_size > 0 and stored_size > 0 and actual_local_size != stored_size)
 
     cloud_path = str(file_row.get("cloud_path") or "").strip()
     cloud_info: dict[str, Any] | None = None
@@ -803,31 +845,6 @@ def verify_pipeline_file(
     cloud_size = int((cloud_info or {}).get("size") or 0)
     cloud_sha1 = str((cloud_info or {}).get("sha1") or "").strip().lower()
 
-    # 检测云端对象身份变化（file_id / pickcode / size 任一变化即作废历史 SHA1 证据）
-    old_fid = str(file_row.get("cloud_fileid") or file_row.get("cloud_file_id") or "").strip()
-    old_pc = str(file_row.get("cloud_pickcode") or "").strip()
-    old_csize = int(file_row.get("cloud_size") or 0)
-    cloud_identity_changed = bool(
-        cloud_exists and (
-            (old_fid and cloud_file_id and old_fid != cloud_file_id)
-            or (old_pc and cloud_pickcode and old_pc != cloud_pickcode)
-            or (old_csize > 0 and cloud_size > 0 and old_csize != cloud_size)
-        )
-    )
-
-    # 检测本地文件身份变化（dev/ino/size/mtime_ns 任一变化或强制复核时作废旧 local_sha1 重新计算）
-    local_stat: dict[str, int] | None = None
-    if local_path:
-        try:
-            st = Path(local_path).stat()
-            local_stat = {
-                "dev": int(st.st_dev),
-                "ino": int(st.st_ino),
-                "size": int(st.st_size),
-                "mtime_ns": int(st.st_mtime_ns),
-            }
-        except OSError:
-            local_stat = None
     prev_detail: dict[str, Any] = {}
     try:
         parsed_prev = json.loads(file_row.get("verify_detail_json") or "{}")
@@ -835,6 +852,30 @@ def verify_pipeline_file(
             prev_detail = parsed_prev
     except Exception:
         prev_detail = {}
+
+    # P0-A：把「上次确认的对象基准」与「本次观测到的对象」严格分离，防止重复核验自动解除拦截
+    prev_confirmed = prev_detail.get("confirmed_cloud_identity") if isinstance(prev_detail.get("confirmed_cloud_identity"), dict) else None
+    base_fid = str((prev_confirmed or {}).get("file_id") or file_row.get("cloud_fileid") or file_row.get("cloud_file_id") or "").strip()
+    base_pc = str((prev_confirmed or {}).get("pickcode") or file_row.get("cloud_pickcode") or "").strip()
+    base_csize = int((prev_confirmed or {}).get("size") or file_row.get("cloud_size") or 0)
+    prev_unconfirmed = bool(
+        prev_detail.get("identity_unconfirmed")
+        or prev_detail.get("sha1_mode") == "identity_changed_unconfirmed"
+    )
+    observed_identity = {
+        "file_id": cloud_file_id,
+        "pickcode": cloud_pickcode,
+        "size": cloud_size,
+    }
+    raw_identity_changed = bool(
+        cloud_exists and (
+            (base_fid and cloud_file_id and base_fid != cloud_file_id)
+            or (base_pc and cloud_pickcode and base_pc != cloud_pickcode)
+            or (base_csize > 0 and cloud_size > 0 and base_csize != cloud_size)
+        )
+    )
+    cloud_identity_changed = (not confirm_identity) and (prev_unconfirmed or raw_identity_changed)
+
     prev_local_stat = prev_detail.get("local_stat") if isinstance(prev_detail.get("local_stat"), dict) else None
     local_identity_changed = bool(
         local_stat is not None and (prev_local_stat is None or prev_local_stat != local_stat)
@@ -844,7 +885,14 @@ def verify_pipeline_file(
     if not local_sha1 and local_path and cloud_exists and cloud_sha1:
         local_sha1 = compute_file_sha1(local_path) or ""
 
-    size_ok = bool(cloud_exists and expected_size > 0 and cloud_size == expected_size)
+    # P0-B：大小比对必须同时与本地实际文件大小及数据库记录大小一致
+    size_ok = bool(
+        cloud_exists
+        and not local_size_conflict
+        and expected_size > 0
+        and cloud_size == expected_size
+        and (actual_local_size <= 0 or cloud_size == actual_local_size)
+    )
 
     strm_path = str(file_row.get("strm_path") or "").strip()
     strm_healed = False
@@ -918,28 +966,51 @@ def verify_pipeline_file(
     strm_pickcode_verified = bool(
         cloud_pickcode and strm_res.get("exists") and strm_res.get("readable") and strm_res.get("matches_cloud")
     )
+    sha1_compared = bool(cloud_exists and cloud_sha1 and local_sha1)
+    identity_unconfirmed = False
+    confirmed_identity: dict[str, Any] | None = prev_confirmed or (
+        {"file_id": base_fid, "pickcode": base_pc, "size": base_csize}
+        if (base_fid or base_pc or base_csize > 0)
+        else None
+    )
     if cloud_exists and cloud_sha1:
-        sha1_ok = bool(local_sha1 and local_sha1 == cloud_sha1)
+        sha1_ok = bool(sha1_compared and local_sha1 == cloud_sha1)
+        evidence_ok = sha1_ok
         sha1_mode = "strict_sha1"
         evidence_type = "strict_sha1" if sha1_ok else "unconfirmed"
         sha1_note = "云端与本地 SHA1 一致" if sha1_ok else ("本地 SHA1 不可用" if not local_sha1 else "SHA1 校验不匹配")
+        if sha1_ok:
+            identity_unconfirmed = False
+            cloud_identity_changed = False
+            confirmed_identity = observed_identity
+        elif cloud_identity_changed:
+            identity_unconfirmed = True
     elif cloud_exists and size_ok and cloud_identity_changed:
         sha1_ok = False
+        evidence_ok = False
+        identity_unconfirmed = True
         sha1_mode = "identity_changed_unconfirmed"
         evidence_type = "unconfirmed"
-        sha1_note = "云端对象身份（file_id/pickcode）已变化且无新 SHA1，已作废旧证据待人工复核"
+        sha1_note = "云端对象身份（file_id/pickcode）已变化且无新 SHA1，已持续拦截待人工确认"
     elif cloud_exists and size_ok and strm_pickcode_verified:
-        sha1_ok = True
+        # S13：未进行 SHA1 比较时严禁将 sha1_ok 置真，由 evidence_ok + evidence_type='pickcode_size' 独立表达
+        sha1_ok = False
+        evidence_ok = True
         sha1_mode = "pickcode_size"
         evidence_type = "pickcode_size"
-        sha1_note = "云端存在 + 精确大小一致 + STRM pickcode 精确匹配（MP 未返回 SHA1）"
+        sha1_note = "云端存在 + 精确大小一致 + STRM pickcode 精确匹配（未比较 SHA1）"
+        confirmed_identity = observed_identity
     elif cloud_exists and size_ok:
         sha1_ok = False
+        evidence_ok = False
         sha1_mode = "size_only_unconfirmed"
         evidence_type = "unconfirmed"
         sha1_note = "云端未返回 SHA1 且缺少可验证 pickcode+STRM 绑定，仅大小一致（待确认）"
     else:
         sha1_ok = False
+        evidence_ok = False
+        if prev_unconfirmed:
+            identity_unconfirmed = True
         sha1_mode = "unavailable"
         evidence_type = "unconfirmed"
         sha1_note = "云端文件不存在或大小不一致"
@@ -979,6 +1050,8 @@ def verify_pipeline_file(
         ffprobe_res = {"checked": False, "ok": False, "reason": "STRM 不可读，无法执行 ffprobe"}
 
     reasons: list[str] = []
+    if local_size_conflict:
+        reasons.append(f"本地文件实际大小({actual_local_size})与记录大小({stored_size})冲突")
     if not cloud_path:
         reasons.append("缺少 115 云端目标路径")
     elif cloud_info is None:
@@ -986,14 +1059,14 @@ def verify_pipeline_file(
     elif not cloud_exists:
         reasons.append("115 云端文件不存在")
     else:
-        if not size_ok:
-            reasons.append(f"文件大小不一致(本地 {expected_size} vs 云端 {cloud_size})")
+        if not size_ok and not local_size_conflict:
+            reasons.append(f"文件大小不一致(本地 {actual_local_size or expected_size} vs 云端 {cloud_size})")
         if cloud_sha1:
             if not local_sha1:
                 reasons.append("本地 SHA1 不可用")
             elif not sha1_ok:
                 reasons.append("SHA1 校验不匹配")
-        elif size_ok and not sha1_ok:
+        elif size_ok and not evidence_ok:
             reasons.append(sha1_note)
     if not strm_res.get("exists"):
         reasons.append(strm_res.get("reason") or "STRM 不存在")
@@ -1004,12 +1077,14 @@ def verify_pipeline_file(
 
     if not reasons:
         verify_status = "VERIFIED"
-    elif cloud_info is None:
+    elif cloud_info is None and not local_size_conflict:
         # 115 云端查询暂时不可用属于可恢复临时状态，严禁直接判终态 FAILED，保持 PENDING 待后台自动重试
         verify_status = "PENDING"
     elif (
-        (cloud_info is not None and not cloud_exists)
+        local_size_conflict
+        or (cloud_info is not None and not cloud_exists)
         or (cloud_exists and expected_size > 0 and cloud_size > 0 and cloud_size != expected_size)
+        or (cloud_exists and actual_local_size > 0 and cloud_size > 0 and cloud_size != actual_local_size)
         or (local_sha1 and cloud_sha1 and local_sha1 != cloud_sha1)
         or (strm_res.get("exists") and not strm_res.get("matches_cloud") and not strm_res.get("pending_cloud"))
         or (ffprobe_res.get("checked") and not ffprobe_res.get("ok"))
@@ -1029,14 +1104,24 @@ def verify_pipeline_file(
         "reasons": reasons,
         "remote_io_used": remote_io_used or bool(enable_ffprobe and ffprobe_res.get("checked")),
         "detail": {
+            "evidence_version": EVIDENCE_SCHEMA_VERSION,
+            "evidence_source": "remote_strict",
             "cloud_exists": cloud_exists,
             "size_ok": size_ok,
+            "local_size_conflict": local_size_conflict,
+            "sha1_compared": sha1_compared,
             "sha1_ok": sha1_ok,
+            "evidence_ok": evidence_ok,
             "sha1_mode": sha1_mode,
             "evidence_type": evidence_type,
             "sha1_note": sha1_note,
             "identity_changed": cloud_identity_changed,
+            "identity_unconfirmed": identity_unconfirmed,
+            "confirmed_cloud_identity": confirmed_identity,
+            "observed_cloud_identity": observed_identity,
             "local_stat": local_stat,
+            "src_stat": src_stat,
+            "dest_stat": dest_stat,
             "strm": strm_res,
             "ffprobe": ffprobe_res,
             "metadata": meta_res,
@@ -1160,6 +1245,7 @@ def verify_pipeline_task(
     now: int | None = None,
     max_verify_age_seconds: int = 86400 * 7,
     force_reverify: bool = False,
+    confirm_identity: bool = False,
 ) -> dict[str, Any]:
     """
     按文件逐项校验整条 PT 流水线任务：
@@ -1404,10 +1490,32 @@ def verify_pipeline_task(
             not enable_ffprobe
             or (bool((detail.get("ffprobe") or {}).get("checked")) and bool((detail.get("ffprobe") or {}).get("ok")))
         )
+        # P0-B + 升级迁移：缓存复用要求证据版本 >= 2、无未确认身份变化、且本地文件真实 stat 未变化
+        cur_src_stat = _stat_path_info(str(f.get("local_src_path") or ""))
+        cur_dest_stat = _stat_path_info(str(f.get("transfer_dest_path") or ""))
+        rec_local_stat = detail.get("local_stat") if isinstance(detail.get("local_stat"), dict) else None
+        rec_src_stat = detail.get("src_stat") if isinstance(detail.get("src_stat"), dict) else rec_local_stat
+        stored_sz = int(f.get("size") or 0)
+        local_stat_valid = True
+        if cur_src_stat is not None:
+            if stored_sz > 0 and cur_src_stat["size"] != stored_sz:
+                local_stat_valid = False
+            elif rec_src_stat is not None and cur_src_stat != rec_src_stat:
+                local_stat_valid = False
+        elif cur_dest_stat is not None:
+            rec_dest_stat = detail.get("dest_stat") if isinstance(detail.get("dest_stat"), dict) else rec_local_stat
+            if stored_sz > 0 and cur_dest_stat["size"] != stored_sz:
+                local_stat_valid = False
+            elif rec_dest_stat is not None and cur_dest_stat != rec_dest_stat:
+                local_stat_valid = False
         cloud_ready = bool(
             str(f.get("verify_status") or "") == "VERIFIED"
             and cloud_lookup is None
             and detail.get("mode") != "local_fast"
+            and int(detail.get("evidence_version") or 0) >= EVIDENCE_SCHEMA_VERSION
+            and not bool(detail.get("identity_unconfirmed"))
+            and not bool(detail.get("identity_changed"))
+            and local_stat_valid
             and detail.get("cloud_exists")
             and detail.get("size_ok")
             and int(f.get("cloud_size") or 0) > 0
@@ -1420,9 +1528,8 @@ def verify_pipeline_task(
             and (
                 (
                     detail.get("sha1_mode") == "pickcode_size"
-                    and bool(detail.get("sha1_ok"))
+                    and bool(detail.get("evidence_ok", detail.get("sha1_ok")))
                     and bool(f.get("cloud_pickcode"))
-                    and not bool(detail.get("identity_changed"))
                 )
                 or (
                     bool(f.get("local_sha1")) and bool(f.get("cloud_sha1"))
@@ -1516,6 +1623,7 @@ def verify_pipeline_task(
                 ffprobe_runner=ffprobe_runner,
                 enable_ffprobe=enable_ffprobe,
                 force_reverify=force_reverify,
+                confirm_identity=confirm_identity,
             )
             if candidate_f is not f and candidate_f.get("cloud_path") and "cloud_path" not in vr:
                 vr = {**vr, "cloud_path": candidate_f["cloud_path"]}
@@ -1581,14 +1689,21 @@ def verify_pipeline_task(
             if healed:
                 vr["detail"]["upload_healed"] = True
             resolved_cpath = str(vr.get("cloud_path") if "cloud_path" in vr else (orig.get("cloud_path") or ""))
-            # strict 核验时如实覆写本次远端查询的 cloud_sha1 / cloud_fileid / cloud_pickcode（空值也覆写，彻底清除旧残留哈希）
+            # P0-A：若本次检测到未确认的身份变化（identity_unconfirmed），保留 DB 中原确认基准列，绝不用未确认新对象覆盖
             is_strict_write = (not use_local_fast and not vr.get("skipped"))
-            if is_strict_write:
+            preserve_confirmed_base = bool((vr.get("detail") or {}).get("identity_unconfirmed"))
+            if is_strict_write and not preserve_confirmed_base:
                 next_local_sha1 = vr["local_sha1"]
                 next_cloud_sha1 = vr["cloud_sha1"]
                 next_cloud_fid = vr["cloud_file_id"]
                 next_cloud_pc = vr["cloud_pickcode"]
                 next_cloud_sz = vr["cloud_size"]
+            elif is_strict_write and preserve_confirmed_base:
+                next_local_sha1 = vr["local_sha1"]
+                next_cloud_sha1 = ""
+                next_cloud_fid = str(orig.get("cloud_fileid") or "")
+                next_cloud_pc = str(orig.get("cloud_pickcode") or "")
+                next_cloud_sz = int(orig.get("cloud_size") or 0)
             else:
                 next_local_sha1 = vr["local_sha1"] or str(orig.get("local_sha1") or "")
                 next_cloud_sha1 = vr["cloud_sha1"] or str(orig.get("cloud_sha1") or "")
@@ -1698,6 +1813,7 @@ def verify_pending_tasks(
     now: int | None = None,
     max_verify_age_seconds: int = 86400 * 7,
     force_reverify: bool = False,
+    confirm_identity: bool = False,
 ) -> dict[str, Any]:
     """批量核对待核验任务（默认纯本地毫秒级核对 0 次 115 请求；开启抽检或 strict 云端核验时自动串行限速+熔断）。"""
     stamp = int(time() * 1000) if now is None else int(now)
@@ -1739,7 +1855,7 @@ def verify_pending_tasks(
                         (*target_states, expire_cutoff, max_items),
                     ).fetchall()
                 else:
-                    # strict 云端核验：覆盖 UPLOADED、超期 VERIFIED、存量 local_fast 以及卡在 SEEDING/LOCAL_CLEANED/FAILED 且缺上传或核验证据的任务
+                    # strict 云端核验：覆盖 UPLOADED、超期 VERIFIED、旧版缺 evidence_version=2 核验记录、未确认身份变化、存量 local_fast 以及卡在 SEEDING/LOCAL_CLEANED/FAILED 且缺证据的任务
                     rows = db.execute(
                         f"""
                         SELECT pipeline_id FROM pt_pipeline_tasks
@@ -1751,7 +1867,9 @@ def verify_pending_tasks(
                                   AND (
                                     f.verify_detail_json LIKE '%"local_fast"%'
                                     OR f.verify_detail_json LIKE '%"local_fast_skipped"%'
+                                    OR f.verify_detail_json LIKE '%"identity_unconfirmed": true%'
                                     OR f.verify_detail_json NOT LIKE '%"cloud_exists": true%'
+                                    OR f.verify_detail_json NOT LIKE '%"evidence_version": 2%'
                                   )
                            ))
                            OR (state IN ('SEEDING', 'LOCAL_CLEANED', 'FAILED') AND (
@@ -1762,6 +1880,7 @@ def verify_pending_tasks(
                                       AND (
                                         f.upload_status != 'SUCCESS'
                                         OR f.verify_detail_json NOT LIKE '%"cloud_exists": true%'
+                                        OR f.verify_detail_json NOT LIKE '%"evidence_version": 2%'
                                       )
                                 )
                            ))

@@ -133,11 +133,11 @@ class PtBackendBugRegressionTests(unittest.TestCase):
                 INSERT INTO core_library_ledger(
                     work_key, media_type, tmdb_id, title, year, object_id, provider_id,
                     pickcode, size, cloud_path, strm_path, strm_status,
-                    original_name, updated_at
+                    original_name, replacement_verified_at, updated_at
                 ) VALUES ('movie:999', 'movie', '999', '示例电影', 2020,
                           'new-object', 'new-provider', 'new-quality', ?, ?, ?,
-                          'present', ?, ?)
-                """, (size, cloud_path, str(strm), original_name, NOW),
+                          'present', ?, ?, ?)
+                """, (size, cloud_path, str(strm), original_name, NOW, NOW),
             )
         return strm
 

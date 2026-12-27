@@ -286,11 +286,10 @@ class ReconcileAndStatusTests(unittest.TestCase):
 
         tasks = pt_pipeline.list_pipeline_tasks(self.store, page=1, page_size=50)
         by_pid = {x["pipeline_id"]: x for x in tasks["items"]}
-        self.assertEqual(by_pid["pt:qb:healed555"]["state"], "VERIFIED")
-        self.assertEqual(by_pid["pt:qb:healed555"]["friendly_group"], "done_seeding")
+        # S12 收口：只读列表查询不得自动把未核验的 DOWNLOADED 写回 VERIFIED；真异常留在 abnormal
+        self.assertEqual(by_pid["pt:qb:healed555"]["state"], "DOWNLOADED")
         self.assertEqual(by_pid["pt:qb:realfail666"]["friendly_group"], "abnormal")
         self.assertTrue(bool(by_pid["pt:qb:realfail666"]["friendly_error"]))
-        self.assertEqual(tasks["group_counts"]["in_progress"], 0)
         self.assertEqual(tasks["group_counts"]["abnormal"], 1)
 
 
