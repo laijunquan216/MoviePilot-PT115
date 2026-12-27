@@ -205,6 +205,82 @@ class Batch27PlanBBatchMoveAndSampledProbeReuseTests(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertIn("杜比", reason2)
 
+    def test_5_cancel_before_flush_does_not_move_pending_season_items(self) -> None:
+        """v0.9.87 取消语义：主循环中途 cancel 时，已攒批未移动的整季项绝不触发移动，直接标记 cancelled。"""
+        import threading
+
+        client = _CountingFakeU115Client()
+        tasks = _make_season_tasks(client, shows=1, eps_per_show=5)
+        cancel_ev = threading.Event()
+        storage = core_executor.MPStorageAdapter("u115-test", client=client, min_interval_seconds=0.0)
+        orig_exists = storage.exists
+        seen = {"n": 0}
+
+        def _exists_then_cancel(path, **kwargs):
+            ok = orig_exists(path, **kwargs)
+            seen["n"] += 1
+            if seen["n"] == 3:
+                cancel_ev.set()
+            return ok
+
+        storage.exists = _exists_then_cancel  # type: ignore[method-assign]
+        res = core_executor.execute_core_tasks(
+            self.store, tasks, self.cfg, _StubAdapter(),
+            storage=storage, dry_run=False, now=self.now, cancel_event=cancel_ev,
+        )
+        # 绝不发起任何移动或重命名
+        self.assertEqual(client.calls["move"], 0)
+        self.assertEqual(client.calls["rename"], 0)
+        self.assertEqual(res["counts"]["done"], 0)
+        with self.store.read() as db:
+            dangling = int(db.execute("SELECT COUNT(*) FROM core_execution_steps WHERE status='pending_move'").fetchone()[0])
+            cancelled_cnt = int(db.execute("SELECT COUNT(*) FROM core_execution_steps WHERE status='cancelled'").fetchone()[0])
+        self.assertEqual(dangling, 0)
+        self.assertEqual(cancelled_cnt, 3)
+
+    def test_6_cancel_during_rename_stops_renaming_finalizes_done_and_returns_rest(self) -> None:
+        """v0.9.87 取消语义：rename 循环中途 cancel 时停止继续改名，已改名项正常核验收尾入账，未改名项归位原目录并可续跑。"""
+        import threading
+
+        client = _CountingFakeU115Client()
+        tasks = _make_season_tasks(client, shows=1, eps_per_show=5)
+        cancel_ev = threading.Event()
+        orig_rename = client.rename
+
+        def _rename_then_cancel(file_item, new_name):
+            ok = orig_rename(file_item, new_name)
+            if client.calls["rename"] == 2:
+                cancel_ev.set()
+            return ok
+
+        client.rename = _rename_then_cancel  # type: ignore[method-assign]
+        storage = core_executor.MPStorageAdapter("u115-test", client=client, min_interval_seconds=0.0)
+        res1 = core_executor.execute_core_tasks(
+            self.store, tasks, self.cfg, _StubAdapter(),
+            storage=storage, dry_run=False, now=self.now, cancel_event=cancel_ev,
+        )
+        # 第 2 集改名后即停止，不再对第 3-5 集改名
+        self.assertEqual(client.calls["rename"], 2)
+        self.assertEqual(res1["counts"]["done"], 2)
+        with self.store.read() as db:
+            ledger_cnt = int(db.execute("SELECT COUNT(*) FROM core_library_ledger").fetchone()[0])
+        self.assertEqual(ledger_cnt, 2)
+
+        # 续跑：按已执行过滤后仅剩第 3-5 集（已归位原目录），可顺利完成全部 5 集
+        client.rename = orig_rename  # type: ignore[method-assign]
+        by_obj, by_src = core_executor.list_live_executed_map(self.store)
+        remaining = [t for t in tasks if t["object_id"] not in by_obj and t["source_path"] not in by_src]
+        self.assertEqual(len(remaining), 3)
+        res2 = core_executor.execute_core_tasks(
+            self.store, remaining, self.cfg, _StubAdapter(),
+            storage=core_executor.MPStorageAdapter("u115-test", client=client, min_interval_seconds=0.0),
+            dry_run=False, now=self.now + 100,
+        )
+        self.assertEqual(res2["counts"]["done"], 3)
+        with self.store.read() as db:
+            ledger_cnt2 = int(db.execute("SELECT COUNT(*) FROM core_library_ledger").fetchone()[0])
+        self.assertEqual(ledger_cnt2, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

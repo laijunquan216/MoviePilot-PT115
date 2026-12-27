@@ -1076,6 +1076,47 @@ class MPStorageAdapter:
             },
         }, ""
 
+    def move_back_unrenamed_batch(self, moved_ctxs: list[dict]) -> None:
+        """取消时将已批移但尚未重命名的文件按原父目录批量归位（恢复到源路径，便于续跑）。"""
+        if not moved_ctxs:
+            return
+        by_parent: dict[str, list[dict]] = {}
+        for ctx in moved_ctxs:
+            pcid = str(ctx.get("orig_parent_cid") or "").strip()
+            if pcid.isdigit():
+                by_parent.setdefault(pcid, []).append(ctx)
+        if not by_parent:
+            return
+        client = self._get_client(probe_path=str(moved_ctxs[0]["dst_posix"].parent))
+        request_api = getattr(client, "_request_api", None)
+        if not callable(request_api):
+            return
+        for pcid, group in by_parent.items():
+            fids_str = ",".join(str(int(c["source"].fileid)) for c in group)
+            try:
+                self._pace()
+                resp = request_api(
+                    "POST",
+                    "/open/ufile/move",
+                    retry_limit=0,
+                    data={"file_ids": fids_str if len(group) > 1 else int(group[0]["source"].fileid), "to_cid": int(pcid)},
+                )
+                if isinstance(resp, dict) and resp.get("state"):
+                    continue
+            except Exception:
+                pass
+            for c in group:
+                try:
+                    self._pace()
+                    request_api(
+                        "POST",
+                        "/open/ufile/move",
+                        retry_limit=0,
+                        data={"file_ids": int(c["source"].fileid), "to_cid": int(pcid)},
+                    )
+                except Exception:
+                    pass
+
     def list_files_recursive(
         self,
         root_path: str,
@@ -1643,13 +1684,45 @@ def execute_core_tasks(
                 "message": f"正在执行批次 {run_id} ({idx_i}/{len(tasks)})：完成 {done_count} / 失败 {failed_count}",
             })
 
+    def _mark_unmoved_cancelled(entries: list[dict], *, reason: str = "任务已取消（未移动）") -> None:
+        """取消时将尚未移动的攒批步骤标记为 cancelled，不发任何 115 移动请求，续跑可重新拉起。"""
+        for ent in entries:
+            intent_id = ent["intent_step_id"]
+            _write_with_lock_retry(
+                store,
+                lambda db, _id=intent_id, _r=reason: db.execute(
+                    "UPDATE core_execution_steps SET status='cancelled', error=?, updated_at=? WHERE id=?",
+                    (_r, int(time() * 1000), _id),
+                ),
+            )
+            step_results.append({
+                "step_order": ent["idx"],
+                "object_id": str(ent["task"].get("object_id") or ""),
+                "work_key": ent["work_key"],
+                "decision": ent["decision"],
+                "status": "cancelled",
+                "source_path": ent["source_path"],
+                "target_path": ent["target_path"],
+                "staging_path": "",
+                "strm_path": "",
+                "scraped": False,
+                "error": reason,
+            })
+
     def _flush_pending_move_dir(dst_dir: str) -> None:
         nonlocal real_writes
         move_entries = pending_move_by_dir.pop(dst_dir, None)
         if not move_entries:
             return
+        # 取消守卫：已取消则绝不发起任何新移动，直接标记未移动项 cancelled
+        if cancel_event is not None and cancel_event.is_set():
+            _mark_unmoved_cancelled(move_entries)
+            return
         if not isinstance(storage, MPStorageAdapter) or len(move_entries) < 2:
             for ent in move_entries:
+                if cancel_event is not None and cancel_event.is_set():
+                    _mark_unmoved_cancelled([ent])
+                    continue
                 _run_single_move_fallback(ent)
             return
 
@@ -1657,7 +1730,12 @@ def execute_core_tasks(
         if is_real:
             real_writes += int(bm.get("batch_calls") or 0)
 
-        for moved_ctx in bm.get("moved") or []:
+        moved_list = list(bm.get("moved") or [])
+        unrenamed_on_cancel: list[dict] = []
+        for idx_m, moved_ctx in enumerate(moved_list):
+            if cancel_event is not None and cancel_event.is_set():
+                unrenamed_on_cancel = moved_list[idx_m:]
+                break
             ent = moved_ctx["entry"]
             intent_id = ent["intent_step_id"]
             _write_with_lock_retry(
@@ -1676,12 +1754,22 @@ def execute_core_tasks(
             else:
                 pending_verify_by_dir.setdefault(dst_dir, []).append({**ent, "moved_meta": moved_meta})
 
-        # 季末 1 次 list 批量核验（异常自动降级逐项 _verify_moved_target）
+        # 季末 1 次 list 批量核验：已移动且已改名项必须正常核验收尾（含 STRM 与台账）
         _flush_pending_verify_dir(dst_dir)
 
-        # 同名拆出项或批量移动失败降级项走单文件旧路径
-        for fb_ent in bm.get("fallback") or []:
+        # 若在 rename 循环中途触发取消：尚未改名的已批移项批量归位原目录并标 cancelled，不继续改名
+        if unrenamed_on_cancel:
+            storage.move_back_unrenamed_batch(unrenamed_on_cancel)
+            _mark_unmoved_cancelled(
+                [c["entry"] for c in unrenamed_on_cancel],
+                reason="任务已取消（已归位原目录）",
+            )
+
+        # 同名拆出项或批量移动失败降级项走单文件旧路径（若已取消则不再移动）
+        fb_list = list(bm.get("fallback") or [])
+        for idx_fb, fb_ent in enumerate(fb_list):
             if cancel_event is not None and cancel_event.is_set():
+                _mark_unmoved_cancelled(fb_list[idx_fb:])
                 break
             _run_single_move_fallback(fb_ent)
     pre_probe_ledger_map = None
@@ -2101,8 +2189,13 @@ def execute_core_tasks(
                     "message": f"正在执行批次 {run_id} ({idx}/{len(tasks)})：完成 {done_count} / 失败 {failed_count}",
                 })
     finally:
+        is_cancelled = bool(cancel_event is not None and cancel_event.is_set())
         for rem_dir in list(pending_move_by_dir.keys()):
-            _flush_pending_move_dir(rem_dir)
+            if is_cancelled:
+                _mark_unmoved_cancelled(pending_move_by_dir.pop(rem_dir, []))
+            else:
+                _flush_pending_move_dir(rem_dir)
+        # 已移动项无论是否取消都必须完成核验、STRM 与台账收尾
         for rem_dir in list(pending_verify_by_dir.keys()):
             _flush_pending_verify_dir(rem_dir)
         handled_ok = done_count + skipped_missing_count
