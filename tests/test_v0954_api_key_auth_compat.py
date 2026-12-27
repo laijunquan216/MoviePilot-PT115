@@ -35,6 +35,18 @@ class V0954Batch7Tests(unittest.TestCase):
         self.assertIsNone(_PLUGIN.require_bearer(_fake_request(query_params={"apikey": "mp-api-token"}), token=None))
         self.assertIsNone(_PLUGIN.require_bearer(_fake_request(query_params={"token": "mp-api-token"}), token=None))
 
+    def test_2b_cancel_and_execute_routes_share_standard_api_token_auth(self) -> None:
+        """确认取消任务与执行启动路由均使用标准 require_bearer + superuser 鉴权（与其它接口一致，不放宽匿名访问）。"""
+        instance = _PLUGIN.PT115Orchestrator()
+        routes = {r["path"]: r for r in instance.get_api()}
+        for path in ("/core/jobs/{job_id}/cancel", "/core/execute"):
+            self.assertIn(path, routes)
+            route = routes[path]
+            self.assertEqual(route["auth"], "bear")
+            self.assertFalse(route.get("allow_anonymous", False))
+            self.assertIs(route["dependencies"][0].dependency, _PLUGIN.require_bearer)
+            self.assertIs(route["dependencies"][1].dependency, _PLUGIN.get_current_active_superuser_async)
+
     def test_3_cleanup_zero_item_run_not_written_and_legacy_empty_rows_filtered(self) -> None:
         with TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "pt115.sqlite3")

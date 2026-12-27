@@ -440,6 +440,18 @@ def run() -> None:
                 assert (await client.get(base + "/status", headers={"X-API-KEY": credential})).status_code == 200
                 assert (await client.get(base + "/status", params={"apikey": credential})).status_code == 200
                 assert (await client.get(base + "/status", params={"token": credential})).status_code == 200
+                # 取消与真实执行启动接口均接受宿主 API_TOKEN（X-API-KEY / apikey / token），无凭据与错误凭据返回 401
+                assert (await client.post(base + "/core/jobs/nonexistent/cancel")).status_code == 401
+                assert (await client.post(base + "/core/jobs/nonexistent/cancel", headers={"X-API-KEY": "invalid-key"})).status_code == 401
+                assert (await client.post(base + "/core/jobs/nonexistent/cancel", params={"token": "invalid-key"})).status_code == 401
+                assert (await client.post(base + "/core/jobs/nonexistent/cancel", headers={"X-API-KEY": credential})).status_code == 200
+                assert (await client.post(base + "/core/jobs/nonexistent/cancel", params={"apikey": credential})).status_code == 200
+                assert (await client.post(base + "/core/jobs/nonexistent/cancel", params={"token": credential})).status_code == 200
+                assert (await client.post(base + "/core/execute", json={})).status_code == 401
+                assert (await client.post(base + "/core/execute", json={}, headers={"X-API-KEY": "invalid-key"})).status_code == 401
+                assert (await client.post(base + "/core/execute", json={}, headers={"X-API-KEY": credential})).status_code == 403
+                assert (await client.post(base + "/core/execute", json={}, params={"apikey": credential})).status_code == 403
+                assert (await client.post(base + "/core/execute", json={}, params={"token": credential})).status_code == 403
                 for user, expected in ((2, 403), (3, 401), (1, 200)):
                     # Even administrator claims cannot override the currently loaded account role.
                     token = create_access_token(user, "actor", super_user=True)
