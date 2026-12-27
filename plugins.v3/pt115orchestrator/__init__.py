@@ -65,7 +65,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.69"
+    plugin_version = "0.9.70"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -169,6 +169,20 @@ class PT115Orchestrator(_PluginBase):
                 store,
                 exclude_job_ids=self._core_jobs.active_job_ids(),
             )
+        except Exception:
+            pass
+        try:
+            # 升级启动时对最近筛选结果执行一次纯本地存量纯 DV P5 清扫（0 次 115 请求），把被父目录 HDR 掩盖误放行的项立即降回
+            boot_cfg = core_config.load_core_config(store)
+            if boot_cfg.priority_rule_group:
+                sweep_res = core_probe.sweep_pure_dv_in_latest_screening(
+                    store, boot_cfg, core_mp_adapter.MPNativeAdapter(),
+                )
+                if sweep_res.get("swept"):
+                    logger.info(
+                        "PT115 启动存量纯 DV P5 零请求清扫完成: 降回 %d 项",
+                        int(sweep_res.get("demoted_count") or 0),
+                    )
         except Exception:
             pass
         try:

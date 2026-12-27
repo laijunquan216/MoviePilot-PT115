@@ -707,6 +707,24 @@ def _sanitize_name_with_probe(name: str, probe: dict) -> str:
     return f"{cleaned} {synth}".strip()
 
 
+def _sanitize_parent_name_with_probe(parent_name: str, probe: dict) -> str:
+    """用实测 ffprobe 参数清理父目录名中与文件实测矛盾的标签：
+    - 实测无 HDR 或纯 DV P5 时剥离父目录 HDR/HLG 标签，防止父目录 HDR 掩盖单集纯 P5；
+    - 实测分辨率与父目录标称分辨率不一致时剥离父目录虚假分辨率标签（如 4K 目录内混有 1080p 集）；
+    - 保留父目录中字/国语标签（因 ffprobe 无法检测硬字幕与外挂字幕，避免误杀国剧与硬字幕压制版）。
+    """
+    cleaned = str(parent_name or "").strip()
+    if not cleaned:
+        return ""
+    if is_pure_dolby_vision_probe(probe) or (not probe.get("hdr") and not is_legacy_dv_probe_cache(probe)):
+        cleaned = _FAKE_HDR_TAG_RE.sub("", cleaned)
+    probed_res = int(probe.get("resolution") or 0)
+    parent_res = extract_resolution(cleaned)
+    if probed_res > 0 and parent_res > 0 and parent_res != probed_res:
+        cleaned = _FAKE_RES_TAG_RE.sub("", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip(" ._-")
+
+
 def _explain_unmatched_probe_reasons(probe: dict, name: str, rule_exclusions: set[str]) -> list[str]:
     """根据实测媒体流参数提炼人话未命中原因（无中字 / 分辨率不足 / 编码不符 / 纯杜比视界等），绝不放宽规则。"""
     reasons: list[str] = []
@@ -747,7 +765,7 @@ def _apply_probe_to_item(
 
     existing = ledger_by_work.get(work_key) or item.get("existing")
     size = int(item.get("size") or 0)
-    parent_name = PurePosixPath(source_path).parent.name
+    parent_name = _sanitize_parent_name_with_probe(PurePosixPath(source_path).parent.name, probe)
     probed_res = int(probe.get("resolution") or 0) or extract_resolution(source_path)
     probed_name = _sanitize_name_with_probe(name, probe)
 
@@ -832,6 +850,37 @@ def _apply_probe_to_item(
             f"疑似识别：《{sus_title}》{sus_year} [TMDB {sus_tmdb}]"
             f"（仅片名吻合缺年份双确认，不自动入库，请人工确认；媒体探测：{probe_summary}）"
         )
+        return updated
+
+    # 纯杜比视界（Profile 5 无 HDR 基础层）及全量 !DOLBY 硬守卫：
+    # 无条件优先于 prio 命中结果，父目录 HDR/中字标签绝不得掩盖实测纯 DV P5。
+    is_pure_dv_blocked = is_pure_dolby_vision_probe(probe) and (
+        "dolby" in rule_exclusions or "dolby_pure" in rule_exclusions
+    )
+    is_all_dv_blocked = bool(probe.get("dolby_vision")) and ("dolby" in rule_exclusions)
+    if is_pure_dv_blocked or is_all_dv_blocked:
+        updated["priority"] = None
+        updated["priority_label"] = "未命中"
+        updated["decision"] = "KEEP_IN_PACKAGE"
+        updated["decision_label"] = "留在原大包"
+        updated["probe_verified"] = True
+        updated["probe_verify_status"] = "demoted" if str(item.get("decision") or "") in ("ADD", "UPGRADE") else "verified"
+        updated["keep_reason_code"] = "unrecognized_or_excluded"
+        updated["manual_eligible"] = False
+        updated["target"] = None
+        updated["manual_target"] = target_info
+        updated["staging_path"] = ""
+        updated["upgrade_compare"] = None
+        if is_pure_dv_blocked:
+            updated["unmatched_reasons"] = ["纯杜比视界无HDR"]
+            updated["reason"] = (
+                f"媒体探测检出纯杜比视界无 HDR 基础层（{probe_summary}），触发规则组「{config.priority_rule_group}」排除项，已强制移入规则排除栏（不受父目录标签影响）"
+            )
+        else:
+            updated["unmatched_reasons"] = ["杜比视界已排除"]
+            updated["reason"] = (
+                f"媒体探测检出杜比视界（{probe_summary}），触发规则组「{config.priority_rule_group}」排除项（!DOLBY），已强制移入规则排除栏"
+            )
         return updated
 
     if not prio:
@@ -1832,6 +1881,77 @@ def verify_task_before_live_execute(
         reason = str(updated.get("reason") or "真实媒体流参数与规则判定不一致")
         return False, f"执行前探测门拦截：{reason}", updated
     return True, "", updated
+
+
+def sweep_pure_dv_in_latest_screening(
+    store,
+    config: CoreLoopConfig,
+    adapter: MPNativeAdapter,
+) -> dict:
+    """存量纯 DV P5 零请求清扫：仅利用已有 probe_info 与本地 core_probe_cache，
+    将最近已完成大包筛选结果中被父目录标签误放行的纯 DV P5（ADD/UPGRADE）无条件降回规则排除栏，绝不请求 115。
+    """
+    latest_job = get_latest_done_job(store, kind="package_screen")
+    if not latest_job or not isinstance(latest_job.get("result"), dict):
+        return {"swept": False, "demoted_count": 0, "demoted_object_ids": [], "real_115_writes": 0}
+    rule_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
+    if "dolby" not in rule_exclusions and "dolby_pure" not in rule_exclusions:
+        return {"swept": False, "demoted_count": 0, "demoted_object_ids": [], "real_115_writes": 0}
+
+    base_res = dict(latest_job["result"])
+    items = [dict(r) for r in (base_res.get("items") or [])]
+    ledger_by_work, _ = _load_ledger_maps(store)
+    demoted_ids: list[str] = []
+
+    for idx, row in enumerate(items):
+        if row.get("executed") or row.get("decision") not in ("ADD", "UPGRADE"):
+            continue
+        pinfo = row.get("probe_info") if isinstance(row.get("probe_info"), dict) else None
+        if pinfo is None:
+            pinfo = get_cached_probe(
+                store,
+                sha1=str(row.get("sha1") or ""),
+                pickcode=str(row.get("pickcode") or ""),
+                source_path=str(row.get("source_path") or ""),
+            )
+        if not isinstance(pinfo, dict):
+            continue
+        must_demote = (
+            is_pure_dolby_vision_probe(pinfo)
+            or (bool(pinfo.get("dolby_vision")) and "dolby" in rule_exclusions)
+        )
+        if not must_demote:
+            continue
+        updated = _apply_probe_to_item(
+            store,
+            row,
+            pinfo,
+            config,
+            adapter,
+            ledger_by_work=ledger_by_work,
+            rule_exclusions=rule_exclusions,
+        )
+        items[idx] = updated
+        demoted_ids.append(str(row.get("object_id") or row.get("source_path") or idx))
+
+    if demoted_ids:
+        base_res["items"] = items
+        base_res["pure_dv_sweep"] = {
+            "demoted_count": len(demoted_ids),
+            "demoted_object_ids": demoted_ids[:200],
+            "real_115_writes": 0,
+        }
+        enriched = enrich_screening_with_executions(store, base_res)
+        if enriched is not None:
+            enriched["pure_dv_sweep"] = base_res["pure_dv_sweep"]
+            update_job_result(store, latest_job["job_id"], enriched)
+
+    return {
+        "swept": True,
+        "demoted_count": len(demoted_ids),
+        "demoted_object_ids": demoted_ids,
+        "real_115_writes": 0,
+    }
 
 
 def audit_library_pure_dv(
