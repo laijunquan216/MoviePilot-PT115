@@ -2068,6 +2068,33 @@ def _load_ledger_maps(store) -> tuple[dict[str, dict], set[tuple[str, int]]]:
     return by_work, exact_pairs
 
 
+def _load_ledger_map_for_works(store, work_keys: list[str] | set[str]) -> dict[str, dict]:
+    """仅按本批次涉及的 work_key 集合分块查台账（O(batch_size)），避免执行主循环每 100 项全表扫描数万行。"""
+    clean_keys = sorted({str(k).strip() for k in (work_keys or []) if str(k).strip()})
+    if not clean_keys:
+        return {}
+    by_work: dict[str, dict] = {}
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
+        ).fetchone()
+        if not exists:
+            return {}
+        for i in range(0, len(clean_keys), 400):
+            chunk = clean_keys[i:i + 400]
+            ph = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"SELECT * FROM core_library_ledger WHERE work_key IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                d = dict(r)
+                wk = str(d.get("work_key") or "")
+                if wk:
+                    by_work[wk] = d
+    return by_work
+
+
 def screen_package_files(
     store,
     package_files: list[dict],

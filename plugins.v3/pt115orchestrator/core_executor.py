@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -23,6 +24,7 @@ from .core_config import CoreLoopConfig
 from .core_jobs import get_latest_done_job, update_job_result
 from .core_ledger import (
     _LEDGER_DDL,
+    _load_ledger_map_for_works,
     _load_ledger_maps,
     _pick_library_root,
     compute_local_strm_path,
@@ -40,6 +42,7 @@ _IS_RATE_LIMIT_HOOK = None
 from .core_mp_adapter import MPNativeAdapter, normalize_lower_ext
 
 _PICKCODE_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
+_logger = logging.getLogger(__name__)
 
 _EXEC_DDL = (
     """
@@ -2009,16 +2012,26 @@ def execute_core_tasks(
                 _mark_unmoved_cancelled(fb_list[idx_fb:])
                 break
             _run_single_move_fallback(fb_ent)
+    batch_t0 = monotonic()
+    timing_acc = {
+        "batch_init_s": 0.0,
+        "pre_probe_s": 0.0,
+        "api_115_s": 0.0,
+        "local_io_s": 0.0,
+    }
     pre_probe_ledger_map = None
     pre_probe_exclusions = None
+    batch_work_keys = [str(t.get("work_key") or "").strip() for t in tasks if isinstance(t, dict) and str(t.get("work_key") or "").strip()]
     should_pre_probe = bool(
         pre_exec_probe
         and not dry_run
         and (is_real or pre_exec_probe_fn is not None)
     )
     if should_pre_probe:
-        pre_probe_ledger_map, _ = _load_ledger_maps(store)
+        _init_t0 = monotonic()
+        pre_probe_ledger_map = _load_ledger_map_for_works(store, batch_work_keys)
         pre_probe_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
+        timing_acc["batch_init_s"] += monotonic() - _init_t0
 
     try:
         for idx, task in enumerate(tasks, 1):
@@ -2079,6 +2092,7 @@ def execute_core_tasks(
             # 执行前强制探测门：真实执行非强迁 ADD/UPGRADE 项前校验真实分辨率/编码/DV Profile，
             # 与规则判定不一致（如名称未写 DV 实为纯 P5、假 4K）时拦截留在大包，不影响其他项继续执行。
             if not dry_run and not force_execute and pre_exec_probe and callable(_PRE_EXEC_PROBE_HOOK):
+                _pp_t0 = monotonic()
                 cached_p = (
                     _GET_CACHED_PROBE_HOOK(
                         store,
@@ -2091,7 +2105,7 @@ def execute_core_tasks(
                 )
                 if should_pre_probe or cached_p is not None:
                     if pre_probe_ledger_map is None:
-                        pre_probe_ledger_map, _ = _load_ledger_maps(store)
+                        pre_probe_ledger_map = _load_ledger_map_for_works(store, batch_work_keys)
                     if pre_probe_exclusions is None:
                         pre_probe_exclusions = detect_rule_group_exclusions(adapter, config.priority_rule_group)
                     try:
@@ -2106,10 +2120,13 @@ def execute_core_tasks(
                             cancel_event=cancel_event,
                         )
                     except RuntimeError as exc:
+                        timing_acc["pre_probe_s"] += monotonic() - _pp_t0
                         if callable(_IS_RATE_LIMIT_HOOK) and _IS_RATE_LIMIT_HOOK(str(exc)):
                             # 探测触发 115 限流熔断：立即停止本批后续项，避免放大风控
                             break
                         gate_ok, gate_reason, updated_task = False, f"执行前探测异常：{exc}", None
+                    else:
+                        timing_acc["pre_probe_s"] += monotonic() - _pp_t0
                     if not gate_ok:
                         blocked_count += 1
                         failed_count += 1
@@ -2448,11 +2465,31 @@ def execute_core_tasks(
                 (run_status, done_count, failed_count, rolled_count, real_writes, int(time() * 1000), run_id),
             ),
         )
+        batch_total_s = max(0.0, monotonic() - batch_t0)
+        timing_summary = {
+            "total_s": round(batch_total_s, 3),
+            "batch_init_s": round(timing_acc["batch_init_s"], 3),
+            "pre_probe_s": round(timing_acc["pre_probe_s"], 3),
+            "other_s": round(max(0.0, batch_total_s - timing_acc["batch_init_s"] - timing_acc["pre_probe_s"]), 3),
+        }
+        _logger.info(
+            "PT115 批次执行完成 run_id=%s mode=%s items=%d done=%d failed=%d total=%.2fs init=%.2fs pre_probe=%.2fs api_and_io=%.2fs",
+            run_id,
+            "live" if is_real else "dry_run",
+            len(tasks),
+            done_count,
+            failed_count,
+            timing_summary["total_s"],
+            timing_summary["batch_init_s"],
+            timing_summary["pre_probe_s"],
+            timing_summary["other_s"],
+        )
     return {
         "run_id": run_id,
         "mode": "live" if is_real else "dry_run",
         "status": run_status,
         "real_115_writes": real_writes,
+        "timing": timing_summary,
         "counts": {
             "total": len(tasks),
             "done": done_count,

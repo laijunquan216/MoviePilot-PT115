@@ -938,6 +938,7 @@ def _apply_probe_to_item(
     *,
     ledger_by_work: dict[str, dict] | None = None,
     rule_exclusions: set[str] | None = None,
+    skip_target_recommend: bool = False,
 ) -> dict:
     """将 ffprobe 探测结果应用到单个大包条目，重算优先级、规则排除与完整 MP 命名目标路径。"""
     source_path = str(item.get("source_path") or "").strip()
@@ -974,15 +975,22 @@ def _apply_probe_to_item(
         resolved_res=probed_res,
     )
 
-    lib_root = _pick_library_root(rec_stub["media_type"], config.u115_library_roots)
-    existing_cloud_paths = [str(r.get("cloud_path") or "") for r in ledger_by_work.values() if r.get("cloud_path")]
-    target_info = adapter.recommend_target(
-        source_path,
-        rec_stub,
-        library_root=lib_root,
-        existing_paths=existing_cloud_paths,
-        probe_info=probe,
-    )
+    if skip_target_recommend:
+        # 执行前门禁仅校验规则优先级、纯 DV P5 硬守卫、suspected 与洗版判定，目标路径已在筛选阶段确定，
+        # 无需每集展开全量 ledger 路径并重复调用 MediaChain.recognize_media / TransferChain.recommend_name（消除 O(N²) 退化）。
+        existing_target = item.get("target") if isinstance(item.get("target"), dict) else None
+        existing_manual = item.get("manual_target") if isinstance(item.get("manual_target"), dict) else None
+        target_info = dict(existing_target or existing_manual or {})
+    else:
+        lib_root = _pick_library_root(rec_stub["media_type"], config.u115_library_roots)
+        existing_cloud_paths = [str(r.get("cloud_path") or "") for r in ledger_by_work.values() if r.get("cloud_path")]
+        target_info = adapter.recommend_target(
+            source_path,
+            rec_stub,
+            library_root=lib_root,
+            existing_paths=existing_cloud_paths,
+            probe_info=probe,
+        )
 
     updated = dict(item)
     updated["probed"] = True
@@ -2108,6 +2116,7 @@ def verify_task_before_live_execute(
         adapter,
         ledger_by_work=ledger_by_work,
         rule_exclusions=rule_exclusions,
+        skip_target_recommend=True,
     )
     new_decision = str(updated.get("decision") or "")
     if new_decision not in ("ADD", "UPGRADE"):

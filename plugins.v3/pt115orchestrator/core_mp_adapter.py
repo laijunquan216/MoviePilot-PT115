@@ -656,30 +656,39 @@ def resolve_media_subpath(
                 exact_mp_matched = True
 
     # 2. 其次对齐 115 资源库根目录下已存在的精确分类目录结构（如 /影视资源/电影/华语电影 或 /影视资源/纪录片）
-    if not best_prefix and existing_paths and root_tail not in top_folders:
-        rel_lists: list[list[str]] = []
+    if not best_prefix and existing_paths and root_tail not in top_folders and cat_parts:
+        root_str = str(root_path).rstrip("/")
+        root_prefix = "/" if not root_str else f"{root_str}/"
+        target_leaf = cat_parts[-1]
+        cat_first = cat_parts[0]
+        seen_prefixes: set[tuple[str, str]] = set()
+        matched_top_self = ""
         for raw_p in existing_paths:
-            try:
-                ep = PurePosixPath(str(raw_p))
-                if ep.is_relative_to(root_path):
-                    rel = [p for p in ep.relative_to(root_path).parts if p and p != "/"]
-                    if rel:
-                        rel_lists.append(rel)
-            except Exception:
+            p_str = str(raw_p or "")
+            if not p_str.startswith(root_prefix):
                 continue
-        # 2a. 精确匹配二级分类父目录（例如 /影视资源/电影/华语电影/... -> 一级目录 = 电影）
-        if cat_parts:
-            target_leaf = cat_parts[-1]
-            for rel in rel_lists:
-                if len(rel) >= 2 and rel[1] == target_leaf and rel[0] in top_folders:
-                    best_prefix = [rel[0]]
-                    break
-        # 2b. 若一级目录与当前分类本身同名（例如 /影视资源/纪录片/... 且 category=纪录片 -> 一级目录 = 纪录片）
-        if not best_prefix and cat_parts and cat_parts[0] in top_folders:
-            for rel in rel_lists:
-                if rel[0] == cat_parts[0]:
-                    best_prefix = [rel[0]]
-                    break
+            rel_str = p_str[len(root_prefix):].lstrip("/")
+            if not rel_str:
+                continue
+            # 仅提取前两级目录（O(1) 字符串切分，避免对数万条路径逐条构造 PurePosixPath）
+            seg_parts = rel_str.split("/", 2)
+            p0 = seg_parts[0]
+            if not p0:
+                continue
+            p1 = seg_parts[1] if len(seg_parts) >= 2 else ""
+            pair = (p0, p1)
+            if pair in seen_prefixes:
+                continue
+            seen_prefixes.add(pair)
+            # 2a. 精确匹配二级分类父目录（例如 /影视资源/电影/华语电影/... -> 一级目录 = 电影）
+            if p1 and p1 == target_leaf and p0 in top_folders:
+                best_prefix = [p0]
+                break
+            # 2b. 若一级目录与当前分类本身同名（例如 /影视资源/纪录片/... 且 category=纪录片 -> 一级目录 = 纪录片）
+            if not matched_top_self and cat_first in top_folders and p0 == cat_first:
+                matched_top_self = p0
+        if not best_prefix and matched_top_self:
+            best_prefix = [matched_top_self]
 
     # 3. 若分类本身是独立一级分类（如 纪录片 / 综艺 / 儿童 / 动漫），严禁强行前置 /电视剧/
     if not best_prefix and cat_parts and cat_parts[0] in top_folders:
