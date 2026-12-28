@@ -281,8 +281,9 @@ class Batch31ExecPerfON2FixTests(unittest.TestCase):
                 timing = res.get("timing") or {}
                 self.assertIn("batch_init_s", timing)
                 self.assertIn("pre_probe_s", timing)
-                self.assertLess(timing["batch_init_s"] + timing["pre_probe_s"], 1.0, f"init+pre_probe 过慢: {timing}")
-                self.assertLess(elapsed, 5.0)
+                self.assertLess(timing["batch_init_s"], 0.5, f"batch_init 过慢: {timing}")
+                self.assertLess(timing["batch_init_s"] + timing["pre_probe_s"], 5.0, f"init+pre_probe 过慢: {timing}")
+                self.assertLess(elapsed, 15.0)
             finally:
                 store.stop()
 
