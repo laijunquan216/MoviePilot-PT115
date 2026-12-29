@@ -74,7 +74,94 @@ _JOBS_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_screen_items_job_decision ON core_screen_items(job_id, decision, executed)",
     "CREATE INDEX IF NOT EXISTS idx_screen_items_job_keep ON core_screen_items(job_id, keep_code, probed)",
     "CREATE INDEX IF NOT EXISTS idx_screen_items_job_oid ON core_screen_items(job_id, object_id)",
+    "CREATE INDEX IF NOT EXISTS idx_screen_items_job_work ON core_screen_items(job_id, work_key)",
 )
+
+_JOBS_SCHEMA_ENSURED_PATHS: set[str] = set()
+
+
+def _ensure_jobs_ddl(db, store=None) -> None:
+    key = str(getattr(store, "path", "") or "")
+    if key and key in _JOBS_SCHEMA_ENSURED_PATHS:
+        return
+    for ddl in _JOBS_DDL:
+        db.execute(ddl)
+    if key:
+        if len(_JOBS_SCHEMA_ENSURED_PATHS) > 128:
+            _JOBS_SCHEMA_ENSURED_PATHS.clear()
+        _JOBS_SCHEMA_ENSURED_PATHS.add(key)
+
+
+def _work_id_from_row(media_type: str, work_key: str) -> str:
+    wk = str(work_key or "")
+    if not wk:
+        return ""
+    if str(media_type or "") == "tv" and wk.startswith("tv:"):
+        rest = wk[3:]
+        colon_pos = rest.find(":")
+        if colon_pos > 0:
+            return wk[:3 + colon_pos]
+    return wk
+
+
+def _query_work_flags(db, jid: str, work_id: str, is_tv_prefix: bool) -> tuple[bool, bool, bool, bool, bool]:
+    """基于 idx_screen_items_job_work 纯索引等值+范围查询单个作品的状态标志（零全表扫描）。"""
+    if is_tv_prefix:
+        prefix_lo = f"{work_id}:"
+        prefix_hi = f"{work_id};"
+        row = db.execute(
+            """
+            SELECT
+                MAX(h_exec) AS h_exec,
+                MAX(h_pend) AS h_pend,
+                MAX(h_add) AS h_add,
+                MAX(h_upg) AS h_upg,
+                MAX(h_keep) AS h_keep
+            FROM (
+                SELECT
+                    CASE WHEN executed=1 THEN 1 ELSE 0 END AS h_exec,
+                    CASE WHEN executed=0 AND decision IN ('ADD','UPGRADE') THEN 1 ELSE 0 END AS h_pend,
+                    CASE WHEN executed=0 AND decision='ADD' THEN 1 ELSE 0 END AS h_add,
+                    CASE WHEN executed=0 AND decision='UPGRADE' THEN 1 ELSE 0 END AS h_upg,
+                    CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' THEN 1 ELSE 0 END AS h_keep
+                FROM core_screen_items
+                WHERE job_id=? AND work_key=?
+                UNION ALL
+                SELECT
+                    CASE WHEN executed=1 THEN 1 ELSE 0 END AS h_exec,
+                    CASE WHEN executed=0 AND decision IN ('ADD','UPGRADE') THEN 1 ELSE 0 END AS h_pend,
+                    CASE WHEN executed=0 AND decision='ADD' THEN 1 ELSE 0 END AS h_add,
+                    CASE WHEN executed=0 AND decision='UPGRADE' THEN 1 ELSE 0 END AS h_upg,
+                    CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' THEN 1 ELSE 0 END AS h_keep
+                FROM core_screen_items
+                WHERE job_id=? AND work_key >= ? AND work_key < ?
+            )
+            """,
+            (jid, work_id, jid, prefix_lo, prefix_hi),
+        ).fetchone()
+    else:
+        row = db.execute(
+            """
+            SELECT
+                MAX(CASE WHEN executed=1 THEN 1 ELSE 0 END) AS h_exec,
+                MAX(CASE WHEN executed=0 AND decision IN ('ADD','UPGRADE') THEN 1 ELSE 0 END) AS h_pend,
+                MAX(CASE WHEN executed=0 AND decision='ADD' THEN 1 ELSE 0 END) AS h_add,
+                MAX(CASE WHEN executed=0 AND decision='UPGRADE' THEN 1 ELSE 0 END) AS h_upg,
+                MAX(CASE WHEN executed=0 AND decision='KEEP_IN_PACKAGE' THEN 1 ELSE 0 END) AS h_keep
+            FROM core_screen_items
+            WHERE job_id=? AND work_key=?
+            """,
+            (jid, work_id),
+        ).fetchone()
+    if row is None:
+        return (False, False, False, False, False)
+    return (
+        bool(row["h_exec"]),
+        bool(row["h_pend"]),
+        bool(row["h_add"]),
+        bool(row["h_upg"]),
+        bool(row["h_keep"]),
+    )
 
 
 def _resolve_keep_code(row: dict[str, Any]) -> str:
@@ -295,8 +382,7 @@ def create_job(store, kind: str, *, message: str = "任务已创建，准备扫�
     job_id = f"{kind}-{uuid4().hex[:12]}"
     progress = default_progress(message)
     with store.write() as db:
-        for ddl in _JOBS_DDL:
-            db.execute(ddl)
+        _ensure_jobs_ddl(db, store)
         db.execute(
             """
             INSERT INTO core_jobs(
@@ -332,8 +418,7 @@ def update_job_progress(
     merged = default_progress()
     merged.update(progress or {})
     with store.write() as db:
-        for ddl in _JOBS_DDL:
-            db.execute(ddl)
+        _ensure_jobs_ddl(db, store)
         db.execute(
             """
             UPDATE core_jobs
@@ -536,17 +621,26 @@ def mark_screen_items_executed_incremental(
         ).fetchone()
         if not has_tbl:
             return False
-        mat_cnt = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=?", (jid,)).fetchone()[0])
-        if mat_cnt <= 0:
+        has_any = db.execute(
+            "SELECT 1 FROM core_screen_items WHERE job_id=? LIMIT 1",
+            (jid,),
+        ).fetchone()
+        if not has_any:
             return False
+        db.execute("CREATE INDEX IF NOT EXISTS idx_screen_items_job_work ON core_screen_items(job_id, work_key)")
 
         oids = list(done_by_oid.keys())
         updates: list[tuple[str, str, str]] = []
+        transitioned_rows: list[dict[str, Any]] = []
         for i in range(0, len(oids), 400):
             chunk = oids[i:i + 400]
             ph = ",".join("?" for _ in chunk)
             rows = db.execute(
-                f"SELECT object_id, item_json FROM core_screen_items WHERE job_id=? AND object_id IN ({ph})",
+                f"""
+                SELECT object_id, work_key, media_type, decision, executed, keep_code, probed, probe_verified, item_json
+                FROM core_screen_items
+                WHERE job_id=? AND object_id IN ({ph})
+                """,
                 (jid, *chunk),
             ).fetchall()
             for r in rows:
@@ -560,6 +654,7 @@ def mark_screen_items_executed_incremental(
                     continue
                 if not isinstance(item_obj, dict):
                     continue
+                was_executed = int(r["executed"] or 0) == 1
                 item_obj["executed"] = True
                 if run_id:
                     item_obj["executed_run_id"] = run_id
@@ -568,6 +663,124 @@ def mark_screen_items_executed_incremental(
                 if st.get("strm_path"):
                     item_obj["executed_strm_path"] = str(st["strm_path"])
                 updates.append((json.dumps(item_obj, ensure_ascii=False, default=str), jid, oid))
+                if not was_executed:
+                    transitioned_rows.append({
+                        "work_key": str(r["work_key"] or ""),
+                        "media_type": str(r["media_type"] or ""),
+                        "decision": str(r["decision"] or ""),
+                        "keep_code": str(r["keep_code"] or ""),
+                        "probed": int(r["probed"] or 0),
+                        "probe_verified": int(r["probe_verified"] or 0),
+                    })
+
+        summary = dict(res.get("summary") or {})
+        keep_counts = dict(res.get("keep_filter_counts") or {})
+        prev_probe = dict(res.get("probe_counts") or {})
+        has_baseline = (
+            int(summary.get("total") or 0) > 0
+            and "executed" in summary
+            and "add" in summary
+            and "upgrade" in summary
+            and "keep_in_package" in summary
+            and "pending_works" in summary
+            and "executed_works" in summary
+            and "add_works" in summary
+            and "upgrade_works" in summary
+            and "keep_works" in summary
+            and "KEEP_MISSING_NO_RULE" in keep_counts
+        )
+
+        if has_baseline and updates:
+            # O(len(updates) + touched_works) 精确增量更新：仅对本批涉及的少数作品查索引，绝不扫描全表 66,522 行
+            touched_works: dict[str, bool] = {}
+            for tr in transitioned_rows:
+                wid = _work_id_from_row(tr["media_type"], tr["work_key"])
+                if wid:
+                    is_tv_prefix = (tr["media_type"] == "tv" and wid.startswith("tv:"))
+                    touched_works[wid] = touched_works.get(wid, False) or is_tv_prefix
+
+            before_flags = {
+                wid: _query_work_flags(db, jid, wid, is_tv)
+                for wid, is_tv in touched_works.items()
+            }
+
+            db.executemany(
+                "UPDATE core_screen_items SET executed=1, keep_code='', item_json=? WHERE job_id=? AND object_id=?",
+                updates,
+            )
+
+            after_flags = {
+                wid: _query_work_flags(db, jid, wid, is_tv)
+                for wid, is_tv in touched_works.items()
+            }
+
+            # 1) 文件级精确 delta
+            for tr in transitioned_rows:
+                summary["executed"] = int(summary.get("executed") or 0) + 1
+                dec = tr["decision"]
+                if dec == "ADD":
+                    summary["add"] = max(0, int(summary.get("add") or 0) - 1)
+                elif dec == "UPGRADE":
+                    summary["upgrade"] = max(0, int(summary.get("upgrade") or 0) - 1)
+                elif dec == "KEEP_IN_PACKAGE":
+                    summary["keep_in_package"] = max(0, int(summary.get("keep_in_package") or 0) - 1)
+                    kc = tr["keep_code"]
+                    if kc == "missing_unmatched":
+                        summary["keep_missing_no_rule"] = max(0, int(summary.get("keep_missing_no_rule") or 0) - 1)
+                        keep_counts["KEEP_MISSING_NO_RULE"] = max(0, int(keep_counts.get("KEEP_MISSING_NO_RULE") or 0) - 1)
+                        pr = tr["probed"]
+                        if pr == 0:
+                            keep_counts["KEEP_MISSING_UNPROBED"] = max(0, int(keep_counts.get("KEEP_MISSING_UNPROBED") or 0) - 1)
+                        elif pr == 1:
+                            keep_counts["KEEP_MISSING_PROBED"] = max(0, int(keep_counts.get("KEEP_MISSING_PROBED") or 0) - 1)
+                        elif pr == 2:
+                            keep_counts["KEEP_MISSING_PROBE_FAILED"] = max(0, int(keep_counts.get("KEEP_MISSING_PROBE_FAILED") or 0) - 1)
+                    elif kc == "duplicate_in_package":
+                        summary["keep_intra_dup"] = max(0, int(summary.get("keep_intra_dup") or 0) - 1)
+                        keep_counts["KEEP_INTRA_DUP"] = max(0, int(keep_counts.get("KEEP_INTRA_DUP") or 0) - 1)
+                    elif kc == "unrecognized_or_excluded":
+                        summary["keep_unrecognized_or_iso"] = max(0, int(summary.get("keep_unrecognized_or_iso") or 0) - 1)
+                        keep_counts["KEEP_UNRECOGNIZED"] = max(0, int(keep_counts.get("KEEP_UNRECOGNIZED") or 0) - 1)
+                    elif kc == "not_better_than_library":
+                        summary["keep_not_better"] = max(0, int(summary.get("keep_not_better") or 0) - 1)
+                        keep_counts["KEEP_NOT_BETTER"] = max(0, int(keep_counts.get("KEEP_NOT_BETTER") or 0) - 1)
+                if dec in ("ADD", "UPGRADE") and tr["probe_verified"] == 0:
+                    summary["pending_verify"] = max(0, int(summary.get("pending_verify") or 0) - 1)
+
+            # 2) 作品级精确 delta（仅比较本批涉及的少数作品的前后标志）
+            d_exec_w = d_pend_w = d_add_w = d_upg_w = d_keep_w = 0
+            for wid in touched_works:
+                bf = before_flags[wid]
+                af = after_flags[wid]
+                d_exec_w += int(af[0]) - int(bf[0])
+                d_pend_w += int(af[1]) - int(bf[1])
+                d_add_w += int(af[2]) - int(bf[2])
+                d_upg_w += int(af[3]) - int(bf[3])
+                d_keep_w += int(af[4]) - int(bf[4])
+            summary["executed_works"] = max(0, int(summary.get("executed_works") or 0) + d_exec_w)
+            summary["pending_works"] = max(0, int(summary.get("pending_works") or 0) + d_pend_w)
+            summary["add_works"] = max(0, int(summary.get("add_works") or 0) + d_add_w)
+            summary["upgrade_works"] = max(0, int(summary.get("upgrade_works") or 0) + d_upg_w)
+            summary["keep_works"] = max(0, int(summary.get("keep_works") or 0) + d_keep_w)
+
+            prev_probe.update({
+                "pending_verify_actionable": int(summary.get("pending_verify") or 0),
+                "unprobed_missing": int(keep_counts.get("KEEP_MISSING_UNPROBED") or 0),
+                "probed_missing": int(keep_counts.get("KEEP_MISSING_PROBED") or 0),
+                "probe_failed_missing": int(keep_counts.get("KEEP_MISSING_PROBE_FAILED") or 0),
+                "total_missing_no_rule": int(keep_counts.get("KEEP_MISSING_NO_RULE") or 0),
+            })
+            res["summary"] = summary
+            res["keep_filter_counts"] = keep_counts
+            res["probe_counts"] = prev_probe
+            db.execute(
+                "UPDATE core_jobs SET result_json=?, updated_at=? WHERE job_id=?",
+                (json.dumps(res, ensure_ascii=False, default=str), stamp, jid),
+            )
+            return True
+
+        if has_baseline and not updates:
+            return True
 
         if updates:
             db.executemany(
@@ -575,7 +788,7 @@ def mark_screen_items_executed_incremental(
                 updates,
             )
 
-        # 用轻量 SQL 聚合同步更新 summary（含全部部数、pending_verify 与 keep_* 子计数）及 keep_filter_counts/probe_counts
+        # 首次/旧汇总缺基线字段时回退一次全量 SQL 聚合建立基线，后续批次全走 O(1) 增量路径
         work_id_expr = """(
             CASE
               WHEN work_key = '' THEN NULL
@@ -612,7 +825,6 @@ def mark_screen_items_executed_incremental(
             """,
             (jid,),
         ).fetchone()
-        summary = dict(res.get("summary") or {})
         summary["total"] = int(agg["c_total"] or 0)
         summary["executed"] = int(agg["c_exec"] or 0)
         summary["add"] = int(agg["c_add"] or 0)
@@ -640,7 +852,6 @@ def mark_screen_items_executed_incremental(
             "KEEP_NOT_BETTER": int(agg["k_nb"] or 0),
             "KEEP_UNRECOGNIZED": int(agg["k_unrec"] or 0),
         }
-        prev_probe = dict(res.get("probe_counts") or {})
         prev_probe.update({
             "pending_verify_actionable": int(agg["c_pver"] or 0),
             "unprobed_missing": int(agg["k_miss_unp"] or 0),

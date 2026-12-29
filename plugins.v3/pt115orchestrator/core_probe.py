@@ -2062,6 +2062,74 @@ def run_actionable_verify_probe(
     }
 
 
+def load_cached_probes_for_tasks(
+    store,
+    tasks: list[dict],
+    *,
+    allow_legacy_dv: bool = False,
+) -> dict[str, dict]:
+    """按批次一次性批量预取 core_probe_cache（1 次 SQLite IN 查询替代每集 2 次冷查询）。"""
+    all_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for t in tasks or []:
+        if not isinstance(t, dict):
+            continue
+        for k in _build_probe_cache_keys(
+            sha1=str(t.get("sha1") or ""),
+            pickcode=str(t.get("pickcode") or ""),
+            source_path=str(t.get("source_path") or ""),
+        ):
+            if k not in seen_keys:
+                seen_keys.add(k)
+                all_keys.append(k)
+    if not all_keys:
+        return {}
+    result: dict[str, dict] = {}
+    with store.read() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_probe_cache'"
+        ).fetchone()
+        if not exists:
+            return {}
+        for i in range(0, len(all_keys), 400):
+            chunk = all_keys[i:i + 400]
+            ph = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"SELECT cache_key, probe_json FROM core_probe_cache WHERE cache_key IN ({ph})",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                ck = str(row["cache_key"] or "")
+                pj = row["probe_json"]
+                if not ck or not pj:
+                    continue
+                try:
+                    data = json.loads(pj)
+                    if isinstance(data, dict):
+                        if not allow_legacy_dv and is_legacy_dv_probe_cache(data):
+                            continue
+                        result[ck] = data
+                except Exception:
+                    continue
+    return result
+
+
+def lookup_prefetched_probe(
+    prefetched: dict[str, dict] | None,
+    *,
+    sha1: str = "",
+    pickcode: str = "",
+    source_path: str = "",
+) -> dict | None:
+    if not prefetched:
+        return None
+    for k in _build_probe_cache_keys(sha1=sha1, pickcode=pickcode, source_path=source_path):
+        hit = prefetched.get(k)
+        if isinstance(hit, dict) and hit:
+            return hit
+    return None
+
+
 def verify_task_before_live_execute(
     store,
     task: dict,
@@ -2072,6 +2140,7 @@ def verify_task_before_live_execute(
     ledger_by_work: dict[str, dict] | None = None,
     rule_exclusions: set[str] | None = None,
     cancel_event=None,
+    prefetched_probe_cache: dict[str, dict] | None = None,
 ) -> tuple[bool, str, dict | None]:
     """真实执行前强制探测门：校验真实分辨率/编码/DV Profile，与规则判定不一致（如纯 DV P5、假 4K）时拦截留在大包。"""
     source_path = str(task.get("source_path") or "").strip()
@@ -2083,7 +2152,12 @@ def verify_task_before_live_execute(
     probe_data = None
     probe_err = ""
     if probe_fn is None:
-        cached = get_cached_probe(store, sha1=sha1, pickcode=pickcode, source_path=source_path)
+        if prefetched_probe_cache is not None:
+            cached = lookup_prefetched_probe(
+                prefetched_probe_cache, sha1=sha1, pickcode=pickcode, source_path=source_path,
+            )
+        else:
+            cached = get_cached_probe(store, sha1=sha1, pickcode=pickcode, source_path=source_path)
         if isinstance(cached, dict) and cached:
             probe_data = cached
         elif (
@@ -2368,4 +2442,6 @@ def audit_library_pure_dv(
 # 注册执行前强制探测门钩子至 core_executor（避免循环导入）
 _core_executor_mod._PRE_EXEC_PROBE_HOOK = verify_task_before_live_execute
 _core_executor_mod._GET_CACHED_PROBE_HOOK = get_cached_probe
+_core_executor_mod._LOAD_CACHED_PROBES_BATCH_HOOK = load_cached_probes_for_tasks
+_core_executor_mod._LOOKUP_PREFETCHED_PROBE_HOOK = lookup_prefetched_probe
 _core_executor_mod._IS_RATE_LIMIT_HOOK = is_rate_limit_or_forbidden_error

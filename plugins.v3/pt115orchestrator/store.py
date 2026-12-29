@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
-from threading import RLock
+from threading import Lock, RLock, local
 from time import sleep
 from .cloud_schema import SCHEMA_V5, SCHEMA_V6, SCHEMA_V7
 from .package_schema import SCHEMA_V8, SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16, SCHEMA_V17, SCHEMA_V18, SCHEMA_V19, SCHEMA_V20, SCHEMA_V21, SCHEMA_V22, SCHEMA_V23, SCHEMA_V24, SCHEMA_V25, SCHEMA_V26, SCHEMA_V27, SCHEMA_V28, SCHEMA_V29, SCHEMA_V30
@@ -206,6 +206,31 @@ class Store:
         self._lock_fd: int | None = None
         self._session: object | None = None
         self._write_lock = self._write_lock_for(path)
+        self._pool_lock = Lock()
+        self._pooled_conns: set[sqlite3.Connection] = set()
+        self._conn_epoch = 0
+        self._local = local()
+
+    def _close_all_pooled_conns(self) -> None:
+        pool_lock = getattr(self, "_pool_lock", None)
+        pooled = getattr(self, "_pooled_conns", None)
+        if pool_lock is None or pooled is None:
+            return
+        with pool_lock:
+            self._conn_epoch += 1
+            conns = list(pooled)
+            pooled.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self._close_all_pooled_conns()
+        except Exception:
+            pass
 
     def start(self) -> None:
         if self._lock_fd is not None:
@@ -231,8 +256,11 @@ class Store:
             raise
         self._lock_fd = fd
         self._session = object()
+        with self._pool_lock:
+            self._conn_epoch += 1
 
     def stop(self) -> None:
+        self._close_all_pooled_conns()
         if self._lock_fd is not None:
             self._session = None
             os.close(self._lock_fd)
@@ -254,15 +282,72 @@ class Store:
 
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         uri = f"{self.path.absolute().as_uri()}?mode={'ro' if read_only else 'rw'}"
-        db = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)
+        # 连接仍按线程隔离复用（threading.local），check_same_thread=False 仅允许主线程 stop() 安全关闭工作线程遗留连接
+        db = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None, check_same_thread=False)
         try:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA busy_timeout=30000")
             db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA cache_size=-16000")
+            db.execute("PRAGMA temp_store=MEMORY")
+            if not read_only:
+                # WAL 模式下 synchronous=NORMAL 为 SQLite 官方推荐配置，防损库且大幅降低每事务 fsync 抖动
+                db.execute("PRAGMA synchronous=NORMAL")
         except BaseException:
             db.close()
             raise
         return db
+
+    @contextmanager
+    def _pooled_connection(self, *, read_only: bool) -> Iterator[sqlite3.Connection]:
+        """线程内长连接复用：已启动的 Store 按线程缓存 rw/ro 连接（stop() 统一关闭）；
+        未启动的临时只读 Store 或同线程嵌套调用回退到独立短连接，避免事务冲突与句柄泄漏。
+        """
+        if self._lock_fd is None:
+            with closing(self._connect(read_only=read_only)) as db:
+                yield db
+            return
+        attr_conn = "ro_conn" if read_only else "rw_conn"
+        attr_epoch = "ro_epoch" if read_only else "rw_epoch"
+        attr_busy = "ro_busy" if read_only else "rw_busy"
+        if getattr(self._local, attr_busy, False):
+            with closing(self._connect(read_only=read_only)) as db:
+                yield db
+            return
+
+        epoch = self._conn_epoch
+        conn = getattr(self._local, attr_conn, None)
+        conn_epoch = getattr(self._local, attr_epoch, -1)
+        if conn is None or conn_epoch != epoch:
+            conn = self._connect(read_only=read_only)
+            with self._pool_lock:
+                if self._conn_epoch == epoch:
+                    self._pooled_conns.add(conn)
+                    setattr(self._local, attr_conn, conn)
+                    setattr(self._local, attr_epoch, epoch)
+                else:
+                    # 并发 stop() 期间回退为短连接
+                    with closing(conn):
+                        yield conn
+                    return
+
+        setattr(self._local, attr_busy, True)
+        broken = False
+        try:
+            yield conn
+        except sqlite3.ProgrammingError:
+            broken = True
+            raise
+        finally:
+            setattr(self._local, attr_busy, False)
+            if broken:
+                setattr(self._local, attr_conn, None)
+                with self._pool_lock:
+                    self._pooled_conns.discard(conn)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _backup(self, source: sqlite3.Connection, version: int) -> None:
         target = self.path.with_name(f"{self.path.stem}.pre-v{version}.sqlite3")
@@ -307,7 +392,7 @@ class Store:
         if self._lock_fd is None:
             raise StoreError("插件数据库写入器未启用")
         with self._write_lock:
-            with closing(self._connect()) as db, db:
+            with self._pooled_connection(read_only=False) as db:
                 for attempt in range(5):
                     try:
                         db.execute("BEGIN IMMEDIATE")
@@ -316,7 +401,17 @@ class Store:
                         if not self._is_transient_lock_error(exc) or attempt >= 4:
                             raise
                         sleep(0.1 * (2 ** attempt))
-                yield db
+                try:
+                    yield db
+                    if db.in_transaction:
+                        db.commit()
+                except BaseException:
+                    if db.in_transaction:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    raise
 
     @contextmanager
     def watch_changes(self) -> Iterator[sqlite3.Connection]:
@@ -326,9 +421,16 @@ class Store:
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
-        with closing(self._connect(read_only=True)) as db, db:
+        with self._pooled_connection(read_only=True) as db:
             db.execute("BEGIN")
-            yield db
+            try:
+                yield db
+            finally:
+                if db.in_transaction:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
 
     @staticmethod
     def evidence(db: sqlite3.Connection, source: str, key: str, observed_at: int,

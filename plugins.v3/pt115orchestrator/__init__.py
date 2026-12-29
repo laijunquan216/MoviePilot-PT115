@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.93"
+    plugin_version = "0.9.94"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -1935,6 +1935,10 @@ class PT115Orchestrator(_PluginBase):
                 run_ids: list[str] = []
                 failed_object_ids: list[str] = []
                 all_items: list[dict[str, Any]] = []
+                done_items_kept = 0
+                items_total_count = 0
+                items_truncated = False
+                _max_done_items_in_result = 2000
 
                 for batch_idx, batch in enumerate(batches, start=1):
                     if cancel.is_set():
@@ -1970,12 +1974,24 @@ class PT115Orchestrator(_PluginBase):
                             scrape_queue=(self._scrape_queue if not dry_run else None),
                         )
                         if not dry_run:
-                            if not core_jobs.mark_screen_items_executed_incremental(
+                            _t_sync = monotonic()
+                            synced_ok = core_jobs.mark_screen_items_executed_incremental(
                                 store,
                                 list(res.get("steps") or []),
                                 run_id=str(res.get("run_id") or ""),
-                            ):
+                            )
+                            if not synced_ok:
                                 self._sync_latest_screen_job(store)
+                            sync_s = monotonic() - _t_sync
+                            core_executor._log_mp(
+                                "info",
+                                "PT115 第 %d/%d 批筛选同步完成 run_id=%s screen_sync=%.3fs incremental=%s",
+                                batch_idx,
+                                batch_total,
+                                str(res.get("run_id") or ""),
+                                sync_s,
+                                synced_ok,
+                            )
 
                     run_ids.append(str(res.get("run_id") or ""))
                     total_done += int((res.get("counts") or {}).get("done") or 0)
@@ -1983,12 +1999,21 @@ class PT115Orchestrator(_PluginBase):
                     total_rolled_back += int((res.get("counts") or {}).get("rolled_back") or 0)
                     total_real_writes += int(res.get("real_115_writes") or 0)
                     batch_items = list(res.get("steps") or res.get("items") or [])
-                    all_items.extend(batch_items)
+                    items_total_count += len(batch_items)
                     for it in batch_items:
-                        if str(it.get("status") or "") in ("failed", "rolled_back"):
-                            oid = str(it.get("object_id") or "").strip()
-                            if oid and oid not in failed_object_ids:
-                                failed_object_ids.append(oid)
+                        st_val = str(it.get("status") or "")
+                        if st_val in ("done", "skipped_exists"):
+                            if done_items_kept < _max_done_items_in_result:
+                                all_items.append(it)
+                                done_items_kept += 1
+                            else:
+                                items_truncated = True
+                        else:
+                            all_items.append(it)
+                            if st_val in ("failed", "rolled_back"):
+                                oid = str(it.get("object_id") or "").strip()
+                                if oid and oid not in failed_object_ids:
+                                    failed_object_ids.append(oid)
                     processed_before = min(total_tasks, processed_before + len(batch))
                     report("executing", {
                         "mode": mode_key,
@@ -2024,6 +2049,8 @@ class PT115Orchestrator(_PluginBase):
                     },
                     "failed_object_ids": failed_object_ids,
                     "items": all_items,
+                    "items_total": items_total_count,
+                    "items_truncated": items_truncated,
                     "cancelled": cancelled_flag,
                     "real_115_writes": total_real_writes,
                 }
