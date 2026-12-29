@@ -23,7 +23,12 @@ from uuid import uuid4
 
 from .cloud_verify import REDIRECT_PATH, parse_origin
 from .core_config import CoreLoopConfig
-from .core_jobs import get_latest_done_job, update_job_result
+from .core_jobs import (
+    get_job,
+    get_latest_done_job,
+    mark_screen_items_executed_incremental,
+    update_job_result,
+)
 from .core_ledger import (
     _LEDGER_DDL,
     _load_ledger_map_for_works,
@@ -148,24 +153,39 @@ def _notify_if_115_rate_limited(code: int | None, message: str) -> None:
         GLOBAL_115_RATE_LIMITER.notify_rate_limited(60.0)
 
 
-def classify_deterministic_conflict_keep_code(step: dict) -> str:
-    """识别确定性目标名冲突类 blocked 步骤对应的留包子类 keep_code；
-    暂缓类 blocked（如 prefetch_dst 失败）与探测门 blocked 返回空字符串，维持原状态。
+def classify_deterministic_blocked_keep_code(step: dict) -> str:
+    """识别确定性拦截类 blocked 步骤（重名冲突 + 执行前探测门确定性拦截）对应的留包子类 keep_code；
+    暂缓类 blocked（prefetch_dst 列举失败、探测请求异常/无法获取流参数）返回空字符串，保留在待处理供重试。
     """
     if not isinstance(step, dict) or str(step.get("status") or "") != "blocked":
         return ""
     bkind = str(step.get("block_kind") or "").strip()
-    if bkind == "name_conflict":
-        kc = str(step.get("demote_keep_code") or "").strip()
-        return kc if kc in ("duplicate_in_package", "not_better_than_library") else "not_better_than_library"
-    if bkind in ("transient_defer", "probe_gate"):
+    if bkind == "transient_defer":
         return ""
+    if bkind in ("name_conflict", "probe_gate"):
+        kc = str(step.get("demote_keep_code") or "").strip()
+        if kc in ("missing_unmatched", "duplicate_in_package", "unrecognized_or_excluded", "not_better_than_library"):
+            return kc
     err = str(step.get("error") or "")
+    # 1) 确定性目标名冲突
     if "同批次目标文件名重复碰撞" in err:
         return "duplicate_in_package"
     if ("目标目录已存在同名目标文件" in err) or ("重命名命中同名冲突" in err):
         return "not_better_than_library"
+    # 2) 执行前探测门确定性拦截（明确排除「执行前强制探测未通过」「执行前探测异常」等瞬时错误）
+    if "执行前探测门拦截" in err or bkind == "probe_gate":
+        if any(k in err for k in ("纯杜比视界", "杜比视界", "排除项", "疑似识别")):
+            return "unrecognized_or_excluded"
+        if any(k in err for k in ("不优于现库", "库内已有", "不优于")):
+            return "not_better_than_library"
+        if any(k in err for k in ("未命中规则", "未命中原因", "实测参数")):
+            return "missing_unmatched"
+        return "not_better_than_library"
     return ""
+
+
+# 保持旧函数名向后兼容
+classify_deterministic_conflict_keep_code = classify_deterministic_blocked_keep_code
 
 _EXEC_DDL = (
     """
@@ -2651,20 +2671,37 @@ def execute_core_tasks(
                                 (done_count, failed_count, rolled_count, real_writes, now_ts, run_id),
                             )
                         _write_with_lock_retry(store, _insert_blocked_step)
-                        step_results.append({
+                        is_deterministic_gate = isinstance(updated_task, dict) or ("执行前探测门拦截" in str(gate_reason or ""))
+                        gate_block_kind = "probe_gate" if is_deterministic_gate else "transient_defer"
+                        gate_demote_kc = ""
+                        if is_deterministic_gate:
+                            raw_kc = str((updated_task or {}).get("keep_reason_code") or "").strip() if isinstance(updated_task, dict) else ""
+                            gate_demote_kc = (
+                                raw_kc
+                                if raw_kc in ("missing_unmatched", "duplicate_in_package", "unrecognized_or_excluded", "not_better_than_library")
+                                else classify_deterministic_blocked_keep_code({
+                                    "status": "blocked",
+                                    "block_kind": "probe_gate",
+                                    "error": gate_reason,
+                                })
+                            )
+                        gate_step_entry = {
                             "step_order": idx,
                             "object_id": str(task.get("object_id") or ""),
                             "work_key": work_key,
                             "decision": decision,
                             "status": "blocked",
-                            "block_kind": "probe_gate",
+                            "block_kind": gate_block_kind,
                             "source_path": source_path,
                             "target_path": target_path,
                             "staging_path": "",
                             "strm_path": "",
                             "scraped": False,
                             "error": gate_reason,
-                        })
+                        }
+                        if gate_demote_kc:
+                            gate_step_entry["demote_keep_code"] = gate_demote_kc
+                        step_results.append(gate_step_entry)
                         if on_progress is not None:
                             on_progress({
                                 "processed_files": idx,
@@ -3300,9 +3337,10 @@ def list_live_source_missing_map(store) -> tuple[dict[str, str], dict[str, str]]
     return by_object, by_source
 
 
-def list_live_conflict_blocked_map(store) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
-    """查询真实执行中确定性重名冲突 blocked 步骤，按 object_id / source_path 返回 (keep_code, error)。
-    暂缓类 blocked（如 prefetch_dst 失败）与探测门 blocked 不在此列，保持原待处理/原语义。
+def list_live_deterministic_blocked_map(store) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
+    """查询真实执行中确定性拦截 blocked 步骤（重名冲突 + 执行前探测门确定性拦截），
+    按 object_id / source_path 返回 (keep_code, error)。
+    暂缓类 blocked（如 prefetch_dst 失败、探测请求异常）不在此列，保留在待处理供重试。
     """
     by_object: dict[str, tuple[str, str]] = {}
     by_source: dict[str, tuple[str, str]] = {}
@@ -3321,12 +3359,12 @@ def list_live_conflict_blocked_map(store) -> tuple[dict[str, tuple[str, str]], d
             """
         ).fetchall()
     for r in rows:
-        kc = classify_deterministic_conflict_keep_code(dict(r))
+        kc = classify_deterministic_blocked_keep_code(dict(r))
         if not kc:
             continue
         oid = str(r["object_id"] or "").strip()
         src = str(r["source_path"] or "").strip()
-        err = str(r["error"] or "115 目标文件名冲突（已拦截留在大包）")
+        err = str(r["error"] or "执行门禁确定性拦截（已留在大包）")
         if oid:
             by_object[oid] = (kc, err)
         if src:
@@ -3334,13 +3372,130 @@ def list_live_conflict_blocked_map(store) -> tuple[dict[str, tuple[str, str]], d
     return by_object, by_source
 
 
+# 保持旧函数名向后兼容
+list_live_conflict_blocked_map = list_live_deterministic_blocked_map
+
+
+def reconcile_blocked_steps_in_latest_screening(store, *, job_id: str = "") -> dict:
+    """存量对账（纯本地零 115 请求、幂等）：将持久化 core_execution_steps 中的确定性拦截记录
+    （探测门拦截 + 重名冲突拦截）同步降级到最近已完成的大包筛选结果，清出假待处理，绝不误伤暂缓类或已执行项。
+    """
+    latest = (
+        get_job(store, job_id, include_items=False)
+        if job_id
+        else get_latest_done_job(store, kind="package_screen", include_items=False)
+    )
+    if not latest or not isinstance(latest.get("result"), dict):
+        return {"reconciled": False, "demoted_count": 0, "real_115_writes": 0}
+    jid = str(latest["job_id"])
+    exec_by_obj, exec_by_src = list_live_executed_map(store)
+    blk_by_obj, blk_by_src = list_live_deterministic_blocked_map(store)
+    if not blk_by_obj and not blk_by_src:
+        return {"reconciled": False, "demoted_count": 0, "real_115_writes": 0}
+
+    # 构造仅包含未曾成功执行过的确定性拦截步骤清单（同时校验 object_id 与 source_path）
+    oid_to_src: dict[str, str] = {}
+    with store.read() as db:
+        has_steps = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_execution_steps'").fetchone()
+        if has_steps:
+            for r in db.execute(
+                """
+                SELECT s.object_id, s.source_path
+                FROM core_execution_steps s
+                JOIN core_execution_runs r ON r.run_id = s.run_id
+                WHERE r.mode = 'live' AND s.status = 'blocked'
+                """
+            ).fetchall():
+                ro = str(r["object_id"] or "").strip()
+                rs = str(r["source_path"] or "").strip()
+                if ro and rs:
+                    oid_to_src[ro] = rs
+
+    steps_to_sync: list[dict] = []
+    for oid, (kc, err) in blk_by_obj.items():
+        src = oid_to_src.get(oid, "")
+        if oid in exec_by_obj or (src and src in exec_by_src):
+            continue
+        steps_to_sync.append({
+            "object_id": oid,
+            "status": "blocked",
+            "block_kind": "probe_gate" if "执行前探测门拦截" in err else "name_conflict",
+            "demote_keep_code": kc,
+            "error": err,
+        })
+
+    if not steps_to_sync:
+        return {"reconciled": False, "demoted_count": 0, "real_115_writes": 0}
+
+    res_meta = latest["result"]
+    if res_meta.get("items_materialized"):
+        with store.read() as db:
+            has_tbl = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_screen_items'"
+            ).fetchone()
+            before_pending = 0
+            if has_tbl:
+                before_pending = int(
+                    db.execute(
+                        "SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=0 AND decision IN ('ADD','UPGRADE')",
+                        (jid,),
+                    ).fetchone()[0]
+                )
+        synced = mark_screen_items_executed_incremental(store, steps_to_sync, job_id=jid)
+        if synced:
+            with store.read() as db:
+                after_pending = int(
+                    db.execute(
+                        "SELECT COUNT(*) FROM core_screen_items WHERE job_id=? AND executed=0 AND decision IN ('ADD','UPGRADE')",
+                        (jid,),
+                    ).fetchone()[0]
+                )
+            demoted = max(0, before_pending - after_pending)
+            if demoted > 0:
+                _log_mp(
+                    "info",
+                    "PT115 存量确定性拦截对账完成: job_id=%s 清出待处理 %d 项（剩余待处理 %d 项）",
+                    jid,
+                    demoted,
+                    after_pending,
+                )
+            return {"reconciled": demoted > 0, "demoted_count": demoted, "real_115_writes": 0}
+
+    # 非物化旧筛选结果回退：走 enrich_screening_with_executions 全量对账
+    full_job = get_job(store, jid, include_items=True)
+    if not full_job or not isinstance(full_job.get("result"), dict):
+        return {"reconciled": False, "demoted_count": 0, "real_115_writes": 0}
+    orig_items = full_job["result"].get("items") or []
+    before_pending = sum(
+        1 for it in orig_items
+        if not it.get("executed") and str(it.get("decision") or "") in ("ADD", "UPGRADE")
+    )
+    enriched = enrich_screening_with_executions(store, full_job["result"])
+    if enriched is None:
+        return {"reconciled": False, "demoted_count": 0, "real_115_writes": 0}
+    after_pending = sum(
+        1 for it in (enriched.get("items") or [])
+        if not it.get("executed") and str(it.get("decision") or "") in ("ADD", "UPGRADE")
+    )
+    demoted = max(0, before_pending - after_pending)
+    if demoted > 0:
+        update_job_result(store, jid, enriched)
+        _log_mp(
+            "info",
+            "PT115 存量确定性拦截对账完成（非物化回退）: job_id=%s 清出待处理 %d 项",
+            jid,
+            demoted,
+        )
+    return {"reconciled": demoted > 0, "demoted_count": demoted, "real_115_writes": 0}
+
+
 def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
-    """将已完成且未回滚的真实执行记录、已确认源缺失记录、确定性重名冲突拦截记录与当前资源库账本动态同步到大包筛选结果上。"""
+    """将已完成且未回滚的真实执行记录、已确认源缺失记录、确定性拦截记录（重名冲突+探测门）与当前资源库账本动态同步到大包筛选结果上。"""
     if not isinstance(result, dict) or not isinstance(result.get("items"), list):
         return result
     by_object, by_source = list_live_executed_map(store)
     miss_by_object, miss_by_source = list_live_source_missing_map(store)
-    conflict_by_object, conflict_by_source = list_live_conflict_blocked_map(store)
+    conflict_by_object, conflict_by_source = list_live_deterministic_blocked_map(store)
     ledger_by_work, _ = _load_ledger_maps(store)
     executed_count = 0
     add_pending = 0
@@ -3411,6 +3566,9 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
                 item["target"] = None
                 item["staging_path"] = ""
                 item["reason"] = c_reason
+                if c_kc == "missing_unmatched":
+                    item["probed"] = True
+                    item["probe_verified"] = True
             dec = item.get("decision")
             if dec == "ADD":
                 add_pending += 1

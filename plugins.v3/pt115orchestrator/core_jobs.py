@@ -584,22 +584,37 @@ def mark_stale_running_jobs_interrupted(
     return count
 
 
-def _classify_conflict_blocked_keep_code(st: dict[str, Any]) -> str:
-    """识别确定性重名冲突 blocked 步骤的降级 keep_code；暂缓类（prefetch 失败）与探测门 blocked 返回空。"""
+def _classify_deterministic_blocked_keep_code(st: dict[str, Any]) -> str:
+    """识别确定性拦截类 blocked 步骤（重名冲突 + 执行前探测门确定性拦截）的降级 keep_code；
+    暂缓类 blocked（prefetch 失败、探测请求异常）返回空字符串，保留在待处理。
+    """
     if str(st.get("status") or "") != "blocked":
         return ""
     bkind = str(st.get("block_kind") or "").strip()
-    if bkind == "name_conflict":
-        kc = str(st.get("demote_keep_code") or "").strip()
-        return kc if kc in ("duplicate_in_package", "not_better_than_library") else "not_better_than_library"
-    if bkind in ("transient_defer", "probe_gate"):
+    if bkind == "transient_defer":
         return ""
+    if bkind in ("name_conflict", "probe_gate"):
+        kc = str(st.get("demote_keep_code") or "").strip()
+        if kc in ("missing_unmatched", "duplicate_in_package", "unrecognized_or_excluded", "not_better_than_library"):
+            return kc
     err = str(st.get("error") or "")
     if "同批次目标文件名重复碰撞" in err:
         return "duplicate_in_package"
     if ("目标目录已存在同名目标文件" in err) or ("重命名命中同名冲突" in err):
         return "not_better_than_library"
+    if "执行前探测门拦截" in err or bkind == "probe_gate":
+        if any(k in err for k in ("纯杜比视界", "杜比视界", "排除项", "疑似识别")):
+            return "unrecognized_or_excluded"
+        if any(k in err for k in ("不优于现库", "库内已有", "不优于")):
+            return "not_better_than_library"
+        if any(k in err for k in ("未命中规则", "未命中原因", "实测参数")):
+            return "missing_unmatched"
+        return "not_better_than_library"
     return ""
+
+
+# 保持旧函数名向后兼容
+_classify_conflict_blocked_keep_code = _classify_deterministic_blocked_keep_code
 
 
 def mark_screen_items_executed_incremental(
@@ -609,10 +624,10 @@ def mark_screen_items_executed_incremental(
     run_id: str = "",
     job_id: str = "",
 ) -> bool:
-    """增量更新 core_screen_items 的已执行标记、确定性重名冲突降级留包与汇总计数（<5ms），避免每 100 项全表扫描 66,522 行。
+    """增量更新 core_screen_items 的已执行标记、确定性拦截降级留包与汇总计数（<5ms），避免每 100 项全表扫描 66,522 行。
     - done / skipped_exists：标 executed=1；
-    - 确定性重名冲突类 blocked：降级为 KEEP_IN_PACKAGE（清掉待处理、保留原因可见、文件留在大包不动）；
-    - 暂缓类 blocked（prefetch_dst 失败）与探测门 blocked：保持原待处理/原语义不变；
+    - 确定性拦截类 blocked（目标重名冲突 + 执行前探测门确定性拦截）：降级为 KEEP_IN_PACKAGE（清掉待处理、保留原始原因可见、manual_eligible=0、文件留在大包不动）；
+    - 暂缓类 blocked（prefetch_dst 失败、探测请求异常）：保持原待处理供下次重试；
     若尚未物化落表（旧库），返回 False 由调用方回退全量同步。
     """
     done_by_oid: dict[str, dict[str, Any]] = {}
@@ -628,7 +643,7 @@ def mark_screen_items_executed_incremental(
             done_by_oid[oid] = st
             conflict_by_oid.pop(oid, None)
         elif st_val == "blocked":
-            kc = _classify_conflict_blocked_keep_code(st)
+            kc = _classify_deterministic_blocked_keep_code(st)
             if kc and oid not in done_by_oid:
                 conflict_by_oid[oid] = (kc, st)
     if not done_by_oid and not conflict_by_oid:
@@ -708,7 +723,8 @@ def mark_screen_items_executed_incremental(
                 c_entry = conflict_by_oid.get(oid)
                 if c_entry is not None and (not was_executed) and prev_dec in ("ADD", "UPGRADE"):
                     new_kc, c_st = c_entry
-                    err_reason = str(c_st.get("error") or "115 目标文件名冲突（已拦截留在大包）")
+                    err_reason = str(c_st.get("error") or "执行门禁确定性拦截（已留在大包）")
+                    new_probed = 1 if new_kc == "missing_unmatched" else int(r["probed"] or 0)
                     item_obj["decision"] = "KEEP_IN_PACKAGE"
                     item_obj["decision_label"] = "留在原大包"
                     item_obj["keep_reason_code"] = new_kc
@@ -716,14 +732,18 @@ def mark_screen_items_executed_incremental(
                     item_obj["target"] = None
                     item_obj["staging_path"] = ""
                     item_obj["reason"] = err_reason
+                    if new_kc == "missing_unmatched":
+                        item_obj["probed"] = True
+                        item_obj["probe_verified"] = True
                     if run_id:
                         item_obj["conflict_run_id"] = run_id
-                    demote_updates.append((new_kc, json.dumps(item_obj, ensure_ascii=False, default=str), jid, oid))
+                    demote_updates.append((new_kc, new_probed, json.dumps(item_obj, ensure_ascii=False, default=str), jid, oid))
                     demoted_rows.append({
                         "work_key": str(r["work_key"] or ""),
                         "media_type": str(r["media_type"] or ""),
                         "prev_decision": prev_dec,
                         "new_keep_code": new_kc,
+                        "new_probed": new_probed,
                         "probe_verified": int(r["probe_verified"] or 0),
                     })
 
@@ -771,7 +791,7 @@ def mark_screen_items_executed_incremental(
                 )
             if demote_updates:
                 db.executemany(
-                    "UPDATE core_screen_items SET decision='KEEP_IN_PACKAGE', keep_code=?, manual_eligible=0, item_json=? WHERE job_id=? AND object_id=?",
+                    "UPDATE core_screen_items SET decision='KEEP_IN_PACKAGE', keep_code=?, probed=?, manual_eligible=0, item_json=? WHERE job_id=? AND object_id=?",
                     demote_updates,
                 )
 
@@ -813,7 +833,7 @@ def mark_screen_items_executed_incremental(
                 if dec in ("ADD", "UPGRADE") and tr["probe_verified"] == 0:
                     summary["pending_verify"] = max(0, int(summary.get("pending_verify") or 0) - 1)
 
-            # 1b) 确定性重名冲突降级留包的文件级精确 delta
+            # 1b) 确定性拦截（重名冲突 + 探测门）降级留包的文件级精确 delta
             for dr in demoted_rows:
                 pdec = dr["prev_decision"]
                 if pdec == "ADD":
@@ -824,9 +844,22 @@ def mark_screen_items_executed_incremental(
                     summary["pending_verify"] = max(0, int(summary.get("pending_verify") or 0) - 1)
                 summary["keep_in_package"] = int(summary.get("keep_in_package") or 0) + 1
                 nkc = dr["new_keep_code"]
-                if nkc == "duplicate_in_package":
+                if nkc == "missing_unmatched":
+                    summary["keep_missing_no_rule"] = int(summary.get("keep_missing_no_rule") or 0) + 1
+                    keep_counts["KEEP_MISSING_NO_RULE"] = int(keep_counts.get("KEEP_MISSING_NO_RULE") or 0) + 1
+                    npr = int(dr.get("new_probed") or 0)
+                    if npr == 0:
+                        keep_counts["KEEP_MISSING_UNPROBED"] = int(keep_counts.get("KEEP_MISSING_UNPROBED") or 0) + 1
+                    elif npr == 1:
+                        keep_counts["KEEP_MISSING_PROBED"] = int(keep_counts.get("KEEP_MISSING_PROBED") or 0) + 1
+                    elif npr == 2:
+                        keep_counts["KEEP_MISSING_PROBE_FAILED"] = int(keep_counts.get("KEEP_MISSING_PROBE_FAILED") or 0) + 1
+                elif nkc == "duplicate_in_package":
                     summary["keep_intra_dup"] = int(summary.get("keep_intra_dup") or 0) + 1
                     keep_counts["KEEP_INTRA_DUP"] = int(keep_counts.get("KEEP_INTRA_DUP") or 0) + 1
+                elif nkc == "unrecognized_or_excluded":
+                    summary["keep_unrecognized_or_iso"] = int(summary.get("keep_unrecognized_or_iso") or 0) + 1
+                    keep_counts["KEEP_UNRECOGNIZED"] = int(keep_counts.get("KEEP_UNRECOGNIZED") or 0) + 1
                 elif nkc == "not_better_than_library":
                     summary["keep_not_better"] = int(summary.get("keep_not_better") or 0) + 1
                     keep_counts["KEEP_NOT_BETTER"] = int(keep_counts.get("KEEP_NOT_BETTER") or 0) + 1
@@ -873,7 +906,7 @@ def mark_screen_items_executed_incremental(
             )
         if demote_updates:
             db.executemany(
-                "UPDATE core_screen_items SET decision='KEEP_IN_PACKAGE', keep_code=?, manual_eligible=0, item_json=? WHERE job_id=? AND object_id=?",
+                "UPDATE core_screen_items SET decision='KEEP_IN_PACKAGE', keep_code=?, probed=?, manual_eligible=0, item_json=? WHERE job_id=? AND object_id=?",
                 demote_updates,
             )
 

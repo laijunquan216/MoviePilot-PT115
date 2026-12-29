@@ -39,6 +39,7 @@ class HostContractTests(unittest.TestCase):
             ("/core/config/auto-probe", "POST"),
             ("/core/browse-local", "GET"), ("/core/import-p115-helper", "GET"),
             ("/core/library", "GET"), ("/core/library/scan", "POST"),
+            ("/core/library/rescan-dir", "POST"),
             ("/core/library/repair-strm", "POST"), ("/core/library/dv-audit", "POST"),
             ("/core/screen", "POST"),
             ("/core/screen/summary", "GET"), ("/core/screen/items", "GET"),

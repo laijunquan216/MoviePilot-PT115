@@ -1880,6 +1880,55 @@ def _resolve_missing_pickcode(store, cloud_path: str, storage: str = "") -> str:
     return ""
 
 
+_SEASON_DIR_NAME_RE = re.compile(r"^(?:Season\s*\d+|S\d{1,2}|第\s*\d+\s*季|Specials)$", re.IGNORECASE)
+
+
+def validate_targeted_library_dir(target_dir: str, library_roots: list[str]) -> str:
+    """校验定点重扫目录必须在已配置的 115 资源库根目录之内（严禁空路径、相对路径、.. 越界、根目录本身或库外目录）。"""
+    raw = str(target_dir or "").strip().replace("\\", "/")
+    if not raw or not raw.startswith("/"):
+        raise ValueError("定点重扫目录必须为以 / 开头的 115 云端绝对路径")
+    parts = [p for p in raw.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ValueError("定点重扫目录不允许包含 . 或 .. 路径段")
+    norm_target = "/" + "/".join(parts)
+    if norm_target == "/":
+        raise ValueError("定点重扫目录不能为根目录 /")
+    t_posix = PurePosixPath(norm_target)
+    matched_root = False
+    for r in library_roots or []:
+        r_parts = [p for p in str(r or "").strip().replace("\\", "/").split("/") if p]
+        if not r_parts:
+            continue
+        r_clean = "/" + "/".join(r_parts)
+        r_posix = PurePosixPath(r_clean)
+        if t_posix == r_posix:
+            raise ValueError("定点重扫目录须为资源库根目录下的具体作品或季目录，全库扫描请使用「全量重扫」")
+        if t_posix.is_relative_to(r_posix):
+            matched_root = True
+            break
+    if not matched_root:
+        raise ValueError(f"定点重扫目录越界：「{norm_target}」不在已配置的 115 资源库根目录范围内")
+    return norm_target
+
+
+def derive_work_dir_from_cloud_path(cloud_path: str, library_roots: list[str]) -> str:
+    """从作品某集云端文件路径推导其作品目录（若父目录为 Season N 则自动上溯一层到作品目录），并执行越界校验。"""
+    raw = str(cloud_path or "").strip().replace("\\", "/")
+    if not raw or not raw.startswith("/"):
+        raise ValueError("作品路径必须为以 / 开头的 115 云端绝对路径")
+    p = PurePosixPath("/" + "/".join(seg for seg in raw.split("/") if seg))
+    # 若传入的是带常见视频后缀的文件路径，先取父目录
+    cand = p.parent if p.suffix.lstrip(".").lower() in _VIDEO_EXTS else p
+    if _SEASON_DIR_NAME_RE.match(cand.name) and str(cand.parent) != "/":
+        parent_cand = cand.parent
+        try:
+            return validate_targeted_library_dir(str(parent_cand), library_roots)
+        except ValueError:
+            pass
+    return validate_targeted_library_dir(str(cand), library_roots)
+
+
 def repair_missing_strm_and_scrape(
     store,
     config: CoreLoopConfig,

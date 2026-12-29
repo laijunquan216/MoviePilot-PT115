@@ -734,43 +734,46 @@ class Batch32HardeningAndPerfTests(unittest.TestCase):
         ]
         core_jobs.mark_screen_items_executed_incremental(self.store, steps, run_id="r-mix", job_id=jid)
 
-        # 1) 验证 PENDING 视图：确定性冲突项（a_e1/a_e2）与 done（a_e3）已清出待处理；暂缓项（b_e1/b_e2）与探测门项仍在待处理
+        # 1) 验证 PENDING 视图：确定性冲突项（a_e1/a_e2）、探测门拦截项（c_e1）与 done（a_e3）均已清出待处理；暂缓项（b_e1/b_e2）仍在待处理
         pending = core_jobs.query_screen_items_page(self.store, jid, view="PENDING", page=1, page_size=50)
         pending_oids = {it["object_id"] for it in pending["items"]}
         self.assertNotIn("a_e1", pending_oids)
         self.assertNotIn("a_e2", pending_oids)
         self.assertNotIn("a_e3", pending_oids)
+        self.assertNotIn("c_e1", pending_oids)
         self.assertIn("b_e1", pending_oids)
         self.assertIn("b_e2", pending_oids)
-        self.assertIn("c_e1", pending_oids)
 
-        # 2) 验证确定性冲突项落在 KEEP_IN_PACKAGE 且原因可见、manual_eligible=False、文件未标 executed
+        # 2) 验证确定性拦截项落在 KEEP_IN_PACKAGE 且原因可见、manual_eligible=False、文件未标 executed
         keep = core_jobs.query_screen_items_page(self.store, jid, view="KEEP_IN_PACKAGE", page=1, page_size=50)
         keep_by_oid = {it["object_id"]: it for it in keep["items"]}
-        self.assertEqual(set(keep_by_oid.keys()), {"a_e1", "a_e2"})
+        self.assertEqual(set(keep_by_oid.keys()), {"a_e1", "a_e2", "c_e1"})
         self.assertEqual(keep_by_oid["a_e1"]["keep_reason_code"], "not_better_than_library")
         self.assertIn("目标目录已存在同名目标文件", keep_by_oid["a_e1"]["reason"])
         self.assertFalse(keep_by_oid["a_e1"]["manual_eligible"])
         self.assertFalse(keep_by_oid["a_e1"]["executed"])
         self.assertEqual(keep_by_oid["a_e2"]["keep_reason_code"], "duplicate_in_package")
         self.assertIn("同批次目标文件名重复碰撞", keep_by_oid["a_e2"]["reason"])
+        self.assertEqual(keep_by_oid["c_e1"]["keep_reason_code"], "not_better_than_library")
+        self.assertIn("不优于现库", keep_by_oid["c_e1"]["reason"])
+        self.assertFalse(keep_by_oid["c_e1"]["manual_eligible"])
 
         # 3) 验证 O(1) 同步后的所有计数与全表 SQL 聚合 100% 等价
         j = core_jobs.get_job(self.store, jid, include_items=False)
         sm = j["result"]["summary"]
         kc = j["result"]["keep_filter_counts"]
         self.assertEqual(sm["total"], 7)
-        self.assertEqual(sm["executed"], 2)       # warm0 + a_e3
-        self.assertEqual(sm["add"], 3)            # b_e1 + b_e2 + c_e1
-        self.assertEqual(sm["keep_in_package"], 2)  # a_e1 + a_e2
-        self.assertEqual(sm["keep_not_better"], 1)
+        self.assertEqual(sm["executed"], 2)         # warm0 + a_e3
+        self.assertEqual(sm["add"], 2)              # b_e1 + b_e2（仅暂缓类留在待处理）
+        self.assertEqual(sm["keep_in_package"], 3)  # a_e1 + a_e2 + c_e1
+        self.assertEqual(sm["keep_not_better"], 2)
         self.assertEqual(sm["keep_intra_dup"], 1)
-        self.assertEqual(kc["KEEP_NOT_BETTER"], 1)
+        self.assertEqual(kc["KEEP_NOT_BETTER"], 2)
         self.assertEqual(kc["KEEP_INTRA_DUP"], 1)
-        self.assertEqual(sm["executed_works"], 2)  # tv:800 + tv:801
-        self.assertEqual(sm["pending_works"], 2)   # tv:802 + tv:803（tv:801 全部清出待处理！）
-        self.assertEqual(sm["add_works"], 2)
-        self.assertEqual(sm["keep_works"], 1)      # tv:801
+        self.assertEqual(sm["executed_works"], 2)   # tv:800 + tv:801
+        self.assertEqual(sm["pending_works"], 1)    # 仅 tv:802（tv:801 与 tv:803 全部清出待处理！）
+        self.assertEqual(sm["add_works"], 1)
+        self.assertEqual(sm["keep_works"], 2)       # tv:801 + tv:803
 
         # 4) 验证重复同步幂等，不重复扣减
         core_jobs.mark_screen_items_executed_incremental(self.store, steps, run_id="r-mix", job_id=jid)

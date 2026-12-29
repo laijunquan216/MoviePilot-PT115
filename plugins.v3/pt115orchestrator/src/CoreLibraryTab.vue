@@ -7,6 +7,9 @@ import { formatBytes, formatRulePriorityLabel } from './coreLoop.js'
 const props = defineProps({ api: { required: true }, pluginId: { type: String, required: true } })
 const loading = ref(false)
 const scanning = ref(false)
+const rescanningWorkKey = ref('')
+const rescanDialogOpen = ref(false)
+const rescanDirInput = ref('')
 const repairing = ref(false)
 const repairingWorkKey = ref('')
 const feedback = ref(null)
@@ -194,6 +197,7 @@ function goPage(nextPage) {
 
 function applyFinishedJob(job) {
   scanning.value = false
+  rescanningWorkKey.value = ''
   stopPolling()
   if (!job) return
   if (job.status === 'failed') {
@@ -207,6 +211,14 @@ function applyFinishedJob(job) {
   const res = job.result || {}
   const scan = res.scan || {}
   const failed = Array.isArray(scan.failed_dirs) ? scan.failed_dirs : []
+  if (res.targeted) {
+    const rep = res.repair || {}
+    feedback.value = {
+      type: failed.length > 0 || Number(rep.failed || 0) > 0 ? 'warning' : 'success',
+      text: `定点重扫完成（${res.target_dir || ''}）：已扫 ${scan.scanned_dirs || 0} 目录、${scan.video_files || 0} 视频，入账本 ${res.indexed || 0} 条，补齐 STRM ${rep.repaired || 0} 项、刮削 ${rep.scraped || 0} 项${Number(rep.failed || 0) > 0 ? `（失败 ${rep.failed} 项）` : ''}。`,
+    }
+    return
+  }
   if (Number(scan.video_files || 0) === 0) {
     feedback.value = {
       type: 'warning',
@@ -267,6 +279,7 @@ async function restoreLatestJob() {
 
 async function scanLibrary(fullRescan = false) {
   scanning.value = true
+  rescanningWorkKey.value = ''
   feedback.value = null
   try {
     const job = await request(props.api.post(`${base.value}/core/library/scan`, {
@@ -287,6 +300,60 @@ async function scanLibrary(fullRescan = false) {
     scanning.value = false
     feedback.value = { type: 'error', text: failure(error, fullRescan ? '启动全量重扫' : '启动 115 资源库增量同步') }
   }
+}
+
+function deriveWorkDir(cloudPath) {
+  const raw = String(cloudPath || '').trim().replace(/\\/g, '/')
+  if (!raw || !raw.startsWith('/')) return ''
+  const parts = raw.split('/').filter(Boolean)
+  if (parts.length <= 1) return ''
+  // 去掉文件名
+  if (/\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb|mpg|mpeg)$/i.test(parts[parts.length - 1])) {
+    parts.pop()
+  }
+  // 若父目录为 Season N / S01 / 第N季，上溯一层到作品目录
+  if (parts.length > 2 && /^(Season\s*\d+|S\d{1,2}|第\s*\d+\s*季|Specials)$/i.test(parts[parts.length - 1])) {
+    parts.pop()
+  }
+  return parts.length ? `/${parts.join('/')}` : ''
+}
+
+async function rescanWorkDir(targetDir, workKey = '') {
+  const cleanDir = String(targetDir || '').trim()
+  if (!cleanDir) {
+    feedback.value = { type: 'warning', text: '请输入有效的 115 作品目录路径（需位于已配置的资源库根目录内）。' }
+    return
+  }
+  scanning.value = true
+  rescanningWorkKey.value = workKey
+  rescanDialogOpen.value = false
+  feedback.value = null
+  try {
+    const job = await request(props.api.post(`${base.value}/core/library/rescan-dir`, {
+      target_dir: cleanDir,
+      repair_strm: true,
+      async_mode: true,
+    }))
+    activeJob.value = job
+    if (job.already_running) {
+      feedback.value = { type: 'info', text: '已有资源库扫描任务在后台运行，请等待完成后再触发定点重扫。' }
+    }
+    if (job.status === 'running' && job.job_id) {
+      pollTimer = setTimeout(() => pollJob(job.job_id), 2000)
+    } else {
+      applyFinishedJob(job)
+      await loadLedger(false)
+    }
+  } catch (error) {
+    scanning.value = false
+    rescanningWorkKey.value = ''
+    feedback.value = { type: 'error', text: failure(error, '启动定点重扫单部作品') }
+  }
+}
+
+function openRescanDirDialog(initialDir = '') {
+  rescanDirInput.value = String(initialDir || '').trim()
+  rescanDialogOpen.value = true
 }
 
 function applyFinishedRepairJob(job) {
@@ -501,6 +568,13 @@ onUnmounted(stopAllPolling)
             </v-btn>
           </template>
           <v-list density="compact">
+            <v-list-item
+              prepend-icon="mdi-folder-refresh-outline"
+              title="定点重扫指定目录"
+              subtitle="仅扫描单个作品目录、入账本并补齐缺失 STRM"
+              :disabled="scanning"
+              @click="openRescanDirDialog('')"
+            />
             <v-list-item
               prepend-icon="mdi-eye-check-outline"
               title="检查纯杜比 P5 漏网"
@@ -719,6 +793,17 @@ onUnmounted(stopAllPolling)
                   {{ strmBadgeLabel(row) }}
                 </v-chip>
                 <v-btn
+                  size="small"
+                  color="primary"
+                  variant="tonal"
+                  prepend-icon="mdi-folder-refresh-outline"
+                  :loading="scanning && rescanningWorkKey === row.work_key"
+                  :disabled="scanning || !deriveWorkDir(row.cloud_path)"
+                  @click="rescanWorkDir(deriveWorkDir(row.cloud_path), row.work_key)"
+                >
+                  定点重扫
+                </v-btn>
+                <v-btn
                   v-if="!isStrmPresent(row.strm_status)"
                   size="small"
                   color="warning"
@@ -769,6 +854,36 @@ onUnmounted(stopAllPolling)
         <v-btn class="pt115-pill-btn" variant="outlined" :disabled="page >= totalPages || loading" @click="goPage(page + 1)">下一页</v-btn>
       </div>
     </div>
+
+    <v-dialog v-model="rescanDialogOpen" max-width="560">
+      <v-card rounded="lg">
+        <v-card-title class="text-subtitle-1 font-weight-bold d-flex align-center ga-2">
+          <v-icon icon="mdi-folder-refresh-outline" color="primary" />
+          <span>定点重扫单部作品目录</span>
+        </v-card-title>
+        <v-card-text>
+          <p class="text-body-2 text-medium-emphasis mb-3">
+            仅扫描指定的单个作品（或季）目录、识别入账本并自动补齐缺失 STRM 及触发刮削，不执行全库扫描、不删除其他作品账本。目录必须位于已配置的 115 资源库根目录内。
+          </p>
+          <v-text-field
+            v-model="rescanDirInput"
+            label="115 作品目录路径"
+            placeholder="例如：/影视资源/电视剧/国产剧/神雕侠侣 (1995)"
+            variant="outlined"
+            density="comfortable"
+            hide-details="auto"
+            autofocus
+            @keyup.enter="rescanWorkDir(rescanDirInput)"
+          />
+        </v-card-text>
+        <v-card-actions class="justify-end ga-2 px-4 pb-4">
+          <v-btn variant="text" @click="rescanDialogOpen = false">取消</v-btn>
+          <v-btn color="primary" variant="flat" :disabled="!rescanDirInput.trim() || scanning" @click="rescanWorkDir(rescanDirInput)">
+            开始定点重扫
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-card>
 </template>
 

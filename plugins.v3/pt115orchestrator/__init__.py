@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.94"
+    plugin_version = "0.9.95"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -193,6 +193,11 @@ class PT115Orchestrator(_PluginBase):
                         "PT115 启动存量纯 DV P5 零请求清扫完成: 降回 %d 项",
                         int(sweep_res.get("demoted_count") or 0),
                     )
+        except Exception:
+            pass
+        try:
+            # 升级启动时零请求对账存量确定性拦截记录（探测门拦截 + 重名冲突拦截），自动清出残留假待处理
+            core_executor.reconcile_blocked_steps_in_latest_screening(store)
         except Exception:
             pass
         try:
@@ -540,6 +545,7 @@ class PT115Orchestrator(_PluginBase):
             ("/core/config/auto-probe", self.save_core_auto_probe, "保存扫描后自动安全探测开关"),
             ("/core/jobs/{job_id}/cancel", self.cancel_core_job, "取消指定运行中的后台任务"),
             ("/core/library/scan", self.scan_core_library, "实时递归扫描 115 资源库并同步至账本"),
+            ("/core/library/rescan-dir", self.rescan_core_library_dir, "定点重扫单个作品目录并补齐缺失 STRM 与刮削"),
             ("/core/library/repair-strm", self.repair_core_library_strm, "后台异步补齐缺失本地 STRM 并触发 MP 原生刮削"),
             ("/core/library/dv-audit", self.start_core_library_dv_audit, "后台只读检查已入库作品中的纯杜比视界 Profile 5 漏网清单"),
             ("/core/screen", self.run_core_screen, "实时递归扫描 115 大包目录并运行三态筛选"),
@@ -1172,6 +1178,168 @@ class PT115Orchestrator(_PluginBase):
             raise HTTPException(422, str(exc)) from exc
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise HTTPException(503, f"PT115 资源库账本任务启动失败：{exc}") from exc
+
+    def rescan_core_library_dir(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """定点重扫单个作品/季目录（复用 scan_115_roots_live + collect/persist + repair），不污染全库断点、绝不删其他作品账本。"""
+        try:
+            with self._writable_store() as store:
+                cfg = core_config.load_core_config(store)
+            if not cfg.u115_storage:
+                raise HTTPException(422, "请先在「通用配置」中选择 115 存储实例并保存")
+            if not cfg.u115_library_roots:
+                raise HTTPException(422, "请先在「通用配置」中配置 115 资源库根目录并保存")
+            req_body = body if isinstance(body, dict) else {}
+            raw_target_dir = str(req_body.get("target_dir") or "").strip()
+            raw_cloud_path = str(req_body.get("cloud_path") or "").strip()
+            try:
+                if raw_target_dir:
+                    validated_dir = core_ledger.validate_targeted_library_dir(raw_target_dir, cfg.u115_library_roots)
+                elif raw_cloud_path:
+                    validated_dir = core_ledger.derive_work_dir_from_cloud_path(raw_cloud_path, cfg.u115_library_roots)
+                else:
+                    raise ValueError("请指定要定点重扫的 115 作品目录路径（target_dir）")
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
+            repair_strm = req_body.get("repair_strm", True) is not False
+            async_mode = req_body.get("async_mode", True) is not False
+
+            def _runner(report, cancel):
+                report("scanning", {"message": f"正在定点重扫目录：{validated_dir} …"})
+                lib_files, scan_stats = core_ledger.scan_115_roots_live(
+                    cfg.u115_storage,
+                    [validated_dir],
+                    on_progress=lambda p: report("scanning", p),
+                    cancel_event=cancel,
+                    checkpoint_store=None,
+                    resume=False,
+                )
+                if cancel is not None and cancel.is_set():
+                    return {
+                        "targeted": True,
+                        "target_dir": validated_dir,
+                        "indexed": 0,
+                        "unrecognized": 0,
+                        "scan": scan_stats,
+                        "repair": {"total_targets": 0, "repaired": 0, "scraped": 0, "failed": 0},
+                        "real_115_writes": 0,
+                    }, {
+                        "scanned_dirs": scan_stats["scanned_dirs"],
+                        "scanned_files": scan_stats["scanned_files"],
+                        "video_files": scan_stats["video_files"],
+                        "message": f"定点重扫已取消：{validated_dir}",
+                    }
+
+                report("recognizing", {
+                    "scanned_dirs": scan_stats["scanned_dirs"],
+                    "scanned_files": scan_stats["scanned_files"],
+                    "video_files": scan_stats["video_files"],
+                    "total_files": len(lib_files),
+                    "message": f"定点扫描完成（{scan_stats['scanned_dirs']} 目录 / {len(lib_files)} 视频），正在识别入账本…",
+                })
+                adapter = core_mp_adapter.MPNativeAdapter()
+                read_store = self._read_store()
+                existing_by_work = core_ledger._load_ledger_maps(read_store)[0] if read_store else {}
+                sync_stats: dict[str, Any] = {}
+                best_by_work, unrecognized = core_ledger.collect_library_ledger_entries(
+                    lib_files,
+                    cfg,
+                    adapter,
+                    on_progress=lambda p: report("recognizing", p),
+                    cancel_event=cancel,
+                    existing_ledger=existing_by_work,
+                    incremental=False,
+                    stats_out=sync_stats,
+                )
+                with self._writable_store() as wstore:
+                    sync_res = core_ledger.persist_library_ledger_entries(
+                        wstore,
+                        best_by_work,
+                        unrecognized=unrecognized,
+                        rule_group=cfg.priority_rule_group,
+                        prune_missing=False,
+                    )
+                sync_res.update(sync_stats)
+                discovered_keys = list(best_by_work.keys())
+
+                repair_res: dict[str, Any] = {
+                    "total_targets": 0,
+                    "repaired": 0,
+                    "scraped": 0,
+                    "failed": 0,
+                    "items": [],
+                    "real_115_writes": 0,
+                }
+                if (
+                    repair_strm
+                    and discovered_keys
+                    and str(cfg.local_strm_root or "").strip()
+                    and str(cfg.strm_helper_origin or "").strip()
+                    and not (cancel is not None and cancel.is_set())
+                ):
+                    report("repairing", {
+                        "scanned_dirs": scan_stats["scanned_dirs"],
+                        "scanned_files": scan_stats["scanned_files"],
+                        "video_files": scan_stats["video_files"],
+                        "recognized": sync_res["indexed"],
+                        "message": f"账本已同步 {sync_res['indexed']} 条，正在补齐缺失 STRM 并触发刮削…",
+                    })
+                    with self._writable_store() as wstore:
+                        repair_res = core_ledger.repair_missing_strm_and_scrape(
+                            wstore,
+                            cfg,
+                            adapter,
+                            work_keys=discovered_keys,
+                            build_strm_url=core_executor.build_p115_strm_url,
+                            write_strm=core_executor.write_local_strm,
+                            on_progress=lambda p: report("repairing", p),
+                            cancel_event=cancel,
+                        )
+
+                final_res = {
+                    **sync_res,
+                    "targeted": True,
+                    "target_dir": validated_dir,
+                    "work_keys": discovered_keys,
+                    "scan": scan_stats,
+                    "repair": {
+                        "total_targets": int(repair_res.get("total_targets") or 0),
+                        "repaired": int(repair_res.get("repaired") or 0),
+                        "scraped": int(repair_res.get("scraped") or 0),
+                        "failed": int(repair_res.get("failed") or 0),
+                    },
+                    "real_115_writes": 0,
+                }
+                rep_summary = final_res["repair"]
+                final_progress = {
+                    "scanned_dirs": scan_stats["scanned_dirs"],
+                    "scanned_files": scan_stats["scanned_files"],
+                    "video_files": scan_stats["video_files"],
+                    "processed_files": len(lib_files),
+                    "total_files": len(lib_files),
+                    "recognized": sync_res["indexed"],
+                    "unrecognized": sync_res["unrecognized"],
+                    "repaired": rep_summary["repaired"],
+                    "scraped": rep_summary["scraped"],
+                    "current_path": "",
+                    "message": (
+                        f"定点重扫完成（{validated_dir}）：已扫 {scan_stats['scanned_dirs']} 目录、"
+                        f"{scan_stats['video_files']} 视频，入账本 {sync_res['indexed']} 条，"
+                        f"补齐 STRM {rep_summary['repaired']} 项、刮削 {rep_summary['scraped']} 项"
+                    ),
+                }
+                return final_res, final_progress
+
+            if not async_mode:
+                res, _ = _runner(lambda *_a: None, None)
+                return res
+            return self._core_jobs.submit("library_scan", _runner)
+        except HTTPException:
+            raise
+        except core_jobs.JobConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, f"启动定点重扫失败：{exc}") from exc
 
     def run_core_screen(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
