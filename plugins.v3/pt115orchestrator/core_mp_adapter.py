@@ -12,11 +12,21 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
 from typing import Callable
 from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
 
 _logger = logging.getLogger(__name__)
+
+
+def _log_info(msg: str, *args) -> None:
+    _logger.info(msg, *args)
+    try:
+        from app.log import logger as mp_logger
+        mp_logger.info(msg % args if args else msg)
+    except Exception:
+        pass
 
 
 def _log_warn(msg: str, *args) -> None:
@@ -47,14 +57,27 @@ _TV_MEDIAINFO_CACHE_MAX = 500
 _TV_MEDIAINFO_TTL_SECONDS = 3600.0
 _SHOW_METADATA_DONE_MAX = 2000
 _SHOW_METADATA_DONE_TTL_SECONDS = 3600.0
+_OVERVIEW_FALLBACK_CACHE: dict[tuple[str, str, str, str], tuple[float, dict]] = {}
+_OVERVIEW_FALLBACK_CACHE_MAX = 1000
+_OVERVIEW_FALLBACK_TTL_SECONDS = 3600.0
+_DOUBAN_RATE_LOCK = Lock()
+_DOUBAN_LAST_CALL_MONO = 0.0
+_DOUBAN_COOLDOWN_UNTIL_MONO = 0.0
+_DOUBAN_MIN_INTERVAL_SECONDS = 1.2
+_DOUBAN_ERROR_COOLDOWN_SECONDS = 60.0
 
 
 def clear_tv_scrape_caches() -> None:
-    """清空剧集轻量刮削进程内缓存（供测试或重载调用）。"""
+    """清空剧集轻量刮削与简介回退进程内缓存（供测试或重载调用）。"""
+    global _DOUBAN_LAST_CALL_MONO, _DOUBAN_COOLDOWN_UNTIL_MONO
     with _SCRAPE_CACHE_LOCK:
         _TV_MEDIAINFO_CACHE.clear()
         _SHOW_METADATA_DONE.clear()
         _SEASON_METADATA_DONE.clear()
+        _OVERVIEW_FALLBACK_CACHE.clear()
+    with _DOUBAN_RATE_LOCK:
+        _DOUBAN_LAST_CALL_MONO = 0.0
+        _DOUBAN_COOLDOWN_UNTIL_MONO = 0.0
 
 
 def _cache_tv_mediainfo(tmdb_id: str, mediainfo: object) -> None:
@@ -1131,6 +1154,569 @@ def _mark_done_cached(cache: dict[tuple[str, str], float], key: tuple[str, str],
         cache[key] = monotonic()
 
 
+def _extract_year_int(val: object) -> int | None:
+    s = str(val or "").strip()
+    m = re.search(r"(19|20)\d{2}", s)
+    if not m:
+        return None
+    try:
+        return int(m.group(0))
+    except ValueError:
+        return None
+
+
+def _extract_person_names(items: object) -> list[str]:
+    names: list[str] = []
+    if not isinstance(items, (list, tuple)):
+        return names
+    for it in items:
+        if isinstance(it, str):
+            n = it.strip()
+        elif isinstance(it, dict):
+            n = str(it.get("name") or it.get("title") or "").strip()
+        else:
+            n = str(getattr(it, "name", "") or "").strip()
+        if n and n not in names:
+            names.append(n)
+    return names
+
+
+def _extract_actor_entries(items: object) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    if not isinstance(items, (list, tuple)):
+        return out
+    seen: set[str] = set()
+    for it in items:
+        if isinstance(it, str):
+            name, role = it.strip(), ""
+        elif isinstance(it, dict):
+            name = str(it.get("name") or "").strip()
+            role = str(it.get("character") or it.get("role") or "").strip()
+        else:
+            name = str(getattr(it, "name", "") or "").strip()
+            role = str(getattr(it, "character", "") or getattr(it, "role", "") or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            out.append({"name": name, "role": role})
+        if len(out) >= 20:
+            break
+    return out
+
+
+def _read_nfo_context(nfo_path: Path) -> dict:
+    """只读解析 NFO 现有简介与身份字段；解析失败时保守认为已有简介避免覆盖损坏文件。"""
+    if not nfo_path.is_file():
+        return {"exists": False, "has_plot": False, "title": "", "original_title": "", "year": None, "tmdb_id": "", "directors": []}
+    try:
+        tree = ET.parse(nfo_path)
+        root = tree.getroot()
+    except Exception:
+        return {"exists": True, "has_plot": True, "title": "", "original_title": "", "year": None, "tmdb_id": "", "directors": []}
+
+    plot_txt = (root.findtext("plot") or "").strip()
+    outline_txt = (root.findtext("outline") or "").strip()
+    title = (root.findtext("title") or "").strip()
+    orig_title = (root.findtext("originaltitle") or "").strip()
+    year = _extract_year_int(root.findtext("year") or root.findtext("premiered") or root.findtext("aired"))
+    tmdb_id = (root.findtext("tmdbid") or "").strip()
+    if not tmdb_id:
+        for uid in root.findall("uniqueid"):
+            if str(uid.attrib.get("type") or "").strip().lower() == "tmdb" and (uid.text or "").strip():
+                tmdb_id = (uid.text or "").strip()
+                break
+    directors = [
+        (d.text or "").strip()
+        for d in root.findall("director")
+        if (d.text or "").strip()
+    ]
+    return {
+        "exists": True,
+        "has_plot": bool(plot_txt or outline_txt),
+        "title": title,
+        "original_title": orig_title,
+        "year": year,
+        "tmdb_id": tmdb_id,
+        "directors": directors,
+    }
+
+
+def _patch_nfo_empty_fields(nfo_path: Path, fallback: dict) -> list[str]:
+    """仅补齐 NFO 中的空缺字段（plot/outline，及空缺时的 rating/director/actor），绝不覆盖已有内容。"""
+    if not nfo_path.is_file():
+        return []
+    overview = str(fallback.get("overview") or "").strip()
+    if not overview:
+        return []
+    try:
+        tree = ET.parse(nfo_path)
+        root = tree.getroot()
+    except Exception:
+        return []
+
+    filled: list[str] = []
+
+    plot_el = root.find("plot")
+    if plot_el is None:
+        plot_el = ET.SubElement(root, "plot")
+        plot_el.text = overview
+        filled.append("plot")
+    elif not (plot_el.text or "").strip():
+        plot_el.text = overview
+        filled.append("plot")
+
+    outline_el = root.find("outline")
+    if outline_el is None:
+        outline_el = ET.SubElement(root, "outline")
+        outline_el.text = overview
+        filled.append("outline")
+    elif not (outline_el.text or "").strip():
+        outline_el.text = overview
+        filled.append("outline")
+
+    # 评分仅在空缺或为 0 时补齐
+    fb_rating = fallback.get("rating")
+    try:
+        fb_rating_val = float(fb_rating) if fb_rating is not None and str(fb_rating).strip() != "" else 0.0
+    except (TypeError, ValueError):
+        fb_rating_val = 0.0
+    if fb_rating_val > 0:
+        rating_el = root.find("rating")
+        existing_rating_val = 0.0
+        if rating_el is not None and (rating_el.text or "").strip():
+            try:
+                existing_rating_val = float((rating_el.text or "").strip())
+            except ValueError:
+                existing_rating_val = 1.0  # 非零非数字文本不覆盖
+        if rating_el is None:
+            rating_el = ET.SubElement(root, "rating")
+            rating_el.text = f"{fb_rating_val:.1f}"
+            filled.append("rating")
+        elif existing_rating_val <= 0:
+            rating_el.text = f"{fb_rating_val:.1f}"
+            filled.append("rating")
+
+    # 导演仅在 NFO 完全无非空 director 时补齐
+    fb_directors = _extract_person_names(fallback.get("directors"))
+    existing_directors = [d for d in root.findall("director") if (d.text or "").strip()]
+    if fb_directors and not existing_directors:
+        for d_name in fb_directors[:5]:
+            d_el = ET.SubElement(root, "director")
+            d_el.text = d_name
+        filled.append("director")
+
+    # 演员仅在 NFO 完全无非空 actor/name 时补齐
+    fb_actors = _extract_actor_entries(fallback.get("actors"))
+    existing_actors = [a for a in root.findall("actor") if (a.findtext("name") or "").strip()]
+    if fb_actors and not existing_actors:
+        for act in fb_actors[:15]:
+            a_el = ET.SubElement(root, "actor")
+            n_el = ET.SubElement(a_el, "name")
+            n_el.text = act["name"]
+            t_el = ET.SubElement(a_el, "type")
+            t_el.text = "Actor"
+            if act.get("role"):
+                r_el = ET.SubElement(a_el, "role")
+                r_el.text = act["role"]
+        filled.append("actor")
+
+    if not filled:
+        return []
+
+    tmp_path = nfo_path.parent / f".{nfo_path.name}.{os.getpid()}.tmp"
+    try:
+        try:
+            ET.indent(tree, space="  ")
+        except AttributeError:
+            pass
+        tree.write(tmp_path, encoding="utf-8", xml_declaration=True)
+        os.replace(tmp_path, nfo_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return []
+    return filled
+
+
+def _director_lists_overlap(target_directors: list[str], cand_directors: list[str]) -> bool:
+    t_norms = [_norm_compare_title(x) for x in target_directors if _norm_compare_title(x)]
+    c_norms = [_norm_compare_title(x) for x in cand_directors if _norm_compare_title(x)]
+    for tn in t_norms:
+        for cn in c_norms:
+            if tn == cn:
+                return True
+            if min(len(tn), len(cn)) >= 2 and (tn in cn or cn in tn):
+                return True
+    return False
+
+
+def _verify_fallback_candidate(
+    cand: dict,
+    *,
+    target_media_type: str,
+    target_titles: list[str],
+    target_year: int | None,
+    target_directors: list[str],
+) -> bool:
+    """严格校验豆瓣/其他数据源候选作品：类型、规范片名、年份、导演必须吻合，对不上宁可留空绝不认错。"""
+    cand_type = str(cand.get("media_type") or "").strip().lower()
+    if cand_type in ("movie", "tv") and target_media_type in ("movie", "tv") and cand_type != target_media_type:
+        return False
+
+    t_norms = {_norm_compare_title(t) for t in target_titles if _norm_compare_title(t)}
+    cand_titles_raw: list[str] = []
+    for k in ("title", "original_title", "en_title"):
+        v = str(cand.get(k) or "").strip()
+        if v:
+            cand_titles_raw.append(v)
+    for alias in (cand.get("aka") or cand.get("names") or ()):
+        if isinstance(alias, str) and alias.strip():
+            cand_titles_raw.append(alias.strip())
+    c_norms = {_norm_compare_title(t) for t in cand_titles_raw if _norm_compare_title(t)}
+    if not t_norms or not c_norms or not (t_norms & c_norms):
+        return False
+
+    if target_year is not None:
+        cand_year = _extract_year_int(cand.get("year"))
+        if cand_year is None or abs(cand_year - target_year) > 1:
+            return False
+
+    cand_directors = _extract_person_names(cand.get("directors"))
+    if target_directors and cand_directors:
+        if not _director_lists_overlap(target_directors, cand_directors):
+            return False
+
+    return True
+
+
+def _normalize_media_candidate(item: object, detail: dict | None = None) -> dict:
+    """将 MP MediaInfo 或 dict 候选归一化为统一结构供校验与补空字段使用。"""
+    d = detail if isinstance(detail, dict) else {}
+    if isinstance(item, dict):
+        raw_type = str(item.get("media_type") or item.get("type") or d.get("type") or "").strip().lower()
+        mtype = "tv" if ("tv" in raw_type or "剧" in raw_type or raw_type == "tv") else ("movie" if ("movie" in raw_type or "电影" in raw_type) else "")
+        rating_raw = d.get("rating", item.get("rating", item.get("vote_average")))
+        if isinstance(rating_raw, dict):
+            rating_raw = rating_raw.get("value")
+        return {
+            "media_type": mtype,
+            "id": str(item.get("douban_id") or item.get("id") or d.get("id") or "").strip(),
+            "title": str(d.get("title") or item.get("title") or "").strip(),
+            "original_title": str(d.get("original_title") or item.get("original_title") or "").strip(),
+            "aka": list(d.get("aka") or item.get("aka") or []),
+            "year": d.get("year") or item.get("year"),
+            "overview": str(d.get("intro") or d.get("overview") or item.get("overview") or item.get("intro") or "").strip(),
+            "rating": rating_raw,
+            "directors": _extract_person_names(d.get("directors") or item.get("directors")),
+            "actors": _extract_actor_entries(d.get("actors") or item.get("actors")),
+        }
+
+    raw_type_obj = getattr(item, "type", None)
+    raw_type = str(getattr(raw_type_obj, "value", raw_type_obj) or d.get("type") or "").strip().lower()
+    mtype = "tv" if ("tv" in raw_type or "剧" in raw_type) else ("movie" if ("movie" in raw_type or "电影" in raw_type) else "")
+    rating_raw = d.get("rating") if d.get("rating") is not None else getattr(item, "vote_average", None)
+    if isinstance(rating_raw, dict):
+        rating_raw = rating_raw.get("value")
+    return {
+        "media_type": mtype,
+        "id": str(getattr(item, "douban_id", None) or getattr(item, "media_id", None) or d.get("id") or "").strip(),
+        "title": str(d.get("title") or getattr(item, "title", "") or "").strip(),
+        "original_title": str(d.get("original_title") or getattr(item, "original_title", "") or "").strip(),
+        "aka": list(d.get("aka") or getattr(item, "names", None) or []),
+        "year": d.get("year") or getattr(item, "year", None),
+        "overview": str(d.get("intro") or d.get("overview") or getattr(item, "overview", "") or "").strip(),
+        "rating": rating_raw,
+        "directors": _extract_person_names(d.get("directors") or getattr(item, "directors", None)),
+        "actors": _extract_actor_entries(d.get("actors") or getattr(item, "actors", None)),
+    }
+
+
+def _default_douban_overview_candidates(media_type: str, title: str, year: int | None) -> list[dict]:
+    """通过 MP 原生 MediaChain(media_source=MediaSource.Douban) 查询豆瓣候选（带限流与失败冷却防风暴）。"""
+    global _DOUBAN_LAST_CALL_MONO, _DOUBAN_COOLDOWN_UNTIL_MONO
+    if not title:
+        return []
+    try:
+        from app.chain.media import MediaChain
+        from app.schemas.types import MediaSource, MediaType
+        from app.sdk.media import MetaInfo
+    except ImportError:
+        return []
+
+    now = monotonic()
+    with _DOUBAN_RATE_LOCK:
+        if now < _DOUBAN_COOLDOWN_UNTIL_MONO:
+            return []
+        wait_s = _DOUBAN_MIN_INTERVAL_SECONDS - (now - _DOUBAN_LAST_CALL_MONO)
+        if wait_s > 0:
+            sleep(wait_s)
+        _DOUBAN_LAST_CALL_MONO = monotonic()
+
+    try:
+        chain = MediaChain()
+        mp_mtype = MediaType.TV if media_type == "tv" else MediaType.MOVIE
+        meta = MetaInfo(title=f"{title} {year}" if year else title)
+        hits = chain.search_medias(meta=meta, media_source=MediaSource.Douban) or []
+        results: list[dict] = []
+        for hit in hits[:5]:
+            norm = _normalize_media_candidate(hit)
+            # 若搜索摘要缺完整简介或导演信息，且有 douban_id，仅对前几个强候选补查一次 douban_info
+            if (not norm["overview"] or not norm["directors"]) and norm["id"]:
+                try:
+                    detail = chain.douban_info(doubanid=norm["id"], mtype=mp_mtype)
+                    if isinstance(detail, dict):
+                        norm = _normalize_media_candidate(hit, detail=detail)
+                except Exception:
+                    pass
+            results.append(norm)
+        return results
+    except Exception as exc:
+        with _DOUBAN_RATE_LOCK:
+            _DOUBAN_COOLDOWN_UNTIL_MONO = monotonic() + _DOUBAN_ERROR_COOLDOWN_SECONDS
+        _log_warn("PT115 豆瓣简介回退请求异常（进入 %.0fs 冷却避免重试风暴）: title=%s err=%s", _DOUBAN_ERROR_COOLDOWN_SECONDS, title, exc)
+        return []
+
+
+def _default_bangumi_overview_candidates(media_type: str, title: str, year: int | None) -> list[dict]:
+    """通过 MP 原生 MediaChain(media_source=MediaSource.Bangumi) 查询补充中文简介候选。"""
+    if not title or media_type != "tv":
+        return []
+    try:
+        from app.chain.media import MediaChain
+        from app.schemas.types import MediaSource
+        from app.sdk.media import MetaInfo
+
+        chain = MediaChain()
+        meta = MetaInfo(title=f"{title} {year}" if year else title)
+        hits = chain.search_medias(meta=meta, media_source=MediaSource.Bangumi) or []
+        return [_normalize_media_candidate(h) for h in hits[:3]]
+    except Exception:
+        return []
+
+
+def _default_tmdb_en_overview(media_type: str, tmdb_id: str) -> dict | None:
+    """通过 MP 原生 TmdbApi(language='en-US').get_info 读取 TMDB 英文简介（不强制翻译）。"""
+    tid = str(tmdb_id or "").strip()
+    if not tid.isdigit():
+        return None
+    try:
+        from app.modules.themoviedb.tmdbapi import TmdbApi
+        from app.schemas.types import MediaType
+
+        api = TmdbApi(language="en-US")
+        mp_mtype = MediaType.TV if media_type == "tv" else MediaType.MOVIE
+        info = api.get_info(mtype=mp_mtype, tmdbid=int(tid))
+        if not isinstance(info, dict):
+            return None
+        overview = str(info.get("overview") or "").strip()
+        if not overview:
+            return None
+        credits = info.get("credits") if isinstance(info.get("credits"), dict) else {}
+        directors = [
+            c.get("name")
+            for c in (credits.get("crew") or [])
+            if isinstance(c, dict) and str(c.get("job") or "").lower() == "director" and c.get("name")
+        ]
+        actors = [
+            {"name": c.get("name"), "role": c.get("character") or ""}
+            for c in (credits.get("cast") or [])
+            if isinstance(c, dict) and c.get("name")
+        ]
+        return {
+            "overview": overview,
+            "rating": info.get("vote_average"),
+            "directors": directors,
+            "actors": actors,
+        }
+    except Exception:
+        return None
+
+
+def _resolve_overview_fallback(
+    *,
+    media_type: str,
+    tmdb_id: str,
+    titles: list[str],
+    year: int | None,
+    directors: list[str],
+    douban_fetcher: Callable[[str, str, int | None], list[dict]] | None = None,
+    other_source_fetcher: Callable[[str, str, int | None], list[dict]] | None = None,
+    tmdb_en_fetcher: Callable[[str, str], dict | None] | None = None,
+) -> dict:
+    """简介回退链：优先豆瓣（严格校验片名/年份/导演）→ MP 其他来源（如 Bangumi）→ TMDB 英文原文。"""
+    primary_title = next((t.strip() for t in titles if str(t or "").strip()), "")
+    cache_key = (
+        media_type,
+        str(tmdb_id or "").strip(),
+        _norm_compare_title(primary_title),
+        str(year or ""),
+    )
+    use_cache = douban_fetcher is None and other_source_fetcher is None and tmdb_en_fetcher is None
+    if use_cache:
+        now = monotonic()
+        with _SCRAPE_CACHE_LOCK:
+            cached = _OVERVIEW_FALLBACK_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) <= _OVERVIEW_FALLBACK_TTL_SECONDS:
+                return dict(cached[1])
+
+    def _finish(result: dict) -> dict:
+        if use_cache:
+            with _SCRAPE_CACHE_LOCK:
+                if len(_OVERVIEW_FALLBACK_CACHE) >= _OVERVIEW_FALLBACK_CACHE_MAX:
+                    _OVERVIEW_FALLBACK_CACHE.clear()
+                _OVERVIEW_FALLBACK_CACHE[cache_key] = (monotonic(), dict(result))
+        return result
+
+    # 1. 豆瓣回退（严格校验片名/年份/导演，不匹配绝不选用）
+    if primary_title:
+        db_fn = douban_fetcher or _default_douban_overview_candidates
+        try:
+            db_candidates = db_fn(media_type, primary_title, year) or []
+        except Exception:
+            db_candidates = []
+        for raw_cand in db_candidates:
+            cand = _normalize_media_candidate(raw_cand) if not isinstance(raw_cand, dict) else _normalize_media_candidate(raw_cand)
+            if not cand["overview"]:
+                continue
+            if _verify_fallback_candidate(
+                cand,
+                target_media_type=media_type,
+                target_titles=titles,
+                target_year=year,
+                target_directors=directors,
+            ):
+                return _finish({
+                    "source": "douban",
+                    "overview": cand["overview"],
+                    "rating": cand.get("rating"),
+                    "directors": cand.get("directors") or [],
+                    "actors": cand.get("actors") or [],
+                })
+
+    # 2. 其他 MP 已支持来源（如 Bangumi，同样严格校验）
+    if primary_title:
+        other_fn = other_source_fetcher or _default_bangumi_overview_candidates
+        try:
+            other_candidates = other_fn(media_type, primary_title, year) or []
+        except Exception:
+            other_candidates = []
+        for raw_cand in other_candidates:
+            cand = _normalize_media_candidate(raw_cand)
+            if not cand["overview"]:
+                continue
+            if _verify_fallback_candidate(
+                cand,
+                target_media_type=media_type,
+                target_titles=titles,
+                target_year=year,
+                target_directors=directors,
+            ):
+                return _finish({
+                    "source": "bangumi",
+                    "overview": cand["overview"],
+                    "rating": cand.get("rating"),
+                    "directors": cand.get("directors") or [],
+                    "actors": cand.get("actors") or [],
+                })
+
+    # 3. TMDB 英文简介兜底（原文直接写入，不强制翻译）
+    if str(tmdb_id or "").strip().isdigit():
+        en_fn = tmdb_en_fetcher or _default_tmdb_en_overview
+        try:
+            en_info = en_fn(media_type, str(tmdb_id).strip())
+        except Exception:
+            en_info = None
+        if isinstance(en_info, dict) and str(en_info.get("overview") or "").strip():
+            return _finish({
+                "source": "tmdb_en",
+                "overview": str(en_info["overview"]).strip(),
+                "rating": en_info.get("rating"),
+                "directors": _extract_person_names(en_info.get("directors")),
+                "actors": _extract_actor_entries(en_info.get("actors")),
+            })
+
+    return _finish({"source": "none", "overview": ""})
+
+
+def _ensure_nfo_overview_with_fallback(
+    nfo_path: Path,
+    *,
+    media_type: str,
+    rec: dict,
+    mediainfo: object | None,
+    had_plot_before: bool,
+    douban_fetcher: Callable[[str, str, int | None], list[dict]] | None = None,
+    other_source_fetcher: Callable[[str, str, int | None], list[dict]] | None = None,
+    tmdb_en_fetcher: Callable[[str, str], dict | None] | None = None,
+) -> tuple[str, list[str]]:
+    """检查 NFO 简介并在中文简介为空时执行回退链补空；绝不覆盖已有中文内容。"""
+    if had_plot_before:
+        return "existing_nfo", []
+    nfo_ctx = _read_nfo_context(nfo_path)
+    if not nfo_ctx["exists"]:
+        return "none", []
+    if nfo_ctx["has_plot"]:
+        return "tmdb_zh", []
+
+    # 仅在 NFO 存在且 <plot>/<outline> 均为空时触发回退链
+    titles: list[str] = []
+    for cand_t in (
+        rec.get("title"),
+        getattr(mediainfo, "title", None) if mediainfo is not None else None,
+        nfo_ctx.get("title"),
+        getattr(mediainfo, "original_title", None) if mediainfo is not None else None,
+        nfo_ctx.get("original_title"),
+        getattr(mediainfo, "en_title", None) if mediainfo is not None else None,
+    ):
+        s = str(cand_t or "").strip()
+        if s and s not in titles:
+            titles.append(s)
+
+    target_year = (
+        _extract_year_int(rec.get("year"))
+        or _extract_year_int(getattr(mediainfo, "year", None) if mediainfo is not None else None)
+        or nfo_ctx.get("year")
+    )
+    target_tid = (
+        str(rec.get("tmdb_id") or "").strip()
+        or str(getattr(mediainfo, "tmdb_id", "") or "").strip()
+        or str(nfo_ctx.get("tmdb_id") or "").strip()
+    )
+    target_directors = (
+        _extract_person_names(rec.get("directors"))
+        or _extract_person_names(getattr(mediainfo, "directors", None) if mediainfo is not None else None)
+        or list(nfo_ctx.get("directors") or [])
+    )
+
+    fb = _resolve_overview_fallback(
+        media_type=media_type,
+        tmdb_id=target_tid,
+        titles=titles,
+        year=target_year,
+        directors=target_directors,
+        douban_fetcher=douban_fetcher,
+        other_source_fetcher=other_source_fetcher,
+        tmdb_en_fetcher=tmdb_en_fetcher,
+    )
+    source = str(fb.get("source") or "none")
+    if source == "none" or not str(fb.get("overview") or "").strip():
+        _log_info("PT115 简介回退链未命中可用来源（保持留空）: path=%s source=none", nfo_path)
+        return "none", []
+
+    filled = _patch_nfo_empty_fields(nfo_path, fb)
+    if filled:
+        _log_info(
+            "PT115 简介回退补齐完成: path=%s source=%s fields=%s",
+            nfo_path,
+            source,
+            ",".join(filled),
+        )
+        return source, filled
+    return "existing_nfo", []
+
+
 def has_tv_show_poster(show_dir: str | Path) -> bool:
     return inspect_tv_show_metadata(show_dir)["poster"]
 
@@ -1250,8 +1836,11 @@ def _scrape_strm_with_scraper(
     meta_info_cls=None,
     poster_downloader: Callable[[str], bytes] | None = None,
     scrape_episode_file: bool = True,
+    douban_fetcher: Callable[[str, str, int | None], list[dict]] | None = None,
+    other_source_fetcher: Callable[[str, str, int | None], list[dict]] | None = None,
+    tmdb_en_fetcher: Callable[[str, str], dict | None] | None = None,
 ) -> dict:
-    """统一轻量刮削入口：电影走原文件刮削，剧集按 work 去重仅做非递归（recursive=False）根目录/季元数据补齐。"""
+    """统一轻量刮削入口：电影走原文件刮削，剧集按 work 去重仅做非递归（recursive=False）根目录/季元数据补齐，并执行简介回退链。"""
     rec = dict(recognition or {})
     path = Path(local_strm_path)
     mtype = str(rec.get("media_type") or "").strip().lower()
@@ -1270,6 +1859,8 @@ def _scrape_strm_with_scraper(
 
     # 电影：MP V3 _handle_movie_scraping(type="file", init_folder=True) 已原生生成电影 NFO 与 poster/backdrop
     if mtype != "tv":
+        movie_nfo = path.with_suffix(".nfo")
+        had_movie_plot_before = _read_nfo_context(movie_nfo)["has_plot"]
         item = _make_local_fileitem(path, is_dir=False, storage_chain=storage_chain, file_item_cls=file_item_cls)
         ok, err = _call_scrape_metadata(
             scraper,
@@ -1281,7 +1872,23 @@ def _scrape_strm_with_scraper(
         )
         if not ok:
             return {"scraped": False, "engine": "mp_native", "path": str(path), "error": err or "scrape_returned_false"}
-        return {"scraped": True, "engine": "mp_native", "path": str(path)}
+        ov_source, ov_fields = _ensure_nfo_overview_with_fallback(
+            movie_nfo,
+            media_type="movie",
+            rec=rec,
+            mediainfo=mediainfo,
+            had_plot_before=had_movie_plot_before,
+            douban_fetcher=douban_fetcher,
+            other_source_fetcher=other_source_fetcher,
+            tmdb_en_fetcher=tmdb_en_fetcher,
+        )
+        return {
+            "scraped": True,
+            "engine": "mp_native",
+            "path": str(path),
+            "overview_source": ov_source,
+            "overview_filled_fields": ov_fields,
+        }
 
     # 剧集：严格按 work 复用识别阶段已拿到的 MediaInfo（不重复请求 TMDB 详情），且目录刮削强制 recursive=False
     tid_str = str(rec.get("tmdb_id") or "").strip()
@@ -1313,6 +1920,8 @@ def _scrape_strm_with_scraper(
 
     errors: list[str] = []
     before_assets = inspect_tv_show_metadata(show_dir)
+    tvshow_nfo = show_dir / "tvshow.nfo"
+    had_tv_plot_before = _read_nfo_context(tvshow_nfo)["has_plot"]
     supports_non_recursive = _scraper_supports_non_recursive_dir(scraper)
     show_done_key = (str(show_dir), tid_str)
     season_done_key = (str(season_dir), tid_str) if season_dir is not None else ("", "")
@@ -1422,6 +2031,18 @@ def _scrape_strm_with_scraper(
                 errors.append(fb_err)
             after_assets = inspect_tv_show_metadata(show_dir)
 
+    # 5. 剧集根目录 tvshow.nfo 简介回退链：仅在中文简介为空时依次查豆瓣（严校验）→ 其他来源 → TMDB 英文，不覆盖已有中文
+    tv_ov_source, tv_ov_fields = _ensure_nfo_overview_with_fallback(
+        tvshow_nfo,
+        media_type="tv",
+        rec=rec,
+        mediainfo=mediainfo,
+        had_plot_before=had_tv_plot_before,
+        douban_fetcher=douban_fetcher,
+        other_source_fetcher=other_source_fetcher,
+        tmdb_en_fetcher=tmdb_en_fetcher,
+    )
+
     if show_ok and (not show_dir.is_dir() or after_assets["poster"]):
         _mark_done_cached(_SHOW_METADATA_DONE, show_done_key, _SHOW_METADATA_DONE_MAX)
 
@@ -1438,6 +2059,8 @@ def _scrape_strm_with_scraper(
             "show_dir": str(show_dir),
             "show_assets": after_assets,
             "missing_show_assets": missing_show_assets,
+            "overview_source": tv_ov_source,
+            "overview_filled_fields": tv_ov_fields,
             "error": err_text,
         }
 
@@ -1451,6 +2074,8 @@ def _scrape_strm_with_scraper(
             "show_dir": str(show_dir),
             "show_assets": after_assets,
             "missing_show_assets": missing_show_assets,
+            "overview_source": tv_ov_source,
+            "overview_filled_fields": tv_ov_fields,
             "error": err_text,
         }
 
@@ -1461,6 +2086,8 @@ def _scrape_strm_with_scraper(
         "show_dir": str(show_dir),
         "show_assets": after_assets,
         "missing_show_assets": missing_show_assets,
+        "overview_source": tv_ov_source,
+        "overview_filled_fields": tv_ov_fields,
         "season_warning": "" if season_ok else "; ".join(errors),
     }
 

@@ -2894,11 +2894,13 @@ def repair_missing_strm_and_scrape(
                 "poster_url": str(row.get("poster_url") or ""),
             })
             scrape_ok = bool((scrape_res or {}).get("scraped", False))
+            ov_source = str((scrape_res or {}).get("overview_source") or "")
             if scrape_ok:
                 scraped += 1
             else:
                 scrape_err = str((scrape_res or {}).get("error") or "刮削未返回成功")
         except Exception as exc:
+            ov_source = ""
             scrape_err = str(exc)
 
         with store.write() as db:
@@ -2914,7 +2916,7 @@ def repair_missing_strm_and_scrape(
         invalidate_library_ledger_cache()
         outcomes.append({
             "work_key": wk, "title": title, "cloud_path": cpath, "strm_path": strm_path,
-            "repaired": True, "scraped": scrape_ok, "error": scrape_err,
+            "repaired": True, "scraped": scrape_ok, "overview_source": ov_source, "error": scrape_err,
         })
 
     for row in metadata_only_targets:
@@ -2938,17 +2940,20 @@ def repair_missing_strm_and_scrape(
                 "scrape_episode_file": False,
             })
             scrape_ok = bool((scrape_res or {}).get("scraped", False))
+            ov_source = str((scrape_res or {}).get("overview_source") or "")
             if scrape_ok:
                 scraped += 1
             else:
                 failed += 1
                 scrape_err = str((scrape_res or {}).get("error") or "剧集根目录元数据刮削未返回成功")
         except Exception as exc:
+            ov_source = ""
             failed += 1
             scrape_err = str(exc)
         outcomes.append({
             "work_key": wk, "title": title, "cloud_path": cpath, "strm_path": strm_path,
-            "repaired": False, "metadata_healed": scrape_ok, "scraped": scrape_ok, "error": scrape_err,
+            "repaired": False, "metadata_healed": scrape_ok, "scraped": scrape_ok,
+            "overview_source": ov_source, "error": scrape_err,
         })
 
     return {

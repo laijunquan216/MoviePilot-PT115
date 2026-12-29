@@ -937,6 +937,185 @@ class Batch34LibraryListPerfAndEquivTest(unittest.TestCase):
             self.assertTrue((show_legacy / "tvshow.nfo").is_file())
             self.assertTrue((show_legacy / "poster.jpg").is_file())
 
+    def test_9_overview_fallback_chain_all_cases_movie_and_tv(self) -> None:
+        """简介回退链全场景（电影+剧集）：中文有不回退 / 中文空豆瓣补 / 豆瓣校验拒绝 / 全无填英文 / 已有中文绝不覆盖。"""
+        import xml.etree.ElementTree as ET
+
+        core_mp_adapter = self.plugin_mod.core_mp_adapter
+        core_mp_adapter.clear_tv_scrape_caches()
+
+        class FakeFileItem:
+            def __init__(self, **kw):
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+        class NfoWritingScraper:
+            def __init__(self, xml_by_name: dict[str, str]):
+                self.xml_by_name = xml_by_name
+
+            def scrape_metadata(self, *, fileitem, meta=None, mediainfo=None, init_folder=True, parent=None, overwrite=False, recursive=True):
+                p = Path(fileitem.path.rstrip("/"))
+                if fileitem.type == "file":
+                    nfo = p.with_suffix(".nfo")
+                    if p.name in self.xml_by_name and (overwrite or not nfo.exists()):
+                        nfo.write_text(self.xml_by_name[p.name], encoding="utf-8")
+                elif fileitem.type == "dir" and init_folder and not p.name.lower().startswith("season"):
+                    if p.name in self.xml_by_name and (overwrite or not (p / "tvshow.nfo").exists()):
+                        (p / "tvshow.nfo").write_text(self.xml_by_name[p.name], encoding="utf-8")
+                    if not (p / "poster.jpg").exists():
+                        (p / "poster.jpg").write_bytes(b"P" * 100)
+                return True, "ok"
+
+        with TemporaryDirectory() as td:
+            # 1. 中文有简介 -> 不触发任何回退
+            m1 = Path(td) / "有简介电影 (2024).strm"
+            m1.write_text("http://strm/m1", encoding="utf-8")
+            calls_1 = {"db": 0, "en": 0}
+            sc1 = NfoWritingScraper({
+                m1.name: '<?xml version="1.0" encoding="utf-8"?><movie><title>有简介电影</title><year>2024</year><tmdbid>101</tmdbid><plot>原生中文简介</plot><outline>原生中文简介</outline></movie>'
+            })
+            r1 = core_mp_adapter._scrape_strm_with_scraper(
+                str(m1), {"media_type": "movie", "tmdb_id": "101", "title": "有简介电影", "year": 2024},
+                scraper=sc1, file_item_cls=FakeFileItem,
+                douban_fetcher=lambda *a: (calls_1.__setitem__("db", calls_1["db"] + 1), [])[1],
+                tmdb_en_fetcher=lambda *a: (calls_1.__setitem__("en", calls_1["en"] + 1), None)[1],
+            )
+            self.assertTrue(r1["scraped"])
+            self.assertEqual(r1["overview_source"], "tmdb_zh")
+            self.assertEqual(calls_1, {"db": 0, "en": 0})
+
+            # 2. 中文简介空 + 豆瓣校验通过（片名+年份+导演一致）-> 填豆瓣简介与空评分/演员，绝不覆盖已有导演
+            m2 = Path(td) / "无简介电影 (2022).strm"
+            m2.write_text("http://strm/m2", encoding="utf-8")
+            sc2 = NfoWritingScraper({
+                m2.name: '<?xml version="1.0" encoding="utf-8"?><movie><title>无简介电影</title><year>2022</year><tmdbid>102</tmdbid><director>张艺谋</director><rating>0</rating><plot></plot><outline></outline></movie>'
+            })
+            en_called_2 = []
+            r2 = core_mp_adapter._scrape_strm_with_scraper(
+                str(m2), {"media_type": "movie", "tmdb_id": "102", "title": "无简介电影", "year": 2022},
+                scraper=sc2, file_item_cls=FakeFileItem,
+                douban_fetcher=lambda mt, t, y: [{
+                    "media_type": "movie", "title": "无简介电影", "year": 2022,
+                    "directors": ["张艺谋 Zhang Yimou"], "actors": [{"name": "主演甲", "role": "主角"}],
+                    "rating": 8.4, "overview": "豆瓣权威中文简介内容",
+                }],
+                tmdb_en_fetcher=lambda *a: (en_called_2.append(a), {"overview": "EN"})[1],
+            )
+            self.assertTrue(r2["scraped"])
+            self.assertEqual(r2["overview_source"], "douban")
+            self.assertEqual(en_called_2, [])
+            root2 = ET.parse(m2.with_suffix(".nfo")).getroot()
+            self.assertEqual(root2.findtext("plot"), "豆瓣权威中文简介内容")
+            self.assertEqual(root2.findtext("outline"), "豆瓣权威中文简介内容")
+            self.assertEqual(root2.findtext("rating"), "8.4")
+            # 已有导演「张艺谋」不被覆盖
+            self.assertEqual([d.text for d in root2.findall("director")], ["张艺谋"])
+            self.assertEqual([a.findtext("name") for a in root2.findall("actor")], ["主演甲"])
+
+            # 3. 豆瓣校验不通过（年份不符 / 导演不符 / 类型不符 / 片名不符）-> 全部拒绝，不填豆瓣，落到 TMDB 英文原文（如电影 003）
+            m3 = Path(td) / "003 (2023).strm"
+            m3.write_text("http://strm/m3", encoding="utf-8")
+            sc3 = NfoWritingScraper({
+                m3.name: '<?xml version="1.0" encoding="utf-8"?><movie><title>003</title><year>2023</year><tmdbid>3003</tmdbid><director>克里斯托弗·诺兰</director><plot></plot><outline></outline></movie>'
+            })
+            r3 = core_mp_adapter._scrape_strm_with_scraper(
+                str(m3), {"media_type": "movie", "tmdb_id": "3003", "title": "003", "year": 2023},
+                scraper=sc3, file_item_cls=FakeFileItem,
+                douban_fetcher=lambda mt, t, y: [
+                    # 年份差 5 年 -> 拒
+                    {"media_type": "movie", "title": "003", "year": 2018, "directors": ["克里斯托弗·诺兰"], "overview": "错年份"},
+                    # 导演不符 -> 拒
+                    {"media_type": "movie", "title": "003", "year": 2023, "directors": ["路人导演"], "overview": "错导演"},
+                    # 类型不符（tv vs movie）-> 拒
+                    {"media_type": "tv", "title": "003", "year": 2023, "directors": ["克里斯托弗·诺兰"], "overview": "错类型"},
+                    # 片名仅包含不完全匹配 -> 拒
+                    {"media_type": "movie", "title": "003特别篇", "year": 2023, "directors": ["克里斯托弗·诺兰"], "overview": "错片名"},
+                ],
+                other_source_fetcher=lambda *a: [],
+                tmdb_en_fetcher=lambda mt, tid: {"overview": "Original English TMDB overview for 003.", "rating": 7.2},
+            )
+            self.assertTrue(r3["scraped"])
+            self.assertEqual(r3["overview_source"], "tmdb_en")
+            root3 = ET.parse(m3.with_suffix(".nfo")).getroot()
+            self.assertEqual(root3.findtext("plot"), "Original English TMDB overview for 003.")
+
+            # 4. 豆瓣/其他/英文全无 -> 保持留空（绝不乱填），source=none
+            m4 = Path(td) / "冷门片 (2021).strm"
+            m4.write_text("http://strm/m4", encoding="utf-8")
+            sc4 = NfoWritingScraper({
+                m4.name: '<?xml version="1.0" encoding="utf-8"?><movie><title>冷门片</title><year>2021</year><tmdbid>104</tmdbid><plot></plot><outline></outline></movie>'
+            })
+            r4 = core_mp_adapter._scrape_strm_with_scraper(
+                str(m4), {"media_type": "movie", "tmdb_id": "104", "title": "冷门片", "year": 2021},
+                scraper=sc4, file_item_cls=FakeFileItem,
+                douban_fetcher=lambda *a: [{"media_type": "movie", "title": "完全无关", "year": 2021, "overview": "假简介"}],
+                other_source_fetcher=lambda *a: [],
+                tmdb_en_fetcher=lambda *a: None,
+            )
+            self.assertTrue(r4["scraped"])
+            self.assertEqual(r4["overview_source"], "none")
+            self.assertEqual((ET.parse(m4.with_suffix(".nfo")).getroot().findtext("plot") or "").strip(), "")
+
+            # 5. 已有中文简介的 NFO -> 绝不覆盖，0 次外部回退
+            m5 = Path(td) / "已有中文 (2020).strm"
+            m5.write_text("http://strm/m5", encoding="utf-8")
+            m5_nfo = m5.with_suffix(".nfo")
+            orig_xml = '<?xml version="1.0" encoding="utf-8"?><movie><title>已有中文</title><year>2020</year><plot>用户手工保留的中文简介</plot><rating>9.1</rating></movie>'
+            m5_nfo.write_text(orig_xml, encoding="utf-8")
+            calls_5 = []
+            r5 = core_mp_adapter._scrape_strm_with_scraper(
+                str(m5), {"media_type": "movie", "tmdb_id": "105", "title": "已有中文", "year": 2020},
+                scraper=NfoWritingScraper({}), file_item_cls=FakeFileItem,
+                douban_fetcher=lambda *a: (calls_5.append("db"), [{"title": "已有中文", "year": 2020, "overview": "不应覆盖"}])[1],
+                tmdb_en_fetcher=lambda *a: (calls_5.append("en"), {"overview": "Should not overwrite"})[1],
+            )
+            self.assertTrue(r5["scraped"])
+            self.assertEqual(r5["overview_source"], "existing_nfo")
+            self.assertEqual(calls_5, [])
+            self.assertEqual(m5_nfo.read_text(encoding="utf-8"), orig_xml)
+
+            # 6. 电视剧 tvshow.nfo 同样走简介回退链（TMDB 中文空 -> 豆瓣命中补齐 tvshow.nfo）
+            tv_dir = Path(td) / "无简介剧集 (2024)"
+            s1_dir = tv_dir / "Season 1"
+            s1_dir.mkdir(parents=True)
+            ep1 = s1_dir / "无简介剧集 - S01E01.strm"
+            ep1.write_text("http://strm/tv1", encoding="utf-8")
+            sc_tv = NfoWritingScraper({
+                tv_dir.name: '<?xml version="1.0" encoding="utf-8"?><tvshow><title>无简介剧集</title><year>2024</year><tmdbid>2001</tmdbid><plot></plot><outline></outline></tvshow>'
+            })
+            r_tv = core_mp_adapter._scrape_strm_with_scraper(
+                str(ep1), {"media_type": "tv", "tmdb_id": "2001", "title": "无简介剧集", "year": 2024, "season": 1, "episode": 1},
+                scraper=sc_tv, file_item_cls=FakeFileItem,
+                douban_fetcher=lambda mt, t, y: [{
+                    "media_type": "tv", "title": "无简介剧集", "year": 2024, "overview": "豆瓣剧集中文简介",
+                }],
+            )
+            self.assertTrue(r_tv["scraped"])
+            self.assertEqual(r_tv["overview_source"], "douban")
+            self.assertEqual(ET.parse(tv_dir / "tvshow.nfo").getroot().findtext("plot"), "豆瓣剧集中文简介")
+
+    def test_10_douban_error_enters_cooldown_without_retry_storm(self) -> None:
+        """豆瓣查询异常时立即进入冷却，不引发重试风暴，且平滑落到 TMDB 英文回退。"""
+        core_mp_adapter = self.plugin_mod.core_mp_adapter
+        core_mp_adapter.clear_tv_scrape_caches()
+        # 模拟冷却中直接跳过豆瓣请求，平滑走到 TMDB 英文
+        with core_mp_adapter._DOUBAN_RATE_LOCK:
+            core_mp_adapter._DOUBAN_COOLDOWN_UNTIL_MONO = time.monotonic() + 60.0
+        try:
+            res = core_mp_adapter._resolve_overview_fallback(
+                media_type="movie",
+                tmdb_id="5555",
+                titles=["冷却测试片"],
+                year=2024,
+                directors=[],
+                other_source_fetcher=lambda *a: [],
+                tmdb_en_fetcher=lambda mt, tid: {"overview": "Fallback English during Douban cooldown."},
+            )
+            self.assertEqual(res["source"], "tmdb_en")
+            self.assertEqual(res["overview"], "Fallback English during Douban cooldown.")
+        finally:
+            core_mp_adapter.clear_tv_scrape_caches()
+
 
 if __name__ == "__main__":
     unittest.main()
