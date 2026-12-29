@@ -6,12 +6,20 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import sys
+from threading import Lock
 from time import sleep, time
 from typing import Callable
 
 from .cloud_provider import configured_storages
 from .core_config import CoreLoopConfig
-from .core_mp_adapter import MPNativeAdapter, load_mp_transfer_history_index, normalize_lower_ext
+from .core_mp_adapter import (
+    MPNativeAdapter,
+    has_tv_show_poster,
+    inspect_tv_show_metadata,
+    load_mp_transfer_history_index,
+    normalize_lower_ext,
+    resolve_tv_scrape_dirs,
+)
 from .package_groups import _VIDEOS
 
 _VIDEO_EXTS = _VIDEOS | {"ts", "m2ts", "flv", "wmv", "rmvb", "iso"}
@@ -271,12 +279,24 @@ _LEDGER_EXTRA_COLUMNS = (
 
 
 def ensure_ledger_schema(db) -> None:
-    """向后兼容增量迁移 core_library_ledger 新增列（top_category / category / poster_url / original_name）。"""
+    """向后兼容增量迁移 core_library_ledger 新增列与高频查询索引。"""
     db.execute(_LEDGER_DDL)
     existing_cols = {row[1] for row in db.execute("PRAGMA table_info(core_library_ledger)").fetchall()}
     for col_name, col_def in _LEDGER_EXTRA_COLUMNS:
         if col_name not in existing_cols:
             db.execute(f"ALTER TABLE core_library_ledger ADD COLUMN {col_name} {col_def}")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_core_library_ledger_media_tmdb "
+        "ON core_library_ledger(media_type, tmdb_id)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_core_library_ledger_updated "
+        "ON core_library_ledger(updated_at DESC, work_key ASC)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_core_library_ledger_cloud_path "
+        "ON core_library_ledger(cloud_path)"
+    )
 
 
 _KNOWN_TOP_CATEGORIES = ("电影", "电视剧", "动漫", "综艺", "纪录片", "儿童", "短剧", "演唱会")
@@ -372,6 +392,113 @@ def infer_directory_categories(
             )
             return seg, sub_cat
     return "", ""
+
+
+def _prepare_root_specs(
+    library_roots: tuple[str, ...] | list[str] = (),
+) -> tuple[list[tuple[bool, tuple[str, ...], str]], tuple[str, ...]]:
+    """预解析并按长度降序排好资源库根目录，供高频分类推断复用。"""
+    sorted_roots = tuple(
+        sorted(
+            (str(r).strip() for r in (library_roots or ()) if str(r).strip()),
+            key=len,
+            reverse=True,
+        )
+    )
+    specs: list[tuple[bool, tuple[str, ...], str]] = []
+    for root in sorted_roots:
+        is_abs = root.startswith("/")
+        r_parts = tuple(p for p in root.split("/") if p and p != ".")
+        r_name = r_parts[-1] if r_parts else ""
+        specs.append((is_abs, r_parts, r_name))
+    return specs, sorted_roots
+
+
+def _infer_directory_categories_fast(
+    cloud_path: str,
+    root_specs: list[tuple[bool, tuple[str, ...], str]],
+    sorted_roots: tuple[str, ...],
+    *,
+    title: str = "",
+    dir_cache: dict[tuple[str, str], tuple[str, str]] | None = None,
+) -> tuple[str, str]:
+    """与 infer_directory_categories 严格等价的轻量字符串路径推断（带父目录记忆化）。"""
+    raw = str(cloud_path or "")
+    if not raw:
+        return "", ""
+    # 计算父目录键以复用同目录多集（如同一季 40 集共享父目录）的推断结果
+    slash_idx = raw.rfind("/")
+    parent_key = raw[:slash_idx] if slash_idx >= 0 else ""
+    cache_key = (parent_key, title)
+    if dir_cache is not None:
+        cached = dir_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+    if "/./" in raw or "/../" in raw or raw.endswith("/.") or raw.endswith("/..") or raw in (".", ".."):
+        res = infer_directory_categories(raw, sorted_roots, title=title)
+        if dir_cache is not None:
+            dir_cache[cache_key] = res
+        return res
+
+    is_abs = raw.startswith("/")
+    parts = [p for p in raw.split("/") if p]
+    if not parts:
+        res = ("", "")
+        if dir_cache is not None:
+            dir_cache[cache_key] = res
+        return res
+
+    res: tuple[str, str] | None = None
+    for r_is_abs, r_parts, r_name in root_specs:
+        if is_abs != r_is_abs:
+            continue
+        r_len = len(r_parts)
+        if len(parts) < r_len or tuple(parts[:r_len]) != r_parts:
+            continue
+        rel_dirs = parts[r_len:-1]
+        while rel_dirs and _SEASON_OR_DISC_RE.fullmatch(rel_dirs[-1]):
+            rel_dirs.pop()
+        if r_name in _KNOWN_TOP_SET and (not rel_dirs or rel_dirs[0] not in _KNOWN_TOP_SET):
+            top_cat = r_name
+            sub_cat = (
+                rel_dirs[0]
+                if len(rel_dirs) >= 2 and not looks_like_work_dir(rel_dirs[0], title) and rel_dirs[0] != top_cat
+                else ""
+            )
+            res = (top_cat, sub_cat)
+            break
+        if not rel_dirs:
+            res = (r_name if r_name in _KNOWN_TOP_SET else "", "")
+            break
+        top_cat = rel_dirs[0] if not looks_like_work_dir(rel_dirs[0], title) else ""
+        sub_cat = (
+            rel_dirs[1]
+            if top_cat and len(rel_dirs) >= 3 and not looks_like_work_dir(rel_dirs[1], title) and rel_dirs[1] != top_cat
+            else ""
+        )
+        res = (top_cat, sub_cat)
+        break
+
+    if res is None:
+        dir_parts = parts[:-1]
+        while dir_parts and _SEASON_OR_DISC_RE.fullmatch(dir_parts[-1]):
+            dir_parts.pop()
+        res = ("", "")
+        for idx, seg in enumerate(dir_parts):
+            if seg in _KNOWN_TOP_SET:
+                rem = dir_parts[idx:]
+                sub_cat = (
+                    rem[1]
+                    if len(rem) >= 3 and not looks_like_work_dir(rem[1], title) and rem[1] != seg
+                    else ""
+                )
+                res = (seg, sub_cat)
+                break
+
+    if dir_cache is not None:
+        dir_cache[cache_key] = res
+    return res
 
 
 def infer_category_from_path(
@@ -1434,6 +1561,7 @@ def persist_library_ledger_entries(
                     ),
                 )
         pruned += cleanup_ghost_ledger_rows(db)
+    invalidate_library_ledger_cache()
     return {
         "indexed": len(sanitized_entries),
         "unrecognized": unrecognized,
@@ -1482,6 +1610,494 @@ def sync_library_ledger(
     return res
 
 
+_LEDGER_VIEW_CACHE_LOCK = Lock()
+_LEDGER_VIEW_CACHE: dict[tuple, dict] = {}
+_LEDGER_WRITE_EPOCH = 0
+_LEDGER_VIEW_CACHE_MAX = 4
+
+_SQL_NOT_GHOST_TV = """
+NOT (
+    LOWER(TRIM(COALESCE(media_type, ''))) = 'tv'
+    AND (
+        season IS NULL OR episode IS NULL
+        OR TYPEOF(season) NOT IN ('integer', 'real')
+        OR TYPEOF(episode) NOT IN ('integer', 'real')
+        OR CAST(episode AS INTEGER) <= 0
+        OR TRIM(COALESCE(work_key, '')) LIKE '%:S00E00'
+        OR INSTR(COALESCE(work_key, ''), ':f') > 0
+    )
+)
+""".strip()
+
+_SQL_DEDUP_CTE = f"""
+WITH _dedup AS (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (
+            PARTITION BY CASE WHEN TRIM(COALESCE(cloud_path, '')) = '' THEN work_key ELSE TRIM(cloud_path) END
+            ORDER BY updated_at DESC, work_key ASC
+        ) AS _rn
+    FROM core_library_ledger
+    WHERE {_SQL_NOT_GHOST_TV}
+)
+""".strip()
+
+
+def invalidate_library_ledger_cache() -> None:
+    """台账数据发生变更时递增写版本并清空资源库视图缓存。"""
+    global _LEDGER_WRITE_EPOCH
+    with _LEDGER_VIEW_CACHE_LOCK:
+        _LEDGER_WRITE_EPOCH += 1
+        _LEDGER_VIEW_CACHE.clear()
+
+
+def _resolve_normalized_categories(
+    cloud_path: str,
+    raw_top: str,
+    raw_cat: str,
+    media_type: str,
+    title: str,
+    root_specs: list[tuple[bool, tuple[str, ...], str]],
+    sorted_roots: tuple[str, ...],
+    dir_cache: dict[tuple[str, str], tuple[str, str]],
+) -> tuple[str, str]:
+    inferred_top, inferred_sub = _infer_directory_categories_fast(
+        cloud_path,
+        root_specs,
+        sorted_roots,
+        title=title,
+        dir_cache=dir_cache,
+    )
+    top_val = str(inferred_top or raw_top or "").strip("/")
+    if not top_val:
+        top_val = "电影" if media_type == "movie" else "电视剧"
+    raw_cat_clean = str(raw_cat or "").strip("/")
+    if inferred_top:
+        sub_val = inferred_sub
+    elif raw_cat_clean and raw_cat_clean != top_val and not looks_like_work_dir(raw_cat_clean, title):
+        sub_val = raw_cat_clean
+    else:
+        sub_val = ""
+    return top_val, sub_val
+
+
+def _ledger_db_fingerprint(db) -> tuple:
+    row = db.execute(
+        """
+        SELECT
+            COUNT(*),
+            COALESCE(MAX(updated_at), 0),
+            COALESCE(SUM(COALESCE(size, 0)), 0),
+            COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(strm_status, ''))) IN ('present', 'valid') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN COALESCE(poster_url, '') <> '' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(COALESCE(pri_order, 0)), 0),
+            COALESCE(SUM(
+                LENGTH(COALESCE(cloud_path, ''))
+                + LENGTH(COALESCE(top_category, ''))
+                + LENGTH(COALESCE(category, ''))
+                + LENGTH(COALESCE(title, ''))
+                + LENGTH(COALESCE(original_name, ''))
+            ), 0)
+        FROM core_library_ledger
+        """
+    ).fetchone()
+    return tuple(row) if row is not None else (0, 0, 0, 0, 0, 0, 0)
+
+
+def _has_duplicate_cloud_paths(db) -> bool:
+    row = db.execute(
+        f"""
+        SELECT EXISTS(
+            SELECT 1 FROM core_library_ledger
+            WHERE TRIM(COALESCE(cloud_path, '')) <> ''
+              AND {_SQL_NOT_GHOST_TV}
+            GROUP BY TRIM(cloud_path)
+            HAVING COUNT(*) > 1
+        )
+        """
+    ).fetchone()
+    return bool(row and row[0])
+
+
+def _get_or_build_ledger_snapshot(
+    db,
+    store,
+    root_specs: list[tuple[bool, tuple[str, ...], str]],
+    sorted_roots: tuple[str, ...],
+) -> dict:
+    """在 SQLite 侧完成幽灵过滤、重路径检查与按作品/分类的聚合，并按 DB 指纹安全缓存。"""
+    fingerprint = _ledger_db_fingerprint(db)
+    store_path = str(getattr(store, "path", ""))
+    try:
+        resolved_path = str(Path(store_path).resolve()) if store_path else ""
+    except OSError:
+        resolved_path = store_path
+    with _LEDGER_VIEW_CACHE_LOCK:
+        cache_key = (resolved_path, sorted_roots, _LEDGER_WRITE_EPOCH, fingerprint)
+        cached = _LEDGER_VIEW_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    has_dups = _has_duplicate_cloud_paths(db)
+    if has_dups:
+        sql = f"""
+            {_SQL_DEDUP_CTE}
+            SELECT
+                media_type,
+                tmdb_id,
+                CASE WHEN media_type = 'tv' THEN '' ELSE work_key END AS movie_wk,
+                COALESCE(top_category, '') AS raw_top,
+                COALESCE(category, '') AS raw_cat,
+                MIN(work_key) AS sample_work_key,
+                MIN(title) AS sample_title,
+                MIN(year) AS sample_year,
+                MIN(cloud_path) AS min_cloud_path,
+                MAX(cloud_path) AS max_cloud_path,
+                MAX(COALESCE(poster_url, '')) AS poster_url,
+                MAX(COALESCE(original_name, '')) AS original_name,
+                MIN(COALESCE(priority_label, '未命中')) AS priority_label,
+                COUNT(*) AS episode_count,
+                COALESCE(SUM(COALESCE(size, 0)), 0) AS total_size,
+                MAX(COALESCE(updated_at, 0)) AS updated_at,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(strm_status, ''))) IN ('present', 'valid') THEN 1 ELSE 0 END), 0) AS present_cnt
+            FROM _dedup
+            WHERE _rn = 1
+            GROUP BY media_type, tmdb_id, CASE WHEN media_type = 'tv' THEN '' ELSE work_key END, COALESCE(top_category, ''), COALESCE(category, '')
+        """
+    else:
+        sql = f"""
+            SELECT
+                media_type,
+                tmdb_id,
+                CASE WHEN media_type = 'tv' THEN '' ELSE work_key END AS movie_wk,
+                COALESCE(top_category, '') AS raw_top,
+                COALESCE(category, '') AS raw_cat,
+                MIN(work_key) AS sample_work_key,
+                MIN(title) AS sample_title,
+                MIN(year) AS sample_year,
+                MIN(cloud_path) AS min_cloud_path,
+                MAX(cloud_path) AS max_cloud_path,
+                MAX(COALESCE(poster_url, '')) AS poster_url,
+                MAX(COALESCE(original_name, '')) AS original_name,
+                MIN(COALESCE(priority_label, '未命中')) AS priority_label,
+                COUNT(*) AS episode_count,
+                COALESCE(SUM(COALESCE(size, 0)), 0) AS total_size,
+                MAX(COALESCE(updated_at, 0)) AS updated_at,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(strm_status, ''))) IN ('present', 'valid') THEN 1 ELSE 0 END), 0) AS present_cnt
+            FROM core_library_ledger
+            WHERE {_SQL_NOT_GHOST_TV}
+            GROUP BY media_type, tmdb_id, CASE WHEN media_type = 'tv' THEN '' ELSE work_key END, COALESCE(top_category, ''), COALESCE(category, '')
+        """
+    sql_rows = db.execute(sql).fetchall()
+
+    dir_cache: dict[tuple[str, str], tuple[str, str]] = {}
+    buckets: list[dict] = []
+    split_tv_ids: set[str] = set()
+    provisional_tv_buckets: list[tuple] = []
+
+    for r in sql_rows:
+        mtype = str(r[0] or "")
+        tid = str(r[1] or "")
+        movie_wk = str(r[2] or "")
+        raw_top = str(r[3] or "")
+        raw_cat = str(r[4] or "")
+        sample_wk = str(r[5] or "")
+        sample_title = str(r[6] or "")
+        sample_year = r[7]
+        min_cp = str(r[8] or "")
+        max_cp = str(r[9] or "")
+        poster = str(r[10] or "")
+        orig_name = str(r[11] or "")
+        prio_label = str(r[12] or "未命中")
+        ep_cnt = int(r[13] or 0)
+        tot_size = int(r[14] or 0)
+        upd_at = int(r[15] or 0)
+        pres_cnt = int(r[16] or 0)
+
+        top_val, sub_val = _resolve_normalized_categories(
+            min_cp, raw_top, raw_cat, mtype, sample_title, root_specs, sorted_roots, dir_cache,
+        )
+        if mtype == "tv" and ep_cnt > 1 and min_cp != max_cp:
+            top_max, sub_max = _resolve_normalized_categories(
+                max_cp, raw_top, raw_cat, mtype, sample_title, root_specs, sorted_roots, dir_cache,
+            )
+            if (top_val, sub_val) != (top_max, sub_max):
+                split_tv_ids.add(tid)
+                continue
+
+        if mtype == "tv":
+            provisional_tv_buckets.append((
+                tid, top_val, sub_val, sample_title, sample_year, min_cp,
+                poster, orig_name, prio_label, ep_cnt, tot_size, upd_at, pres_cnt,
+            ))
+        else:
+            buckets.append({
+                "work_key": movie_wk or sample_wk,
+                "media_type": mtype,
+                "tmdb_id": tid,
+                "title": sample_title,
+                "year": sample_year,
+                "top_category": top_val,
+                "category": sub_val,
+                "poster_url": poster,
+                "original_name": orig_name,
+                "priority_label": prio_label,
+                "cloud_path": min_cp,
+                "episode_count": ep_cnt,
+                "total_size": tot_size,
+                "updated_at": upd_at,
+                "present_cnt": pres_cnt,
+            })
+
+    # 仅保留未被跨分类拆分的剧集桶，跨分类脏数据仅按 tmdb_id 走索引精确展开
+    for rec in provisional_tv_buckets:
+        if rec[0] in split_tv_ids:
+            continue
+        (
+            tid, top_val, sub_val, sample_title, sample_year, min_cp,
+            poster, orig_name, prio_label, ep_cnt, tot_size, upd_at, pres_cnt,
+        ) = rec
+        buckets.append({
+            "work_key": f"tv:{tid}",
+            "media_type": "tv",
+            "tmdb_id": tid,
+            "title": sample_title,
+            "year": sample_year,
+            "top_category": top_val,
+            "category": sub_val,
+            "poster_url": poster,
+            "original_name": orig_name,
+            "priority_label": prio_label,
+            "cloud_path": min_cp,
+            "episode_count": ep_cnt,
+            "total_size": tot_size,
+            "updated_at": upd_at,
+            "present_cnt": pres_cnt,
+        })
+
+    if split_tv_ids:
+        placeholders = ",".join("?" for _ in split_tv_ids)
+        if has_dups:
+            ep_sql = f"""
+                {_SQL_DEDUP_CTE}
+                SELECT work_key, tmdb_id, title, year, cloud_path, COALESCE(top_category, ''), COALESCE(category, ''),
+                       COALESCE(poster_url, ''), COALESCE(original_name, ''), COALESCE(priority_label, '未命中'),
+                       COALESCE(size, 0), COALESCE(updated_at, 0), COALESCE(strm_status, '')
+                FROM _dedup
+                WHERE _rn = 1 AND media_type = 'tv' AND tmdb_id IN ({placeholders})
+            """
+        else:
+            ep_sql = f"""
+                SELECT work_key, tmdb_id, title, year, cloud_path, COALESCE(top_category, ''), COALESCE(category, ''),
+                       COALESCE(poster_url, ''), COALESCE(original_name, ''), COALESCE(priority_label, '未命中'),
+                       COALESCE(size, 0), COALESCE(updated_at, 0), COALESCE(strm_status, '')
+                FROM core_library_ledger
+                WHERE media_type = 'tv' AND tmdb_id IN ({placeholders}) AND {_SQL_NOT_GHOST_TV}
+            """
+        split_agg: dict[tuple[str, str, str], dict] = {}
+        for er in db.execute(ep_sql, tuple(split_tv_ids)).fetchall():
+            tid = str(er[1] or "")
+            etitle = str(er[2] or "")
+            ecp = str(er[4] or "")
+            top_val, sub_val = _resolve_normalized_categories(
+                ecp, str(er[5] or ""), str(er[6] or ""), "tv", etitle, root_specs, sorted_roots, dir_cache,
+            )
+            bkey = (tid, top_val, sub_val)
+            cur = split_agg.get(bkey)
+            is_pres = 1 if normalize_strm_status(er[12]) == "present" else 0
+            if cur is None:
+                split_agg[bkey] = {
+                    "work_key": f"tv:{tid}",
+                    "media_type": "tv",
+                    "tmdb_id": tid,
+                    "title": etitle,
+                    "year": er[3],
+                    "top_category": top_val,
+                    "category": sub_val,
+                    "poster_url": str(er[7] or ""),
+                    "original_name": str(er[8] or ""),
+                    "priority_label": str(er[9] or "未命中"),
+                    "cloud_path": ecp,
+                    "episode_count": 1,
+                    "total_size": int(er[10] or 0),
+                    "updated_at": int(er[11] or 0),
+                    "present_cnt": is_pres,
+                }
+            else:
+                cur["episode_count"] += 1
+                cur["total_size"] += int(er[10] or 0)
+                cur["updated_at"] = max(cur["updated_at"], int(er[11] or 0))
+                cur["present_cnt"] += is_pres
+                if not cur["poster_url"] and er[7]:
+                    cur["poster_url"] = str(er[7])
+        buckets.extend(split_agg.values())
+
+    top_cats_set: set[str] = set()
+    cats_by_top_sets: dict[str, set[str]] = {}
+    cats_movie: set[str] = set()
+    cats_tv: set[str] = set()
+    for b in buckets:
+        tv = b["top_category"]
+        sv = b["category"]
+        top_cats_set.add(tv)
+        cats_by_top_sets.setdefault(tv, set())
+        if sv:
+            cats_by_top_sets[tv].add(sv)
+            if b["media_type"] == "movie":
+                cats_movie.add(sv)
+            elif b["media_type"] == "tv":
+                cats_tv.add(sv)
+
+    known_order = {name: idx for idx, name in enumerate(_KNOWN_TOP_CATEGORIES)}
+    top_categories = sorted(top_cats_set, key=lambda name: (known_order.get(name, 999), name))
+    categories_by_top = {k: sorted(cats_by_top_sets.get(k, set())) for k in top_categories}
+    categories_by_type = {"movie": sorted(cats_movie), "tv": sorted(cats_tv)}
+
+    snapshot = {
+        "has_dups": has_dups,
+        "buckets": buckets,
+        "top_categories": top_categories,
+        "categories_by_top": categories_by_top,
+        "categories_by_type": categories_by_type,
+    }
+    with _LEDGER_VIEW_CACHE_LOCK:
+        if len(_LEDGER_VIEW_CACHE) >= _LEDGER_VIEW_CACHE_MAX:
+            _LEDGER_VIEW_CACHE.clear()
+        _LEDGER_VIEW_CACHE[cache_key] = snapshot
+    return snapshot
+
+
+def _build_grouped_movie_item(row_or_bucket: dict) -> dict:
+    """构造 grouped=True 的瘦身电影卡片字段（仅保留前端展示与既有契约所需字段）。"""
+    size_val = int(row_or_bucket.get("total_size") if "total_size" in row_or_bucket else (row_or_bucket.get("size") or 0))
+    if "present_cnt" in row_or_bucket:
+        strm_status = "present" if int(row_or_bucket.get("present_cnt") or 0) > 0 else "missing"
+    else:
+        strm_status = normalize_strm_status(row_or_bucket.get("strm_status"))
+    return {
+        "work_key": row_or_bucket["work_key"],
+        "media_type": row_or_bucket["media_type"],
+        "tmdb_id": str(row_or_bucket.get("tmdb_id") or ""),
+        "title": str(row_or_bucket.get("title") or ""),
+        "year": row_or_bucket.get("year"),
+        "top_category": str(row_or_bucket.get("top_category") or ""),
+        "category": str(row_or_bucket.get("category") or ""),
+        "poster_url": str(row_or_bucket.get("poster_url") or ""),
+        "original_name": str(row_or_bucket.get("original_name") or ""),
+        "is_series_group": False,
+        "episode_count": 1,
+        "size": size_val,
+        "total_size": size_val,
+        "priority_label": str(row_or_bucket.get("priority_label") or "未命中"),
+        "strm_status": strm_status,
+        "cloud_path": str(row_or_bucket.get("cloud_path") or ""),
+        "updated_at": int(row_or_bucket.get("updated_at") or 0),
+    }
+
+
+def _build_grouped_tv_item(
+    tid: str,
+    eps_raw: list[dict],
+    *,
+    include_episodes: bool = True,
+) -> dict:
+    """按单部剧集分集列表汇总生成瘦身剧集卡片（与既有聚合口径严格一致）。"""
+    eps = sorted(
+        eps_raw,
+        key=lambda e: (int(e.get("season") or 0), int(e.get("episode") or 0), e["work_key"]),
+    )
+    head = eps[0]
+    seasons = sorted({int(e.get("season") or 0) for e in eps if e.get("season") is not None})
+    present_cnt = sum(1 for e in eps if e.get("strm_status") == "present")
+    missing_cnt = len(eps) - present_cnt
+    strm_status = "present" if missing_cnt == 0 else ("missing" if present_cnt == 0 else "partial")
+    matched_eps = [e for e in eps if int(e.get("pri_order") or 0) > 0]
+    if not matched_eps:
+        prio_summary = "未命中"
+    else:
+        best_ep = max(matched_eps, key=lambda e: (int(e.get("pri_order") or 0), -int(e.get("priority_rank") or 999)))
+        prio_summary = str(best_ep.get("priority_label") or f"P{int(best_ep.get('priority_rank') or 999)}")
+    series_size = sum(int(e.get("size") or 0) for e in eps)
+    series_top = next((str(e.get("top_category") or "") for e in eps if e.get("top_category")), "")
+    series_cat = next((str(e.get("category") or "") for e in eps if e.get("category")), "")
+    series_poster = next((str(e.get("poster_url") or "") for e in eps if e.get("poster_url")), "")
+    common_dir = head["cloud_path"]
+    parent_parts_list: list[list[str]] = []
+    for e in eps:
+        cp = str(e.get("cloud_path") or "")
+        if not cp:
+            continue
+        idx = cp.rfind("/")
+        parent = cp[:idx] if idx > 0 else ("/" if cp.startswith("/") else "")
+        if parent:
+            segs = [p for p in parent.split("/") if p]
+            if parent.startswith("/"):
+                segs = ["/"] + segs
+            parent_parts_list.append(segs)
+    if parent_parts_list:
+        min_len = min(len(p) for p in parent_parts_list)
+        first = parent_parts_list[0]
+        common: list[str] = []
+        for idx in range(min_len):
+            seg = first[idx]
+            if all(p[idx] == seg for p in parent_parts_list):
+                common.append(seg)
+            else:
+                break
+        if len(common) >= 2:
+            common_dir = "/" + "/".join(common[1:]) if common[0] == "/" else "/".join(common)
+    item = {
+        "work_key": f"tv:{tid}",
+        "media_type": "tv",
+        "tmdb_id": tid,
+        "title": head["title"],
+        "year": head["year"],
+        "top_category": series_top,
+        "category": series_cat,
+        "poster_url": series_poster,
+        "is_series_group": True,
+        "episode_count": len(eps),
+        "seasons": seasons,
+        "size": series_size,
+        "total_size": series_size,
+        "priority_label": prio_summary,
+        "strm_status": strm_status,
+        "strm_present_count": present_cnt,
+        "strm_missing_count": missing_cnt,
+        "cloud_path": common_dir,
+        "updated_at": max(int(e.get("updated_at") or 0) for e in eps),
+    }
+    if include_episodes:
+        item["episodes"] = [
+            {
+                "work_key": e["work_key"],
+                "season": e.get("season"),
+                "episode": e.get("episode"),
+                "size": int(e.get("size") or 0),
+                "priority_label": e.get("priority_label", "未命中"),
+                "strm_status": e.get("strm_status", "missing"),
+                "cloud_path": e.get("cloud_path", ""),
+            }
+            for e in eps
+        ]
+    return item
+
+
+def _apply_cached_posters(page_items: list[dict]) -> None:
+    """仅从进程内缓存 O(1) 回填缺海报项，绝不发起阻塞网络请求。"""
+    for item in page_items:
+        if str(item.get("poster_url") or "").strip():
+            continue
+        tid = str(item.get("tmdb_id") or "").strip()
+        mtype = "tv" if str(item.get("media_type") or "").lower() == "tv" else "movie"
+        title = str(item.get("title") or "").strip()
+        year = item.get("year")
+        cache_key = f"{mtype}:{tid}" if tid else f"{mtype}:title:{title}:{year or ''}"
+        cached = _POSTER_FALLBACK_CACHE.get(cache_key)
+        if cached:
+            item["poster_url"] = cached
+
+
 def list_library_ledger(
     store,
     *,
@@ -1494,7 +2110,16 @@ def list_library_ledger(
     page_size: int = 50,
     grouped: bool = False,
     library_roots: tuple[str, ...] | list[str] = (),
+    include_episodes: bool = True,
+    backfill_posters: bool = False,
 ) -> dict:
+    root_specs, sorted_roots = _prepare_root_specs(library_roots)
+    q_raw = str(query or "").strip()
+    q_lower = q_raw.lower()
+    top_filter = str(top_category or "").strip("/")
+    cat_filter = str(category or "").strip("/")
+    sf = str(strm_filter or "").strip().lower()
+
     with store.read() as db:
         exists = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_library_ledger'"
@@ -1507,13 +2132,297 @@ def list_library_ledger(
                 "top_categories": [], "categories_by_top": {},
                 "categories_by_type": {"movie": [], "tv": []}, "items": [],
             }
+
+        # 快速路径：grouped=True 且无搜索关键字时，直接复用 SQL 聚合+指纹缓存，仅对当前页剧集按索引查分集
+        if grouped and not q_lower:
+            snapshot = _get_or_build_ledger_snapshot(db, store, root_specs, sorted_roots)
+            top_categories = snapshot["top_categories"]
+            categories_by_top = snapshot["categories_by_top"]
+            categories_by_type = snapshot["categories_by_type"]
+            has_dups = snapshot["has_dups"]
+
+            total_movies = 0
+            total_episodes = 0
+            tv_merged: dict[str, dict] = {}
+            movie_buckets: list[dict] = []
+            distinct_works_set: set[tuple[str, str]] = set()
+            for b in snapshot["buckets"]:
+                mtype = b["media_type"]
+                if media_type in ("movie", "tv") and mtype != media_type:
+                    continue
+                if top_filter and b["top_category"] != top_filter:
+                    continue
+                if cat_filter and b["category"] != cat_filter:
+                    continue
+                distinct_works_set.add((mtype, b["tmdb_id"]))
+                if mtype == "movie":
+                    total_movies += int(b["episode_count"])
+                    movie_buckets.append(b)
+                elif mtype == "tv":
+                    ep_cnt = int(b["episode_count"])
+                    total_episodes += ep_cnt
+                    tid = b["tmdb_id"]
+                    cur = tv_merged.get(tid)
+                    if cur is None:
+                        tv_merged[tid] = {
+                            "work_key": f"tv:{tid}",
+                            "media_type": "tv",
+                            "tmdb_id": tid,
+                            "episode_count": ep_cnt,
+                            "present_cnt": int(b["present_cnt"]),
+                            "updated_at": int(b["updated_at"]),
+                            "total_size": int(b["total_size"]),
+                        }
+                    else:
+                        cur["episode_count"] += ep_cnt
+                        cur["present_cnt"] += int(b["present_cnt"])
+                        cur["total_size"] += int(b["total_size"])
+                        if int(b["updated_at"]) > cur["updated_at"]:
+                            cur["updated_at"] = int(b["updated_at"])
+                else:
+                    movie_buckets.append(b)
+
+            total_tv_works = len(tv_merged)
+            distinct_works = len(distinct_works_set)
+
+            # 统一汇总作品顺序并计算缺 STRM 作品数
+            work_stubs: list[tuple[int, str, bool, dict]] = []
+            total_missing_strm = 0
+            for mb in movie_buckets:
+                is_missing = int(mb["present_cnt"]) <= 0
+                if is_missing:
+                    total_missing_strm += 1
+                if sf == "missing" and not is_missing:
+                    continue
+                work_stubs.append((-int(mb["updated_at"]), str(mb["work_key"]), False, mb))
+            for tid, tb in tv_merged.items():
+                is_missing = int(tb["present_cnt"]) < int(tb["episode_count"])
+                if is_missing:
+                    total_missing_strm += 1
+                if sf == "missing" and not is_missing:
+                    continue
+                work_stubs.append((-int(tb["updated_at"]), str(tb["work_key"]), True, tb))
+
+            work_stubs.sort(key=lambda x: (x[0], x[1]))
+            total = len(work_stubs)
+            total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+            start = (page - 1) * page_size
+            page_stubs = work_stubs[start:start + page_size]
+
+            # 仅对当前页内的剧集作品按索引 (media_type, tmdb_id) 一次性查出分集
+            page_tv_ids = [stub[3]["tmdb_id"] for stub in page_stubs if stub[2]]
+            tv_eps_by_tid: dict[str, list[dict]] = {}
+            if page_tv_ids:
+                placeholders = ",".join("?" for _ in page_tv_ids)
+                if has_dups:
+                    ep_sql = f"""
+                        {_SQL_DEDUP_CTE}
+                        SELECT work_key, media_type, tmdb_id, title, year, season, episode, size,
+                               priority_rank, priority_label, pri_order, strm_status, cloud_path,
+                               top_category, category, poster_url, original_name, updated_at
+                        FROM _dedup
+                        WHERE _rn = 1 AND media_type = 'tv' AND tmdb_id IN ({placeholders})
+                    """
+                else:
+                    ep_sql = f"""
+                        SELECT work_key, media_type, tmdb_id, title, year, season, episode, size,
+                               priority_rank, priority_label, pri_order, strm_status, cloud_path,
+                               top_category, category, poster_url, original_name, updated_at
+                        FROM core_library_ledger
+                        WHERE media_type = 'tv' AND tmdb_id IN ({placeholders}) AND {_SQL_NOT_GHOST_TV}
+                    """
+                ep_dir_cache: dict[tuple[str, str], tuple[str, str]] = {}
+                for row_raw in db.execute(ep_sql, tuple(page_tv_ids)).fetchall():
+                    er = dict(row_raw)
+                    er["strm_status"] = normalize_strm_status(er.get("strm_status"))
+                    tv_top, tv_sub = _resolve_normalized_categories(
+                        str(er.get("cloud_path") or ""),
+                        str(er.get("top_category") or ""),
+                        str(er.get("category") or ""),
+                        "tv",
+                        str(er.get("title") or ""),
+                        root_specs,
+                        sorted_roots,
+                        ep_dir_cache,
+                    )
+                    er["top_category"] = tv_top
+                    er["category"] = tv_sub
+                    if top_filter and tv_top != top_filter:
+                        continue
+                    if cat_filter and tv_sub != cat_filter:
+                        continue
+                    tv_eps_by_tid.setdefault(str(er["tmdb_id"]), []).append(er)
+
+            page_items: list[dict] = []
+            for _neg_upd, _wk, is_tv, stub_data in page_stubs:
+                if is_tv:
+                    eps_list = tv_eps_by_tid.get(stub_data["tmdb_id"]) or []
+                    if eps_list:
+                        page_items.append(
+                            _build_grouped_tv_item(
+                                stub_data["tmdb_id"], eps_list, include_episodes=include_episodes,
+                            )
+                        )
+                else:
+                    page_items.append(_build_grouped_movie_item(stub_data))
+
+            _apply_cached_posters(page_items)
+            if backfill_posters:
+                _backfill_page_posters(store, page_items)
+            return {
+                "total": total,
+                "total_works": distinct_works,
+                "total_movies": total_movies,
+                "total_tv_works": total_tv_works,
+                "total_episodes": total_episodes,
+                "total_missing_strm": total_missing_strm,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": total_pages,
+                "grouped": True,
+                "top_categories": top_categories,
+                "categories_by_top": categories_by_top,
+                "categories_by_type": categories_by_type,
+                "items": page_items,
+            }
+
+        # 搜索路径（grouped=True 且带 query）：分类列表直接复用 snapshot，明细行走 SQL 条件预过滤
+        if grouped and q_lower:
+            snapshot = _get_or_build_ledger_snapshot(db, store, root_specs, sorted_roots)
+            top_categories = snapshot["top_categories"]
+            categories_by_top = snapshot["categories_by_top"]
+            categories_by_type = snapshot["categories_by_type"]
+            has_dups = snapshot["has_dups"]
+            can_sql_like = all(ch.isascii() or ch.lower() == ch.upper() for ch in q_raw)
+            cols_sql = (
+                "work_key, media_type, tmdb_id, title, year, season, episode, size, "
+                "priority_rank, priority_label, pri_order, strm_status, cloud_path, "
+                "top_category, category, poster_url, original_name, updated_at"
+            )
+            params: list = []
+            extra_where: list[str] = []
+            if media_type in ("movie", "tv"):
+                extra_where.append("media_type = ?")
+                params.append(media_type)
+            if can_sql_like:
+                escaped = q_lower.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like_pat = f"%{escaped}%"
+                extra_where.append(
+                    "(LOWER(COALESCE(title, '')) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(COALESCE(cloud_path, '')) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(COALESCE(original_name, '')) LIKE ? ESCAPE '\\' "
+                    "OR CAST(COALESCE(tmdb_id, '') AS TEXT) = ?)"
+                )
+                params.extend([like_pat, like_pat, like_pat, q_raw])
+            where_tail = (" AND " + " AND ".join(extra_where)) if extra_where else ""
+            if has_dups:
+                sql = (
+                    f"{_SQL_DEDUP_CTE} SELECT {cols_sql} FROM _dedup "
+                    f"WHERE _rn = 1{where_tail} ORDER BY updated_at DESC, work_key ASC"
+                )
+            else:
+                sql = (
+                    f"SELECT {cols_sql} FROM core_library_ledger "
+                    f"WHERE {_SQL_NOT_GHOST_TV}{where_tail} ORDER BY updated_at DESC, work_key ASC"
+                )
+            raw_matched = [dict(r) for r in db.execute(sql, tuple(params)).fetchall()]
+
+            dir_cache: dict[tuple[str, str], tuple[str, str]] = {}
+            all_rows: list[dict] = []
+            for row in raw_matched:
+                row["strm_status"] = normalize_strm_status(row.get("strm_status"))
+                top_val, sub_val = _resolve_normalized_categories(
+                    str(row.get("cloud_path") or ""),
+                    str(row.get("top_category") or ""),
+                    str(row.get("category") or ""),
+                    str(row.get("media_type") or ""),
+                    str(row.get("title") or ""),
+                    root_specs,
+                    sorted_roots,
+                    dir_cache,
+                )
+                row["top_category"] = top_val
+                row["category"] = sub_val
+                if top_filter and top_val != top_filter:
+                    continue
+                if cat_filter and sub_val != cat_filter:
+                    continue
+                hay_title = str(row.get("title") or "").lower()
+                hay_path = str(row.get("cloud_path") or "").lower()
+                hay_orig = str(row.get("original_name") or "").lower()
+                if q_lower not in hay_title and q_lower not in hay_path and q_lower not in hay_orig and str(row.get("tmdb_id") or "") != q_raw:
+                    continue
+                all_rows.append(row)
+
+            total_movies = sum(1 for r in all_rows if r["media_type"] == "movie")
+            total_tv_works = len({str(r["tmdb_id"]) for r in all_rows if r["media_type"] == "tv"})
+            total_episodes = sum(1 for r in all_rows if r["media_type"] == "tv")
+            distinct_works = len({(r["media_type"], r["tmdb_id"]) for r in all_rows})
+
+            tv_groups: dict[str, list[dict]] = {}
+            grouped_stubs: list[tuple[int, str, bool, dict | str]] = []
+            total_missing_strm = 0
+            for row in all_rows:
+                if row["media_type"] == "tv":
+                    tv_groups.setdefault(str(row["tmdb_id"]), []).append(row)
+                else:
+                    is_missing = row["strm_status"] != "present"
+                    if is_missing:
+                        total_missing_strm += 1
+                    if sf == "missing" and not is_missing:
+                        continue
+                    grouped_stubs.append((-int(row.get("updated_at") or 0), str(row["work_key"]), False, row))
+            for tid, eps in tv_groups.items():
+                pres = sum(1 for e in eps if e["strm_status"] == "present")
+                is_missing = pres < len(eps)
+                if is_missing:
+                    total_missing_strm += 1
+                if sf == "missing" and not is_missing:
+                    continue
+                max_upd = max(int(e.get("updated_at") or 0) for e in eps)
+                grouped_stubs.append((-max_upd, f"tv:{tid}", True, tid))
+
+            grouped_stubs.sort(key=lambda x: (x[0], x[1]))
+            total = len(grouped_stubs)
+            total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+            start = (page - 1) * page_size
+            page_items = []
+            for _neg_upd, _wk, is_tv, payload in grouped_stubs[start:start + page_size]:
+                if is_tv:
+                    page_items.append(
+                        _build_grouped_tv_item(str(payload), tv_groups[str(payload)], include_episodes=include_episodes)
+                    )
+                else:
+                    page_items.append(_build_grouped_movie_item(payload))  # type: ignore[arg-type]
+
+            _apply_cached_posters(page_items)
+            if backfill_posters:
+                _backfill_page_posters(store, page_items)
+            return {
+                "total": total,
+                "total_works": distinct_works,
+                "total_movies": total_movies,
+                "total_tv_works": total_tv_works,
+                "total_episodes": total_episodes,
+                "total_missing_strm": total_missing_strm,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": total_pages,
+                "grouped": True,
+                "top_categories": top_categories,
+                "categories_by_top": categories_by_top,
+                "categories_by_type": categories_by_type,
+                "items": page_items,
+            }
+
+        # 非分组模式（grouped=False）：保留完整行字段兼容内部调用与测试，复用快速目录推断
         raw_rows = [
             dict(row)
             for row in db.execute(
                 "SELECT * FROM core_library_ledger ORDER BY updated_at DESC, work_key ASC"
             ).fetchall()
         ]
-    # 展示层兜底过滤历史 S00E00 幽灵脏记录与重复 cloud_path，并统一归一化 strm_status（valid -> present）
+
     all_unfiltered: list[dict] = []
     seen_paths: set[str] = set()
     for row in raw_rows:
@@ -1527,32 +2436,26 @@ def list_library_ledger(
         row["strm_status"] = normalize_strm_status(row.get("strm_status"))
         all_unfiltered.append(row)
 
-    # 严格按真实目录层级规范化每条记录的 top_category 与 category（彻底清洗作品目录误入二级分类的历史脏值）
     top_cats_set: set[str] = set()
     cats_by_top_sets: dict[str, set[str]] = {}
     cats_movie: set[str] = set()
     cats_tv: set[str] = set()
+    dir_cache: dict[tuple[str, str], tuple[str, str]] = {}
     for row in all_unfiltered:
         row.setdefault("top_category", "")
         row.setdefault("category", "")
         row.setdefault("poster_url", "")
         row.setdefault("original_name", "")
-        inferred_top, inferred_sub = infer_directory_categories(
+        top_val, sub_val = _resolve_normalized_categories(
             str(row.get("cloud_path") or ""),
-            library_roots,
-            title=str(row.get("title") or ""),
+            str(row.get("top_category") or ""),
+            str(row.get("category") or ""),
+            str(row.get("media_type") or ""),
+            str(row.get("title") or ""),
+            root_specs,
+            sorted_roots,
+            dir_cache,
         )
-        top_val = str(inferred_top or row.get("top_category") or "").strip("/")
-        if not top_val:
-            top_val = "电影" if row.get("media_type") == "movie" else "电视剧"
-        raw_cat = str(row.get("category") or "").strip("/")
-        # 二级分类严格优先使用真实目录层级；若旧值疑似作品名/带年份或等于一级目录则清零
-        if inferred_top:
-            sub_val = inferred_sub
-        elif raw_cat and raw_cat != top_val and not looks_like_work_dir(raw_cat, str(row.get("title") or "")):
-            sub_val = raw_cat
-        else:
-            sub_val = ""
         row["top_category"] = top_val
         row["category"] = sub_val
 
@@ -1570,10 +2473,7 @@ def list_library_ledger(
     categories_by_top = {k: sorted(cats_by_top_sets.get(k, set())) for k in top_categories}
     categories_by_type = {"movie": sorted(cats_movie), "tv": sorted(cats_tv)}
 
-    q_lower = str(query or "").strip().lower()
-    top_filter = str(top_category or "").strip("/")
-    cat_filter = str(category or "").strip("/")
-    all_rows: list[dict] = []
+    all_rows = []
     for row in all_unfiltered:
         if media_type in ("movie", "tv") and row["media_type"] != media_type:
             continue
@@ -1585,7 +2485,7 @@ def list_library_ledger(
             hay_title = str(row.get("title") or "").lower()
             hay_path = str(row.get("cloud_path") or "").lower()
             hay_orig = str(row.get("original_name") or "").lower()
-            if q_lower not in hay_title and q_lower not in hay_path and q_lower not in hay_orig and str(row.get("tmdb_id") or "") != query.strip():
+            if q_lower not in hay_title and q_lower not in hay_path and q_lower not in hay_orig and str(row.get("tmdb_id") or "") != q_raw:
                 continue
         all_rows.append(row)
 
@@ -1593,133 +2493,12 @@ def list_library_ledger(
     total_tv_works = len({str(r["tmdb_id"]) for r in all_rows if r["media_type"] == "tv"})
     total_episodes = sum(1 for r in all_rows if r["media_type"] == "tv")
     distinct_works = len({(r["media_type"], r["tmdb_id"]) for r in all_rows})
-    sf = str(strm_filter or "").strip().lower()
-
-    if not grouped:
-        total_missing_strm = sum(1 for r in all_rows if normalize_strm_status(r.get("strm_status")) != "present")
-        if sf == "missing":
-            all_rows = [r for r in all_rows if normalize_strm_status(r.get("strm_status")) != "present"]
-        total = len(all_rows)
-        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
-        start = (page - 1) * page_size
-        return {
-            "total": total,
-            "total_works": distinct_works,
-            "total_movies": total_movies,
-            "total_tv_works": total_tv_works,
-            "total_episodes": total_episodes,
-            "total_missing_strm": total_missing_strm,
-            "page": page,
-            "page_size": page_size,
-            "total_pages": total_pages,
-            "grouped": False,
-            "top_categories": top_categories,
-            "categories_by_top": categories_by_top,
-            "categories_by_type": categories_by_type,
-            "items": [{**r, "total_size": int(r.get("size") or 0)} for r in all_rows[start:start + page_size]],
-        }
-
-    # grouped=True：电影保持单行，剧集按 (media_type, tmdb_id) 折叠为作品汇总行并附带总大小与分集明细
-    grouped_items: list[dict] = []
-    tv_groups: dict[str, list[dict]] = {}
-    tv_order: list[str] = []
-    for row in all_rows:
-        if row["media_type"] == "tv":
-            tid = str(row["tmdb_id"])
-            if tid not in tv_groups:
-                tv_groups[tid] = []
-                tv_order.append(tid)
-            tv_groups[tid].append(row)
-        else:
-            grouped_items.append({
-                **row,
-                "is_series_group": False,
-                "episode_count": 1,
-                "total_size": int(row.get("size") or 0),
-            })
-
-    for tid in tv_order:
-        eps = sorted(
-            tv_groups[tid],
-            key=lambda e: (int(e.get("season") or 0), int(e.get("episode") or 0), e["work_key"]),
-        )
-        head = eps[0]
-        seasons = sorted({int(e.get("season") or 0) for e in eps if e.get("season") is not None})
-        present_cnt = sum(1 for e in eps if e.get("strm_status") == "present")
-        missing_cnt = len(eps) - present_cnt
-        strm_status = "present" if missing_cnt == 0 else ("missing" if present_cnt == 0 else "partial")
-        matched_eps = [e for e in eps if int(e.get("pri_order") or 0) > 0]
-        if not matched_eps:
-            prio_summary = "未命中"
-        else:
-            best_ep = max(matched_eps, key=lambda e: (int(e.get("pri_order") or 0), -int(e.get("priority_rank") or 999)))
-            prio_summary = str(best_ep.get("priority_label") or f"P{int(best_ep.get('priority_rank') or 999)}")
-        series_size = sum(int(e.get("size") or 0) for e in eps)
-        series_top = next((str(e.get("top_category") or "") for e in eps if e.get("top_category")), "")
-        series_cat = next((str(e.get("category") or "") for e in eps if e.get("category")), "")
-        series_poster = next((str(e.get("poster_url") or "") for e in eps if e.get("poster_url")), "")
-        parent_parts = [PurePosixPath(e["cloud_path"]).parent.parts for e in eps if e.get("cloud_path")]
-        common_dir = head["cloud_path"]
-        if parent_parts:
-            common = []
-            for idx in range(min(len(p) for p in parent_parts)):
-                seg = parent_parts[0][idx]
-                if all(p[idx] == seg for p in parent_parts):
-                    common.append(seg)
-                else:
-                    break
-            if len(common) >= 2:
-                common_dir = str(PurePosixPath(*common))
-        grouped_items.append({
-            "work_key": f"tv:{tid}",
-            "media_type": "tv",
-            "tmdb_id": tid,
-            "title": head["title"],
-            "year": head["year"],
-            "top_category": series_top,
-            "category": series_cat,
-            "poster_url": series_poster,
-            "is_series_group": True,
-            "episode_count": len(eps),
-            "seasons": seasons,
-            "size": series_size,
-            "total_size": series_size,
-            "priority_label": prio_summary,
-            "strm_status": strm_status,
-            "strm_present_count": present_cnt,
-            "strm_missing_count": missing_cnt,
-            "cloud_path": common_dir,
-            "updated_at": max(int(e.get("updated_at") or 0) for e in eps),
-            "episodes": [
-                {
-                    "work_key": e["work_key"],
-                    "season": e.get("season"),
-                    "episode": e.get("episode"),
-                    "size": int(e.get("size") or 0),
-                    "priority_label": e.get("priority_label", "未命中"),
-                    "strm_status": e.get("strm_status", "missing"),
-                    "cloud_path": e.get("cloud_path", ""),
-                    "original_name": e.get("original_name", ""),
-                }
-                for e in eps
-            ],
-        })
-
-    grouped_items.sort(key=lambda item: (-int(item.get("updated_at") or 0), str(item.get("work_key") or "")))
-    total_missing_strm = sum(
-        1 for item in grouped_items
-        if normalize_strm_status(item.get("strm_status")) in ("missing", "partial")
-    )
+    total_missing_strm = sum(1 for r in all_rows if normalize_strm_status(r.get("strm_status")) != "present")
     if sf == "missing":
-        grouped_items = [
-            item for item in grouped_items
-            if normalize_strm_status(item.get("strm_status")) in ("missing", "partial")
-        ]
-    total = len(grouped_items)
+        all_rows = [r for r in all_rows if normalize_strm_status(r.get("strm_status")) != "present"]
+    total = len(all_rows)
     total_pages = (total + page_size - 1) // page_size if total > 0 else 0
     start = (page - 1) * page_size
-    page_items = grouped_items[start:start + page_size]
-    _backfill_page_posters(store, page_items)
     return {
         "total": total,
         "total_works": distinct_works,
@@ -1730,11 +2509,11 @@ def list_library_ledger(
         "page": page,
         "page_size": page_size,
         "total_pages": total_pages,
-        "grouped": True,
+        "grouped": False,
         "top_categories": top_categories,
         "categories_by_top": categories_by_top,
         "categories_by_type": categories_by_type,
-        "items": page_items,
+        "items": [{**r, "total_size": int(r.get("size") or 0)} for r in all_rows[start:start + page_size]],
     }
 
 
@@ -1832,6 +2611,7 @@ def _backfill_page_posters(store, page_items: list[dict], *, max_lookups: int = 
                         "UPDATE core_library_ledger SET poster_url=? WHERE media_type=? AND tmdb_id=? AND poster_url=''",
                         (p_url, mtype, tid),
                     )
+            invalidate_library_ledger_cache()
         except Exception:
             pass
     return filled
@@ -1940,6 +2720,7 @@ def repair_missing_strm_and_scrape(
     on_progress: Callable[[dict], None] | None = None,
     cancel_event=None,
     now: int | None = None,
+    ensure_tv_show_metadata: bool = False,
 ) -> dict:
     """对 115 资源库账本中缺失本地 .strm 的作品生成兼容 P115StrmHelper 的 .strm 并触发 MP 原生刮削。"""
     if build_strm_url is None or write_strm is None:
@@ -2012,6 +2793,46 @@ def repair_missing_strm_and_scrape(
         seen_wk.add(wk)
         targets.append({**row, "_target_strm_path": existing_strm})
 
+    # 若启用 ensure_tv_show_metadata（如定点重扫单部剧集），且该剧 STRM 已齐全但剧集根目录缺 poster/tvshow.nfo，
+    # 选取 1 条已有 .strm 作为代表补触发剧集根目录元数据刮削（不重写已有 .strm，不覆盖已有海报/NFO）。
+    metadata_only_targets: list[dict] = []
+    if ensure_tv_show_metadata and requested_keys:
+        repaired_tv_tids = {
+            str(t.get("tmdb_id") or "")
+            for t in targets
+            if t.get("media_type") == "tv" and t.get("tmdb_id")
+        }
+        seen_meta_tids: set[str] = set()
+        for row in all_rows:
+            if is_ghost_tv_entry(row) or row.get("media_type") != "tv":
+                continue
+            wk = str(row.get("work_key") or "")
+            tid = str(row.get("tmdb_id") or "")
+            if not tid or tid in repaired_tv_tids or tid in seen_meta_tids:
+                continue
+            matched = False
+            for rk in requested_keys:
+                if wk == rk or (rk.startswith("tv:") and rk.count(":") == 1 and f"tv:{tid}" == rk):
+                    matched = True
+                    break
+            if not matched:
+                continue
+            cpath = str(row.get("cloud_path") or "").strip()
+            if not cpath:
+                continue
+            existing_strm = str(row.get("strm_path") or "").strip() or compute_local_strm_path(
+                cpath, config.u115_library_roots, config.local_strm_root,
+            )
+            if not existing_strm or not Path(existing_strm).is_file():
+                continue
+            show_dir, _ = resolve_tv_scrape_dirs(existing_strm)
+            assets = inspect_tv_show_metadata(show_dir)
+            if assets["poster"] and assets["tvshow_nfo"]:
+                seen_meta_tids.add(tid)
+                continue
+            seen_meta_tids.add(tid)
+            metadata_only_targets.append({**row, "_target_strm_path": existing_strm})
+
     repaired = 0
     scraped = 0
     failed = 0
@@ -2070,6 +2891,7 @@ def repair_missing_strm_and_scrape(
                 "year": row.get("year"),
                 "season": row.get("season"),
                 "episode": row.get("episode"),
+                "poster_url": str(row.get("poster_url") or ""),
             })
             scrape_ok = bool((scrape_res or {}).get("scraped", False))
             if scrape_ok:
@@ -2089,13 +2911,47 @@ def repair_missing_strm_and_scrape(
                 """,
                 (pickcode, pickcode, strm_path, stamp, wk),
             )
+        invalidate_library_ledger_cache()
         outcomes.append({
             "work_key": wk, "title": title, "cloud_path": cpath, "strm_path": strm_path,
             "repaired": True, "scraped": scrape_ok, "error": scrape_err,
         })
 
+    for row in metadata_only_targets:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        wk = str(row["work_key"])
+        cpath = str(row["cloud_path"])
+        strm_path = str(row["_target_strm_path"])
+        title = str(row.get("title") or PurePosixPath(cpath).stem)
+        scrape_ok = False
+        scrape_err = ""
+        try:
+            scrape_res = adapter.scrape_strm(strm_path, {
+                "media_type": row.get("media_type"),
+                "tmdb_id": row.get("tmdb_id"),
+                "title": title,
+                "year": row.get("year"),
+                "season": row.get("season"),
+                "episode": row.get("episode"),
+                "poster_url": str(row.get("poster_url") or ""),
+            })
+            scrape_ok = bool((scrape_res or {}).get("scraped", False))
+            if scrape_ok:
+                scraped += 1
+            else:
+                failed += 1
+                scrape_err = str((scrape_res or {}).get("error") or "剧集根目录元数据刮削未返回成功")
+        except Exception as exc:
+            failed += 1
+            scrape_err = str(exc)
+        outcomes.append({
+            "work_key": wk, "title": title, "cloud_path": cpath, "strm_path": strm_path,
+            "repaired": False, "metadata_healed": scrape_ok, "scraped": scrape_ok, "error": scrape_err,
+        })
+
     return {
-        "total_targets": total_targets,
+        "total_targets": total_targets + len(metadata_only_targets),
         "repaired": repaired,
         "scraped": scraped,
         "failed": failed,

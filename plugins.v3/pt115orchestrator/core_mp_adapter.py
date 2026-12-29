@@ -6,9 +6,31 @@
 """
 from __future__ import annotations
 
+import logging
+import os
 from pathlib import Path, PurePosixPath
 import re
 from typing import Callable
+from urllib.request import Request, urlopen
+
+_logger = logging.getLogger(__name__)
+
+
+def _log_warn(msg: str, *args) -> None:
+    _logger.warning(msg, *args)
+    try:
+        from app.log import logger as mp_logger
+        mp_logger.warning(msg % args if args else msg)
+    except Exception:
+        pass
+_TV_SEASON_DIR_RE = re.compile(
+    r"^(?:season\s*\d+|s\d{1,3}|specials?|sps?|第\s*[0-9一二三四五六七八九十百]+\s*季)$",
+    re.IGNORECASE,
+)
+_TV_EPISODE_FILE_RE = re.compile(r"(?<![a-z0-9])S\d{1,2}E\d{1,3}(?![a-z0-9])", re.IGNORECASE)
+_SHOW_POSTER_NAMES = frozenset({"poster.jpg", "poster.jpeg", "poster.png", "poster.webp", "folder.jpg", "folder.png"})
+_SHOW_BACKDROP_NAMES = frozenset({"backdrop.jpg", "backdrop.jpeg", "backdrop.png", "backdrop.webp", "fanart.jpg", "fanart.png"})
+_SEASON_POSTER_RE = re.compile(r"^season(?:\d{1,3}|-specials)-poster\.(?:jpe?g|png|webp)$", re.IGNORECASE)
 
 _LEADING_RATING_RE = re.compile(
     r"^\s*(?:豆瓣\s*)?(?:[\(\（\[\【]\s*\d+(?:\.\d+)?\s*(?:分)?\s*[\)\）\]\】]|\d+\.\d+\s*分)\s*"
@@ -953,6 +975,336 @@ def _default_recommend_target(
     }
 
 
+def resolve_tv_scrape_dirs(local_strm_path: str | Path) -> tuple[Path, Path | None]:
+    """从电视剧分集 .strm 路径定位 (剧集根目录, 季目录或 None)。"""
+    path = Path(local_strm_path)
+    parent = path.parent
+    if _TV_SEASON_DIR_RE.fullmatch(parent.name) and parent.parent != parent and parent.parent.name:
+        return parent.parent, parent
+    return parent, None
+
+
+def inspect_tv_show_metadata(show_dir: str | Path) -> dict[str, bool]:
+    """检查剧集根目录已有元数据文件（不触发任何网络或写操作）。"""
+    d = Path(show_dir)
+    assets = {"poster": False, "backdrop": False, "tvshow_nfo": False, "season_poster": False}
+    if not d.is_dir():
+        return assets
+    try:
+        for entry in d.iterdir():
+            if not entry.is_file():
+                continue
+            try:
+                if entry.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            low = entry.name.lower()
+            if low in _SHOW_POSTER_NAMES:
+                assets["poster"] = True
+            elif low in _SHOW_BACKDROP_NAMES:
+                assets["backdrop"] = True
+            elif low == "tvshow.nfo":
+                assets["tvshow_nfo"] = True
+            elif _SEASON_POSTER_RE.fullmatch(low):
+                assets["season_poster"] = True
+    except OSError:
+        pass
+    return assets
+
+
+def has_tv_show_poster(show_dir: str | Path) -> bool:
+    return inspect_tv_show_metadata(show_dir)["poster"]
+
+
+def _download_poster_bytes(url: str, *, timeout: float = 15.0) -> bytes:
+    clean = str(url or "").strip()
+    if not clean or not (clean.startswith("http://") or clean.startswith("https://")):
+        return b""
+    req = Request(clean, headers={"User-Agent": "MoviePilot-PT115/1.0"})
+    with urlopen(req, timeout=timeout) as resp:
+        data = resp.read(16 * 1024 * 1024)
+    return data if isinstance(data, (bytes, bytearray)) and len(data) >= 64 else b""
+
+
+def _save_show_poster_fallback(
+    show_dir: Path,
+    poster_url: str,
+    *,
+    poster_downloader: Callable[[str], bytes] | None = None,
+) -> tuple[bool, str]:
+    """仅在剧集根目录缺失 poster 时按 poster_url 原子落盘 poster.jpg，绝不覆盖已有文件。"""
+    if not show_dir.is_dir():
+        return False, "剧集根目录不存在"
+    if has_tv_show_poster(show_dir):
+        return True, ""
+    clean_url = str(poster_url or "").strip()
+    if not clean_url:
+        return False, "无可用 poster_url 兜底"
+    target = show_dir / "poster.jpg"
+    if target.exists():
+        return True, ""
+    downloader = poster_downloader or _download_poster_bytes
+    try:
+        raw = downloader(clean_url)
+    except Exception as exc:
+        return False, f"兜底下载海报失败: {exc}"
+    if not raw or len(raw) < 64:
+        return False, "兜底下载海报为空或无效"
+    tmp_path = show_dir / f".poster.{os.getpid()}.tmp"
+    try:
+        tmp_path.write_bytes(bytes(raw))
+        # 二次防并发覆盖：目标已存在则放弃替换
+        if target.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            return True, ""
+        os.replace(tmp_path, target)
+        return True, ""
+    except Exception as exc:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return False, f"兜底写入海报失败: {exc}"
+
+
+def _make_local_fileitem(
+    target_path: Path,
+    *,
+    is_dir: bool,
+    storage_chain=None,
+    file_item_cls=None,
+):
+    if storage_chain is not None:
+        try:
+            found = storage_chain.get_file_item(storage="local", path=target_path)
+            if found is not None:
+                return found
+        except Exception:
+            pass
+    if file_item_cls is None:
+        from app.schemas import FileItem as file_item_cls
+    raw_path = str(target_path)
+    if is_dir and not raw_path.endswith("/"):
+        raw_path = f"{raw_path}/"
+    return file_item_cls(
+        storage="local",
+        type="dir" if is_dir else "file",
+        path=raw_path,
+        name=target_path.name,
+        basename=target_path.name if is_dir else target_path.stem,
+        extension="" if is_dir else target_path.suffix.lstrip("."),
+    )
+
+
+def _call_scrape_metadata(scraper, **kwargs) -> tuple[bool, str]:
+    """兼容 MP V3 ScrapingChain 与旧版 MediaChain 的 scrape_metadata 签名。"""
+    try:
+        res = scraper.scrape_metadata(**kwargs)
+    except TypeError:
+        slim = {k: v for k, v in kwargs.items() if k in ("fileitem", "meta", "mediainfo", "init_folder", "parent", "overwrite")}
+        try:
+            res = scraper.scrape_metadata(**slim)
+        except TypeError:
+            slim2 = {k: v for k, v in slim.items() if k in ("fileitem", "meta", "mediainfo", "overwrite")}
+            res = scraper.scrape_metadata(**slim2)
+    if isinstance(res, tuple) and res:
+        ok = bool(res[0])
+        msg = str(res[1] if len(res) > 1 else "")
+        return ok, "" if ok else (msg or "scrape_returned_false")
+    if res is False:
+        return False, "scrape_returned_false"
+    return True, ""
+
+
+def _scrape_strm_with_scraper(
+    local_strm_path: str,
+    recognition: dict | None,
+    *,
+    scraper,
+    media_chain=None,
+    storage_chain=None,
+    file_item_cls=None,
+    meta_info_cls=None,
+    poster_downloader: Callable[[str], bytes] | None = None,
+) -> dict:
+    """统一刮削入口：电影走原文件刮削，剧集先补剧集根目录+季目录元数据再刮单集，并校验剧集 poster.jpg 不静默缺失。"""
+    rec = dict(recognition or {})
+    path = Path(local_strm_path)
+    mtype = str(rec.get("media_type") or "").strip().lower()
+    mediainfo = rec.get("mediainfo")
+    meta = rec.get("meta")
+
+    if not mtype:
+        mi_type = getattr(mediainfo, "type", None)
+        mi_type_val = str(getattr(mi_type, "value", mi_type) or "").strip().lower()
+        if "tv" in mi_type_val or "电视剧" in mi_type_val or _TV_EPISODE_FILE_RE.search(path.name):
+            mtype = "tv"
+        else:
+            mtype = "movie"
+
+    # 电影：MP V3 _handle_movie_scraping(type="file", init_folder=True) 已原生生成电影 NFO 与 poster/backdrop
+    if mtype != "tv":
+        item = _make_local_fileitem(path, is_dir=False, storage_chain=storage_chain, file_item_cls=file_item_cls)
+        ok, err = _call_scrape_metadata(
+            scraper,
+            fileitem=item,
+            meta=meta,
+            mediainfo=mediainfo,
+            init_folder=True,
+            overwrite=False,
+        )
+        if not ok:
+            return {"scraped": False, "engine": "mp_native", "path": str(path), "error": err or "scrape_returned_false"}
+        return {"scraped": True, "engine": "mp_native", "path": str(path)}
+
+    # 剧集：MP V3 _handle_tv_scraping 对 type="file" 仅刮单集（EPISODE），必须对剧集根目录与季目录传 type="dir"
+    # 才会触发 _initialize_tv_directory_metadata 生成 tvshow.nfo / poster.jpg / backdrop.jpg / seasonXX-poster.jpg。
+    if mediainfo is None and media_chain is not None:
+        tid_str = str(rec.get("tmdb_id") or "").strip()
+        if tid_str.isdigit():
+            try:
+                from app.schemas.types import MediaType as _MT
+                mp_tv_type = _MT.TV
+            except Exception:
+                mp_tv_type = "tv"
+            try:
+                mediainfo = media_chain.recognize_media(mtype=mp_tv_type, tmdbid=int(tid_str))
+            except Exception:
+                mediainfo = None
+
+    show_dir, season_dir = resolve_tv_scrape_dirs(path)
+    show_dir_item = _make_local_fileitem(show_dir, is_dir=True, storage_chain=storage_chain, file_item_cls=file_item_cls)
+    season_dir_item = (
+        _make_local_fileitem(season_dir, is_dir=True, storage_chain=storage_chain, file_item_cls=file_item_cls)
+        if season_dir is not None
+        else None
+    )
+    ep_file_item = _make_local_fileitem(path, is_dir=False, storage_chain=storage_chain, file_item_cls=file_item_cls)
+
+    errors: list[str] = []
+    before_assets = inspect_tv_show_metadata(show_dir)
+
+    # 1. 剧集根目录元数据（tvshow.nfo / poster.jpg / backdrop.jpg），overwrite=False 绝不覆盖已有文件
+    show_ok = True
+    if not (before_assets["poster"] and before_assets["tvshow_nfo"] and before_assets["backdrop"]):
+        show_meta = None
+        if meta_info_cls is not None:
+            try:
+                show_meta = meta_info_cls(show_dir.name)
+            except Exception:
+                show_meta = None
+        show_ok, show_err = _call_scrape_metadata(
+            scraper,
+            fileitem=show_dir_item,
+            meta=show_meta,
+            mediainfo=mediainfo,
+            init_folder=True,
+            recursive=False,
+            overwrite=False,
+        )
+        if not show_ok:
+            errors.append(f"剧集根目录刮削失败: {show_err}")
+
+    # 2. 季目录元数据（season.nfo / seasonXX-poster.jpg），传入 parent=show_dir_item 供 MP 写入根目录季海报
+    season_ok = True
+    if season_dir_item is not None and season_dir is not None:
+        season_meta = None
+        if meta_info_cls is not None:
+            try:
+                season_meta = meta_info_cls(season_dir.name)
+            except Exception:
+                season_meta = None
+        season_ok, season_err = _call_scrape_metadata(
+            scraper,
+            fileitem=season_dir_item,
+            meta=season_meta,
+            mediainfo=mediainfo,
+            init_folder=True,
+            parent=show_dir_item,
+            recursive=False,
+            overwrite=False,
+        )
+        if not season_ok:
+            errors.append(f"季目录刮削失败: {season_err}")
+
+    # 3. 单集文件元数据（episode .nfo / -thumb.jpg）
+    ep_ok, ep_err = _call_scrape_metadata(
+        scraper,
+        fileitem=ep_file_item,
+        meta=meta,
+        mediainfo=mediainfo,
+        init_folder=False,
+        parent=season_dir_item or show_dir_item,
+        overwrite=False,
+    )
+    if not ep_ok:
+        errors.append(f"分集刮削失败: {ep_err}")
+
+    # 4. 校验剧集根目录 poster.jpg 是否存在；若 MP 图片下载静默失败则尝试用 poster_url 兜底（绝不覆盖已有文件）
+    after_assets = inspect_tv_show_metadata(show_dir)
+    if show_dir.is_dir() and not after_assets["poster"]:
+        fallback_url = str(rec.get("poster_url") or "").strip()
+        if not fallback_url and mediainfo is not None:
+            raw_p = str(
+                getattr(mediainfo, "poster_path", "")
+                or (getattr(mediainfo, "tmdb_info", None) or {}).get("poster_path", "")
+                or ""
+            ).strip()
+            if raw_p:
+                fallback_url = f"https://image.tmdb.org/t/p/original{raw_p}" if raw_p.startswith("/") else raw_p
+        if fallback_url:
+            fb_ok, fb_err = _save_show_poster_fallback(
+                show_dir, fallback_url, poster_downloader=poster_downloader,
+            )
+            if not fb_ok and fb_err:
+                errors.append(fb_err)
+            after_assets = inspect_tv_show_metadata(show_dir)
+
+    missing_show_assets = [k for k, v in after_assets.items() if not v]
+    if show_dir.is_dir() and not after_assets["poster"]:
+        if not any("poster" in e.lower() or "海报" in e for e in errors):
+            errors.append(f"剧集根目录缺少海报 poster.jpg: {show_dir}")
+        err_text = "; ".join(errors)
+        _log_warn("PT115 剧集刮削缺少根目录海报: path=%s show_dir=%s err=%s", path, show_dir, err_text)
+        return {
+            "scraped": False,
+            "engine": "mp_native",
+            "path": str(path),
+            "show_dir": str(show_dir),
+            "show_assets": after_assets,
+            "missing_show_assets": missing_show_assets,
+            "error": err_text,
+        }
+
+    if not show_ok or not ep_ok:
+        err_text = "; ".join(errors) or "tv_scrape_failed"
+        _log_warn("PT115 剧集刮削未完全成功: path=%s show_dir=%s err=%s", path, show_dir, err_text)
+        return {
+            "scraped": False,
+            "engine": "mp_native",
+            "path": str(path),
+            "show_dir": str(show_dir),
+            "show_assets": after_assets,
+            "missing_show_assets": missing_show_assets,
+            "error": err_text,
+        }
+
+    return {
+        "scraped": True,
+        "engine": "mp_native",
+        "path": str(path),
+        "show_dir": str(show_dir),
+        "show_assets": after_assets,
+        "missing_show_assets": missing_show_assets,
+        "season_warning": "" if season_ok else "; ".join(errors),
+    }
+
+
 def _default_scrape_strm(local_strm_path: str, recognition: dict) -> dict:
     try:
         from app.schemas import FileItem
@@ -966,29 +1318,44 @@ def _default_scrape_strm(local_strm_path: str, recognition: dict) -> dict:
 
             scraper = MediaChain()
 
-        path = Path(local_strm_path)
-        item = FileItem(
-            storage="local",
-            type="file",
-            path=str(path),
-            name=path.name,
-            basename=path.stem,
-            extension=path.suffix.lstrip("."),
+        media_chain = None
+        try:
+            from app.chain.media import MediaChain as _MC
+
+            media_chain = _MC()
+        except Exception:
+            media_chain = None
+
+        storage_chain = None
+        try:
+            from app.chain.storage import StorageChain as _SC
+
+            storage_chain = _SC()
+        except Exception:
+            storage_chain = None
+
+        meta_info_cls = None
+        try:
+            from app.sdk.media import MetaInfo as _MetaInfo
+
+            meta_info_cls = _MetaInfo
+        except Exception:
+            try:
+                from app.core.metainfo import MetaInfo as _MetaInfo
+
+                meta_info_cls = _MetaInfo
+            except Exception:
+                meta_info_cls = None
+
+        return _scrape_strm_with_scraper(
+            local_strm_path,
+            recognition,
+            scraper=scraper,
+            media_chain=media_chain,
+            storage_chain=storage_chain,
+            file_item_cls=FileItem,
+            meta_info_cls=meta_info_cls,
         )
-        res = scraper.scrape_metadata(
-            fileitem=item,
-            meta=recognition.get("meta"),
-            mediainfo=recognition.get("mediainfo"),
-            overwrite=False,
-        )
-        if isinstance(res, tuple) and res and res[0] is False:
-            return {
-                "scraped": False,
-                "engine": "mp_native",
-                "path": str(path),
-                "error": str(res[1] if len(res) > 1 else "scrape_returned_false"),
-            }
-        return {"scraped": True, "engine": "mp_native", "path": str(path)}
     except Exception as exc:
         return {"scraped": False, "engine": "mp_native", "path": str(local_strm_path), "error": str(exc)}
 

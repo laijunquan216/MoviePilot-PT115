@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.95"
+    plugin_version = "0.9.96"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -174,6 +174,12 @@ class PT115Orchestrator(_PluginBase):
                 store,
                 exclude_job_ids=self._core_jobs.active_job_ids(),
             )
+        except Exception:
+            pass
+        try:
+            # 升级/启动时补齐 core_library_ledger 高频查询索引（幂等，已有索引立即返回）
+            with store.write() as db:
+                core_ledger.ensure_ledger_schema(db)
         except Exception:
             pass
         try:
@@ -1292,6 +1298,7 @@ class PT115Orchestrator(_PluginBase):
                             work_keys=discovered_keys,
                             build_strm_url=core_executor.build_p115_strm_url,
                             write_strm=core_executor.write_local_strm,
+                            ensure_tv_show_metadata=True,
                             on_progress=lambda p: report("repairing", p),
                             cancel_event=cancel,
                         )

@@ -33,6 +33,7 @@ from .core_ledger import (
     _LEDGER_DDL,
     _load_ledger_map_for_works,
     _load_ledger_maps,
+    invalidate_library_ledger_cache,
     _pick_library_root,
     compute_local_strm_path,
     compute_screening_summary,
@@ -1628,6 +1629,7 @@ def _restore_ledger_row(db, work_key: str, old_ledger_json: str, *, schema_ensur
         )
     else:
         db.execute("DELETE FROM core_library_ledger WHERE work_key=?", (work_key,))
+    invalidate_library_ledger_cache()
 
 
 def _build_scrape_group_key(strm_path: str, payload: dict) -> str:
@@ -1820,6 +1822,14 @@ class AsyncScrapeQueue:
                 elif not self._stop_event.is_set():
                     self._failed_at[item["key"]] = (monotonic(), last_err or "unknown")
                     self._stats["failed"] += 1
+                    _log_mp(
+                        "warning",
+                        "PT115 后台刮削失败（已尝试 %d 次，可稍后通过定点重扫或补齐STRM重试）: key=%s path=%s err=%s",
+                        self._max_attempts,
+                        item["key"],
+                        item["strm_path"],
+                        last_err or "unknown",
+                    )
 
             if scraped_ok or (not self._stop_event.is_set() and last_err):
                 self._persist_step_scrape_result(all_step_ids, scraped=scraped_ok, error_msg=last_err)
@@ -2075,6 +2085,11 @@ def execute_core_tasks(
                         "year": task_i.get("year"),
                         "season": task_i.get("season"),
                         "episode": task_i.get("episode"),
+                        "poster_url": str(
+                            task_i.get("poster_url")
+                            or (task_i.get("existing") or {}).get("poster_url")
+                            or ""
+                        ),
                     }
                     if scrape_queue is not None:
                         async_scrape_req = (strm_path_i, scrape_payload)
