@@ -48,7 +48,7 @@ from .core_mp_adapter import MPNativeAdapter, normalize_lower_ext
 _PICKCODE_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
 _logger = logging.getLogger(__name__)
 _MAX_CACHE_ENTRIES: Final[int] = 2000
-_NAME_CONFLICT_CODES: Final[set[int]] = {20004, 400008, 40008}
+# 仅凭 115 明确错误文案关键词判定重名冲突；20004 在 115 开放接口中表示「文件/记录不存在」，严禁归入重名冲突
 _NAME_CONFLICT_KEYWORDS: Final[tuple[str, ...]] = (
     "已存在", "重名", "同名", "already exist", "file exist", "duplicate", "name exist",
 )
@@ -136,10 +136,36 @@ def _format_115_error(resp: object, fallback: str = "无响应/网络或冷却")
 
 
 def _is_115_name_conflict(code: int | None, message: str) -> bool:
-    if code is not None and code in _NAME_CONFLICT_CODES:
-        return True
+    # 20004 / 430004 在 115 开放接口中明确表示「记录/路径不存在」，绝不误判为重名冲突
+    if code in (20004, 430004):
+        return False
     low = str(message or "").lower()
     return any(kw in low for kw in _NAME_CONFLICT_KEYWORDS)
+
+
+def _notify_if_115_rate_limited(code: int | None, message: str) -> None:
+    if (code == 429) or ("已达到当前访问上限" in str(message or "")):
+        GLOBAL_115_RATE_LIMITER.notify_rate_limited(60.0)
+
+
+def classify_deterministic_conflict_keep_code(step: dict) -> str:
+    """识别确定性目标名冲突类 blocked 步骤对应的留包子类 keep_code；
+    暂缓类 blocked（如 prefetch_dst 失败）与探测门 blocked 返回空字符串，维持原状态。
+    """
+    if not isinstance(step, dict) or str(step.get("status") or "") != "blocked":
+        return ""
+    bkind = str(step.get("block_kind") or "").strip()
+    if bkind == "name_conflict":
+        kc = str(step.get("demote_keep_code") or "").strip()
+        return kc if kc in ("duplicate_in_package", "not_better_than_library") else "not_better_than_library"
+    if bkind in ("transient_defer", "probe_gate"):
+        return ""
+    err = str(step.get("error") or "")
+    if "同批次目标文件名重复碰撞" in err:
+        return "duplicate_in_package"
+    if ("目标目录已存在同名目标文件" in err) or ("重命名命中同名冲突" in err):
+        return "not_better_than_library"
+    return ""
 
 _EXEC_DDL = (
     """
@@ -783,8 +809,7 @@ class MPStorageAdapter:
                     code, msg, detail = _format_115_error(resp, fallback="接口返回空（可能网络超时或风控冷却）")
                     last_detail = detail
                     last_conflict = _is_115_name_conflict(code, msg)
-                    if (code == 429) or ("已达到当前访问上限" in msg):
-                        GLOBAL_115_RATE_LIMITER.notify_rate_limited(60.0)
+                    _notify_if_115_rate_limited(code, msg)
                 else:
                     if not callable(rename_fn):
                         return False, "115 客户端不支持 rename", False
@@ -870,6 +895,7 @@ class MPStorageAdapter:
                         moved_back_ok = True
                         break
                     _c, _m, last_back_detail = _format_115_error(back)
+                    _notify_if_115_rate_limited(_c, _m)
                 except Exception as exc:
                     last_back_detail = f"{exc.__class__.__name__}: {exc}"
                 if attempt + 1 < attempts:
@@ -1018,6 +1044,7 @@ class MPStorageAdapter:
             resp = request_api("POST", "/open/ufile/move", **move_kwargs)
             if not isinstance(resp, dict) or not resp.get("state"):
                 _c, _m, m_detail = _format_115_error(resp)
+                _notify_if_115_rate_limited(_c, _m)
                 _log_mp("warning", "PT115 单文件移动失败: src=%s dst=%s detail=%s", src, dst_norm, m_detail)
                 raise RuntimeError(f"115 移动失败: {src} -> {dst_norm} ({m_detail})")
 
@@ -1303,6 +1330,7 @@ class MPStorageAdapter:
                 batch_ok = bool(isinstance(resp, dict) and resp.get("state"))
                 if not batch_ok:
                     _c, _m, bm_detail = _format_115_error(resp)
+                    _notify_if_115_rate_limited(_c, _m)
                     _log_mp("warning", "PT115 批量移动返回失败，核查目标目录并降级单文件: dst_dir=%s count=%d detail=%s", dst_dir, len(chunk), bm_detail)
             except Exception as exc:
                 _log_mp("warning", "PT115 批量移动异常，核查目标目录并降级单文件: dst_dir=%s count=%d err=%s", dst_dir, len(chunk), exc)
@@ -1932,6 +1960,8 @@ def execute_core_tasks(
         verified_item=None,
         verify_error: str = "",
         blocked_reason: str = "",
+        block_kind: str = "",
+        demote_keep_code: str = "",
     ) -> None:
         nonlocal done_count, failed_count, rolled_count, blocked_count
         idx_i = rec["idx"]
@@ -2136,7 +2166,7 @@ def execute_core_tasks(
                 async_scrape_req[1],
                 step_id=intent_step_id_i,
             )
-        step_results.append({
+        step_entry = {
             "step_order": idx_i,
             "object_id": str(task_i.get("object_id") or ""),
             "work_key": work_key_i,
@@ -2148,7 +2178,12 @@ def execute_core_tasks(
             "strm_path": strm_path_i,
             "scraped": scraped_i,
             "error": error_msg_i,
-        })
+        }
+        if block_kind:
+            step_entry["block_kind"] = block_kind
+        if demote_keep_code:
+            step_entry["demote_keep_code"] = demote_keep_code
+        step_results.append(step_entry)
         if on_progress is not None:
             on_progress({
                 "processed_files": idx_i,
@@ -2273,7 +2308,7 @@ def execute_core_tasks(
         _t_db = monotonic()
         _write_with_lock_retry(store, _upd_fb)
         timing_acc["db_write_s"] += monotonic() - _t_db
-        step_results.append({
+        fb_entry = {
             "step_order": idx_i,
             "object_id": str(task_i.get("object_id") or ""),
             "work_key": work_key_i,
@@ -2285,7 +2320,11 @@ def execute_core_tasks(
             "strm_path": "",
             "scraped": False,
             "error": err_i,
-        })
+        }
+        if st_i == "blocked":
+            fb_entry["block_kind"] = "name_conflict"
+            fb_entry["demote_keep_code"] = "not_better_than_library"
+        step_results.append(fb_entry)
         if on_progress is not None:
             on_progress({
                 "processed_files": idx_i,
@@ -2349,7 +2388,7 @@ def execute_core_tasks(
         if is_real:
             real_writes += int(bm.get("batch_calls") or 0)
 
-        # A.1 目标文件名碰撞预检拦截项：零移动直接标 blocked 留在大包
+        # A.1 目标文件名碰撞预检拦截项：零移动直接标 blocked 留在大包（属确定性冲突，同步时清掉待处理）
         blocked_list = list(bm.get("blocked") or [])
         if blocked_list:
             now_ts = int(time() * 1000)
@@ -2358,12 +2397,19 @@ def execute_core_tasks(
                 blocked_count += 1
                 failed_count += 1
                 blk_rows.append((blk_reason, now_ts, blk_ent["intent_step_id"]))
+                demote_kc = (
+                    "duplicate_in_package"
+                    if "同批次目标文件名重复碰撞" in str(blk_reason or "")
+                    else "not_better_than_library"
+                )
                 step_results.append({
                     "step_order": blk_ent["idx"],
                     "object_id": str(blk_ent["task"].get("object_id") or ""),
                     "work_key": blk_ent["work_key"],
                     "decision": blk_ent["decision"],
                     "status": "blocked",
+                    "block_kind": "name_conflict",
+                    "demote_keep_code": demote_kc,
                     "source_path": blk_ent["source_path"],
                     "target_path": blk_ent["target_path"],
                     "staging_path": "",
@@ -2413,6 +2459,8 @@ def execute_core_tasks(
                     _finalize_post_move(
                         {**ent, "moved_meta": None},
                         blocked_reason=ren_err or f"115 批量移动后重命名命中同名冲突: {ent['target_path']}",
+                        block_kind="name_conflict",
+                        demote_keep_code="not_better_than_library",
                     )
                 else:
                     _finalize_post_move(
@@ -2609,6 +2657,7 @@ def execute_core_tasks(
                             "work_key": work_key,
                             "decision": decision,
                             "status": "blocked",
+                            "block_kind": "probe_gate",
                             "source_path": source_path,
                             "target_path": target_path,
                             "staging_path": "",
@@ -2694,6 +2743,8 @@ def execute_core_tasks(
                 )
                 timing_acc["db_write_s"] += monotonic() - _t_db
 
+            step_block_kind = ""
+            step_demote_kc = ""
             try:
                 source_file_id = str(task.get("provider_id") or task.get("object_id") or "").strip()
                 source_pickcode = str(task.get("pickcode") or "").strip()
@@ -2715,9 +2766,10 @@ def execute_core_tasks(
                             dst_prefetch_err = str(getattr(storage, "_dst_prefetch_errors", {}).get(dst_dir_str) or "")
                     timing_acc["move_s"] += monotonic() - _t_mv
 
-                # A.2 已存在目标目录列举重试后仍失败：暂缓该季移动并标 blocked，绝不盲目移入导致同名碰撞漏检
+                # A.2 已存在目标目录列举重试后仍失败：暂缓该季移动并标 blocked（保留在待处理，下次执行自动再试）
                 if use_season_batch and dst_prefetch_err:
                     step_status = "blocked"
+                    step_block_kind = "transient_defer"
                     error_msg = f"115 目标目录列举失败（已重试），暂缓移动以避免同名碰撞漏检: {dst_dir_str} ({dst_prefetch_err})"
                     blocked_count += 1
                     failed_count += 1
@@ -2829,6 +2881,8 @@ def execute_core_tasks(
                 if staged_old and staging_path and _storage_exists(staging_path):
                     _storage_move(staging_path, old_cloud_path)
                 step_status = "blocked"
+                step_block_kind = "name_conflict"
+                step_demote_kc = "not_better_than_library"
                 error_msg = str(exc)
                 blocked_count += 1
                 failed_count += 1
@@ -2887,7 +2941,7 @@ def execute_core_tasks(
                 )
 
             _write_with_lock_retry(store, _update_step_and_run)
-            step_results.append({
+            cur_step_res = {
                 "step_order": idx,
                 "object_id": str(task.get("object_id") or ""),
                 "work_key": work_key,
@@ -2899,7 +2953,12 @@ def execute_core_tasks(
                 "strm_path": strm_path,
                 "scraped": scraped,
                 "error": error_msg,
-            })
+            }
+            if step_block_kind:
+                cur_step_res["block_kind"] = step_block_kind
+            if step_demote_kc:
+                cur_step_res["demote_keep_code"] = step_demote_kc
+            step_results.append(cur_step_res)
             if dst_dir_str in dst_dir_remaining and decision == "ADD" and not force_execute:
                 dst_dir_remaining[dst_dir_str] = max(0, dst_dir_remaining[dst_dir_str] - 1)
                 if dst_dir_remaining[dst_dir_str] == 0:
@@ -3241,12 +3300,47 @@ def list_live_source_missing_map(store) -> tuple[dict[str, str], dict[str, str]]
     return by_object, by_source
 
 
+def list_live_conflict_blocked_map(store) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
+    """查询真实执行中确定性重名冲突 blocked 步骤，按 object_id / source_path 返回 (keep_code, error)。
+    暂缓类 blocked（如 prefetch_dst 失败）与探测门 blocked 不在此列，保持原待处理/原语义。
+    """
+    by_object: dict[str, tuple[str, str]] = {}
+    by_source: dict[str, tuple[str, str]] = {}
+    with store.read() as db:
+        has_runs = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_execution_runs'").fetchone()
+        has_steps = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_execution_steps'").fetchone()
+        if not has_runs or not has_steps:
+            return by_object, by_source
+        rows = db.execute(
+            """
+            SELECT s.object_id, s.source_path, s.status, s.error
+            FROM core_execution_steps s
+            JOIN core_execution_runs r ON r.run_id = s.run_id
+            WHERE r.mode = 'live' AND s.status = 'blocked'
+            ORDER BY s.updated_at ASC, s.id ASC
+            """
+        ).fetchall()
+    for r in rows:
+        kc = classify_deterministic_conflict_keep_code(dict(r))
+        if not kc:
+            continue
+        oid = str(r["object_id"] or "").strip()
+        src = str(r["source_path"] or "").strip()
+        err = str(r["error"] or "115 目标文件名冲突（已拦截留在大包）")
+        if oid:
+            by_object[oid] = (kc, err)
+        if src:
+            by_source[src] = (kc, err)
+    return by_object, by_source
+
+
 def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
-    """将已完成且未回滚的真实执行记录、已确认源缺失记录与当前资源库账本动态同步到大包筛选结果上。"""
+    """将已完成且未回滚的真实执行记录、已确认源缺失记录、确定性重名冲突拦截记录与当前资源库账本动态同步到大包筛选结果上。"""
     if not isinstance(result, dict) or not isinstance(result.get("items"), list):
         return result
     by_object, by_source = list_live_executed_map(store)
     miss_by_object, miss_by_source = list_live_source_missing_map(store)
+    conflict_by_object, conflict_by_source = list_live_conflict_blocked_map(store)
     ledger_by_work, _ = _load_ledger_maps(store)
     executed_count = 0
     add_pending = 0
@@ -3299,6 +3393,7 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
             item.pop("executed_strm_path", None)
             item.pop("executed_at", None)
             miss_reason = miss_by_object.get(oid) or miss_by_source.get(src)
+            conflict_info = conflict_by_object.get(oid) or conflict_by_source.get(src)
             if miss_reason and item.get("decision") in ("ADD", "UPGRADE"):
                 item["decision"] = "KEEP_IN_PACKAGE"
                 item["decision_label"] = "留在原大包"
@@ -3307,6 +3402,15 @@ def enrich_screening_with_executions(store, result: dict | None) -> dict | None:
                 item["target"] = None
                 item["staging_path"] = ""
                 item["reason"] = miss_reason
+            elif conflict_info and item.get("decision") in ("ADD", "UPGRADE"):
+                c_kc, c_reason = conflict_info
+                item["decision"] = "KEEP_IN_PACKAGE"
+                item["decision_label"] = "留在原大包"
+                item["keep_reason_code"] = c_kc
+                item["manual_eligible"] = False
+                item["target"] = None
+                item["staging_path"] = ""
+                item["reason"] = c_reason
             dec = item.get("decision")
             if dec == "ADD":
                 add_pending += 1

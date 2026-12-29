@@ -584,6 +584,24 @@ def mark_stale_running_jobs_interrupted(
     return count
 
 
+def _classify_conflict_blocked_keep_code(st: dict[str, Any]) -> str:
+    """识别确定性重名冲突 blocked 步骤的降级 keep_code；暂缓类（prefetch 失败）与探测门 blocked 返回空。"""
+    if str(st.get("status") or "") != "blocked":
+        return ""
+    bkind = str(st.get("block_kind") or "").strip()
+    if bkind == "name_conflict":
+        kc = str(st.get("demote_keep_code") or "").strip()
+        return kc if kc in ("duplicate_in_package", "not_better_than_library") else "not_better_than_library"
+    if bkind in ("transient_defer", "probe_gate"):
+        return ""
+    err = str(st.get("error") or "")
+    if "同批次目标文件名重复碰撞" in err:
+        return "duplicate_in_package"
+    if ("目标目录已存在同名目标文件" in err) or ("重命名命中同名冲突" in err):
+        return "not_better_than_library"
+    return ""
+
+
 def mark_screen_items_executed_incremental(
     store,
     executed_steps: list[dict[str, Any]],
@@ -591,19 +609,29 @@ def mark_screen_items_executed_incremental(
     run_id: str = "",
     job_id: str = "",
 ) -> bool:
-    """增量更新 core_screen_items 的已执行标记与汇总计数（<5ms），避免每 100 项全表重写 66,522 行。
+    """增量更新 core_screen_items 的已执行标记、确定性重名冲突降级留包与汇总计数（<5ms），避免每 100 项全表扫描 66,522 行。
+    - done / skipped_exists：标 executed=1；
+    - 确定性重名冲突类 blocked：降级为 KEEP_IN_PACKAGE（清掉待处理、保留原因可见、文件留在大包不动）；
+    - 暂缓类 blocked（prefetch_dst 失败）与探测门 blocked：保持原待处理/原语义不变；
     若尚未物化落表（旧库），返回 False 由调用方回退全量同步。
     """
     done_by_oid: dict[str, dict[str, Any]] = {}
+    conflict_by_oid: dict[str, tuple[str, dict[str, Any]]] = {}
     for st in executed_steps or []:
         if not isinstance(st, dict):
             continue
-        if str(st.get("status") or "") not in ("done", "skipped_exists"):
-            continue
         oid = str(st.get("object_id") or "").strip()
-        if oid:
+        if not oid:
+            continue
+        st_val = str(st.get("status") or "")
+        if st_val in ("done", "skipped_exists"):
             done_by_oid[oid] = st
-    if not done_by_oid:
+            conflict_by_oid.pop(oid, None)
+        elif st_val == "blocked":
+            kc = _classify_conflict_blocked_keep_code(st)
+            if kc and oid not in done_by_oid:
+                conflict_by_oid[oid] = (kc, st)
+    if not done_by_oid and not conflict_by_oid:
         return True
 
     job = get_job(store, job_id, include_items=False) if job_id else get_latest_done_job(store, kind="package_screen", include_items=False)
@@ -629,11 +657,13 @@ def mark_screen_items_executed_incremental(
             return False
         db.execute("CREATE INDEX IF NOT EXISTS idx_screen_items_job_work ON core_screen_items(job_id, work_key)")
 
-        oids = list(done_by_oid.keys())
-        updates: list[tuple[str, str, str]] = []
+        all_oids = list(dict.fromkeys([*done_by_oid.keys(), *conflict_by_oid.keys()]))
+        done_updates: list[tuple[str, str, str]] = []
+        demote_updates: list[tuple[str, str, str, str]] = []
         transitioned_rows: list[dict[str, Any]] = []
-        for i in range(0, len(oids), 400):
-            chunk = oids[i:i + 400]
+        demoted_rows: list[dict[str, Any]] = []
+        for i in range(0, len(all_oids), 400):
+            chunk = all_oids[i:i + 400]
             ph = ",".join("?" for _ in chunk)
             rows = db.execute(
                 f"""
@@ -645,9 +675,6 @@ def mark_screen_items_executed_incremental(
             ).fetchall()
             for r in rows:
                 oid = str(r["object_id"] or "")
-                st = done_by_oid.get(oid)
-                if not st:
-                    continue
                 try:
                     item_obj = json.loads(r["item_json"])
                 except Exception:
@@ -655,21 +682,48 @@ def mark_screen_items_executed_incremental(
                 if not isinstance(item_obj, dict):
                     continue
                 was_executed = int(r["executed"] or 0) == 1
-                item_obj["executed"] = True
-                if run_id:
-                    item_obj["executed_run_id"] = run_id
-                if st.get("target_path"):
-                    item_obj["executed_target_path"] = str(st["target_path"])
-                if st.get("strm_path"):
-                    item_obj["executed_strm_path"] = str(st["strm_path"])
-                updates.append((json.dumps(item_obj, ensure_ascii=False, default=str), jid, oid))
-                if not was_executed:
-                    transitioned_rows.append({
+                prev_dec = str(r["decision"] or "")
+
+                st = done_by_oid.get(oid)
+                if st is not None:
+                    item_obj["executed"] = True
+                    if run_id:
+                        item_obj["executed_run_id"] = run_id
+                    if st.get("target_path"):
+                        item_obj["executed_target_path"] = str(st["target_path"])
+                    if st.get("strm_path"):
+                        item_obj["executed_strm_path"] = str(st["strm_path"])
+                    done_updates.append((json.dumps(item_obj, ensure_ascii=False, default=str), jid, oid))
+                    if not was_executed:
+                        transitioned_rows.append({
+                            "work_key": str(r["work_key"] or ""),
+                            "media_type": str(r["media_type"] or ""),
+                            "decision": prev_dec,
+                            "keep_code": str(r["keep_code"] or ""),
+                            "probed": int(r["probed"] or 0),
+                            "probe_verified": int(r["probe_verified"] or 0),
+                        })
+                    continue
+
+                c_entry = conflict_by_oid.get(oid)
+                if c_entry is not None and (not was_executed) and prev_dec in ("ADD", "UPGRADE"):
+                    new_kc, c_st = c_entry
+                    err_reason = str(c_st.get("error") or "115 目标文件名冲突（已拦截留在大包）")
+                    item_obj["decision"] = "KEEP_IN_PACKAGE"
+                    item_obj["decision_label"] = "留在原大包"
+                    item_obj["keep_reason_code"] = new_kc
+                    item_obj["manual_eligible"] = False
+                    item_obj["target"] = None
+                    item_obj["staging_path"] = ""
+                    item_obj["reason"] = err_reason
+                    if run_id:
+                        item_obj["conflict_run_id"] = run_id
+                    demote_updates.append((new_kc, json.dumps(item_obj, ensure_ascii=False, default=str), jid, oid))
+                    demoted_rows.append({
                         "work_key": str(r["work_key"] or ""),
                         "media_type": str(r["media_type"] or ""),
-                        "decision": str(r["decision"] or ""),
-                        "keep_code": str(r["keep_code"] or ""),
-                        "probed": int(r["probed"] or 0),
+                        "prev_decision": prev_dec,
+                        "new_keep_code": new_kc,
                         "probe_verified": int(r["probe_verified"] or 0),
                     })
 
@@ -690,7 +744,8 @@ def mark_screen_items_executed_incremental(
             and "KEEP_MISSING_NO_RULE" in keep_counts
         )
 
-        if has_baseline and updates:
+        has_any_update = bool(done_updates or demote_updates)
+        if has_baseline and has_any_update:
             # O(len(updates) + touched_works) 精确增量更新：仅对本批涉及的少数作品查索引，绝不扫描全表 66,522 行
             touched_works: dict[str, bool] = {}
             for tr in transitioned_rows:
@@ -698,23 +753,34 @@ def mark_screen_items_executed_incremental(
                 if wid:
                     is_tv_prefix = (tr["media_type"] == "tv" and wid.startswith("tv:"))
                     touched_works[wid] = touched_works.get(wid, False) or is_tv_prefix
+            for dr in demoted_rows:
+                wid = _work_id_from_row(dr["media_type"], dr["work_key"])
+                if wid:
+                    is_tv_prefix = (dr["media_type"] == "tv" and wid.startswith("tv:"))
+                    touched_works[wid] = touched_works.get(wid, False) or is_tv_prefix
 
             before_flags = {
                 wid: _query_work_flags(db, jid, wid, is_tv)
                 for wid, is_tv in touched_works.items()
             }
 
-            db.executemany(
-                "UPDATE core_screen_items SET executed=1, keep_code='', item_json=? WHERE job_id=? AND object_id=?",
-                updates,
-            )
+            if done_updates:
+                db.executemany(
+                    "UPDATE core_screen_items SET executed=1, keep_code='', item_json=? WHERE job_id=? AND object_id=?",
+                    done_updates,
+                )
+            if demote_updates:
+                db.executemany(
+                    "UPDATE core_screen_items SET decision='KEEP_IN_PACKAGE', keep_code=?, manual_eligible=0, item_json=? WHERE job_id=? AND object_id=?",
+                    demote_updates,
+                )
 
             after_flags = {
                 wid: _query_work_flags(db, jid, wid, is_tv)
                 for wid, is_tv in touched_works.items()
             }
 
-            # 1) 文件级精确 delta
+            # 1a) done/skipped_exists 文件级精确 delta
             for tr in transitioned_rows:
                 summary["executed"] = int(summary.get("executed") or 0) + 1
                 dec = tr["decision"]
@@ -746,6 +812,24 @@ def mark_screen_items_executed_incremental(
                         keep_counts["KEEP_NOT_BETTER"] = max(0, int(keep_counts.get("KEEP_NOT_BETTER") or 0) - 1)
                 if dec in ("ADD", "UPGRADE") and tr["probe_verified"] == 0:
                     summary["pending_verify"] = max(0, int(summary.get("pending_verify") or 0) - 1)
+
+            # 1b) 确定性重名冲突降级留包的文件级精确 delta
+            for dr in demoted_rows:
+                pdec = dr["prev_decision"]
+                if pdec == "ADD":
+                    summary["add"] = max(0, int(summary.get("add") or 0) - 1)
+                elif pdec == "UPGRADE":
+                    summary["upgrade"] = max(0, int(summary.get("upgrade") or 0) - 1)
+                if dr["probe_verified"] == 0:
+                    summary["pending_verify"] = max(0, int(summary.get("pending_verify") or 0) - 1)
+                summary["keep_in_package"] = int(summary.get("keep_in_package") or 0) + 1
+                nkc = dr["new_keep_code"]
+                if nkc == "duplicate_in_package":
+                    summary["keep_intra_dup"] = int(summary.get("keep_intra_dup") or 0) + 1
+                    keep_counts["KEEP_INTRA_DUP"] = int(keep_counts.get("KEEP_INTRA_DUP") or 0) + 1
+                elif nkc == "not_better_than_library":
+                    summary["keep_not_better"] = int(summary.get("keep_not_better") or 0) + 1
+                    keep_counts["KEEP_NOT_BETTER"] = int(keep_counts.get("KEEP_NOT_BETTER") or 0) + 1
 
             # 2) 作品级精确 delta（仅比较本批涉及的少数作品的前后标志）
             d_exec_w = d_pend_w = d_add_w = d_upg_w = d_keep_w = 0
@@ -779,13 +863,18 @@ def mark_screen_items_executed_incremental(
             )
             return True
 
-        if has_baseline and not updates:
+        if has_baseline and not has_any_update:
             return True
 
-        if updates:
+        if done_updates:
             db.executemany(
                 "UPDATE core_screen_items SET executed=1, keep_code='', item_json=? WHERE job_id=? AND object_id=?",
-                updates,
+                done_updates,
+            )
+        if demote_updates:
+            db.executemany(
+                "UPDATE core_screen_items SET decision='KEEP_IN_PACKAGE', keep_code=?, manual_eligible=0, item_json=? WHERE job_id=? AND object_id=?",
+                demote_updates,
             )
 
         # 首次/旧汇总缺基线字段时回退一次全量 SQL 聚合建立基线，后续批次全走 O(1) 增量路径

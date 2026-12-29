@@ -620,6 +620,194 @@ class Batch32HardeningAndPerfTests(unittest.TestCase):
         self.assertLessEqual(len(cache), 100)
         self.assertIn("k249", cache)
 
+    def test_r1_code_20004_never_classified_as_name_conflict(self) -> None:
+        """复核项1：115 错误码 20004 表示文件不存在，绝不可误分类为重名冲突 blocked；无实测依据的硬编码错误码已移除，靠关键词兜底。"""
+        self.assertFalse(core_executor._is_115_name_conflict(20004, "文件不存在"))
+        self.assertFalse(core_executor._is_115_name_conflict(20004, "记录已存在"))
+        self.assertFalse(core_executor._is_115_name_conflict(430004, "路径不存在"))
+        self.assertFalse(core_executor._is_115_name_conflict(400008, ""))
+        self.assertFalse(core_executor._is_115_name_conflict(40008, "未知业务错"))
+        self.assertTrue(core_executor._is_115_name_conflict(400008, "目标文件名已存在"))
+        self.assertTrue(core_executor._is_115_name_conflict(None, "duplicate file name"))
+
+        # 端到端验证：改名返回 20004 必须标 rolled_back（绝非 blocked）并保留 code=20004
+        client = _RealisticU115Client()
+        src_dir = "/电视剧大包/测试20004/Season 1"
+        dst_dir = "/影视资源/电视剧/国产剧/测试20004 (2025)/Season 1"
+        client.add_file(f"{src_dir}/S01E01.mp4", "66001")
+        client.add_file(f"{src_dir}/S01E02.mp4", "66002")
+        tasks = [
+            _make_task("66001", f"{src_dir}/S01E01.mp4", f"{dst_dir}/测试20004 - S01E01.mp4", show_id=70007, ep=1),
+            _make_task("66002", f"{src_dir}/S01E02.mp4", f"{dst_dir}/测试20004 - S01E02.mp4", show_id=70007, ep=2),
+        ]
+        client.on_rename = lambda fid, _n, _c: (
+            {"state": False, "code": 20004, "message": "文件不存在"} if fid == "66001" else None
+        )
+        storage = core_executor.MPStorageAdapter("u115-test", client=client, min_interval_seconds=0.0)
+        with patch.object(core_executor, "sleep", return_value=None):
+            res = core_executor.execute_core_tasks(
+                self.store, tasks, self.cfg, _StubAdapter(), storage=storage, dry_run=False, now=self.now,
+            )
+        by_oid = {s["object_id"]: s for s in res["steps"]}
+        self.assertEqual(by_oid["66001"]["status"], "rolled_back")
+        self.assertIn("code=20004", by_oid["66001"]["error"])
+        self.assertEqual(res["counts"]["blocked"], 0)
+        self.assertEqual(res["counts"]["rolled_back"], 1)
+        self.assertEqual(by_oid["66002"]["status"], "done")
+
+    def test_r2_deterministic_conflict_clears_pending_and_transient_defer_stays_pending(self) -> None:
+        """复核项2：确定性重名冲突 blocked 清出待处理（降级 KEEP_IN_PACKAGE 且原因可见），暂缓类 blocked 留在待处理，O(1) 同步与全表聚合等价。"""
+        job = core_jobs.create_job(self.store, "package_screen")
+        jid = job["job_id"]
+        items_seed = [
+            ("warm0", "tv:800:S01E01", "tv", "ADD"),
+            ("a_e1", "tv:801:S01E01", "tv", "ADD"),  # 目标已存在碰撞 -> not_better_than_library
+            ("a_e2", "tv:801:S01E02", "tv", "ADD"),  # 同批目标重名碰撞 -> duplicate_in_package
+            ("a_e3", "tv:801:S01E03", "tv", "ADD"),  # 正常 done
+            ("b_e1", "tv:802:S01E01", "tv", "ADD"),  # prefetch 失败暂缓 -> 保留待处理
+            ("b_e2", "tv:802:S01E02", "tv", "ADD"),  # prefetch 失败暂缓 -> 保留待处理
+            ("c_e1", "tv:803:S01E01", "tv", "ADD"),  # probe_gate blocked -> 维持原语义
+        ]
+        rows = []
+        for idx, (oid, wk, mt, dec) in enumerate(items_seed):
+            ij = json.dumps({
+                "object_id": oid,
+                "work_key": wk,
+                "media_type": mt,
+                "decision": dec,
+                "executed": False,
+                "manual_eligible": True,
+                "source_path": f"/电视剧大包/{oid}.mp4",
+                "target": {"target_path": f"/影视资源/电视剧/{oid}.mp4"},
+                "reason": "命中 P1",
+            }, ensure_ascii=False)
+            rows.append((jid, idx, oid, f"/电视剧大包/{oid}.mp4", wk, mt, oid, dec, 0, "", 1, 1, 1, oid, ij))
+
+        with self.store.write() as db:
+            core_jobs._ensure_jobs_ddl(db, self.store)
+            db.executemany("INSERT INTO core_screen_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            db.execute(
+                "UPDATE core_jobs SET status='done', result_json=? WHERE job_id=?",
+                (json.dumps({"items_materialized": True, "summary": {}, "keep_filter_counts": {}, "probe_counts": {}}), jid),
+            )
+
+        # 第 1 步先建立基线
+        core_jobs.mark_screen_items_executed_incremental(
+            self.store, [{"object_id": "warm0", "status": "done"}], run_id="r-warm", job_id=jid,
+        )
+
+        # 第 2 步走 O(1) 增量路径，同时处理 done + 两类确定性重名冲突 + 暂缓类 + 探测门
+        steps = [
+            {
+                "object_id": "a_e1",
+                "status": "blocked",
+                "block_kind": "name_conflict",
+                "demote_keep_code": "not_better_than_library",
+                "error": "115 目标目录已存在同名目标文件（已拦截留在大包，避免移入后改名失败回滚）: /影视资源/电视剧/a_e1.mp4",
+            },
+            {
+                "object_id": "a_e2",
+                "status": "blocked",
+                "block_kind": "name_conflict",
+                "demote_keep_code": "duplicate_in_package",
+                "error": "同批次目标文件名重复碰撞（已拦截留在大包，避免移入后改名失败回滚）: /影视资源/电视剧/a_e2.mp4",
+            },
+            {"object_id": "a_e3", "status": "done", "target_path": "/影视资源/电视剧/a_e3.mp4"},
+            {
+                "object_id": "b_e1",
+                "status": "blocked",
+                "block_kind": "transient_defer",
+                "error": "115 目标目录列举失败（已重试），暂缓移动以避免同名碰撞漏检: /影视资源/电视剧/b",
+            },
+            {
+                "object_id": "b_e2",
+                "status": "blocked",
+                "block_kind": "transient_defer",
+                "error": "115 目标目录列举失败（已重试），暂缓移动以避免同名碰撞漏检: /影视资源/电视剧/b",
+            },
+            {
+                "object_id": "c_e1",
+                "status": "blocked",
+                "block_kind": "probe_gate",
+                "error": "执行前探测门拦截：不优于现库",
+            },
+        ]
+        core_jobs.mark_screen_items_executed_incremental(self.store, steps, run_id="r-mix", job_id=jid)
+
+        # 1) 验证 PENDING 视图：确定性冲突项（a_e1/a_e2）与 done（a_e3）已清出待处理；暂缓项（b_e1/b_e2）与探测门项仍在待处理
+        pending = core_jobs.query_screen_items_page(self.store, jid, view="PENDING", page=1, page_size=50)
+        pending_oids = {it["object_id"] for it in pending["items"]}
+        self.assertNotIn("a_e1", pending_oids)
+        self.assertNotIn("a_e2", pending_oids)
+        self.assertNotIn("a_e3", pending_oids)
+        self.assertIn("b_e1", pending_oids)
+        self.assertIn("b_e2", pending_oids)
+        self.assertIn("c_e1", pending_oids)
+
+        # 2) 验证确定性冲突项落在 KEEP_IN_PACKAGE 且原因可见、manual_eligible=False、文件未标 executed
+        keep = core_jobs.query_screen_items_page(self.store, jid, view="KEEP_IN_PACKAGE", page=1, page_size=50)
+        keep_by_oid = {it["object_id"]: it for it in keep["items"]}
+        self.assertEqual(set(keep_by_oid.keys()), {"a_e1", "a_e2"})
+        self.assertEqual(keep_by_oid["a_e1"]["keep_reason_code"], "not_better_than_library")
+        self.assertIn("目标目录已存在同名目标文件", keep_by_oid["a_e1"]["reason"])
+        self.assertFalse(keep_by_oid["a_e1"]["manual_eligible"])
+        self.assertFalse(keep_by_oid["a_e1"]["executed"])
+        self.assertEqual(keep_by_oid["a_e2"]["keep_reason_code"], "duplicate_in_package")
+        self.assertIn("同批次目标文件名重复碰撞", keep_by_oid["a_e2"]["reason"])
+
+        # 3) 验证 O(1) 同步后的所有计数与全表 SQL 聚合 100% 等价
+        j = core_jobs.get_job(self.store, jid, include_items=False)
+        sm = j["result"]["summary"]
+        kc = j["result"]["keep_filter_counts"]
+        self.assertEqual(sm["total"], 7)
+        self.assertEqual(sm["executed"], 2)       # warm0 + a_e3
+        self.assertEqual(sm["add"], 3)            # b_e1 + b_e2 + c_e1
+        self.assertEqual(sm["keep_in_package"], 2)  # a_e1 + a_e2
+        self.assertEqual(sm["keep_not_better"], 1)
+        self.assertEqual(sm["keep_intra_dup"], 1)
+        self.assertEqual(kc["KEEP_NOT_BETTER"], 1)
+        self.assertEqual(kc["KEEP_INTRA_DUP"], 1)
+        self.assertEqual(sm["executed_works"], 2)  # tv:800 + tv:801
+        self.assertEqual(sm["pending_works"], 2)   # tv:802 + tv:803（tv:801 全部清出待处理！）
+        self.assertEqual(sm["add_works"], 2)
+        self.assertEqual(sm["keep_works"], 1)      # tv:801
+
+        # 4) 验证重复同步幂等，不重复扣减
+        core_jobs.mark_screen_items_executed_incremental(self.store, steps, run_id="r-mix", job_id=jid)
+        j2 = core_jobs.get_job(self.store, jid, include_items=False)
+        self.assertEqual(j2["result"]["summary"], sm)
+        self.assertEqual(j2["result"]["keep_filter_counts"], kc)
+
+        # 5) 验证全量回退路径 enrich_screening_with_executions 对持久化 core_execution_steps 行为一致
+        with self.store.write() as db:
+            core_executor._ensure_tables(db)
+            db.execute(
+                "INSERT INTO core_execution_runs(run_id, mode, status, total_steps, done_steps, failed_steps, rolled_back_steps, real_115_writes, created_at, updated_at) VALUES ('run-live-1','live','partial',2,0,2,0,0,1,1)"
+            )
+            db.execute(
+                "INSERT INTO core_execution_steps(run_id, step_order, object_id, work_key, decision, status, source_path, target_path, staging_path, old_cloud_path, strm_path, scraped, error, old_ledger_json, new_ledger_json, old_strm_path, old_strm_content, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("run-live-1", 1, "a_e1", "tv:801:S01E01", "ADD", "blocked", "/电视剧大包/a_e1.mp4", "/影视资源/电视剧/a_e1.mp4", "", "", "", 0, "115 目标目录已存在同名目标文件（已拦截留在大包）: /影视资源/电视剧/a_e1.mp4", "", "", "", "", 1),
+            )
+            db.execute(
+                "INSERT INTO core_execution_steps(run_id, step_order, object_id, work_key, decision, status, source_path, target_path, staging_path, old_cloud_path, strm_path, scraped, error, old_ledger_json, new_ledger_json, old_strm_path, old_strm_content, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("run-live-1", 2, "b_e1", "tv:802:S01E01", "ADD", "blocked", "/电视剧大包/b_e1.mp4", "/影视资源/电视剧/b_e1.mp4", "", "", "", 0, "115 目标目录列举失败（已重试），暂缓移动以避免同名碰撞漏检: /影视资源/电视剧/b", "", "", "", "", 1),
+            )
+        enriched = core_executor.enrich_screening_with_executions(
+            self.store,
+            {
+                "items": [
+                    {"object_id": "a_e1", "work_key": "tv:801:S01E01", "decision": "ADD", "source_path": "/电视剧大包/a_e1.mp4"},
+                    {"object_id": "b_e1", "work_key": "tv:802:S01E01", "decision": "ADD", "source_path": "/电视剧大包/b_e1.mp4"},
+                ],
+                "summary": {},
+            },
+        )
+        e_by_oid = {it["object_id"]: it for it in enriched["items"]}
+        self.assertEqual(e_by_oid["a_e1"]["decision"], "KEEP_IN_PACKAGE")
+        self.assertEqual(e_by_oid["a_e1"]["keep_reason_code"], "not_better_than_library")
+        self.assertFalse(e_by_oid["a_e1"]["manual_eligible"])
+        self.assertEqual(e_by_oid["b_e1"]["decision"], "ADD")
+
 
 if __name__ == "__main__":
     unittest.main()
