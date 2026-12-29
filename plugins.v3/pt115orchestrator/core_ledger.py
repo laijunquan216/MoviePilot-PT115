@@ -2935,6 +2935,7 @@ def repair_missing_strm_and_scrape(
                 "season": row.get("season"),
                 "episode": row.get("episode"),
                 "poster_url": str(row.get("poster_url") or ""),
+                "scrape_episode_file": False,
             })
             scrape_ok = bool((scrape_res or {}).get("scraped", False))
             if scrape_ok:

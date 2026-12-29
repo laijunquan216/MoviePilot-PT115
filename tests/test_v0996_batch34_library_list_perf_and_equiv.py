@@ -539,6 +539,7 @@ class Batch34LibraryListPerfAndEquivTest(unittest.TestCase):
     def test_5_tv_scrape_generates_show_and_season_metadata_without_overwriting_existing(self) -> None:
         """剧集刮削必须先刮剧集根目录+季目录再刮单集（生成 poster/backdrop/tvshow.nfo/season poster），且绝不覆盖已有文件。"""
         core_mp_adapter = self.plugin_mod.core_mp_adapter
+        core_mp_adapter.clear_tv_scrape_caches()
 
         class FakeFileItem:
             def __init__(self, **kw):
@@ -611,7 +612,8 @@ class Batch34LibraryListPerfAndEquivTest(unittest.TestCase):
             self.assertTrue((season_dir / "season.nfo").is_file())
             self.assertTrue((season_dir / "庆余年 - S01E01.nfo").is_file())
 
-            # 已有自定义 poster.jpg 绝不覆盖，但缺失的 tvshow.nfo/backdrop.jpg 仍应补齐
+            # 已有自定义 poster.jpg 绝不覆盖，但缺失的 tvshow.nfo/backdrop.jpg 仍应补齐（清进程缓存模拟冷启）
+            core_mp_adapter.clear_tv_scrape_caches()
             custom_bytes = b"CUSTOM_USER_POSTER_" + b"X" * 100
             (show_dir / "poster.jpg").write_bytes(custom_bytes)
             (show_dir / "tvshow.nfo").unlink()
@@ -628,7 +630,7 @@ class Batch34LibraryListPerfAndEquivTest(unittest.TestCase):
             self.assertTrue((show_dir / "tvshow.nfo").is_file())
             self.assertTrue((show_dir / "backdrop.jpg").is_file())
 
-            # 全部剧集根目录元数据已齐全时，后续分集不再重复调用 show_dir 刮削
+            # 全部剧集根目录元数据与季元数据均已齐全时，后续分集跳过 show_dir 与 season_dir（只刮单集）
             scraper3 = FakeMPScraper()
             ep2_strm = season_dir / "庆余年 - S01E02.strm"
             ep2_strm.write_text("http://strm/ep2", encoding="utf-8")
@@ -639,8 +641,7 @@ class Batch34LibraryListPerfAndEquivTest(unittest.TestCase):
                 file_item_cls=FakeFileItem,
             )
             self.assertTrue(res3["scraped"])
-            self.assertEqual([c["type"] for c in scraper3.calls], ["dir", "file"])
-            self.assertEqual(Path(scraper3.calls[0]["path"].rstrip("/")), season_dir)
+            self.assertEqual([c["type"] for c in scraper3.calls], ["file"])
 
     def test_6_tv_scrape_poster_fallback_and_non_silent_failure_with_async_retry(self) -> None:
         """MP 静默未落盘海报时支持 poster_url 兜底；无海报且兜底失败必须返回 scraped=False 供记录与重试，绝不静默成功。"""
@@ -816,6 +817,125 @@ class Batch34LibraryListPerfAndEquivTest(unittest.TestCase):
                 self.assertEqual(scraped_calls, [])
             finally:
                 st.stop()
+
+    def test_8_lightweight_per_work_dedup_mediainfo_reuse_and_no_recursive_dir_scrape(self) -> None:
+        """轻量性能守卫：按 work 复用 mediainfo 不重复查 TMDB、跨季不重刮根目录、绝不触发 recursive=True 全集遍历。"""
+        from types import SimpleNamespace
+
+        core_mp_adapter = self.plugin_mod.core_mp_adapter
+        core_mp_adapter.clear_tv_scrape_caches()
+
+        class FakeFileItem:
+            def __init__(self, **kw):
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+        class CountingMediaChain:
+            def __init__(self):
+                self.calls = 0
+
+            def recognize_media(self, mtype=None, tmdbid=None):
+                self.calls += 1
+                return SimpleNamespace(
+                    tmdb_id=int(tmdbid), title="测试41集剧", year=2024, type="电视剧",
+                    poster_path="/p41.jpg", tmdb_info={"poster_path": "/p41.jpg"},
+                )
+
+        class LightweightMPScraper:
+            def __init__(self):
+                self.dir_calls: list[tuple[str, bool]] = []
+                self.file_calls: list[str] = []
+
+            def scrape_metadata(self, *, fileitem, meta=None, mediainfo=None, init_folder=True, parent=None, overwrite=False, recursive=True):
+                if fileitem.type == "dir":
+                    # 严禁任何 recursive=True 调用（防 85s/部 41 集遍历）
+                    assert recursive is False, "严禁对剧集目录触发 recursive=True"
+                    self.dir_calls.append((fileitem.path.rstrip("/"), recursive))
+                    p = Path(fileitem.path.rstrip("/"))
+                    if p.name.lower().startswith("season"):
+                        (p / "season.nfo").write_text("<season/>", encoding="utf-8")
+                        parent_dir = Path(parent.path.rstrip("/")) if parent else p.parent
+                        s_no = "01" if "1" in p.name else "02"
+                        (parent_dir / f"season{s_no}-poster.jpg").write_bytes(b"SP" * 40)
+                    else:
+                        # 刻意不生成 backdrop，验证按 work 去重后第 2 季仍不重刮根目录
+                        (p / "tvshow.nfo").write_text("<tvshow/>", encoding="utf-8")
+                        (p / "poster.jpg").write_bytes(b"P" * 100)
+                        (p / "clearlogo.png").write_bytes(b"L" * 100)
+                else:
+                    self.file_calls.append(fileitem.path)
+                return True, "ok"
+
+        with TemporaryDirectory() as td:
+            show_dir = Path(td) / "测试41集剧 (2024)"
+            s1_dir = show_dir / "Season 1"
+            s2_dir = show_dir / "Season 2"
+            s1_dir.mkdir(parents=True)
+            s2_dir.mkdir(parents=True)
+            # 放置 41 集 .strm
+            for ep in range(1, 42):
+                (s1_dir / f"测试41集剧 - S01E{ep:02d}.strm").write_text(f"http://strm/{ep}", encoding="utf-8")
+            (s2_dir / "测试41集剧 - S02E01.strm").write_text("http://strm/s2e1", encoding="utf-8")
+
+            mc = CountingMediaChain()
+            sc = LightweightMPScraper()
+            t0 = time.perf_counter()
+            r1 = core_mp_adapter._scrape_strm_with_scraper(
+                str(s1_dir / "测试41集剧 - S01E01.strm"),
+                {"media_type": "tv", "tmdb_id": "4141", "title": "测试41集剧", "season": 1, "episode": 1},
+                scraper=sc, media_chain=mc, file_item_cls=FakeFileItem,
+            )
+            r2 = core_mp_adapter._scrape_strm_with_scraper(
+                str(s2_dir / "测试41集剧 - S02E01.strm"),
+                {"media_type": "tv", "tmdb_id": "4141", "title": "测试41集剧", "season": 2, "episode": 1},
+                scraper=sc, media_chain=mc, file_item_cls=FakeFileItem,
+            )
+            elapsed = time.perf_counter() - t0
+            self.assertTrue(r1["scraped"] and r2["scraped"])
+            self.assertTrue(r1["show_assets"]["logo"])
+            # 整个作品（2 季）仅查 TMDB 1 次，show_dir 仅刮 1 次，绝不递归遍历 41 集
+            self.assertEqual(mc.calls, 1)
+            show_dir_calls = [p for p, _ in sc.dir_calls if Path(p) == show_dir]
+            self.assertEqual(len(show_dir_calls), 1)
+            self.assertEqual(len(sc.file_calls), 2)
+            self.assertLess(elapsed, 1.0)
+
+            # 旧版 scraper 不支持 recursive 参数时：绝不对其传 dir，而是走轻量 NFO + poster_url 兜底
+            core_mp_adapter.clear_tv_scrape_caches()
+            show_legacy = Path(td) / "旧宿主剧 (2024)"
+            s_legacy = show_legacy / "Season 1"
+            s_legacy.mkdir(parents=True)
+            ep_legacy = s_legacy / "旧宿主剧 - S01E01.strm"
+            ep_legacy.write_text("http://strm/legacy", encoding="utf-8")
+
+            class LegacyNoRecursiveScraper:
+                def __init__(self):
+                    self.called_types: list[str] = []
+
+                def scrape_metadata(self, fileitem, meta=None, mediainfo=None, overwrite=False):
+                    self.called_types.append(fileitem.type)
+                    if fileitem.type == "dir":
+                        raise AssertionError("不支持 recursive 参数的旧 scraper 严禁接收目录项")
+                    return True, "ok"
+
+                def metadata_nfo(self, meta=None, mediainfo=None):
+                    return "<tvshow><title>旧宿主剧</title></tvshow>"
+
+            leg = LegacyNoRecursiveScraper()
+            r_leg = core_mp_adapter._scrape_strm_with_scraper(
+                str(ep_legacy),
+                {
+                    "media_type": "tv", "tmdb_id": "4142", "title": "旧宿主剧", "season": 1, "episode": 1,
+                    "poster_url": "https://img/legacy.jpg",
+                    "mediainfo": SimpleNamespace(tmdb_id=4142, title="旧宿主剧", poster_path="/legacy.jpg"),
+                },
+                scraper=leg, file_item_cls=FakeFileItem,
+                poster_downloader=lambda url: b"LEGACY_JPG_" * 20,
+            )
+            self.assertTrue(r_leg["scraped"], r_leg)
+            self.assertEqual(leg.called_types, ["file"])
+            self.assertTrue((show_legacy / "tvshow.nfo").is_file())
+            self.assertTrue((show_legacy / "poster.jpg").is_file())
 
 
 if __name__ == "__main__":

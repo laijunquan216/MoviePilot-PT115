@@ -6,10 +6,13 @@
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
+from threading import Lock
+from time import monotonic
 from typing import Callable
 from urllib.request import Request, urlopen
 
@@ -23,6 +26,8 @@ def _log_warn(msg: str, *args) -> None:
         mp_logger.warning(msg % args if args else msg)
     except Exception:
         pass
+
+
 _TV_SEASON_DIR_RE = re.compile(
     r"^(?:season\s*\d+|s\d{1,3}|specials?|sps?|第\s*[0-9一二三四五六七八九十百]+\s*季)$",
     re.IGNORECASE,
@@ -30,7 +35,51 @@ _TV_SEASON_DIR_RE = re.compile(
 _TV_EPISODE_FILE_RE = re.compile(r"(?<![a-z0-9])S\d{1,2}E\d{1,3}(?![a-z0-9])", re.IGNORECASE)
 _SHOW_POSTER_NAMES = frozenset({"poster.jpg", "poster.jpeg", "poster.png", "poster.webp", "folder.jpg", "folder.png"})
 _SHOW_BACKDROP_NAMES = frozenset({"backdrop.jpg", "backdrop.jpeg", "backdrop.png", "backdrop.webp", "fanart.jpg", "fanart.png"})
+_SHOW_LOGO_NAMES = frozenset({"clearlogo.png", "clearlogo.jpg", "clearlogo.webp", "logo.png", "logo.jpg", "logo.webp"})
 _SEASON_POSTER_RE = re.compile(r"^season(?:\d{1,3}|-specials)-poster\.(?:jpe?g|png|webp)$", re.IGNORECASE)
+
+# 按 work 维度复用识别阶段已拿到的 MediaInfo 与剧集/季元数据去重状态（避免重复请求 TMDB 详情与重复刮目录）
+_SCRAPE_CACHE_LOCK = Lock()
+_TV_MEDIAINFO_CACHE: dict[str, tuple[float, object]] = {}
+_SHOW_METADATA_DONE: dict[tuple[str, str], float] = {}
+_SEASON_METADATA_DONE: dict[tuple[str, str], float] = {}
+_TV_MEDIAINFO_CACHE_MAX = 500
+_TV_MEDIAINFO_TTL_SECONDS = 3600.0
+_SHOW_METADATA_DONE_MAX = 2000
+_SHOW_METADATA_DONE_TTL_SECONDS = 3600.0
+
+
+def clear_tv_scrape_caches() -> None:
+    """清空剧集轻量刮削进程内缓存（供测试或重载调用）。"""
+    with _SCRAPE_CACHE_LOCK:
+        _TV_MEDIAINFO_CACHE.clear()
+        _SHOW_METADATA_DONE.clear()
+        _SEASON_METADATA_DONE.clear()
+
+
+def _cache_tv_mediainfo(tmdb_id: str, mediainfo: object) -> None:
+    tid = str(tmdb_id or "").strip()
+    if not tid or mediainfo is None:
+        return
+    with _SCRAPE_CACHE_LOCK:
+        if len(_TV_MEDIAINFO_CACHE) >= _TV_MEDIAINFO_CACHE_MAX:
+            _TV_MEDIAINFO_CACHE.clear()
+        _TV_MEDIAINFO_CACHE[tid] = (monotonic(), mediainfo)
+
+
+def _get_cached_tv_mediainfo(tmdb_id: str) -> object | None:
+    tid = str(tmdb_id or "").strip()
+    if not tid:
+        return None
+    now = monotonic()
+    with _SCRAPE_CACHE_LOCK:
+        entry = _TV_MEDIAINFO_CACHE.get(tid)
+        if entry is None:
+            return None
+        if now - entry[0] > _TV_MEDIAINFO_TTL_SECONDS:
+            _TV_MEDIAINFO_CACHE.pop(tid, None)
+            return None
+        return entry[1]
 
 _LEADING_RATING_RE = re.compile(
     r"^\s*(?:豆瓣\s*)?(?:[\(\（\[\【]\s*\d+(?:\.\d+)?\s*(?:分)?\s*[\)\）\]\】]|\d+\.\d+\s*分)\s*"
@@ -365,6 +414,8 @@ def _pack_recognition(meta, mediainfo) -> dict:
         getattr(mediainfo, "poster_path", None)
         or (getattr(mediainfo, "tmdb_info", None) or {}).get("poster_path", "")
     )
+    if media_type == "tv" and getattr(mediainfo, "tmdb_id", None):
+        _cache_tv_mediainfo(str(mediainfo.tmdb_id), mediainfo)
     return {
         "media_type": media_type,
         "tmdb_id": str(mediainfo.tmdb_id),
@@ -987,7 +1038,7 @@ def resolve_tv_scrape_dirs(local_strm_path: str | Path) -> tuple[Path, Path | No
 def inspect_tv_show_metadata(show_dir: str | Path) -> dict[str, bool]:
     """检查剧集根目录已有元数据文件（不触发任何网络或写操作）。"""
     d = Path(show_dir)
-    assets = {"poster": False, "backdrop": False, "tvshow_nfo": False, "season_poster": False}
+    assets = {"poster": False, "backdrop": False, "logo": False, "tvshow_nfo": False, "season_poster": False}
     if not d.is_dir():
         return assets
     try:
@@ -1004,6 +1055,8 @@ def inspect_tv_show_metadata(show_dir: str | Path) -> dict[str, bool]:
                 assets["poster"] = True
             elif low in _SHOW_BACKDROP_NAMES:
                 assets["backdrop"] = True
+            elif low in _SHOW_LOGO_NAMES:
+                assets["logo"] = True
             elif low == "tvshow.nfo":
                 assets["tvshow_nfo"] = True
             elif _SEASON_POSTER_RE.fullmatch(low):
@@ -1011,6 +1064,71 @@ def inspect_tv_show_metadata(show_dir: str | Path) -> dict[str, bool]:
     except OSError:
         pass
     return assets
+
+
+def _has_season_metadata(show_dir: Path, season_dir: Path, season_num: int | None = None) -> bool:
+    """检查季目录 season.nfo 与对应 seasonXX-poster 是否已存在（避免重复刮季目录）。"""
+    if not season_dir.is_dir():
+        return False
+    has_season_nfo = (season_dir / "season.nfo").is_file()
+    if not has_season_nfo:
+        return False
+    if season_num is None:
+        m = re.search(r"(\d+)", season_dir.name)
+        if m:
+            try:
+                season_num = int(m.group(1))
+            except ValueError:
+                season_num = None
+        elif season_dir.name.lower() in ("specials", "special", "sps", "sp"):
+            season_num = 0
+    if season_num is None:
+        return inspect_tv_show_metadata(show_dir)["season_poster"]
+    prefix = "season-specials-poster." if season_num == 0 else f"season{season_num:02d}-poster."
+    for d in (show_dir, season_dir):
+        if not d.is_dir():
+            continue
+        try:
+            for entry in d.iterdir():
+                if entry.is_file() and entry.name.lower().startswith(prefix):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _scraper_supports_non_recursive_dir(scraper) -> bool:
+    """严防退化为 recursive=True 全目录遍历（85s/部）：仅当 scrape_metadata 明确支持 recursive 参数时才允许对目录调用。"""
+    fn = getattr(scraper, "scrape_metadata", None)
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if name == "recursive" or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _is_done_cached(cache: dict[tuple[str, str], float], key: tuple[str, str]) -> bool:
+    now = monotonic()
+    with _SCRAPE_CACHE_LOCK:
+        ts = cache.get(key)
+        if ts is None:
+            return False
+        if now - ts > _SHOW_METADATA_DONE_TTL_SECONDS:
+            cache.pop(key, None)
+            return False
+        return True
+
+
+def _mark_done_cached(cache: dict[tuple[str, str], float], key: tuple[str, str], max_size: int) -> None:
+    with _SCRAPE_CACHE_LOCK:
+        if len(cache) >= max_size:
+            cache.clear()
+        cache[key] = monotonic()
 
 
 def has_tv_show_poster(show_dir: str | Path) -> bool:
@@ -1131,13 +1249,16 @@ def _scrape_strm_with_scraper(
     file_item_cls=None,
     meta_info_cls=None,
     poster_downloader: Callable[[str], bytes] | None = None,
+    scrape_episode_file: bool = True,
 ) -> dict:
-    """统一刮削入口：电影走原文件刮削，剧集先补剧集根目录+季目录元数据再刮单集，并校验剧集 poster.jpg 不静默缺失。"""
+    """统一轻量刮削入口：电影走原文件刮削，剧集按 work 去重仅做非递归（recursive=False）根目录/季元数据补齐。"""
     rec = dict(recognition or {})
     path = Path(local_strm_path)
     mtype = str(rec.get("media_type") or "").strip().lower()
     mediainfo = rec.get("mediainfo")
     meta = rec.get("meta")
+    if "scrape_episode_file" in rec and rec["scrape_episode_file"] is not None:
+        scrape_episode_file = bool(rec["scrape_episode_file"])
 
     if not mtype:
         mi_type = getattr(mediainfo, "type", None)
@@ -1162,11 +1283,13 @@ def _scrape_strm_with_scraper(
             return {"scraped": False, "engine": "mp_native", "path": str(path), "error": err or "scrape_returned_false"}
         return {"scraped": True, "engine": "mp_native", "path": str(path)}
 
-    # 剧集：MP V3 _handle_tv_scraping 对 type="file" 仅刮单集（EPISODE），必须对剧集根目录与季目录传 type="dir"
-    # 才会触发 _initialize_tv_directory_metadata 生成 tvshow.nfo / poster.jpg / backdrop.jpg / seasonXX-poster.jpg。
-    if mediainfo is None and media_chain is not None:
-        tid_str = str(rec.get("tmdb_id") or "").strip()
-        if tid_str.isdigit():
+    # 剧集：严格按 work 复用识别阶段已拿到的 MediaInfo（不重复请求 TMDB 详情），且目录刮削强制 recursive=False
+    tid_str = str(rec.get("tmdb_id") or "").strip()
+    if mediainfo is not None and tid_str:
+        _cache_tv_mediainfo(tid_str, mediainfo)
+    elif mediainfo is None and tid_str:
+        mediainfo = _get_cached_tv_mediainfo(tid_str)
+        if mediainfo is None and media_chain is not None and tid_str.isdigit():
             try:
                 from app.schemas.types import MediaType as _MT
                 mp_tv_type = _MT.TV
@@ -1176,6 +1299,8 @@ def _scrape_strm_with_scraper(
                 mediainfo = media_chain.recognize_media(mtype=mp_tv_type, tmdbid=int(tid_str))
             except Exception:
                 mediainfo = None
+            if mediainfo is not None:
+                _cache_tv_mediainfo(tid_str, mediainfo)
 
     show_dir, season_dir = resolve_tv_scrape_dirs(path)
     show_dir_item = _make_local_fileitem(show_dir, is_dir=True, storage_chain=storage_chain, file_item_cls=file_item_cls)
@@ -1188,64 +1313,96 @@ def _scrape_strm_with_scraper(
 
     errors: list[str] = []
     before_assets = inspect_tv_show_metadata(show_dir)
+    supports_non_recursive = _scraper_supports_non_recursive_dir(scraper)
+    show_done_key = (str(show_dir), tid_str)
+    season_done_key = (str(season_dir), tid_str) if season_dir is not None else ("", "")
 
-    # 1. 剧集根目录元数据（tvshow.nfo / poster.jpg / backdrop.jpg），overwrite=False 绝不覆盖已有文件
+    # 1. 剧集根目录轻量元数据（tvshow.nfo / poster.jpg / backdrop.jpg / clearlogo.png），按 work 去重只做一次，绝不 recursive=True
     show_ok = True
-    if not (before_assets["poster"] and before_assets["tvshow_nfo"] and before_assets["backdrop"]):
-        show_meta = None
-        if meta_info_cls is not None:
-            try:
-                show_meta = meta_info_cls(show_dir.name)
-            except Exception:
-                show_meta = None
-        show_ok, show_err = _call_scrape_metadata(
-            scraper,
-            fileitem=show_dir_item,
-            meta=show_meta,
-            mediainfo=mediainfo,
-            init_folder=True,
-            recursive=False,
-            overwrite=False,
-        )
-        if not show_ok:
-            errors.append(f"剧集根目录刮削失败: {show_err}")
-
-    # 2. 季目录元数据（season.nfo / seasonXX-poster.jpg），传入 parent=show_dir_item 供 MP 写入根目录季海报
-    season_ok = True
-    if season_dir_item is not None and season_dir is not None:
-        season_meta = None
-        if meta_info_cls is not None:
-            try:
-                season_meta = meta_info_cls(season_dir.name)
-            except Exception:
-                season_meta = None
-        season_ok, season_err = _call_scrape_metadata(
-            scraper,
-            fileitem=season_dir_item,
-            meta=season_meta,
-            mediainfo=mediainfo,
-            init_folder=True,
-            parent=show_dir_item,
-            recursive=False,
-            overwrite=False,
-        )
-        if not season_ok:
-            errors.append(f"季目录刮削失败: {season_err}")
-
-    # 3. 单集文件元数据（episode .nfo / -thumb.jpg）
-    ep_ok, ep_err = _call_scrape_metadata(
-        scraper,
-        fileitem=ep_file_item,
-        meta=meta,
-        mediainfo=mediainfo,
-        init_folder=False,
-        parent=season_dir_item or show_dir_item,
-        overwrite=False,
+    show_already_done = (
+        (before_assets["poster"] and _is_done_cached(_SHOW_METADATA_DONE, show_done_key))
+        or (before_assets["poster"] and before_assets["tvshow_nfo"] and before_assets["backdrop"])
     )
-    if not ep_ok:
-        errors.append(f"分集刮削失败: {ep_err}")
+    if not show_already_done:
+        if supports_non_recursive:
+            show_meta = None
+            if meta_info_cls is not None:
+                try:
+                    show_meta = meta_info_cls(show_dir.name)
+                except Exception:
+                    show_meta = None
+            show_ok, show_err = _call_scrape_metadata(
+                scraper,
+                fileitem=show_dir_item,
+                meta=show_meta,
+                mediainfo=mediainfo,
+                init_folder=True,
+                recursive=False,
+                overwrite=False,
+            )
+            if not show_ok:
+                errors.append(f"剧集根目录刮削失败: {show_err}")
+        else:
+            # 旧版 scraper 不支持 recursive=False 时严禁对其传目录（避免 85s/部全集遍历），仅用轻量 NFO+poster 兜底
+            if show_dir.is_dir() and not before_assets["tvshow_nfo"] and mediainfo is not None:
+                nfo_fn = getattr(scraper, "metadata_nfo", None)
+                if callable(nfo_fn):
+                    try:
+                        nfo_txt = nfo_fn(meta=meta, mediainfo=mediainfo)
+                        if isinstance(nfo_txt, str) and nfo_txt.strip() and not (show_dir / "tvshow.nfo").exists():
+                            (show_dir / "tvshow.nfo").write_text(nfo_txt, encoding="utf-8")
+                    except Exception as exc:
+                        errors.append(f"轻量生成 tvshow.nfo 失败: {exc}")
 
-    # 4. 校验剧集根目录 poster.jpg 是否存在；若 MP 图片下载静默失败则尝试用 poster_url 兜底（绝不覆盖已有文件）
+    # 2. 季目录轻量元数据（season.nfo / seasonXX-poster.jpg），按季去重只做一次，强制 recursive=False
+    season_ok = True
+    if season_dir_item is not None and season_dir is not None and supports_non_recursive:
+        season_num = rec.get("season")
+        try:
+            season_num_int = int(season_num) if season_num is not None else None
+        except (TypeError, ValueError):
+            season_num_int = None
+        season_already_done = _is_done_cached(_SEASON_METADATA_DONE, season_done_key) or _has_season_metadata(
+            show_dir, season_dir, season_num_int,
+        )
+        if not season_already_done:
+            season_meta = None
+            if meta_info_cls is not None:
+                try:
+                    season_meta = meta_info_cls(season_dir.name)
+                except Exception:
+                    season_meta = None
+            season_ok, season_err = _call_scrape_metadata(
+                scraper,
+                fileitem=season_dir_item,
+                meta=season_meta,
+                mediainfo=mediainfo,
+                init_folder=True,
+                parent=show_dir_item,
+                recursive=False,
+                overwrite=False,
+            )
+            if season_ok:
+                _mark_done_cached(_SEASON_METADATA_DONE, season_done_key, _SHOW_METADATA_DONE_MAX * 2)
+            else:
+                errors.append(f"季目录刮削失败: {season_err}")
+
+    # 3. 单集文件元数据（episode .nfo / -thumb.jpg）：维持异步单集刮削，同时支持轻量模式（scrape_episode_file=False）跳过
+    ep_ok = True
+    if scrape_episode_file:
+        ep_ok, ep_err = _call_scrape_metadata(
+            scraper,
+            fileitem=ep_file_item,
+            meta=meta,
+            mediainfo=mediainfo,
+            init_folder=False,
+            parent=season_dir_item or show_dir_item,
+            overwrite=False,
+        )
+        if not ep_ok:
+            errors.append(f"分集刮削失败: {ep_err}")
+
+    # 4. 校验剧集根目录 poster.jpg 是否存在；若 MP 图片下载静默失败或旧 scraper 跳过目录，则按 poster_url 原子兜底（绝不覆盖已有文件）
     after_assets = inspect_tv_show_metadata(show_dir)
     if show_dir.is_dir() and not after_assets["poster"]:
         fallback_url = str(rec.get("poster_url") or "").strip()
@@ -1264,6 +1421,9 @@ def _scrape_strm_with_scraper(
             if not fb_ok and fb_err:
                 errors.append(fb_err)
             after_assets = inspect_tv_show_metadata(show_dir)
+
+    if show_ok and (not show_dir.is_dir() or after_assets["poster"]):
+        _mark_done_cached(_SHOW_METADATA_DONE, show_done_key, _SHOW_METADATA_DONE_MAX)
 
     missing_show_assets = [k for k, v in after_assets.items() if not v]
     if show_dir.is_dir() and not after_assets["poster"]:
