@@ -67,7 +67,7 @@ class PT115Orchestrator(_PluginBase):
     plugin_name = "PT115 自动化管理中心"
     plugin_desc = "PT 下载与 115 云端自动化：资源库账本、大包筛选洗版、STRM 生成与刮削、核验与空间清理、自动追片调度"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.96"
+    plugin_version = "0.9.97"
     plugin_author = "PT115"
     plugin_config_prefix = "pt115orchestrator_"
     auth_level = 1
@@ -498,6 +498,7 @@ class PT115Orchestrator(_PluginBase):
             ("/core/jobs/{job_id}", self.read_core_job, "PT115 V0.6 查询指定后台扫描任务进度与结果"),
             ("/core/screen/summary", self.read_core_screen_summary, "PT115 查询最近大包筛选汇总统计与分组计数"),
             ("/core/screen/items", self.read_core_screen_items, "PT115 分页查询大包筛选明细条目（支持视图与搜索过滤）"),
+            ("/core/screen/reason-groups", self.read_core_screen_reason_groups, "PT115 按原因折叠汇总留在原大包条目分组"),
             ("/core/executions", self.read_core_executions, "PT115 V0.6 执行记录与回滚列表"),
             ("/pt/config", self.read_pt_config, "PT115 PT自动化配置"),
             ("/pt/sites/stats", self.read_pt_site_stats, "PT115 PT站点贡献与流量统计"),
@@ -1062,6 +1063,7 @@ class PT115Orchestrator(_PluginBase):
         self,
         view: Search = "",
         search: Search = "",
+        reason_group: Search = "",
         page: Page = 1,
         page_size: int = 50,
         job_id: Search = "",
@@ -1076,12 +1078,35 @@ class PT115Orchestrator(_PluginBase):
                 job_id.strip(),
                 view=view.strip(),
                 search=search.strip(),
+                reason_group=reason_group.strip(),
                 page=page,
                 page_size=page_size,
                 group_by_work=bool(group_by_work),
             )
         except sqlite3.Error:
             raise HTTPException(503, "PT115 筛选明细暂不可读") from None
+
+    def read_core_screen_reason_groups(
+        self,
+        view: Search = "",
+        search: Search = "",
+        job_id: Search = "",
+    ) -> dict[str, Any]:
+        store = self._read_store()
+        if not store:
+            return {
+                "job_id": "", "groups": [], "total_groups": 0, "total_items": 0, "total_works": 0,
+                "summary": {}, "keep_filter_counts": {}, "probe_counts": {}, "scan": {}, "real_115_writes": 0,
+            }
+        try:
+            return core_jobs.query_screen_reason_groups(
+                store,
+                job_id.strip(),
+                view=view.strip(),
+                search=search.strip(),
+            )
+        except sqlite3.Error:
+            raise HTTPException(503, "PT115 折叠原因分组暂不可读") from None
 
     def scan_core_library(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         try:

@@ -87,6 +87,10 @@ try {
 
 const serverPaged = ref(false)
 const serverItems = shallowRef([])
+const serverReasonGroups = ref([])
+const reasonGroupStates = ref({})
+const reasonGroupClientLimit = ref({})
+const REASON_GROUP_PAGE_SIZE = 100
 const serverTotal = ref(0)
 const serverTotalGroups = ref(0)
 const serverPageGroups = ref(0)
@@ -193,8 +197,41 @@ function sectionCountText(items) {
   return files === items.length ? `${items.length} 项` : `${items.length} 部/项 · 共 ${files} 个文件`
 }
 // 相同原因的留在原大包条目（>=3 张卡，含剧集作品组）折叠成组；
-// 「全部」视图按分区排序并把已执行折叠成组。纯展示层，勾选/筛选/全选语义不变。
+// 「全部」视图按分区排序并把已执行折叠成组；「留在原大包」视图按原因折叠一页展示、展开组内按需加载。
 const displaySections = computed(() => {
+  // 留在原大包 + 服务端模式：直接一页展示全量原因分组，展开某组时按需分页拉取组内条目
+  if (isKeepViewActive.value && serverPaged.value) {
+    return (serverReasonGroups.value || []).map((g, index) => {
+      const key = `reason:${g.reason}`
+      const st = reasonGroupStates.value[key] || {}
+      const loadedRaw = Array.isArray(st.items) ? st.items : []
+      const loadedCards = groupScreenedItems(loadedRaw, { grouped: grouped.value })
+      const workCnt = Number(g.work_count || 0)
+      const itemCnt = Number(g.item_count || 0)
+      const countText = itemCnt > workCnt
+        ? `${workCnt} 部（共 ${itemCnt} 项）`
+        : `${itemCnt} 项`
+      const loadedWorks = grouped.value ? Number(st.loadedWorks || loadedCards.length) : loadedRaw.length
+      const totalUnit = grouped.value ? workCnt : itemCnt
+      const hasMore = Boolean(st.page > 0 && (st.page < (st.totalPages || 1) || loadedWorks < totalUnit))
+      return {
+        key,
+        index,
+        grouped: true,
+        kind: 'reason',
+        reason: g.reason,
+        rawReason: g.raw_reason ?? g.reason,
+        items: loadedCards,
+        countText,
+        totalWorks: workCnt,
+        totalItems: itemCnt,
+        loadedWorks,
+        totalUnit,
+        loading: Boolean(st.loading),
+        hasMore,
+      }
+    })
+  }
   const allView = decisionFilter.value === ''
   const counts = {}
   for (const item of displayCards.value) {
@@ -215,10 +252,10 @@ const displaySections = computed(() => {
       executedSection.items.push(item)
       continue
     }
-    const reason = !item.executed && item.decision === 'KEEP_IN_PACKAGE' ? normalizeKeepGroupReason(item) : ''
-    if (reason && counts[reason] >= 3) {
+    const reason = !item.executed && item.decision === 'KEEP_IN_PACKAGE' ? (normalizeKeepGroupReason(item) || (isKeepViewActive.value ? '未标注原因' : '')) : ''
+    if (reason && (isKeepViewActive.value || counts[reason] >= 3)) {
       if (!byReason[reason]) {
-        byReason[reason] = { key: `reason:${reason}`, grouped: true, kind: 'reason', reason, items: [] }
+        byReason[reason] = { key: `reason:${reason}`, grouped: true, kind: 'reason', reason, rawReason: reason, items: [] }
         sections.push(byReason[reason])
       }
       byReason[reason].items.push(item)
@@ -230,6 +267,14 @@ const displaySections = computed(() => {
     section.index = index
     section.rank = cardRank(section.items[0])
     section.countText = sectionCountText(section.items)
+    if (isKeepViewActive.value && section.grouped) {
+      const limit = Number(reasonGroupClientLimit.value[section.key] || REASON_GROUP_PAGE_SIZE)
+      section.totalUnit = section.items.length
+      section.loadedWorks = Math.min(section.items.length, limit)
+      section.hasMore = section.items.length > limit
+      section.loading = false
+      section.items = section.items.slice(0, limit)
+    }
   }
   // 全部视图按分区排序；同分区内折叠组在前、单卡在后；其余保持原顺序（稳定排序）
   sections.sort((a, b) => (
@@ -253,11 +298,113 @@ const displaySections = computed(() => {
   }
   return sections
 })
-function toggleReasonGroup(key) {
-  expandedReasonGroups.value = { ...expandedReasonGroups.value, [key]: !expandedReasonGroups.value[key] }
+
+async function loadReasonGroupPage(section, nextPage = 1) {
+  if (!serverPaged.value || !currentScreenJobId.value || !section?.reason) return
+  const key = section.key
+  const prev = reasonGroupStates.value[key] || { items: [], page: 0, totalPages: 1, loadedWorks: 0 }
+  reasonGroupStates.value = {
+    ...reasonGroupStates.value,
+    [key]: { ...prev, loading: true },
+  }
+  try {
+    const viewParam = decisionFilter.value === 'KEEP_ALL' ? 'KEEP_IN_PACKAGE' : decisionFilter.value
+    const data = await request(props.api.get(`${base.value}/core/screen/items`, {
+      params: {
+        job_id: currentScreenJobId.value,
+        view: viewParam,
+        reason_group: section.reason,
+        page: nextPage,
+        page_size: REASON_GROUP_PAGE_SIZE,
+        group_by_work: grouped.value ? 1 : 0,
+      },
+    }))
+    const incoming = Array.isArray(data?.items) ? data.items : []
+    const mergedItems = nextPage > 1 ? [...(prev.items || []), ...incoming] : incoming
+    const curLoadedWorks = nextPage > 1
+      ? Number(prev.loadedWorks || 0) + Number(data?.page_groups ?? incoming.length)
+      : Number(data?.page_groups ?? incoming.length)
+    reasonGroupStates.value = {
+      ...reasonGroupStates.value,
+      [key]: {
+        items: mergedItems,
+        page: Number(data?.page ?? nextPage),
+        totalPages: Math.max(1, Number(data?.total_pages ?? 1)),
+        loadedWorks: curLoadedWorks,
+        loading: false,
+      },
+    }
+  } catch (error) {
+    reasonGroupStates.value = {
+      ...reasonGroupStates.value,
+      [key]: { ...prev, loading: false },
+    }
+    feedback.value = { type: 'error', text: failure(error, '展开加载原因分组明细') }
+  }
 }
-const flatDisplayRows = computed(() => flattenDisplayRows(displaySections.value, expandedReasonGroups.value))
+
+function toggleReasonGroup(key, section = null) {
+  const nextOpen = !expandedReasonGroups.value[key]
+  expandedReasonGroups.value = { ...expandedReasonGroups.value, [key]: nextOpen }
+  if (nextOpen && isKeepViewActive.value && serverPaged.value && section) {
+    const st = reasonGroupStates.value[key]
+    if (!st || (!st.page && !st.loading)) {
+      loadReasonGroupPage(section, 1)
+    }
+  }
+}
+
+function loadMoreInReasonGroup(section) {
+  if (!section) return
+  if (serverPaged.value) {
+    const st = reasonGroupStates.value[section.key] || {}
+    if (st.loading) return
+    loadReasonGroupPage(section, Number(st.page || 1) + 1)
+  } else {
+    const cur = Number(reasonGroupClientLimit.value[section.key] || REASON_GROUP_PAGE_SIZE)
+    reasonGroupClientLimit.value = {
+      ...reasonGroupClientLimit.value,
+      [section.key]: cur + REASON_GROUP_PAGE_SIZE,
+    }
+  }
+}
+
+const flatDisplayRows = computed(() => {
+  const baseRows = flattenDisplayRows(displaySections.value, expandedReasonGroups.value)
+  if (!isKeepViewActive.value) return baseRows
+  // 在已展开的原因分组末尾插入「加载中 / 加载更多」按需加载行
+  const out = []
+  const secByKey = new Map(displaySections.value.map(s => [s.key, s]))
+  for (let i = 0; i < baseRows.length; i += 1) {
+    const row = baseRows[i]
+    out.push(row)
+    const isLastOfSection = i === baseRows.length - 1 || baseRows[i + 1]?.section?.key !== row.section?.key
+    if (isLastOfSection && row.section?.grouped && expandedReasonGroups.value[row.section.key]) {
+      const sec = secByKey.get(row.section.key) || row.section
+      if (sec.loading || sec.hasMore) {
+        out.push({ rowType: 'group-footer', key: `footer:${sec.key}`, section: sec })
+      }
+    }
+  }
+  return out
+})
 const pagedDisplay = computed(() => {
+  if (isKeepViewActive.value) {
+    // 留在原大包折叠视图不分页：一页展示全部原因组，展开组内按需加载
+    const totalWorks = serverPaged.value ? serverTotalGroups.value : displayCards.value.length
+    const totalFiles = serverPaged.value ? serverTotal.value : visibleItems.value.length
+    return {
+      items: flatDisplayRows.value,
+      total: totalWorks,
+      totalFiles,
+      totalReasonGroups: displaySections.value.length,
+      start: totalWorks > 0 ? 1 : 0,
+      end: totalWorks,
+      page: 1,
+      pageSize: Math.max(1, totalWorks),
+      totalPages: 1,
+    }
+  }
   if (serverPaged.value) {
     const totalWorks = grouped.value ? serverTotalGroups.value : serverTotal.value
     const shownWorks = grouped.value ? serverPageGroups.value : (serverItems.value?.length || 0)
@@ -287,6 +434,32 @@ async function loadServerPage() {
   pageLoading.value = true
   try {
     const viewParam = decisionFilter.value === 'KEEP_ALL' ? 'KEEP_IN_PACKAGE' : decisionFilter.value
+    if (isKeepViewActive.value) {
+      const data = await request(props.api.get(`${base.value}/core/screen/reason-groups`, {
+        params: {
+          job_id: currentScreenJobId.value,
+          view: viewParam,
+        },
+      }))
+      serverReasonGroups.value = Array.isArray(data?.groups) ? data.groups : []
+      reasonGroupStates.value = {}
+      expandedReasonGroups.value = {}
+      serverItems.value = []
+      serverTotal.value = Number(data?.total_items ?? 0)
+      serverTotalGroups.value = Number(data?.total_works ?? 0)
+      serverPageGroups.value = serverTotalGroups.value
+      serverSelectableTotal.value = (serverReasonGroups.value || []).reduce((acc, g) => acc + Number(g.selectable_count || 0), 0)
+      serverTotalPages.value = 1
+      if (data?.summary && result.value) {
+        result.value = {
+          ...result.value,
+          summary: data.summary,
+          keep_filter_counts: data.keep_filter_counts || result.value.keep_filter_counts,
+          probe_counts: data.probe_counts || result.value.probe_counts,
+        }
+      }
+      return
+    }
     const data = await request(props.api.get(`${base.value}/core/screen/items`, {
       params: {
         job_id: currentScreenJobId.value,
@@ -296,6 +469,7 @@ async function loadServerPage() {
         group_by_work: grouped.value ? 1 : 0,
       },
     }))
+    serverReasonGroups.value = []
     serverItems.value = Array.isArray(data?.items) ? data.items : []
     serverTotal.value = Number(data?.total ?? serverItems.value.length)
     serverTotalGroups.value = Number(data?.total_groups ?? serverTotal.value)
@@ -1536,13 +1710,30 @@ onUnmounted(stopAllPolling)
         v-if="entry.rowType === 'group-head'"
         class="pt115-reason-group-head d-flex flex-wrap align-center ga-2 cursor-pointer"
         role="button" tabindex="0"
-        @click="toggleReasonGroup(entry.section.key)"
-        @keydown.enter="toggleReasonGroup(entry.section.key)"
+        @click="toggleReasonGroup(entry.section.key, entry.section)"
+        @keydown.enter="toggleReasonGroup(entry.section.key, entry.section)"
       >
         <v-icon size="18" :icon="expandedReasonGroups[entry.section.key] ? 'mdi-chevron-down' : 'mdi-chevron-right'" />
         <strong class="text-body-2">{{ entry.section.kind === 'executed' ? '已执行' : '留在原大包' }} · {{ entry.section.countText }}</strong>
         <span class="pt115-meta-text text-medium-emphasis pt115-wrap">{{ entry.section.kind === 'executed' ? '已真实迁移入库' : entry.section.reason }}</span>
         <span class="pt115-meta-text text-medium-emphasis">{{ expandedReasonGroups[entry.section.key] ? '收起' : '展开查看' }}</span>
+      </div>
+      <div
+        v-else-if="entry.rowType === 'group-footer'"
+        class="d-flex align-center justify-center ga-2 py-2"
+      >
+        <v-progress-circular v-if="entry.section.loading" indeterminate size="20" width="2" color="primary" />
+        <span v-if="entry.section.loading" class="pt115-meta-text text-medium-emphasis">正在按需加载该分组明细…</span>
+        <v-btn
+          v-else-if="entry.section.hasMore"
+          size="small"
+          variant="tonal"
+          color="primary"
+          prepend-icon="mdi-chevron-down"
+          @click="loadMoreInReasonGroup(entry.section)"
+        >
+          加载更多（已显示 {{ entry.section.loadedWorks }} / {{ entry.section.totalUnit }} {{ grouped ? '部' : '项' }}）
+        </v-btn>
       </div>
       <v-card
         v-else
@@ -1792,8 +1983,13 @@ onUnmounted(stopAllPolling)
       </v-card>
       </template>
 
-      <!-- 列表底部固定分页栏（按作品/分组分页，每页 25/50/100 部，跨页勾选与全选执行语义不变） -->
-      <div class="pt115-list-pager">
+      <!-- 留在原大包折叠视图不分页（全部原因组一页展示，展开后组内按需加载）；其他视图维持原有分页栏 -->
+      <div v-if="isKeepViewActive" class="pt115-list-pager">
+        <span class="pt115-meta-text text-medium-emphasis">
+          折叠视图（不分页）· 共 {{ pagedDisplay.totalReasonGroups || 0 }} 个原因分组 · 共 {{ pagedDisplay.total }} 部<template v-if="pagedDisplay.totalFiles && pagedDisplay.totalFiles !== pagedDisplay.total">（共 {{ pagedDisplay.totalFiles }} 项）</template>，点击任意原因组展开按需加载
+        </span>
+      </div>
+      <div v-else class="pt115-list-pager">
         <span class="pt115-meta-text text-medium-emphasis">
           第 {{ pagedDisplay.page }} / {{ pagedDisplay.totalPages }} 页 · 显示 {{ pagedDisplay.start }}-{{ pagedDisplay.end }} / 共 {{ pagedDisplay.total }} 部<template v-if="pagedDisplay.totalFiles && pagedDisplay.totalFiles !== pagedDisplay.total">（共 {{ pagedDisplay.totalFiles }} 项）</template>
         </span>

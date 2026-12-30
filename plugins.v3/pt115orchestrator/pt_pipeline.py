@@ -769,8 +769,11 @@ def _compute_estimated_pt(db, task_id: int, downloader: str, info_hash: str, dow
         return 0
     if obs["multiplier_ppm"] is not None:
         return (downloaded * int(obs["multiplier_ppm"])) // 1_000_000
+    # 无明确 multiplier_ppm 促销证据时，严禁凭 raw_volume_factor 打折（仅允许 >= 1.0 的普通 1x 保守估算）
     if count_ordinary_1x and obs["raw_volume_factor"] is not None:
-        return int(round(downloaded * float(obs["raw_volume_factor"])))
+        raw_f = float(obs["raw_volume_factor"])
+        if raw_f >= 1.0:
+            return int(round(downloaded * raw_f))
     return 0
 
 
@@ -1244,9 +1247,75 @@ def _promo_kind_for_task(db, downloader: str, info_hash: str) -> str:
         return "confirmed_free"
     if m_ppm is not None and int(m_ppm) > 0:
         return "known_billed"
-    if raw_f is not None and float(raw_f) > 0.0:
-        return "known_billed"
     return "unknown"
+
+
+def _billing_breakdown_for_task(
+    db,
+    task_id: int | None,
+    downloader: str,
+    info_hash: str,
+    dl: int,
+    *,
+    count_ordinary_1x: bool = True,
+) -> tuple[int, int, int, int, int, bool]:
+    """返回单任务严格闭合的下载量拆解：(confirmed_free, billed, unknown, discount_dl, discount_waived, is_estimated)。
+
+    数学闭合不变量（任何分支恒成立）：
+        confirmed_free + billed + unknown == dl
+    无明确促销证据（pt_usage.attribution!='known' 且 mp_observations.multiplier_ppm 为空）时绝不打折：
+    - raw_volume_factor >= 1.0 且开启 count_ordinary_1x：按 100% 计费（不打折）并标注「估算」；
+    - 否则（含无记录或无证据的 <1.0 系数）：全部归入 unknown 保持闭合。
+    """
+    if dl <= 0:
+        return 0, 0, 0, 0, 0, False
+
+    # 1. 优先采信逐采样确认的 pt_usage(attribution='known')
+    if task_id:
+        known_row = db.execute(
+            """
+            SELECT COALESCE(SUM(u.estimated_bytes), 0) AS est,
+                   COALESCE(SUM(u.estimated_remainder), 0) AS rem,
+                   COUNT(*) AS cnt
+            FROM download_samples s JOIN pt_usage u ON u.sample_id=s.id
+            WHERE s.task_id=? AND u.attribution='known'
+            """,
+            (int(task_id),),
+        ).fetchone()
+        if known_row and int(known_row["cnt"] or 0) > 0:
+            known_est = int(known_row["est"] or 0) + int(known_row["rem"] or 0) // 1_000_000
+            if known_est <= 0:
+                return dl, 0, 0, 0, 0, False
+            billed = min(dl, known_est)
+            waived = dl - billed
+            return waived, billed, 0, (dl if waived > 0 else 0), waived, False
+
+    # 2. 其次采信 mp_observations 中明确记录的 multiplier_ppm（有促销证据，按估算口径标注）
+    obs = db.execute(
+        """
+        SELECT multiplier_ppm, raw_volume_factor FROM mp_observations
+        WHERE kind='download' AND downloader=? AND info_hash=?
+        ORDER BY first_observed DESC LIMIT 1
+        """,
+        (downloader, info_hash),
+    ).fetchone()
+    if obs is not None:
+        m_ppm = obs["multiplier_ppm"]
+        raw_f = obs["raw_volume_factor"]
+        if m_ppm == 0 or (m_ppm is None and raw_f is not None and float(raw_f) == 0.0):
+            return dl, 0, 0, 0, 0, False
+        if m_ppm is not None and int(m_ppm) > 0:
+            ppm_val = int(m_ppm)
+            est_billed = (dl * ppm_val) // 1_000_000
+            billed = min(dl, max(0, est_billed))
+            waived = dl - billed
+            return waived, billed, 0, (dl if waived > 0 else 0), waived, True
+        # 普通 1x 种（raw_volume_factor >= 1.0）且开启「普通种按 1 倍算消耗」：不打折，按全额计费并标注「估算」
+        if count_ordinary_1x and raw_f is not None and float(raw_f) >= 1.0:
+            return 0, dl, 0, 0, 0, True
+
+    # 3. 无明确促销证据（multiplier_ppm 为空且 pt_usage 非 known）：严禁无证据打折，全部归入「未知」保持闭合
+    return 0, 0, dl, 0, 0, False
 
 
 def reset_stats_baseline(store, *, since_ms: int | None = None) -> dict[str, Any]:
@@ -1257,7 +1326,7 @@ def reset_stats_baseline(store, *, since_ms: int | None = None) -> dict[str, Any
 
 
 def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any] | None = None) -> dict[str, Any]:
-    """按 PT 站点聚合统计：支持自定义起点与多域名合并，历史老种中性归类不刷屏标红。"""
+    """按 PT 站点聚合统计：统一统计起点与时间窗，保证免费+计费+未知=总下载严格闭合。"""
     days_int = max(0, int(days or 0))
     cfg = load_pt_config(store)
     days_cutoff = int(time() * 1000) - days_int * 86400 * 1000 if days_int > 0 else 0
@@ -1275,6 +1344,7 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
                     "estimated_pt_usage_bytes": 0, "billed_download_bytes": 0,
                     "confirmed_free_bytes": 0, "free_download_bytes": 0,
                     "unknown_promo_bytes": 0, "discount_download_bytes": 0,
+                    "discount_waived_bytes": 0, "has_estimated_billing": False,
                     "logical_cleanup_bytes": 0, "actual_freed_bytes": 0,
                     "cleanup_run_count": 0,
                 },
@@ -1284,6 +1354,7 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
                 "stats_since_ms": stats_since_ms,
                 "real_115_writes": 0,
             }
+        # 统一归一化秒/毫秒时间戳，取 max(tt.added_at, pt.created_at) 避免 tt.added_at=0/旧值/秒级把起点后入队的任务误剔除
         if effective_cutoff > 0:
             rows = [
                 dict(r)
@@ -1291,25 +1362,60 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
                     """
                     SELECT pt.* FROM pt_pipeline_tasks pt
                     LEFT JOIN torrent_tasks tt ON tt.id = pt.torrent_task_id
-                    WHERE COALESCE(tt.added_at, pt.created_at, pt.updated_at) >= ?
+                    WHERE MAX(
+                        CASE WHEN tt.added_at IS NOT NULL AND tt.added_at > 0
+                             THEN (CASE WHEN tt.added_at < 10000000000 THEN tt.added_at * 1000 ELSE tt.added_at END)
+                             ELSE 0 END,
+                        CASE WHEN pt.created_at IS NOT NULL AND pt.created_at > 0
+                             THEN (CASE WHEN pt.created_at < 10000000000 THEN pt.created_at * 1000 ELSE pt.created_at END)
+                             ELSE 0 END
+                    ) >= ?
                     """,
                     (effective_cutoff,),
                 ).fetchall()
             ]
         else:
             rows = [dict(r) for r in db.execute("SELECT * FROM pt_pipeline_tasks").fetchall()]
-        promo_by_pid = {
-            str(r["pipeline_id"]): _promo_kind_for_task(db, str(r.get("downloader") or ""), str(r.get("info_hash") or ""))
-            for r in rows
-        }
-        cleanup_totals = db.execute(
-            """
-            SELECT COUNT(*) AS run_cnt,
-                   COALESCE(SUM(logical_bytes), 0) AS logical_b,
-                   COALESCE(SUM(freed_bytes), 0) AS freed_b
-            FROM pt_cleanup_runs WHERE mode='live'
-            """
-        ).fetchone()
+
+        breakdown_by_pid: dict[str, tuple[int, int, int, int, int, bool]] = {}
+        for r in rows:
+            sz = int(r.get("total_bytes") or 0)
+            st = str(r.get("state") or "UNKNOWN")
+            dl = int(r.get("downloaded_bytes") or 0)
+            if dl <= 0 and sz > 0 and st in ("VERIFIED", "LOCAL_CLEANED", "TORRENT_CLEANED"):
+                dl = sz
+            r["_effective_dl"] = dl
+            breakdown_by_pid[str(r["pipeline_id"])] = _billing_breakdown_for_task(
+                db,
+                r.get("torrent_task_id"),
+                str(r.get("downloader") or ""),
+                str(r.get("info_hash") or ""),
+                dl,
+                count_ordinary_1x=bool(cfg.count_ordinary_1x),
+            )
+
+        # 清理释放空间与任务统计使用同一时间窗 cutoff，消除「腾出空间 >> 总下载」的口径撕裂
+        if effective_cutoff > 0:
+            cleanup_totals = db.execute(
+                """
+                SELECT COUNT(*) AS run_cnt,
+                       COALESCE(SUM(logical_bytes), 0) AS logical_b,
+                       COALESCE(SUM(freed_bytes), 0) AS freed_b
+                FROM pt_cleanup_runs
+                WHERE mode='live'
+                  AND (CASE WHEN created_at > 0 AND created_at < 10000000000 THEN created_at * 1000 ELSE created_at END) >= ?
+                """,
+                (effective_cutoff,),
+            ).fetchone()
+        else:
+            cleanup_totals = db.execute(
+                """
+                SELECT COUNT(*) AS run_cnt,
+                       COALESCE(SUM(logical_bytes), 0) AS logical_b,
+                       COALESCE(SUM(freed_bytes), 0) AS freed_b
+                FROM pt_cleanup_runs WHERE mode='live'
+                """
+            ).fetchone()
 
     state_counts: dict[str, int] = {}
     by_site: dict[str, dict[str, Any]] = {}
@@ -1320,6 +1426,8 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
     total_confirmed_free = 0
     total_unknown_promo = 0
     total_discount = 0
+    total_discount_waived = 0
+    summary_has_estimated = False
     seeding_cnt = 0
     verified_cnt = 0
     failed_cnt = 0
@@ -1330,28 +1438,14 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
         st = str(r.get("state") or "UNKNOWN")
         state_counts[st] = state_counts.get(st, 0) + 1
         sz = int(r.get("total_bytes") or 0)
-        dl = int(r.get("downloaded_bytes") or 0)
+        dl = int(r.get("_effective_dl") or 0)
         ul = int(r.get("uploaded_bytes") or 0)
-        est = int(r.get("estimated_pt_bytes") or 0)
         seed_sec = int(r.get("seeding_time_sec") or 0)
-        promo_kind = promo_by_pid.get(str(r["pipeline_id"]), "unknown")
-
-        if promo_kind == "confirmed_free":
-            confirmed_free_b = dl
-            unknown_promo_b = 0
-            billed_b = 0
-            discount_b = 0
-        elif promo_kind == "known_billed":
-            confirmed_free_b = 0
-            unknown_promo_b = 0
-            billed_b = est
-            discount_b = dl if (0 < est < dl) else 0
-        else:
-            # 无促销记录时严禁误计为免费，归入「未知促销(保守预警)」
-            confirmed_free_b = 0
-            unknown_promo_b = dl
-            billed_b = est
-            discount_b = 0
+        confirmed_free_b, billed_b, unknown_promo_b, discount_b, discount_waived_b, is_est = breakdown_by_pid.get(
+            str(r["pipeline_id"]), (0, 0, dl, 0, 0, False),
+        )
+        if is_est and billed_b > 0:
+            summary_has_estimated = True
 
         total_size += sz
         total_dl += dl
@@ -1360,6 +1454,7 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
         total_confirmed_free += confirmed_free_b
         total_unknown_promo += unknown_promo_b
         total_discount += discount_b
+        total_discount_waived += discount_waived_b
         if st in ("SEEDING", "LOCAL_CLEANED", "VERIFIED", "UPLOADED", "TRANSFERRED", "DOWNLOADED") and seed_sec > 0:
             seeding_cnt += 1
         if st in ("VERIFIED", "LOCAL_CLEANED", "SEEDING", "TORRENT_CLEANED"):
@@ -1389,6 +1484,8 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
             "confirmed_free_bytes": 0,
             "unknown_promo_bytes": 0,
             "discount_download_bytes": 0,
+            "discount_waived_bytes": 0,
+            "has_estimated_billing": False,
             "seed_time_sum_sec": 0,
         })
         bucket["task_count"] += 1
@@ -1404,6 +1501,9 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
         bucket["confirmed_free_bytes"] += confirmed_free_b
         bucket["unknown_promo_bytes"] += unknown_promo_b
         bucket["discount_download_bytes"] += discount_b
+        bucket["discount_waived_bytes"] += discount_waived_b
+        if is_est and billed_b > 0:
+            bucket["has_estimated_billing"] = True
         bucket["seed_time_sum_sec"] += seed_sec
 
     sites: list[dict[str, Any]] = []
@@ -1437,6 +1537,8 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
             "free_download_bytes": b["confirmed_free_bytes"],
             "unknown_promo_bytes": b["unknown_promo_bytes"],
             "discount_download_bytes": b["discount_download_bytes"],
+            "discount_waived_bytes": b["discount_waived_bytes"],
+            "has_estimated_billing": bool(b["has_estimated_billing"]),
             "ratio": ratio,
             "avg_ratio": ratio,
             "conservative_ratio": billed_ratio,
@@ -1465,6 +1567,8 @@ def get_site_contribution_stats(store, *, days: int = 0, site_entries: list[Any]
             "free_download_bytes": total_confirmed_free,
             "unknown_promo_bytes": total_unknown_promo,
             "discount_download_bytes": total_discount,
+            "discount_waived_bytes": total_discount_waived,
+            "has_estimated_billing": bool(summary_has_estimated),
             "logical_cleanup_bytes": int(cleanup_totals["logical_b"] or 0) if cleanup_totals else 0,
             "actual_freed_bytes": int(cleanup_totals["freed_b"] or 0) if cleanup_totals else 0,
             "cleanup_run_count": int(cleanup_totals["run_cnt"] or 0) if cleanup_totals else 0,

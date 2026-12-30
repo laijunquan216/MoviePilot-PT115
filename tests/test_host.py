@@ -42,7 +42,7 @@ class HostContractTests(unittest.TestCase):
             ("/core/library/rescan-dir", "POST"),
             ("/core/library/repair-strm", "POST"), ("/core/library/dv-audit", "POST"),
             ("/core/screen", "POST"),
-            ("/core/screen/summary", "GET"), ("/core/screen/items", "GET"),
+            ("/core/screen/summary", "GET"), ("/core/screen/items", "GET"), ("/core/screen/reason-groups", "GET"),
             ("/core/screen/recompute", "POST"), ("/core/screen/probe", "POST"),
             ("/core/screen/probe-batch", "POST"), ("/core/screen/probe-batch/stop", "POST"),
             ("/core/jobs/latest", "GET"), ("/core/jobs/{job_id}", "GET"),

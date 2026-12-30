@@ -231,14 +231,15 @@ onMounted(loadAll)
       </v-col>
       <v-col cols="12" sm="6" md="3">
         <v-card variant="outlined" rounded="lg" class="pa-3 h-100">
-          <div class="pt115-kpi-label">总下载 / 计费与免费拆解</div>
+          <div class="pt115-kpi-label">总下载 / 免费·计费·未知拆解</div>
           <div class="pt115-kpi-value mt-1">{{ fmtBytes(summary.downloaded_bytes) }}</div>
           <div class="pt115-meta-text mt-1">
-            <span class="text-success">确认免费 {{ fmtBytes(summary.confirmed_free_bytes) }}</span> ·
-            <span class="text-warning">计费 {{ fmtBytes(summary.billed_download_bytes) }}</span>
+            <span class="text-success">免费 {{ fmtBytes(summary.confirmed_free_bytes) }}</span> ·
+            <span class="text-warning">{{ summary.has_estimated_billing ? '计费(估算)' : '计费' }} {{ fmtBytes(summary.billed_download_bytes) }}</span> ·
+            <span class="text-medium-emphasis">未知 {{ fmtBytes(summary.unknown_promo_bytes) }}</span>
           </div>
-          <div v-if="summary.unknown_promo_bytes > 0" class="pt115-meta-text text-medium-emphasis">
-            历史老种（无促销记录）{{ fmtBytes(summary.unknown_promo_bytes) }}
+          <div v-if="summary.discount_waived_bytes > 0" class="pt115-meta-text text-medium-emphasis">
+            含确认优惠减免 {{ fmtBytes(summary.discount_waived_bytes) }}
           </div>
         </v-card>
       </v-col>
@@ -358,14 +359,18 @@ onMounted(loadAll)
             <div class="d-flex flex-wrap align-center ga-4 pt115-meta-text">
               <span>总下载 <strong>{{ fmtBytes(site.downloaded_bytes) }}</strong></span>
               <span class="text-success">确认免费 <strong>{{ fmtBytes(site.confirmed_free_bytes) }}</strong></span>
-              <span class="text-warning">计费下载 <strong>{{ fmtBytes(site.billed_download_bytes) }}</strong></span>
+              <span class="text-warning">{{ site.has_estimated_billing ? '计费下载(估算)' : '计费下载' }} <strong>{{ fmtBytes(site.billed_download_bytes) }}</strong></span>
+              <span v-if="site.unknown_promo_bytes > 0" class="text-medium-emphasis">未知 <strong>{{ fmtBytes(site.unknown_promo_bytes) }}</strong></span>
               <span class="text-success">已上传 <strong>{{ fmtBytes(site.uploaded_bytes) }}</strong></span>
               <span>分享率 <strong>{{ Number(site.avg_ratio || 0).toFixed(2) }}</strong></span>
               <span>保种 <strong>{{ fmtHours(site.total_seed_hours) }}</strong></span>
             </div>
           </div>
-          <div v-if="site.unknown_promo_bytes > 0" class="pt115-meta-text text-medium-emphasis mt-1">
-            历史老种流量（入库早于插件统计，无促销记录）：{{ fmtBytes(site.unknown_promo_bytes) }}
+          <div v-if="site.discount_waived_bytes > 0" class="pt115-meta-text text-medium-emphasis mt-1">
+            其中确认优惠减免（计入免费）：{{ fmtBytes(site.discount_waived_bytes) }}（免费 + 计费 + 未知 = 总下载）
+          </div>
+          <div v-else-if="site.unknown_promo_bytes > 0" class="pt115-meta-text text-medium-emphasis mt-1">
+            未知促销流量（无促销证据，未打折估算）：{{ fmtBytes(site.unknown_promo_bytes) }}
           </div>
         </v-card>
       </div>

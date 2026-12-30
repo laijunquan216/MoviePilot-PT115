@@ -1118,17 +1118,170 @@ def _screen_work_group_key_py(row: dict[str, Any]) -> str:
     return f"single:{row.get('object_id') or ''}"
 
 
+_BLURAY_KEEP_REASON_LABEL = "蓝光原盘已排除（.iso / !BLU 规则排除），留在原大包"
+
+_SCREEN_REASON_GROUP_SQL = f"""
+CASE
+    WHEN INSTR(COALESCE(json_extract(item_json, '$.reason'), ''), '蓝光原盘') > 0
+      OR INSTR(COALESCE(json_extract(item_json, '$.reason'), ''), '!BLU') > 0
+      OR INSTR(LOWER(COALESCE(json_extract(item_json, '$.reason'), '')), '.iso') > 0
+      OR LOWER(COALESCE(json_extract(item_json, '$.name'), '')) LIKE '%.iso'
+    THEN '{_BLURAY_KEEP_REASON_LABEL}'
+    ELSE TRIM(COALESCE(json_extract(item_json, '$.reason'), ''))
+END
+""".strip()
+
+
+def _normalize_keep_group_reason_py(item: dict[str, Any]) -> str:
+    raw = str(item.get("reason") or "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    name_lower = str(item.get("name") or "").lower()
+    if (
+        "蓝光原盘" in raw
+        or "!BLU" in raw
+        or ".iso" in lower
+        or name_lower.endswith(".iso")
+    ):
+        return _BLURAY_KEEP_REASON_LABEL
+    return raw
+
+
+def query_screen_reason_groups(
+    store,
+    job_id: str = "",
+    *,
+    view: str = "",
+    search: str = "",
+) -> dict[str, Any]:
+    """按原因折叠汇总筛选条目（留在原大包折叠视图一页展示全部原因组，展开时再按组加载）。"""
+    job = get_job(store, job_id, include_items=False) if job_id else get_latest_done_job(store, kind="package_screen", include_items=False)
+    if not job or not isinstance(job.get("result"), dict):
+        return {
+            "job_id": "",
+            "groups": [],
+            "total_groups": 0,
+            "total_items": 0,
+            "total_works": 0,
+            "summary": {},
+            "keep_filter_counts": {},
+            "probe_counts": {},
+            "scan": {},
+            "real_115_writes": 0,
+        }
+    jid = str(job["job_id"])
+    res = job["result"]
+    where_sql, params = _screen_filter_sql(view, search)
+    groups: list[dict[str, Any]] = []
+    total_items = 0
+    total_works = 0
+    with store.read() as db:
+        has_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_screen_items'"
+        ).fetchone()
+        mat_count = 0
+        if has_tbl:
+            mat_count = int(db.execute("SELECT COUNT(*) FROM core_screen_items WHERE job_id=?", (jid,)).fetchone()[0])
+        if has_tbl and mat_count > 0:
+            rows = db.execute(
+                f"""
+                SELECT
+                    {_SCREEN_REASON_GROUP_SQL} AS reason_group,
+                    COUNT(*) AS item_count,
+                    COUNT(DISTINCT {_SCREEN_WORK_GROUP_SQL}) AS work_count,
+                    SUM(CASE WHEN executed=0 AND (decision IN ('ADD','UPGRADE') OR (decision='KEEP_IN_PACKAGE' AND manual_eligible=1)) THEN 1 ELSE 0 END) AS selectable_count,
+                    MIN(keep_code) AS keep_code
+                FROM core_screen_items
+                WHERE job_id=? AND ({where_sql})
+                GROUP BY reason_group
+                ORDER BY item_count DESC, reason_group ASC
+                """,
+                (jid, *params),
+            ).fetchall()
+            total_works = int(
+                db.execute(
+                    f"SELECT COUNT(DISTINCT {_SCREEN_WORK_GROUP_SQL}) FROM core_screen_items WHERE job_id=? AND ({where_sql})",
+                    (jid, *params),
+                ).fetchone()[0]
+            )
+            for r in rows:
+                reason_text = str(r["reason_group"] or "").strip() or "未标注原因"
+                icnt = int(r["item_count"] or 0)
+                wcnt = int(r["work_count"] or 0)
+                total_items += icnt
+                groups.append({
+                    "reason": reason_text,
+                    "raw_reason": str(r["reason_group"] or ""),
+                    "item_count": icnt,
+                    "work_count": wcnt,
+                    "selectable_count": int(r["selectable_count"] or 0),
+                    "keep_code": str(r["keep_code"] or ""),
+                })
+        else:
+            full_job = get_job(store, jid, include_items=True)
+            all_items = ((full_job or {}).get("result") or {}).get("items") or []
+            filtered = [row for row in all_items if isinstance(row, dict) and _item_matches_filter_py(row, view, search)]
+            buckets: dict[str, dict[str, Any]] = {}
+            all_wkeys: set[str] = set()
+            for row in filtered:
+                raw_rg = _normalize_keep_group_reason_py(row)
+                wk = _screen_work_group_key_py(row)
+                all_wkeys.add(wk)
+                b = buckets.setdefault(raw_rg, {
+                    "reason": raw_rg or "未标注原因",
+                    "raw_reason": raw_rg,
+                    "item_count": 0,
+                    "work_keys": set(),
+                    "selectable_count": 0,
+                    "keep_code": str(row.get("keep_reason_code") or ""),
+                })
+                b["item_count"] += 1
+                b["work_keys"].add(wk)
+                if not row.get("executed") and (
+                    row.get("decision") in ("ADD", "UPGRADE")
+                    or (row.get("decision") == "KEEP_IN_PACKAGE" and bool(row.get("manual_eligible")))
+                ):
+                    b["selectable_count"] += 1
+            total_items = len(filtered)
+            total_works = len(all_wkeys)
+            for b in sorted(buckets.values(), key=lambda x: (-x["item_count"], x["reason"])):
+                groups.append({
+                    "reason": b["reason"],
+                    "raw_reason": b["raw_reason"],
+                    "item_count": b["item_count"],
+                    "work_count": len(b["work_keys"]),
+                    "selectable_count": b["selectable_count"],
+                    "keep_code": b["keep_code"],
+                })
+
+    return {
+        "job_id": jid,
+        "groups": groups,
+        "total_groups": len(groups),
+        "total_items": total_items,
+        "total_works": total_works,
+        "summary": res.get("summary") or {},
+        "keep_filter_counts": res.get("keep_filter_counts") or {},
+        "probe_counts": res.get("probe_counts") or {},
+        "scan": res.get("scan") or {},
+        "rule_group": res.get("rule_group") or "",
+        "real_115_writes": 0,
+    }
+
+
 def query_screen_items_page(
     store,
     job_id: str = "",
     *,
     view: str = "",
     search: str = "",
+    reason_group: str = "",
     page: int = 1,
     page_size: int = 50,
     group_by_work: bool = False,
 ) -> dict[str, Any]:
-    """服务端分页查询大包筛选明细（支持按文件分页与按作品/分组分页）。"""
+    """服务端分页查询大包筛选明细（支持按文件分页、按作品/分组分页及按折叠原因组按需分页）。"""
     safe_page = max(1, int(page or 1))
     safe_size = max(1, min(200, int(page_size or 50)))
     job = get_job(store, job_id, include_items=False) if job_id else get_latest_done_job(store, kind="package_screen", include_items=False)
@@ -1153,6 +1306,11 @@ def query_screen_items_page(
     jid = str(job["job_id"])
     res = job["result"]
     where_sql, params = _screen_filter_sql(view, search)
+    rg_clean = str(reason_group or "").strip()
+    if rg_clean:
+        target_rg = "" if rg_clean == "未标注原因" else rg_clean
+        where_sql = f"({where_sql}) AND ({_SCREEN_REASON_GROUP_SQL}) = ?"
+        params = (*params, target_rg)
     total_groups = 0
     page_groups = 0
     with store.read() as db:
@@ -1243,7 +1401,13 @@ def query_screen_items_page(
             # 兼容尚未迁移落表的旧库
             full_job = get_job(store, jid, include_items=True)
             all_items = ((full_job or {}).get("result") or {}).get("items") or []
-            filtered = [row for row in all_items if isinstance(row, dict) and _item_matches_filter_py(row, view, search)]
+            target_rg_py = "" if rg_clean == "未标注原因" else rg_clean
+            filtered = [
+                row for row in all_items
+                if isinstance(row, dict)
+                and _item_matches_filter_py(row, view, search)
+                and (not rg_clean or _normalize_keep_group_reason_py(row) == target_rg_py)
+            ]
             total = len(filtered)
             selectable_total = sum(
                 1 for row in filtered
